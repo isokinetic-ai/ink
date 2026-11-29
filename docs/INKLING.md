@@ -370,3 +370,56 @@ On free text, probes and the occasional verify cost about 7%. iso can leave the 
 **Next steps:**
 - A faster MMA tile loader, for prefill, decode, verify passes and the drafter's batched matmuls (all compute- or loader-bound at small token counts).
 - GPU-side argmax for the target, to remove the per-pass CPU logit scan.
+
+## Performance optimization plan & results (pre-SSD / pre-KV quant)
+
+Target: **> 50 tok/s on <= 8–10 GB RAM** (with IQ2_M + SSD streaming + KV quantization coming next).
+
+### Implemented & measured (M5 Max, Q4_K GGUF)
+
+| workload | before | after | gain |
+|---|---|---|---|
+| decode, short context (1–32) | 12.64 ms wall / 12.20 ms GPU (79.1 / 82.0 tok/s) | **11.89 ms wall / 11.52 ms GPU (84.1 / 86.8 tok/s)** | +6% |
+| decode, 4K context (4001–4032) | 18.1 ms (55.2 tok/s) | **14.17 ms wall / 13.74 ms GPU (70.6 / 72.8 tok/s)** | **+28–32%** |
+| batched forward, L = 8 | 49.53 ms/pass | **38.06 ms/pass** | **+30%** |
+| `moe_gate_up_q4_K` (cold) | 59.7 µs (400 GB/s) | **54.2–56.3 µs (424–441 GB/s)** | +6–10% |
+| `moe_down_q5_0` (cold) | 39.2 µs (373 GB/s) | **31.3 µs (466 GB/s)** | **+25%** |
+| `lm_head mvs_b` L = 4 | 1,353 µs (364 GB/s) | **975–1,068 µs (461–505 GB/s)** | **+27–39%** |
+| `mixk` 5 blocks + norm | 10.6 µs | **7.0 µs** | **+51%** |
+| DSpark draft (7 tokens) | 5.20 ms GPU | **3.50 ms GPU** | **+49%** |
+| DSpark generate (short prompt, 64 new) | 93.3 tok/s GPU (79 ms draft) | **115.9 tok/s GPU (39 ms draft)** | **+24%** |
+| prefill 1K / 4K (`INK_PF=exact`) | 940 / 701–772 tok/s | **1,096 / 981 tok/s** | **+17% / +27–40%** |
+| prefill 1K / 4K (`INK_PF=fast`) | 1,407 / 1,005 tok/s | **2,030 / 1,859 tok/s** | **+44% / +85%** |
+| session decode scratch RAM | ~360 MB permanent | **~35 MB** (prefill scratch transient + 8 slots, decode aliased to batched) | **−325 MB** |
+
+**Verification:** decode and batched-8 remain **bitwise identical** (`cmp` 0 bytes diff); decode vs prior baseline max abs logit diff `9.5e-6`; 32-token `INK_PF=exact` prefill (including loop-controller GEMM and exact hi/lo tensor-unit `pf_attn2`) matches batched-8 to `4.96e-5` max logit diff; DSpark greedy generation produces identical tokens.
+
+**What changed:**
+1. **Coalesced GQA attention & head-major KV (`[8][kv_stride][128]`):**
+   - `attn_split` and `attn_split_b` cooperate across all 32 lanes on `d = 0..127` for both `K` and `V`, holding all 3 GQA query heads per simdgroup so K/V are read once per 3 heads with 512 B contiguous reads (fixing the 4 KB power-of-2 strided K bottleneck).
+   - Chunks are key-position-aligned (`ATT_CHUNK = 64`, 8-key blocks), so `attn_split_b` loads K/V once into threadgroup memory for up to 8 query tokens × 3 GQA heads while staying bitwise identical to `attn_split`. Single-chunk passes (`nchunks == 1`) fuse sink + gate directly.
+   - `qkv_post` / `qkv_post_b` / `pf_qkv_post` clamp relative-bias computation to `min(pos + 1, 1024)` and vectorize `rel_bias` reads (`float4`).
+2. **Decode & batched MoE / Q8 / row kernels:**
+   - `moe_gate_up_q4_K`, `moe_down_q5_0`, and `mvs_q8_0` pre-issue loads across rows before ALU unpack/dot; `moe_down_q5_0` uses 2 rows/SG + `ushort` `qh` loads; both MoE decode kernels compute `top8` once per threadgroup; `mv_f32` launches 128 × 32 TGs to fill all GPU cores.
+   - `mvs_b` is templated (`mvs_b_4` `R=4`, `mvs_b_8` / `mvs_b_16` `R=2`) without 16 KB `xt` TG staging or barriers; `moe_gate_up_b` / `moe_down_b` tile expert assignments in chunks of 4 to eliminate >150-register spilling.
+   - Row kernels (`mixk`, `mixk_b`, `norm_rows`, `norm_rows_b`, `embed_norm`, `embed_norm_b`, `d_norm`, `d_ctxmix`) switched from 768 scalar threads to 192 `float4` threads (6 SGs). `ctrl_up` / `ctrl_up_b` vectorize Q8_0 with `packed_char4` and TG-cached `low[64]` across 36–108 TGs.
+3. **DSpark drafter & speculation:**
+   - Small-M Metal 4 `matmul2d` kernel (`d_q8_tc`, `16 × 64 × 32` plain `half`) handles DSpark `L = 4..16` projections and `lm_head`; `pf_q8_fast` handles `L > 16`.
+   - `markov_w2` (102 MB BF16) is quantized to Q8_0 (54 MB) at `ink_drafter_open` (`d_w2_q8`, skipping `d_lg` writes when `logits == nullptr`).
+   - `d_attn_split` + `d_attn_combine` group by `(8 KV heads, chunks)` sharing K/V across all 8 block rows × 3 GQA heads (24× less KV traffic).
+   - `ink_generate` tries 3–4-gram prompt lookup before DSpark and adapts `extra[]` online from observed verify/decode timings.
+4. **GPU argmax, prefill & scratch RAM:**
+   - `mvs_q8_0` / `mvs_b_t` fuse per-TG argmax (`ep == 1`, or greedy-only `ep == 4` skipping `tanh` softcap and 800 KB–6.4 MB logit writes) + `lm_argmax`; `ink_generate` reads `argmax_tok` directly with zero CPU logit scan.
+   - Prefill loop controllers (`L > 16`) run through `pf_ctrl_cat` → `pf_q8` → `pf_ctrl_apply_norm` (reusing `p_z`, eliminating ~30.8 GB of redundant unbatched weight reads per 512-token chunk).
+   - `gemm_tile_tc` shrinks exact-path TG memory from 18 KB → 12 KB (`[wh|wl]` + `[xh|xl]` with 3 `K = 32` `op.run` calls), and `WQ8` / `WQ5` use `packed_ushort4` vectorized loads.
+   - `pf_attn2` runs on Metal 4 `matmul2d` (`32 × 32` tiles, in-register rescaling via `get_multidimensional_index`), with hi/lo exact split by default (`INK_PF=exact`) and plain `half` for `INK_PF=fast`.
+   - Decode scratch aliases batched scratch; GPU-only buffers use `MTLResourceStorageModePrivate`; prefill scratch (with 8 `p_slots` instead of 16) is allocated transiently in `ink_prefill` and released afterward.
+
+**Dead ends measured:**
+- 32 lanes/superblock + `UNITS = 4` in `moe_gate_up_q4_K` regressed 59.7 → 87.4 µs (doubled Q4_K scale-unpack ALU and halved load width from `uint2` to `uint`).
+- Fusing `ctrl_up` + `norm_rows` into 1 TG per controller slot regressed 9.3 → 32.1 ms across 17 tokens because 1–3 GPU cores couldn't saturate memory bandwidth for `ctrl_gain`/`ctrl_forget`; keeping `ctrl_up` multi-TG (36–108 TGs) with `packed_char4` + 192-thread `norm_rows` won cleanly.
+
+### Remaining next steps (Phase 4 / 5: IQ2_M, SSD streaming & KV quant)
+- **IQ2_M support + streaming expert layout:** exploit the 3-pass core loop asymmetry (layers 6–17 = 75% of visits, 50% of weights) by pinning dense weights (~1.3 GB) + all 12 core layers' IQ2_M experts (~3.75 GB) in RAM (~5.05 GB total), streaming only cold prelude/coda experts as 16 KB-aligned contiguous `(gate_up + down)` blobs via `MTLIOCommandBuffer` overlapped with resident-expert compute.
+- **KV quantization (FP16 / Q8_0 / Q4):** head-major `[8][kv_stride][128]` is now in place; evaluate FP16/Q8 KV accuracy on real text to cut KV RAM and traffic 2–4×.
+- **Command-buffer pipelining + GPU-side conv rollback** to overlap CPU dispatch encoding with GPU execution.

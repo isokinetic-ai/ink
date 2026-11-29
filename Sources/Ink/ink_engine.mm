@@ -53,26 +53,27 @@ struct MixkParams { uint32_t nblk, nq, raw; int32_t write_slot; uint32_t has_nor
 struct NormsParams { uint64_t norm_off[4]; uint32_t row[4]; };
 struct Seg { uint32_t row0, rows, in, out_off; uint64_t w_off; };
 struct MvsParams { uint32_t nseg, cols, total_rows, ep; uint64_t row_bytes, ep_conv_off; float ep_scale; uint32_t pad; Seg seg[8]; };
-struct CtrlParams { uint32_t nslot, pad; uint64_t down_off[4], gain_off[4], forget_off[4]; uint32_t xrow[4], mrow[4], orow[4], xinv[4], minv[4]; };
+struct CtrlParams { uint32_t nslot, pad; uint64_t down_off[4], gain_off[4], forget_off[4], norm_off[4]; uint32_t xrow[4], mrow[4], orow[4], xinv[4], minv[4]; };
 // rinv slots: inverse RMS of mix outputs (mixed rows 0-3, msgs rows 4-7, ffn mix 8, final 9)
 constexpr uint32_t RI_MIXED = 0, RI_MSGS = 4, RI_FFN = 8, RI_OUT = 9;
-struct QkvParams { uint32_t pos, is_global, slot; float tau, conv_scale; uint32_t pad; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
-struct Att2Params { uint32_t pos, slot_mod, lo, chunk, nchunks, pad[3]; };
-constexpr uint32_t ATT_CHUNK = 128;
+struct QkvParams { uint32_t pos, is_global, slot; float tau, conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
+struct Att2Params { uint32_t pos, slot_mod, lo, c0, chunk, nchunks, kv_stride, pad; };
+constexpr uint32_t ATT_CHUNK = 64;
 constexpr size_t INK_KV_BYTES = 4;   // must match kv_t in ink_kernels_metal.h
 struct MoeParams { uint32_t ff, cols; uint64_t row_bytes, expert_stride, conv_off; float conv_scale; uint32_t pad; };
 
 struct MixbParams { uint32_t nblk, nq, raw; int32_t write_slot; uint32_t has_norm, idx[11]; uint64_t norm_off[4]; uint32_t rinv_base, B; };
 struct NormsbParams { uint64_t norm_off[4]; uint32_t row[4]; uint32_t tstride, pad; };
-struct CtrlbParams { uint32_t nslot, pad; uint64_t down_off[4], gain_off[4], forget_off[4]; uint32_t xrow[4], mrow[4], orow[4], xinv[4], minv[4]; uint32_t xts, mts, ots, pad2; };
+struct CtrlbParams { uint32_t nslot, pad; uint64_t down_off[4], gain_off[4], forget_off[4], norm_off[4]; uint32_t xrow[4], mrow[4], orow[4], xinv[4], minv[4]; uint32_t xts, mts, ots, pad2; };
+struct PfCtrlParams { uint32_t nslot, xts, mts, ots; uint32_t xrow[4], mrow[4], orow[4], xinv[4], minv[4]; uint64_t norm_off[4]; };
 struct MvsbParams { uint32_t nseg, cols, total_rows, ep; uint64_t row_bytes, ep_conv_off; float ep_scale; uint32_t L; uint32_t xts[3]; uint32_t yts; uint32_t pad[2]; Seg seg[8]; };
-struct QkvbParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t pad; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
-struct AttbParams { uint32_t pos, slot_mod, chunk, nchunks, is_global, pad[3]; };
+struct QkvbParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
+struct AttbParams { uint32_t pos, slot_mod, c0, chunk, nchunks, is_global, L, kv_stride; };
 struct PsegParams { uint32_t ntok, cols; uint64_t row_bytes; uint32_t xts[3], yts, nseg, ep; Seg seg[8]; };
 struct PmoeParams { uint32_t ff, xts; uint64_t row_bytes, expert_stride; uint32_t cap, pad; };
 struct PconvParams { uint32_t L, C, xts, boundary; float scale; uint32_t pad; uint64_t conv_off; };
-struct QkvpParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t pad; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
-struct AttpParams { uint32_t pos, L, slot_mod, is_global; };
+struct QkvpParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
+struct AttpParams { uint32_t pos, L, slot_mod, is_global, kv_stride, pad; };
 static_assert(sizeof(MvsbParams) == 64 + 8 * 24, "MvsbParams layout");
 
 // proj buffer layout (floats), shared with qkv_post / attn_decode
@@ -109,10 +110,13 @@ struct ink_session {
     // batched forward (up to MAXB tokens): per-token rows, conv history per visit for rollback
     id<MTLBuffer> b_tokens, b_hb[4], b_slots, b_mixed, b_msgs, b_xin, b_low, b_proj, b_qn, b_rel, b_o, b_resid, b_y;
     id<MTLBuffer> b_router, b_ids, b_wts, b_counts, b_lists, b_active, b_act, b_z, b_logits, b_rinv, b_att;
+    id<MTLBuffer> lm_part, argmax_tok;         // GPU-side argmax partials & output tokens [MAXB]
+    bool greedy_only = false;                  // skip softcap + logit writes inside ink_generate
     std::vector<id<MTLBuffer>> hist;           // per visit: k [(3+L)][1024] | v | attn [(3+L)][H] | ffn
-    // prefill (up to PB tokens per pass)
+    // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
     id<MTLBuffer> p_tokens, p_hb[4], p_slots, p_mixed, p_msgs, p_xin, p_low, p_proj, p_qn, p_rel, p_o, p_a, p_resid, p_y;
     id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits;
+    size_t p_cap = 0;
     int last_L = 0, last_pos = 0;
     // DSpark drafter (when attached): taps and context of the latest pass, draft caches, block buffers
     ink_drafter *dr = nullptr;
@@ -133,6 +137,7 @@ struct ink_drafter {
     ink_model *m;
     gguf_file f;
     id<MTLBuffer> w;
+    id<MTLBuffer> w2_q8;    // markov_w2 quantized from BF16 to Q8_0 at open (2x less bandwidth)
     DLayer L[3];
     T tok_norm, mask, out_norm, mix, mix_norm, joint_w, joint_b, w1, w2, w2_b;
 };
@@ -287,50 +292,67 @@ static id<MTLBuffer> buf(ink_model *m, size_t floats) {
     memset(b.contents, 0, floats * 4);
     return b;
 }
+static id<MTLBuffer> pbuf(ink_model *m, size_t floats) {
+    static const bool keep_shared = getenv("INK_DEBUG") != nullptr || getenv("INK_DEBUG_DIR") != nullptr;
+    if (keep_shared) return buf(m, floats);
+    return [m->dev newBufferWithLength:floats * 4 options:MTLResourceStorageModePrivate];
+}
+
+static void ensure_prefill_scratch(ink_session *s, size_t P) {
+    if (s->p_cap >= P) return;
+    ink_model *m = s->m;
+    s->p_cap = P;
+    s->p_tokens = buf(m, P);
+    for (int k = 0; k < 4; k++) s->p_hb[k] = pbuf(m, P * H);
+    s->p_slots = pbuf(m, 8 * P * H); s->p_mixed = pbuf(m, P * 4 * H); s->p_msgs = pbuf(m, P * 4 * H); s->p_xin = pbuf(m, P * 4 * H);
+    s->p_low = pbuf(m, P * 4 * 64); s->p_proj = pbuf(m, P * P_END); s->p_qn = pbuf(m, P * 3072); s->p_rel = pbuf(m, P * 24 * 1024);
+    s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
+    s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = pbuf(m, 128);
+    s->p_lists = pbuf(m, 128 * P); s->p_tiles = pbuf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
+    s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
+}
+
+static void release_prefill_scratch(ink_session *s) {
+    if (getenv("INK_DEBUG_DIR")) return;
+    s->p_cap = 0;
+    s->p_tokens = nil;
+    for (int k = 0; k < 4; k++) s->p_hb[k] = nil;
+    s->p_slots = s->p_mixed = s->p_msgs = s->p_xin = s->p_low = s->p_proj = s->p_qn = s->p_rel = nil;
+    s->p_o = s->p_a = s->p_resid = s->p_y = s->p_router = s->p_ids = s->p_wts = s->p_counts = nil;
+    s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = nil;
+}
 
 ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen) {
     if (max_ctx < 1) { snprintf(err, errlen, "max_ctx must be positive"); return nullptr; }
     ink_session *s = new ink_session();
     s->m = m;
     s->max_ctx = max_ctx;
-    for (int k = 0; k < 4; k++) s->hb[k] = buf(m, H);
-    s->slots = buf(m, 16 * H); s->mixed = buf(m, 4 * H); s->msgs = buf(m, 4 * H); s->xin = buf(m, 4 * H);
-    s->low = buf(m, 4 * 64); s->proj = buf(m, P_END); s->qn = buf(m, 3072); s->rel = buf(m, 24 * 1024);
-    s->o = buf(m, 3072); s->resid = buf(m, H); s->y = buf(m, 2 * H); s->router = buf(m, 128);
-    s->act = buf(m, 8 * FF); s->logits = buf(m, INK_VOCAB);
-    s->rinv = buf(m, 16);
-    {
-        const size_t B = MAXB;
-        s->b_tokens = buf(m, B);
-        for (int k = 0; k < 4; k++) s->b_hb[k] = buf(m, B * H);
-        s->b_slots = buf(m, 16 * B * H); s->b_mixed = buf(m, B * 4 * H); s->b_msgs = buf(m, B * 4 * H);
-        s->b_xin = buf(m, B * 4 * H); s->b_low = buf(m, B * 4 * 64); s->b_proj = buf(m, B * P_END);
-        s->b_qn = buf(m, B * 3072); s->b_rel = buf(m, B * 24 * 1024); s->b_o = buf(m, B * 3072);
-        s->b_resid = buf(m, B * H); s->b_y = buf(m, B * 4 * H); s->b_router = buf(m, B * 128);
-        s->b_ids = buf(m, B * 8); s->b_wts = buf(m, B * 8); s->b_counts = buf(m, 128); s->b_lists = buf(m, 128 * 128);
-        s->b_active = buf(m, 129); s->b_act = buf(m, B * 8 * FF); s->b_z = buf(m, B * 8 * H);
-        s->b_logits = buf(m, B * INK_VOCAB); s->b_rinv = buf(m, B * 16);
-        s->b_att = buf(m, B * N_HEAD * ((max_ctx + MAXB + ATT_CHUNK - 1) / ATT_CHUNK + 1) * 132);
-        for (size_t v = 0; v < m->schedule.size(); v++) s->hist.push_back(buf(m, (3 + B) * (2 * KV_DIM + 2 * H)));
-    }
-    {
-        const size_t P = PB;
-        s->p_tokens = buf(m, P);
-        for (int k = 0; k < 4; k++) s->p_hb[k] = buf(m, P * H);
-        s->p_slots = buf(m, 16 * P * H); s->p_mixed = buf(m, P * 4 * H); s->p_msgs = buf(m, P * 4 * H); s->p_xin = buf(m, P * 4 * H);
-        s->p_low = buf(m, P * 4 * 64); s->p_proj = buf(m, P * P_END); s->p_qn = buf(m, P * 3072); s->p_rel = buf(m, P * 24 * 1024);
-        s->p_o = buf(m, P * 3072); s->p_a = buf(m, P * H); s->p_resid = buf(m, P * H); s->p_y = buf(m, P * 4 * H);
-        s->p_router = buf(m, P * 128); s->p_ids = buf(m, P * 8); s->p_wts = buf(m, P * 8); s->p_counts = buf(m, 128);
-        s->p_lists = buf(m, 128 * P); s->p_tiles = buf(m, 2 * (P * 8 / 32 + 128)); s->p_args = buf(m, 8);
-        s->p_act = buf(m, P * 8 * FF); s->p_z = buf(m, P * 8 * H); s->p_m = buf(m, P * H); s->p_rinv = buf(m, P * 16);
-    }
-    s->att_scratch = buf(m, (size_t)N_HEAD * ((max_ctx + ATT_CHUNK - 1) / ATT_CHUNK + 1) * 132);
+    const size_t B = MAXB;
+    s->b_tokens = buf(m, B);
+    for (int k = 0; k < 4; k++) s->b_hb[k] = pbuf(m, B * H);
+    s->b_slots = pbuf(m, 8 * B * H); s->b_mixed = pbuf(m, B * 4 * H); s->b_msgs = pbuf(m, B * 4 * H);
+    s->b_xin = pbuf(m, B * 4 * H); s->b_low = pbuf(m, B * 4 * 64); s->b_proj = pbuf(m, B * P_END);
+    s->b_qn = pbuf(m, B * 3072); s->b_rel = pbuf(m, B * 24 * 1024); s->b_o = pbuf(m, B * 3072);
+    s->b_resid = pbuf(m, B * H); s->b_y = pbuf(m, B * 4 * H); s->b_router = pbuf(m, B * 128);
+    s->b_ids = pbuf(m, B * 8); s->b_wts = pbuf(m, B * 8); s->b_counts = pbuf(m, 128); s->b_lists = pbuf(m, 128 * 128);
+    s->b_active = pbuf(m, 129); s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
+    s->b_logits = buf(m, B * INK_VOCAB); s->b_rinv = pbuf(m, B * 16);
+    s->b_att = pbuf(m, B * N_HEAD * ((max_ctx + MAXB + ATT_CHUNK - 1) / ATT_CHUNK + 2) * 132);
+    s->lm_part = pbuf(m, B * ((INK_VOCAB + 7) / 8) * 2);
+    s->argmax_tok = buf(m, B);
+    // Alias decode scratch onto batched scratch (decode and batched never run concurrently).
+    for (int k = 0; k < 4; k++) s->hb[k] = s->b_hb[k];
+    s->slots = s->b_slots; s->mixed = s->b_mixed; s->msgs = s->b_msgs; s->xin = s->b_xin;
+    s->low = s->b_low; s->proj = s->b_proj; s->qn = s->b_qn; s->rel = s->b_rel;
+    s->o = s->b_o; s->resid = s->b_resid; s->y = s->b_y; s->router = s->b_router;
+    s->act = s->b_act; s->logits = s->b_logits; s->rinv = s->b_rinv; s->att_scratch = s->b_att;
+    for (size_t v = 0; v < m->schedule.size(); v++) s->hist.push_back(buf(m, (3 + B) * (2 * KV_DIM + 2 * H)));
     if (getenv("INK_DEBUG")) s->debug = buf(m, m->schedule.size() * H);
     for (size_t v = 0; v < m->schedule.size(); v++) {
         s->conv_state.push_back(buf(m, 3 * (2 * KV_DIM + 2 * H)));
         size_t slots = is_global(m->schedule[v].layer) ? (size_t)max_ctx + PB : (size_t)RING;
-        s->K.push_back(buf(m, slots * KV_DIM * INK_KV_BYTES / 4));
-        s->V.push_back(buf(m, slots * KV_DIM * INK_KV_BYTES / 4));
+        s->K.push_back(pbuf(m, slots * KV_DIM * INK_KV_BYTES / 4));
+        s->V.push_back(pbuf(m, slots * KV_DIM * INK_KV_BYTES / 4));
     }
     return s;
 }
@@ -453,7 +475,7 @@ struct Enc {
         b(out, 3); p(pr, 4);
         [e setBuffer:m->weights offset:0 atIndex:5];
         b(rinv, 6);
-        tgs(nq, 768);
+        tgs(nq, 192);
     }
     void norm_rows(id<MTLBuffer> x, std::initializer_list<std::pair<uint32_t, const T *>> rows) {
         NormsParams pr{};
@@ -461,11 +483,12 @@ struct Enc {
         for (auto &r : rows) { pr.row[k] = r.first; pr.norm_off[k] = r.second->off(); k++; }
         use(@"norm_rows");
         b(x, 0); [e setBuffer:m->weights offset:0 atIndex:1]; p(pr, 2);
-        tgs(k, 768);
+        tgs(k, 192);
     }
     void ctrl(const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
               id<MTLBuffer> M, std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
-              id<MTLBuffer> low, std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv) {
+              id<MTLBuffer> low, std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv,
+              std::initializer_list<const T *> norms) {
         CtrlParams pr{};
         for (int c : which) {
             pr.down_off[pr.nslot] = l.ctrl_down[c].off();
@@ -478,12 +501,18 @@ struct Enc {
         k = 0; for (uint32_t r : orows) pr.orow[k++] = r;
         k = 0; for (uint32_t r : xinv) pr.xinv[k++] = r;
         k = 0; for (uint32_t r : minv) pr.minv[k++] = r;
+        k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
         use(@"ctrl_down");
         [e setBuffer:m->weights offset:0 atIndex:0]; b(X, 1); b(M, 2); b(low, 3); p(pr, 4); b(rinv, 5);
         tgs(pr.nslot * 64 / 4, 128);
         use(@"ctrl_up");
         [e setBuffer:m->weights offset:0 atIndex:0]; b(X, 1); b(M, 2); b(low, 3); b(out, 4); p(pr, 5);
-        grid1(pr.nslot * H);
+        [e dispatchThreadgroups:MTLSizeMake((H + 63) / 64, pr.nslot, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        NormsParams np{};
+        for (uint32_t j = 0; j < pr.nslot; j++) { np.row[j] = pr.orow[j]; np.norm_off[j] = pr.norm_off[j]; }
+        use(@"norm_rows");
+        b(out, 0); [e setBuffer:m->weights offset:0 atIndex:1]; p(np, 2);
+        tgs(pr.nslot, 192);
     }
 };
 
@@ -555,7 +584,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         E.use(@"embed_norm");
         uint32_t tok = (uint32_t)token;
         E.w(m->embd, 0); E.b(s->hb[cur], 1); E.p(tok, 2); E.w(m->embd_norm, 3);
-        E.tgs(1, 768);
+        E.tgs(1, 192);
 
         std::vector<int> blocks, prelude_blocks, bank_blocks;
         int next_slot = 0;
@@ -593,8 +622,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 E.mixk(s->slots, bank_blocks, s->hb[bankb], &l.loop_msg_query, 4, s->msgs, false, -1, {}, RI_MSGS);
                 const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
                 E.ctrl(l, {0, 1, 2}, s->mixed, {0, r1, r2}, s->msgs, {0, 1, 2}, s->xin, {0, 1, 2}, s->low,
-                       {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2});
-                E.norm_rows(s->xin, {{0, nq}, {1, nk}, {2, nv}});
+                       {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
                 for (int k = 0; k < 3; k++) { xin[k] = s->xin; xoff[k] = (size_t)k * H; }
             } else {
                 for (int k = 0; k < 3; k++) { xin[k] = s->mixed; xoff[k] = global ? (size_t)k * H : 0; }
@@ -610,25 +638,29 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                        {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, xoff, s->proj, 0);
 
             // per-head norms, k/v convs, KV store, relative-bias table
+            const uint32_t kv_stride = global ? (uint32_t)(s->max_ctx + PB) : (uint32_t)RING;
             const float tau = global ? 1.f + LOG_ALPHA * logf(fmaxf((pos + 1) / LOG_FLOOR, 1.f)) : 1.f;
-            QkvParams qp{pos, global ? 1u : 0u, global ? pos : pos % RING, tau, global ? dconv : sconv, 0,
+            QkvParams qp{pos, global ? 1u : 0u, global ? pos : pos % RING, tau, global ? dconv : sconv, kv_stride,
                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(@"qkv_post");
             [E.e setBuffer:m->weights offset:0 atIndex:0];
             E.b(s->proj, 1); E.b(cs, 2); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->qn, 5); E.b(s->rel, 6); E.p(qp, 7);
             E.tgs(136, 32);
 
-            // attention (split-K over chunks of keys, then combine with the sink and gate)
+            // attention (coalesced GQA split-K over key-aligned chunks, then combine with sink + gate)
             {
                 const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                const uint32_t nkeys = pos + 1 - lo, nch = (nkeys + ATT_CHUNK - 1) / ATT_CHUNK;
-                Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, ATT_CHUNK, nch, {0, 0, 0}};
+                const uint32_t c0 = lo / ATT_CHUNK, c1 = pos / ATT_CHUNK, nch = c1 - c0 + 1;
+                Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, c0, ATT_CHUNK, nch, kv_stride, 0};
                 E.use(@"attn_split");
-                E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4); E.p(ap, 5);
-                [E.e dispatchThreadgroups:MTLSizeMake(8, nch, 1) threadsPerThreadgroup:MTLSizeMake(96, 1, 1)];
-                E.use(@"attn_combine");
-                E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
-                E.tgs(N_HEAD, 32);
+                E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
+                E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7);
+                [E.e dispatchThreadgroups:MTLSizeMake(8, nch, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (nch > 1) {
+                    E.use(@"attn_combine");
+                    E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
+                    E.tgs(N_HEAD, 32);
+                }
             }
 
             // output projection + post conv + residual (a block boundary starts a new partial sum)
@@ -644,8 +676,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             size_t ffn_off = 0;
             if (bank) {
                 E.mixk(s->slots, blocks, s->resid, &l.ffn_res_query, 1, s->y, false, -1, {}, RI_FFN);
-                E.ctrl(l, {3}, s->y, {0}, s->msgs, {3}, s->y, {1}, s->low, {RI_FFN}, {RI_MSGS + 3});
-                E.norm_rows(s->y, {{1, &l.ffn_norm}});
+                E.ctrl(l, {3}, s->y, {0}, s->msgs, {3}, s->y, {1}, s->low, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
                 ffn_off = H;
             } else {
                 E.mixk(s->slots, blocks, s->resid, &l.ffn_res_query, 1, s->y, false, -1, {&l.ffn_norm});
@@ -655,7 +686,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             E.use(@"mv_f32");
             uint32_t rc[2] = {128, (uint32_t)H};
             E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); [E.e setBytes:rc length:sizeof rc atIndex:3];
-            E.tgs(32, 128);
+            E.tgs(128, 32);
             MoeParams gp{FF, H, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, 0};
             E.use(@"moe_gate_up_q4_K");
             E.w(l.gate_up, 0); E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
@@ -666,7 +697,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             E.w(l.down, 0); E.b(s->act, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
             E.b(cs, 6, s_f); E.b(s->resid, 7);
             [E.e setBuffer:m->weights offset:0 atIndex:8];
-            E.tgs(H / 4, 128);
+            E.tgs(H / 8, 128);
             cur = nh;
             if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, 1);
             static const int stop_after = getenv("INK_DEBUG_STOP") ? atoi(getenv("INK_DEBUG_STOP")) : -1;
@@ -678,12 +709,16 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             }
         }
 
-        // output: mix + norm, lm_head + softcap
+        // output: mix + norm, lm_head + softcap (or greedy-only argmax)
         E.mixk(s->slots, blocks, s->hb[cur], &m->out_res_query, 1, s->y, false, -1, {&m->out_norm});
         {
             id<MTLBuffer> xo[3] = {s->y, nil, nil};
             size_t xz[3] = {0, 0, 0};
-            E.mvs({{&m->lm_head, {0, 0}}}, xo, xz, s->logits, 0, 1);
+            E.mvs({{&m->lm_head, {0, 0}}}, xo, xz, s->logits, 0, s->greedy_only ? 4u : 1u, nullptr, 0, nil, 0, nil, s->lm_part);
+            uint32_t nparts = ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
+            E.use(@"lm_argmax");
+            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+            E.tgs(1, 1024);
         }
         if (s->dr) { dspark_tap(E, s, s->y, H, 3, 1); dspark_inject(E, s, 1, pos); }
 
@@ -741,20 +776,12 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.b(s->b_slots, 0); E.b(partial, 1);
             if (query) E.w(*query, 2); else E.b(partial, 2);
             E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->b_rinv, 6);
-            [E.e dispatchThreadgroups:MTLSizeMake(nq, L, 1) threadsPerThreadgroup:MTLSizeMake(768, 1, 1)];
-        };
-        auto normsb = [&](id<MTLBuffer> x, uint32_t tstride, std::initializer_list<std::pair<uint32_t, const T *>> rows) {
-            NormsbParams pr{};
-            int k = 0;
-            for (auto &r : rows) { pr.row[k] = r.first; pr.norm_off[k] = r.second->off(); k++; }
-            pr.tstride = tstride;
-            E.use(@"norm_rows_b");
-            E.b(x, 0); W0(1); E.p(pr, 2);
-            [E.e dispatchThreadgroups:MTLSizeMake(k, L, 1) threadsPerThreadgroup:MTLSizeMake(768, 1, 1)];
+            [E.e dispatchThreadgroups:MTLSizeMake(nq, L, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         };
         auto ctrlb = [&](const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
                          std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
-                         std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv) {
+                         std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv,
+                         std::initializer_list<const T *> norms) {
             CtrlbParams pr{};
             for (int c : which) {
                 pr.down_off[pr.nslot] = l.ctrl_down[c].off(); pr.gain_off[pr.nslot] = l.ctrl_gain[c].off();
@@ -765,13 +792,20 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             k = 0; for (uint32_t r : orows) pr.orow[k++] = r;
             k = 0; for (uint32_t r : xinv) pr.xinv[k++] = r;
             k = 0; for (uint32_t r : minv) pr.minv[k++] = r;
+            k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
             pr.xts = S4; pr.mts = S4; pr.ots = S4;
             E.use(@"ctrl_down_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
             [E.e dispatchThreadgroups:MTLSizeMake(pr.nslot * 64 / 4, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
-            [E.e dispatchThreadgroups:MTLSizeMake((pr.nslot * H + 255) / 256, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [E.e dispatchThreadgroups:MTLSizeMake((H + 63) / 64, pr.nslot, L) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            NormsbParams np{};
+            for (uint32_t j = 0; j < pr.nslot; j++) { np.row[j] = pr.orow[j]; np.norm_off[j] = pr.norm_off[j]; }
+            np.tstride = S4;
+            E.use(@"norm_rows_b");
+            E.b(out, 0); W0(1); E.p(np, 2);
+            [E.e dispatchThreadgroups:MTLSizeMake(pr.nslot, L, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         };
         // segmented matmul over the batch; inputs (buffer, float offset, token stride)
         struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
@@ -790,12 +824,13 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             pr.total_rows = row; pr.ep = ep; pr.ep_scale = scale; pr.ep_conv_off = conv ? conv->off() : 0; pr.L = L;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
-            E.use(@"mvs_b");
+            const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
             W0(0);
             for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
             E.b(y, 4); E.b(state ? state : y, 5, soff); E.b(resid ? resid : y, 6); E.b(yout ? yout : y, 7);
             E.p(pr, 8); E.b(hist ? hist : y, 9, hoff);
-            E.tgs(row / 16, 128);
+            E.tgs(row / tg_rows, 128);
         };
 
         int cur = 0, prelude = -1, bankb = -1;
@@ -803,7 +838,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
 
         E.use(@"embed_norm_b");
         E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
-        E.tgs(L, 768);
+        E.tgs(L, 192);
 
         std::vector<int> blocks, prelude_blocks, bank_blocks;
         int next_slot = 0;
@@ -835,8 +870,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                 mixb(bank_blocks, s->b_hb[bankb], &l.loop_msg_query, 4, s->b_msgs, false, -1, {}, RI_MSGS);
                 const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
                 ctrlb(l, {0, 1, 2}, s->b_mixed, {0, r1, r2}, {0, 1, 2}, s->b_xin, {0, 1, 2},
-                      {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2});
-                normsb(s->b_xin, S4, {{0, nq}, {1, nk}, {2, nv}});
+                      {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
                 for (int k = 0; k < 3; k++) xin[k] = In{s->b_xin, (size_t)k * H, S4};
             } else {
                 for (int k = 0; k < 3; k++) xin[k] = In{s->b_mixed, global ? (size_t)k * H : 0, S4};
@@ -849,7 +883,8 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                 mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
 
-            QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, 0,
+            const uint32_t kv_stride = global ? (uint32_t)(s->max_ctx + PB) : (uint32_t)RING;
+            QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
                           l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(@"qkv_post_b");
             W0(0); E.b(s->b_proj, 1); E.b(cs, 2); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->b_qn, 5); E.b(s->b_rel, 6);
@@ -857,15 +892,19 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.tgs(136, 32);
 
             {
-                const uint32_t maxlen = global ? pos + L : std::min<uint32_t>(pos + L, (uint32_t)WINDOW);
-                const uint32_t nch = (maxlen + ATT_CHUNK - 1) / ATT_CHUNK;
-                AttbParams ap{pos, global ? 0u : (uint32_t)RING, ATT_CHUNK, nch, global ? 1u : 0u, {0, 0, 0}};
+                const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                const uint32_t c0 = min_lo / ATT_CHUNK, c1 = (pos + L - 1) / ATT_CHUNK, nch = c1 - c0 + 1;
+                AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ATT_CHUNK, nch, global ? 1u : 0u, L, kv_stride};
+                const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
                 E.use(@"attn_split_b");
-                E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4); E.p(ap, 5);
-                [E.e dispatchThreadgroups:MTLSizeMake(8, nch, L) threadsPerThreadgroup:MTLSizeMake(96, 1, 1)];
-                E.use(@"attn_combine_b");
-                E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
-                [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, L, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
+                E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
+                [E.e dispatchThreadgroups:MTLSizeMake(8, nch, qgroups) threadsPerThreadgroup:MTLSizeMake(sgs * 32, 1, 1)];
+                if (nch > 1) {
+                    E.use(@"attn_combine_b");
+                    E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
+                    [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, L, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
             }
             {
                 const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
@@ -876,8 +915,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             size_t ffn_off = 0;
             if (bank) {
                 mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {}, RI_FFN);
-                ctrlb(l, {3}, s->b_y, {0}, {3}, s->b_y, {1}, {RI_FFN}, {RI_MSGS + 3});
-                normsb(s->b_y, S4, {{1, &l.ffn_norm}});
+                ctrlb(l, {3}, s->b_y, {0}, {3}, s->b_y, {1}, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
                 ffn_off = H;
             } else {
                 mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {&l.ffn_norm}, RI_FFN);
@@ -900,7 +938,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             MoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, 0};
             E.use(@"moe_down_b");
             E.w(l.down, 0); E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
-            [E.e dispatchThreadgroups:MTLSizeMake(maxact, H / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [E.e dispatchThreadgroups:MTLSizeMake(maxact, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             const int nh = next_h();
             E.use(@"moe_combine_b");
             E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->b_hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->b_resid, 5);
@@ -913,7 +951,13 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
         {
             const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
-            mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, 1);
+            mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, s->greedy_only ? 4u : 1u,
+                 nullptr, 0, nil, 0, nil, s->lm_part);
+            const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
+            E.use(@"lm_argmax");
+            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+            E.tgs(L, 1024);
         }
         if (s->dr) { dspark_tap(E, s, s->b_y, S4, 3, L); dspark_inject(E, s, L, pos); }
         [E.e endEncoding];
@@ -961,7 +1005,7 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
 static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all_logits, char *err, size_t errlen) {
     ink_model *m = s->m;
     @autoreleasepool {
-        const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = PB, S4 = 4 * H;
+        const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = (uint32_t)s->p_cap, S4 = 4 * H;
         memcpy(s->p_tokens.contents, tokens, n * sizeof(int32_t));
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
@@ -991,37 +1035,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.b(s->p_slots, 0); E.b(partial, 1);
             if (query) E.w(*query, 2); else E.b(partial, 2);
             E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->p_rinv, 6);
-            grid2(nq, L, 768);
-        };
-        auto normsb = [&](id<MTLBuffer> x, std::initializer_list<std::pair<uint32_t, const T *>> rows) {
-            NormsbParams pr{};
-            int k = 0;
-            for (auto &r : rows) { pr.row[k] = r.first; pr.norm_off[k] = r.second->off(); k++; }
-            pr.tstride = S4;
-            E.use(@"norm_rows_b");
-            E.b(x, 0); W0(1); E.p(pr, 2);
-            grid2(k, L, 768);
-        };
-        auto ctrlb = [&](const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
-                         std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
-                         std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv) {
-            CtrlbParams pr{};
-            for (int c : which) {
-                pr.down_off[pr.nslot] = l.ctrl_down[c].off(); pr.gain_off[pr.nslot] = l.ctrl_gain[c].off();
-                pr.forget_off[pr.nslot] = l.ctrl_forget[c].off(); pr.nslot++;
-            }
-            int k = 0; for (uint32_t r : xrows) pr.xrow[k++] = r;
-            k = 0; for (uint32_t r : mrows) pr.mrow[k++] = r;
-            k = 0; for (uint32_t r : orows) pr.orow[k++] = r;
-            k = 0; for (uint32_t r : xinv) pr.xinv[k++] = r;
-            k = 0; for (uint32_t r : minv) pr.minv[k++] = r;
-            pr.xts = S4; pr.mts = S4; pr.ots = S4;
-            E.use(@"ctrl_down_b");
-            W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.p(pr, 4); E.b(s->p_rinv, 5);
-            grid2(pr.nslot * 64 / 4, L, 128);
-            E.use(@"ctrl_up_b");
-            W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.b(out, 4); E.p(pr, 5);
-            grid2((pr.nslot * H + 255) / 256, L, 256);
+            grid2(nq, L, 192);
         };
         struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
         auto gemm = [&](const std::vector<std::pair<const T *, std::pair<uint32_t, uint32_t>>> &segs, const In (&x)[3],
@@ -1042,6 +1056,64 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.b(y, 4); E.p(pr, 5);
             grid2(row / 64, ttiles, 128);
         };
+        // Prefill loop controllers: run ctrl_down and ctrl_{gain,forget} through pf_q8 (reading
+        // controller weights once per chunk instead of L times), reusing p_z as scratch.
+        auto ctrlb = [&](const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
+                         std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
+                         std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv,
+                         std::initializer_list<const T *> norms) {
+            PfCtrlParams pr{};
+            std::vector<int> cs(which.begin(), which.end());
+            pr.nslot = (uint32_t)cs.size();
+            pr.xts = S4; pr.mts = S4; pr.ots = S4;
+            int k = 0; for (uint32_t r : xrows) pr.xrow[k++] = r;
+            k = 0; for (uint32_t r : mrows) pr.mrow[k++] = r;
+            k = 0; for (uint32_t r : orows) pr.orow[k++] = r;
+            k = 0; for (uint32_t r : xinv) pr.xinv[k++] = r;
+            k = 0; for (uint32_t r : minv) pr.minv[k++] = r;
+            k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
+            if (L <= (uint32_t)MAXB) {
+                CtrlbParams cp{};
+                for (uint32_t c = 0; c < pr.nslot; c++) {
+                    cp.down_off[c] = l.ctrl_down[cs[c]].off(); cp.gain_off[c] = l.ctrl_gain[cs[c]].off();
+                    cp.forget_off[c] = l.ctrl_forget[cs[c]].off(); cp.norm_off[c] = pr.norm_off[c];
+                    cp.xrow[c] = pr.xrow[c]; cp.mrow[c] = pr.mrow[c]; cp.orow[c] = pr.orow[c];
+                    cp.xinv[c] = pr.xinv[c]; cp.minv[c] = pr.minv[c];
+                }
+                cp.nslot = pr.nslot; cp.xts = S4; cp.mts = S4; cp.ots = S4;
+                E.use(@"ctrl_down_b");
+                W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.p(cp, 4); E.b(s->p_rinv, 5);
+                grid2(cp.nslot * 64 / 4, L, 128);
+                E.use(@"ctrl_up_b");
+                W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.b(out, 4); E.p(cp, 5);
+                [E.e dispatchThreadgroups:MTLSizeMake((H + 63) / 64, cp.nslot, L) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                NormsbParams np{};
+                for (uint32_t j = 0; j < cp.nslot; j++) { np.row[j] = cp.orow[j]; np.norm_off[j] = cp.norm_off[j]; }
+                np.tstride = S4;
+                E.use(@"norm_rows_b");
+                E.b(out, 0); W0(1); E.p(np, 2);
+                grid2(cp.nslot, L, 192);
+                return;
+            }
+            E.use(@"pf_ctrl_cat");
+            E.b(X, 0); E.b(s->p_msgs, 1); E.b(s->p_rinv, 2); E.b(s->p_z, 3); E.p(pr, 4);
+            grid2(pr.nslot, L, 192);
+            const uint32_t cat_ts = pr.nslot * 2 * H;
+            In xc[3] = {{s->p_z, 0, cat_ts}, {pr.nslot > 1 ? s->p_z : nil, 2 * H, cat_ts}, {pr.nslot > 2 ? s->p_z : nil, 4 * H, cat_ts}};
+            std::vector<std::pair<const T *, std::pair<uint32_t, uint32_t>>> dsegs;
+            for (uint32_t c = 0; c < pr.nslot; c++) dsegs.push_back({&l.ctrl_down[cs[c]], {c, c * 64}});
+            gemm(dsegs, xc, s->p_low, 4 * 64, 0);
+            In xl[3] = {{s->p_low, 0, 4 * 64}, {pr.nslot > 1 ? s->p_low : nil, 64, 4 * 64}, {pr.nslot > 2 ? s->p_low : nil, 128, 4 * 64}};
+            std::vector<std::pair<const T *, std::pair<uint32_t, uint32_t>>> usegs;
+            for (uint32_t c = 0; c < pr.nslot; c++) {
+                usegs.push_back({&l.ctrl_gain[cs[c]], {c, (2 * c) * (uint32_t)H}});
+                usegs.push_back({&l.ctrl_forget[cs[c]], {c, (2 * c + 1) * (uint32_t)H}});
+            }
+            gemm(usegs, xl, s->p_z, 2 * pr.nslot * H, 0);
+            E.use(@"pf_ctrl_apply_norm");
+            W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_z, 3); E.b(out, 4); E.p(pr, 5);
+            grid2(pr.nslot, L, 192);
+        };
         auto conv_post = [&](id<MTLBuffer> x, id<MTLBuffer> state, size_t soff, const T &cw, id<MTLBuffer> resid,
                              id<MTLBuffer> out, bool boundary) {
             PconvParams pr{L, (uint32_t)H, (uint32_t)H, boundary ? 1u : 0u, sconv, 0, cw.off()};
@@ -1061,7 +1133,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
 
         E.use(@"embed_norm_b");
         E.w(m->embd, 0); E.b(s->p_hb[cur], 1); E.b(s->p_tokens, 2); E.w(m->embd_norm, 3);
-        E.tgs(L, 768);
+        E.tgs(L, 192);
 
         std::vector<int> blocks, prelude_blocks, bank_blocks;
         int next_slot = 0;
@@ -1092,8 +1164,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 mixb(bank_blocks, s->p_hb[bankb], &l.loop_msg_query, 4, s->p_msgs, false, -1, {}, RI_MSGS);
                 const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
                 ctrlb(l, {0, 1, 2}, s->p_mixed, {0, r1, r2}, {0, 1, 2}, s->p_xin, {0, 1, 2},
-                      {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2});
-                normsb(s->p_xin, {{0, nq}, {1, nk}, {2, nv}});
+                      {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
                 for (int k = 0; k < 3; k++) xin[k] = In{s->p_xin, (size_t)k * H, S4};
             } else {
                 for (int k = 0; k < 3; k++) xin[k] = In{s->p_mixed, global ? (size_t)k * H : 0, S4};
@@ -1106,7 +1177,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 gemm({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->p_proj, P_END, 0);
 
-            QkvpParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, 0,
+            const uint32_t kv_stride = global ? (uint32_t)(s->max_ctx + PB) : (uint32_t)RING;
+            QkvpParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
                           l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(@"pf_qkv_post");
             W0(0); E.b(s->p_proj, 1); E.b(cs, 2); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->p_qn, 5); E.b(s->p_rel, 6); E.p(qp, 7);
@@ -1114,9 +1186,11 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             conv_save(s->p_proj, P_K, P_END, KV_DIM, cs, 0);
             conv_save(s->p_proj, P_V, P_END, KV_DIM, cs, 3 * KV_DIM);
 
-            AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u};
-            static const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr;   // debugging: the simpler 8-query kernel
-            E.use(attn_v1 ? @"pf_attn" : @"pf_attn2");
+            AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, 0};
+            static const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr ||
+                                        (getenv("INK_PF") && !strcmp(getenv("INK_PF"), "f32"));
+            static const bool attn_fast = getenv("INK_PF") && !strcmp(getenv("INK_PF"), "fast");
+            E.use(attn_v1 ? @"pf_attn" : attn_fast ? @"pf_attn2_fast" : @"pf_attn2");
             E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3); E.b(s->p_proj, 4); E.b(s->p_o, 5); E.p(ap, 6);
             if (attn_v1) grid2(N_HEAD, (L + 7) / 8, 32); else grid2(N_HEAD, (L + 31) / 32, 128);
             static const int pf_stop = getenv("INK_DEBUG_PF_STOP") ? atoi(getenv("INK_DEBUG_PF_STOP")) : -1;   // debugging
@@ -1132,8 +1206,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             size_t ffn_off = 0;
             if (bank) {
                 mixb(blocks, s->p_resid, &l.ffn_res_query, 1, s->p_y, false, -1, {}, RI_FFN);
-                ctrlb(l, {3}, s->p_y, {0}, {3}, s->p_y, {1}, {RI_FFN}, {RI_MSGS + 3});
-                normsb(s->p_y, {{1, &l.ffn_norm}});
+                ctrlb(l, {3}, s->p_y, {0}, {3}, s->p_y, {1}, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
                 ffn_off = H;
             } else {
                 mixb(blocks, s->p_resid, &l.ffn_res_query, 1, s->p_y, false, -1, {&l.ffn_norm}, RI_FFN);
@@ -1146,17 +1219,17 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.w(l.router, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_router, 2); [E.e setBytes:rp length:sizeof rp atIndex:3];
                 grid2(2, ttiles, 128);
                 E.use(@"pf_clear"); E.b(s->p_counts, 0); E.grid1(128, 128);
-                uint32_t cap = PB;
+                uint32_t cap = B;
                 E.use(@"pf_route");
                 E.b(s->p_router, 0); E.w(l.router_bias, 1); E.b(s->p_ids, 2); E.b(s->p_wts, 3); E.b(s->p_counts, 4);
                 E.b(s->p_lists, 5); E.p(cap, 6);
                 E.tgs(L, 32);
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
-                PmoeParams gp{FF, S4, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), PB, 0};
+                PmoeParams gp{FF, S4, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), B, 0};
                 E.use(pf_gemm(@"pf_gate_up"));
                 E.w(l.gate_up, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                PmoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), PB, 0};
+                PmoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), B, 0};
                 E.use(pf_gemm(@"pf_down"));
                 E.w(l.down, 0); E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1178,7 +1251,11 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         } else {
             id<MTLBuffer> xo[3] = {s->p_y, nil, nil};
             size_t xz[3] = {(size_t)(L - 1) * S4, 0, 0};
-            E.mvs({{&m->lm_head, {0, 0}}}, xo, xz, s->logits, 0, 1);
+            E.mvs({{&m->lm_head, {0, 0}}}, xo, xz, s->logits, 0, s->greedy_only ? 4u : 1u, nullptr, 0, nil, 0, nil, s->lm_part);
+            uint32_t nparts = ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
+            E.use(@"lm_argmax");
+            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+            E.tgs(1, 1024);
         }
         if (s->dr) { dspark_tap(E, s, s->p_y, S4, 3, L); dspark_inject(E, s, L, pos); }
         [E.e endEncoding];
@@ -1205,13 +1282,18 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     // Validation passes default to 64 tokens (INK_PREFILL_CHUNK overrides, up to PB).
     static const int vchunk = getenv("INK_PREFILL_CHUNK") ? std::max(1, std::min(PB, atoi(getenv("INK_PREFILL_CHUNK")))) : 64;
     const int chunk = all_logits ? vchunk : PB;
+    ensure_prefill_scratch(s, (size_t)std::min(n, chunk));
     if (all_logits && !s->p_logits) s->p_logits = buf(s->m, (size_t)vchunk * INK_VOCAB);
     double gpu = 0;
     for (int i = 0; i < n; i += chunk) {
         int len = std::min(chunk, n - i);
-        if (prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen)) return -1;
+        if (prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen)) {
+            release_prefill_scratch(s);
+            return -1;
+        }
         gpu += s->gpu_seconds;
     }
+    release_prefill_scratch(s);
     s->gpu_seconds = gpu;
     return 0;
 }
@@ -1266,12 +1348,43 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
         size_t len = (d->f.size + page - 1) / page * page;
         d->w = [m->dev newBufferWithBytesNoCopy:(void *)d->f.base length:len options:MTLResourceStorageModeShared deallocator:nil];
         if (!d->w) { snprintf(err, errlen, "cannot wrap the DSpark file as a Metal buffer"); return fail(); }
+        // Quantize markov_w2 (200058 x 256 BF16, 102 MB) -> Q8_0 (54 MB) once at load time.
+        {
+            const size_t nrows = VOCAB_REAL, nblk = 256 / 32;
+            d->w2_q8 = [m->dev newBufferWithLength:nrows * nblk * 34 options:MTLResourceStorageModeShared];
+            const uint16_t *src = (const uint16_t *)(d->f.base + d->w2.off());
+            uint8_t *dst = (uint8_t *)d->w2_q8.contents;
+            for (size_t r = 0; r < nrows; r++) {
+                const uint16_t *row = src + r * 256;
+                uint8_t *out = dst + r * (nblk * 34);
+                for (size_t b = 0; b < nblk; b++) {
+                    float vals[32], amax = 0.f;
+                    for (int j = 0; j < 32; j++) {
+                        uint32_t bits = (uint32_t)row[b * 32 + j] << 16;
+                        float fv; memcpy(&fv, &bits, 4);
+                        vals[j] = fv;
+                        float a = fabsf(fv);
+                        if (a > amax) amax = a;
+                    }
+                    float scale = amax / 127.f;
+                    float inv = scale > 0.f ? 127.f / amax : 0.f;
+                    _Float16 dh = (_Float16)scale;
+                    memcpy(out + b * 34, &dh, 2);
+                    int8_t *qs = (int8_t *)(out + b * 34 + 2);
+                    for (int j = 0; j < 32; j++) {
+                        int q = (int)lrintf(vals[j] * inv);
+                        qs[j] = (int8_t)(q < -127 ? -127 : q > 127 ? 127 : q);
+                    }
+                }
+            }
+        }
         return d;
     }
 }
 
 void ink_drafter_close(ink_drafter *d) {
     if (!d) return;
+    d->w2_q8 = nil;
     d->w = nil;
     gguf_close(&d->f);
     delete d;
@@ -1300,38 +1413,48 @@ struct DSeg { const T *t; uint32_t in, out_off; };
 struct DmixParams { uint64_t mix_off[4], norm_off[4]; uint32_t pos, ring; };
 struct DkvcParams { uint64_t knorm_off[3]; uint32_t pos, ring, slots, kvts; };
 struct DqkpParams { uint64_t qnorm_off, knorm_off; uint32_t n, layer, ring, slots; };
-struct DattParams { uint32_t n, lo, layer, ring, slots, pad[3]; };
+struct DattParams { uint32_t n, lo, layer, ring, slots, chunk, nchunks, pad; };
 struct DjntParams { uint64_t w_off, b_off, w1_off; uint32_t step, fslot; };
-struct Dw2Params { uint64_t w_off, b_off; uint32_t nrows, pad; };
+struct Dw2Params { uint64_t b_off; uint32_t nrows, write_logits; };
 
-// Segmented Q8_0 matmul over L tokens with weights in buffer W (draft or target): mvs_b for up to
-// MAXB tokens, the MMA tiles (pf_q8) beyond. Inputs x[k] at float offset xoff[k], token stride xts[k].
+// Segmented Q8_0 matmul for DSpark over L tokens: mvs_b_4 for L < 4 (bandwidth-bound), small-M
+// tensor-unit d_q8_tc for L = 4..16, and pf_q8_fast beyond (drafter output is verified losslessly).
 void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer> const x[3], const size_t xoff[3],
          const uint32_t xts[3], id<MTLBuffer> y, uint32_t yts, uint32_t L) {
-    const bool tiles = L > (uint32_t)MAXB;
-    const uint32_t align = tiles ? 64 : 16;
+    const bool use_tc = L >= 4;
+    const uint32_t align = use_tc ? 64 : 16;
     Seg sg[8]; uint32_t nseg = 0, row = 0, cols = 0; uint64_t rb = 0;
     for (const DSeg &d : segs) {
         sg[nseg++] = Seg{row, (uint32_t)d.t->rows(), d.in, d.out_off, d.t->off()};
         row += ((uint32_t)d.t->rows() + align - 1) / align * align;
         cols = (uint32_t)d.t->cols(); rb = d.t->row_bytes();
     }
-    if (tiles) {
+    if (L > (uint32_t)MAXB) {
         PsegParams pr{};
         pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
         for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
         memcpy(pr.seg, sg, sizeof sg);
-        E.use(pf_gemm(@"pf_q8"));
+        E.use(@"pf_q8_fast");
         [E.e setBuffer:W offset:0 atIndex:0];
         for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         E.b(y, 4); E.p(pr, 5);
         [E.e dispatchThreadgroups:MTLSizeMake(row / 64, (L + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (use_tc) {
+        PsegParams pr{};
+        pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
+        for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
+        memcpy(pr.seg, sg, sizeof sg);
+        E.use(@"d_q8_tc");
+        [E.e setBuffer:W offset:0 atIndex:0];
+        for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+        E.b(y, 4); E.p(pr, 5);
+        [E.e dispatchThreadgroups:MTLSizeMake(row / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         MvsbParams pr{};
         pr.nseg = nseg; pr.cols = cols; pr.total_rows = row; pr.ep = 0; pr.row_bytes = rb; pr.L = L; pr.yts = yts;
         for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
         memcpy(pr.seg, sg, sizeof sg);
-        E.use(@"mvs_b");
+        E.use(@"mvs_b_4");
         [E.e setBuffer:W offset:0 atIndex:0];
         for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(y, 7); E.p(pr, 8); E.b(y, 9);
@@ -1356,7 +1479,7 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos) {
     mp.pos = pos; mp.ring = DRING;
     E.use(@"d_ctxmix");
     E.b(s->d_feat, 0); E.b(s->d_ctx, 1); E.b(s->d_frnn, 2); [E.e setBuffer:d->w offset:0 atIndex:3]; E.p(mp, 4);
-    [E.e dispatchThreadgroups:MTLSizeMake(4, L, 1) threadsPerThreadgroup:MTLSizeMake(768, 1, 1)];
+    [E.e dispatchThreadgroups:MTLSizeMake(4, L, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
     id<MTLBuffer> x[3] = {s->d_ctx, s->d_ctx, s->d_ctx};
     const size_t xo[3] = {0, (size_t)H, (size_t)2 * H};
     const uint32_t xts[3] = {4 * H, 4 * H, 4 * H};
@@ -1393,7 +1516,7 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         }
         auto DW = [&](const T &t, int idx) { [E.e setBuffer:d->w offset:t.off() atIndex:idx]; };
         auto norm = [&](id<MTLBuffer> x, id<MTLBuffer> o, const T &w) {
-            E.use(@"d_norm"); E.b(x, 0); E.b(o, 1); DW(w, 2); E.tgs(DBLOCK, 768);
+            E.use(@"d_norm"); E.b(x, 0); E.b(o, 1); DW(w, 2); E.tgs(DBLOCK, 192);
         };
         auto add = [&]() { E.use(@"d_add"); E.b(s->d_h, 0); E.b(s->d_y, 1); E.grid1(DBLOCK * H); };
         const uint32_t ts1[3] = {H, H, H};
@@ -1402,7 +1525,7 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         // block input: normed anchor embedding, then the 7 mask embeddings
         E.use(@"embed_norm_b");
         E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
-        E.tgs(1, 768);
+        E.tgs(1, 192);
         E.use(@"d_mask_rows");
         DW(d->mask, 0); E.b(s->d_h, 1);
         [E.e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, DBLOCK - 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1417,10 +1540,17 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_K, 2); E.b(s->d_V, 3); [E.e setBuffer:d->w offset:0 atIndex:4]; E.p(qp, 5);
             [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD + 8, DBLOCK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             const uint32_t lo = li == 1 ? 0u : (pos > (uint32_t)WINDOW ? pos - (uint32_t)WINDOW : 0u);
-            DattParams ap{pos, lo, li, DRING, s->d_slots, {0, 0, 0}};
-            E.use(@"d_attn");
-            E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->d_o, 3); E.p(ap, 4);
-            [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, DBLOCK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            const uint32_t nkeys = pos + DBLOCK - lo;
+            const uint32_t dchunk = 256, dnch = (nkeys + dchunk - 1) / dchunk;
+            DattParams ap{pos, lo, li, DRING, s->d_slots, dchunk, dnch, 0};
+            E.use(@"d_attn_split");
+            E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->b_att, 3); E.b(s->d_o, 4); E.p(ap, 5);
+            [E.e dispatchThreadgroups:MTLSizeMake(8, dnch, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (dnch > 1) {
+                E.use(@"d_attn_combine");
+                E.b(s->b_att, 0); E.b(s->d_o, 1); E.p(ap, 2);
+                [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, DBLOCK, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
             id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
             const uint32_t ts3[3] = {3072, 3072, 3072};
             dmm(E, d->w, {{&l.out, 0, 0}}, xo, z3, ts3, s->d_y, H, DBLOCK);
@@ -1450,11 +1580,12 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             E.b(s->d_st, 1, (size_t)256 * ((i - 1) & 1)); E.b(s->d_st, 2, (size_t)256 * (i & 1)); E.b(s->d_lat, 3);
             E.b(s->d_hid, 4); E.b(s->d_frnn, 5); E.b(s->d_tok, 6); E.p(jp, 7);
             E.tgs(256, 32);
-            Dw2Params wp{d->w2.off(), d->w2_b.off(), (uint32_t)VOCAB_REAL, 0};
-            E.use(@"d_w2");
-            [E.e setBuffer:d->w offset:0 atIndex:0];
-            E.b(s->d_lat, 1); E.b(s->d_base, 2, (size_t)(i - 1) * INK_VOCAB); E.b(s->d_lg, 3, (size_t)(i - 1) * VOCAB_REAL);
-            E.b(s->d_part, 4); E.p(wp, 5);
+            Dw2Params wp{d->w2_b.off(), (uint32_t)VOCAB_REAL, logits ? 1u : 0u};
+            E.use(@"d_w2_q8");
+            [E.e setBuffer:d->w2_q8 offset:0 atIndex:0];
+            [E.e setBuffer:d->w offset:0 atIndex:1];
+            E.b(s->d_lat, 2); E.b(s->d_base, 3, (size_t)(i - 1) * INK_VOCAB); E.b(s->d_lg, 4, (size_t)(i - 1) * VOCAB_REAL);
+            E.b(s->d_part, 5); E.p(wp, 6);
             E.tgs(DPARTS, 256);
             uint32_t ap[2] = {DPARTS, (uint32_t)i};
             E.use(@"d_argmax");
@@ -1511,16 +1642,20 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
     spec_k = std::max(0, std::min(spec_k, s->dr ? (int)DBLOCK - 1 : MAXB - 1));
     std::vector<int32_t> hist(prompt, prompt + n_prompt);
     double gpu = 0;
-    // prefill (MMA path); its last-token logits land in ink_logits
-    if (ink_prefill(s, prompt, n_prompt, nullptr, err, errlen)) return -1;
+    s->greedy_only = true;
+    auto restore_greedy = [&]() { s->greedy_only = false; };
+    const int32_t *gpu_toks = (const int32_t *)s->argmax_tok.contents;
+    // prefill (MMA path); last-token argmax lands in s->argmax_tok[0]
+    if (ink_prefill(s, prompt, n_prompt, nullptr, err, errlen)) { restore_greedy(); return -1; }
     gpu += s->gpu_seconds;
-    int next = argmax_logits(ink_logits(s));
+    int next = gpu_toks[0];
     st->prefill_gpu_seconds = gpu;
     int produced = 0;
     auto is_stop = [&](int t) { for (int k = 0; k < n_stop; k++) if (stop[k] == t) return true; return false; };
-    // Adaptive draft length: grows after a fully accepted draft, shrinks after a rejection, and
-    // speculation pauses for a while after repeated misses. Output is identical either way.
+    // Adaptive draft length and online verify-cost calibration. Output is identical either way.
     int k_now = std::min(spec_k, s->dr ? spec_k : 4), misses = 0, cooldown = 0, backoff = 0;
+    double dec_ms_ema = 12.5;
+    float extra[DBLOCK + 1] = {0, 0.15f, 0.45f, 0.78f, 1.10f, 1.45f, 1.80f, 2.10f, 2.40f};
     while (produced < max_new) {
         out[produced++] = next;
         hist.push_back(next);
@@ -1528,67 +1663,79 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         int32_t batch[MAXB];
         batch[0] = next;
         int nd = 0;
+        bool from_lookup = false;
         if (spec_k && cooldown == 0) {
             int want = std::min(k_now, max_new - produced);
             if (s->dr) {
-                if (backoff > 0) want = std::min(want, 3);   // a cheaper probe after unprofitable drafts
-                float conf[DBLOCK];
-                nd = ink_draft(s, next, want, batch + 1, conf, nullptr, err, errlen);
-                if (nd < 0) return -1;
-                gpu += s->gpu_seconds;
-                st->draft_gpu_seconds += s->gpu_seconds;
-                // Verify the prefix with the best expected gain, in decode steps: accepted tokens
-                // (estimated as the drafter's cumulative probability ^ 4, which matches its observed
-                // calibration) minus the verify pass's extra cost over a decode (measured ratios).
-                static const float extra[DBLOCK + 1] = {0, 0.22f, 0.59f, 0.96f, 1.34f, 1.80f, 2.20f, 2.56f, 2.90f};
-                float cum = 1.f, gain = 0.f, best = 0.f;
-                int keep = 0;
-                for (int j = 0; j < nd; j++) {
-                    cum *= conf[j];
-                    gain += cum * cum * cum * cum;
-                    if (gain - extra[1 + j + 1] > best) { best = gain - extra[1 + j + 1]; keep = j + 1; }
+                // Try free 3-4-gram prompt lookup first; fall back to DSpark if no strong match.
+                int lk = lookup_draft(hist, std::min(spec_k, max_new - produced), batch + 1, 3);
+                if (lk >= 2) {
+                    nd = lk;
+                    from_lookup = true;
+                } else {
+                    if (backoff > 0) want = std::min(want, 3);   // a cheaper probe after unprofitable drafts
+                    float conf[DBLOCK];
+                    nd = ink_draft(s, next, want, batch + 1, conf, nullptr, err, errlen);
+                    if (nd < 0) { restore_greedy(); return -1; }
+                    gpu += s->gpu_seconds;
+                    st->draft_gpu_seconds += s->gpu_seconds;
+                    float cum = 1.f, gain = 0.f, best = 0.f;
+                    int keep = 0;
+                    for (int j = 0; j < nd; j++) {
+                        cum *= conf[j];
+                        gain += cum * cum * cum * cum;
+                        if (gain - extra[1 + j + 1] > best) { best = gain - extra[1 + j + 1]; keep = j + 1; }
+                    }
+                    nd = keep;
+                    if (nd == 0) { cooldown = 1 << std::min(backoff, 4); backoff++; }
+                    else backoff = 0;
                 }
-                nd = keep;
-                if (nd == 0) { cooldown = 1 << std::min(backoff, 4); backoff++; }
-                else backoff = 0;
             } else {
                 nd = lookup_draft(hist, want, batch + 1);
+                from_lookup = nd > 0;
             }
         }
         if (cooldown > 0) cooldown--;
         if (nd == 0) {
-            if (ink_decode(s, next, err, errlen)) return -1;
+            if (ink_decode(s, next, err, errlen)) { restore_greedy(); return -1; }
+            dec_ms_ema = 0.7 * dec_ms_ema + 0.3 * (s->gpu_seconds * 1000.0);
             st->passes++;
             gpu += s->gpu_seconds;
-            next = argmax_logits(ink_logits(s));
+            next = gpu_toks[0];
             continue;
         }
-        if (ink_forward(s, batch, 1 + nd, err, errlen)) return -1;
+        if (ink_forward(s, batch, 1 + nd, err, errlen)) { restore_greedy(); return -1; }
+        if (1 + nd <= (int)DBLOCK && dec_ms_ema > 0.1) {
+            float obs = (float)std::max(0.0, s->gpu_seconds * 1000.0 / dec_ms_ema - 1.0);
+            extra[1 + nd] = 0.75f * extra[1 + nd] + 0.25f * obs;
+        }
         st->passes++; st->drafted += nd;
         gpu += s->gpu_seconds;
-        const float *lg = ink_batch_logits(s);
         int acc = 0;
-        int pred = argmax_logits(lg);
+        int pred = gpu_toks[0];
         bool stopped = false;
         while (acc < nd && pred == batch[1 + acc]) {
             out[produced++] = pred;
             hist.push_back(pred);
             acc++;
             if (is_stop(pred) || produced >= max_new) { stopped = true; break; }
-            pred = argmax_logits(lg + (size_t)acc * INK_VOCAB);
+            pred = gpu_toks[acc];
         }
         st->accepted += acc;
-        if (ink_rollback(s, 1 + acc, err, errlen)) return -1;
+        if (ink_rollback(s, 1 + acc, err, errlen)) { restore_greedy(); return -1; }
         if (stopped) break;
-        if (s->dr) { k_now = acc == nd ? spec_k : std::max(3, acc + 2); }
-        else if (acc == nd) { k_now = std::min(spec_k, k_now * 2); misses = 0; }
-        else {
-            k_now = std::max(2, acc + 1);
-            if (acc == 0 && ++misses >= 2) { cooldown = 8 << std::min(misses - 2, 3); }
-            if (acc > 0) misses = 0;
+        if (s->dr && !from_lookup) { k_now = acc == nd ? spec_k : std::max(3, acc + 2); }
+        else if (!s->dr) {
+            if (acc == nd) { k_now = std::min(spec_k, k_now * 2); misses = 0; }
+            else {
+                k_now = std::max(2, acc + 1);
+                if (acc == 0 && ++misses >= 2) { cooldown = 8 << std::min(misses - 2, 3); }
+                if (acc > 0) misses = 0;
+            }
         }
         next = pred;
     }
+    restore_greedy();
     st->generated = produced;
     st->gpu_seconds = gpu;
     return produced;
@@ -1599,6 +1746,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
 size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
     @autoreleasepool {
         id<MTLBuffer> x = buf(m, 8 * H), y = buf(m, INK_VOCAB), lg = buf(m, 128), st = buf(m, 3 * H), slots = buf(m, 16 * H);
+        id<MTLBuffer> part = buf(m, (size_t)MAXB * ((INK_VOCAB + 7) / 8) * 2);
         float *xf = (float *)x.contents;
         for (int i = 0; i < 8 * H; i++) xf[i] = sinf(i * 0.37f);
         for (int i = 0; i < 128; i++) ((float *)lg.contents)[i] = cosf(i * 1.3f);
@@ -1617,7 +1765,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         const Layer &l = m->L[1];
         id<MTLBuffer> xs[3] = {x, x, x};
         size_t xz[3] = {0, 0, 0};
-        run("lm_head Q8_0 201024x2304", (double)m->lm_head.t->size, 20, [&](Enc &E) { E.mvs({{&m->lm_head, {0, 0}}}, xs, xz, y, 0, 1); });
+        run("lm_head Q8_0 201024x2304", (double)m->lm_head.t->size, 20, [&](Enc &E) { E.mvs({{&m->lm_head, {0, 0}}}, xs, xz, y, 0, 1, nullptr, 0, nil, 0, nil, part); });
         run("attn_q Q8_0 3072x2304", (double)l.q.t->size, 200, [&](Enc &E) { E.mvs({{&l.q, {0, 0}}}, xs, xz, y, 0); });
         double proj = (double)(l.q.t->size + l.rel.t->size + l.gate.t->size + l.sink.t->size + l.k.t->size + l.v.t->size);
         run("projections Q8_0 (6 segments)", proj, 200, [&](Enc &E) {
@@ -1648,7 +1796,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                     E.use(kname);
                     E.w(L.down, 0); E.b(x, 1); E.b(y, 2); E.p(dp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.b(st, 6); E.b(x, 7);
                     [E.e setBuffer:m->weights offset:0 atIndex:8];
-                    E.tgs(H / 4, 128);
+                    E.tgs(H / 8, 128);
                 }
             });
         };
@@ -1664,11 +1812,12 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                     pr.cols = H; pr.row_bytes = m->lm_head.row_bytes(); pr.total_rows = (uint32_t)m->lm_head.rows();
                     pr.ep = 1; pr.L = L; pr.xts[0] = pr.xts[1] = pr.xts[2] = 4 * H; pr.yts = INK_VOCAB;
-                    E.use(@"mvs_b");
+                    const uint32_t tg_rows = L <= 4 ? 16 : 8;
+                    E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
                     [E.e setBuffer:m->weights offset:0 atIndex:0];
                     for (int k = 1; k <= 3; k++) E.b(xb, k);
-                    E.b(yb, 4); E.b(yb, 5); E.b(yb, 6); E.b(yb, 7); E.p(pr, 8); E.b(yb, 9);
-                    E.tgs(pr.total_rows / 16, 128);
+                    E.b(yb, 4); E.b(yb, 5); E.b(yb, 6); E.b(part, 7); E.p(pr, 8); E.b(yb, 9);
+                    E.tgs(pr.total_rows / tg_rows, 128);
                 });
             }
         }

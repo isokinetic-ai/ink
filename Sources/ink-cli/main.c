@@ -92,9 +92,11 @@ int main(int argc, char **argv) {
         ink_session *s = ink_session_new(m, ctx, err, sizeof err);
         if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
         unsigned seed = 7;
-        for (int i = 0; i < fill; i++) {
-            seed = seed * 1103515245u + 12345u;
-            if (ink_decode(s, (int)(seed % 200000), err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        if (fill > 0) {
+            int32_t *ft = malloc((size_t)fill * sizeof *ft);
+            for (int i = 0; i < fill; i++) { seed = seed * 1103515245u + 12345u; ft[i] = (int)(seed % 200000); }
+            if (ink_prefill(s, ft, fill, NULL, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); free(ft); return 1; }
+            free(ft);
         }
         if (ink_decode(s, 1000, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }   // warm-up
         double gpu = 0, wall = now();
