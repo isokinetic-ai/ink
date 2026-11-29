@@ -24,6 +24,9 @@ def main():
     ap.add_argument("--tokens", required=True)
     ap.add_argument("--ink", default=".build/release/ink")
     ap.add_argument("--gguf-py")
+    ap.add_argument("--batch", type=int, default=0, help="use ink's batched forward with this many tokens per pass")
+    ap.add_argument("--prefill", action="store_true", help="use ink's MMA prefill path")
+    ap.add_argument("--tol", type=float, default=0.05)
     args = ap.parse_args()
     if args.gguf_py:
         sys.path.insert(0, args.gguf_py)
@@ -33,7 +36,12 @@ def main():
     tokens = [int(t) for t in args.tokens.split(",")]
     with tempfile.TemporaryDirectory() as d:
         dump = os.path.join(d, "ink.f32")
-        r = subprocess.run([args.ink, "eval", args.model, "--tokens", args.tokens, "--dump", dump],
+        cmd = [args.ink, "eval", args.model, "--tokens", args.tokens, "--dump", dump]
+        if args.batch:
+            cmd += ["--batch", str(args.batch)]
+        if args.prefill:
+            cmd += ["--prefill"]
+        r = subprocess.run(cmd,
                            capture_output=True, text=True)
         if r.returncode:
             sys.exit(f"ink failed: {r.stderr}")
@@ -52,7 +60,7 @@ def main():
         agree += same
         print(f"{pos:3d} tok {tokens[pos]:6d}  ref top {top[0]:6d} ({lp_ref[pos, top[0]]:.3f})"
               f"  ink top {int(np.argmax(lp_ink[pos])):6d}  max|Δlp| top-5 {d:.4f} {'' if same else '  <-- differs'}")
-    ok = agree == len(tokens) and worst < 0.05
+    ok = agree == len(tokens) and worst < args.tol
     print(f"argmax agree {agree}/{len(tokens)}, worst top-5 |Δlogprob| {worst:.4f}: {'OK' if ok else 'MISMATCH'}")
     sys.exit(0 if ok else 1)
 

@@ -2,6 +2,10 @@
 //   ink info MODEL.gguf
 //   ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32]
 //   ink bench MODEL.gguf [--n 64] [--fill N]     (INK_PROFILE=1 for a per-kernel breakdown)
+//   ink eval ... --batch B                        (batched forward, B tokens per pass)
+//   ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf]   (greedy; K = draft length)
+//   ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--prefill] --dump drafts.bin
+//       (for each anchor n = N, N+K, ...: 7 int32 draft tokens, then 7 x 200058 float32 logits)
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +24,9 @@ static int usage(void) {
     fprintf(stderr, "usage: ink info MODEL.gguf\n"
                     "       ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32]\n"
                     "       ink bench MODEL.gguf [--n 64] [--fill N]\n"
-                    "       ink kernels MODEL.gguf\n");
+                    "       ink kernels MODEL.gguf\n"
+                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf]\n"
+                    "       ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
     return 2;
 }
 
@@ -43,14 +49,21 @@ static void top5(const float *logits, int *ids, float *lp) {
 int main(int argc, char **argv) {
     if (argc < 3) return usage();
     const char *cmd = argv[1], *path = argv[2];
-    const char *tokens_arg = NULL, *dump = NULL;
-    int ctx = 4096, bench_n = 64, fill = 0;
+    const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL;
+    int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i + 1 < argc) tokens_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--n") && i + 1 < argc) bench_n = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--n") && i + 1 < argc) bench_n = gen_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fill") && i + 1 < argc) fill = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prefill")) prefill = 1;
+        else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) dspark = argv[++i];
+        else if (!strcmp(argv[i], "--start") && i + 1 < argc) start = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--every") && i + 1 < argc) every = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--n") && i + 1 < argc) gen_n = atoi(argv[++i]);
         else return usage();
     }
 
@@ -85,12 +98,18 @@ int main(int argc, char **argv) {
         }
         if (ink_decode(s, 1000, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }   // warm-up
         double gpu = 0, wall = now();
-        for (int i = 0; i < bench_n; i++) {
-            seed = seed * 1103515245u + 12345u;
-            if (ink_decode(s, (int)(seed % 200000), err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        int passes = 0;
+        for (int i = 0; i < bench_n;) {
+            int L = batch > 0 ? (bench_n - i < batch ? bench_n - i : batch) : 1;
+            int32_t chunk[16];
+            for (int k = 0; k < L; k++) { seed = seed * 1103515245u + 12345u; chunk[k] = (int)(seed % 200000); }
+            int rc = batch > 0 ? ink_forward(s, chunk, L, err, sizeof err) : ink_decode(s, chunk[0], err, sizeof err);
+            if (rc) { fprintf(stderr, "ink: %s\n", err); return 1; }
             gpu += ink_last_gpu_seconds(s);
+            i += L; passes++;
         }
         wall = now() - wall;
+        if (batch > 0) printf("batched forward, %d tokens per pass: %.2f ms/pass GPU\n", batch, 1000 * gpu / passes);
         printf("decode at context %d..%d: %.2f ms/token wall (%.1f tok/s), %.2f ms/token GPU (%.1f tok/s)\n",
                fill + 1, fill + bench_n, 1000 * wall / bench_n, bench_n / wall, 1000 * gpu / bench_n, bench_n / gpu);
         char rep[8192];
@@ -99,7 +118,8 @@ int main(int argc, char **argv) {
         ink_model_close(m);
         return 0;
     }
-    if (strcmp(cmd, "eval") || !tokens_arg) return usage();
+    if (strcmp(cmd, "eval") && strcmp(cmd, "generate") && strcmp(cmd, "draft")) return usage();
+    if (!tokens_arg) return usage();
 
     int n = 0, cap = 64;
     int *toks = malloc(cap * sizeof *toks);
@@ -109,14 +129,121 @@ int main(int argc, char **argv) {
         if (*p == ',') p++;
     }
 
+    ink_drafter *dr = NULL;
+    if (dspark) {
+        dr = ink_drafter_open(m, dspark, err, sizeof err);
+        if (!dr) { fprintf(stderr, "ink: %s\n", err); return 1; }
+    }
+    if (!strcmp(cmd, "draft")) {
+        if (!dr || start < 1 || start >= n || every < 1 || every > 16) return usage();
+        if (n + 32 > ctx) ctx = n + 32;
+        ink_session *s = ink_session_new(m, ctx, err, sizeof err);
+        if (!s || ink_session_set_drafter(s, dr, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        if (prefill) {
+            if (ink_prefill(s, toks, start, NULL, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        } else {   // decode matches the reference most closely
+            for (int i = 0; i < start; i++)
+                if (ink_decode(s, toks[i], err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        }
+        FILE *df = dump ? fopen(dump, "wb") : NULL;
+        float *lg = malloc((size_t)7 * 200058 * sizeof(float));
+        int anchors = 0, acc_total = 0;
+        double dgpu = 0;
+        for (int at = start; at + 8 <= n; at += every) {
+            int32_t d[7];
+            float cf[7];
+            if (ink_draft(s, toks[at], 7, d, cf, lg, err, sizeof err) < 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+            dgpu += ink_last_gpu_seconds(s);
+            int acc = 0;
+            while (acc < 7 && d[acc] == toks[at + 1 + acc]) acc++;
+            acc_total += acc; anchors++;
+            printf("anchor %5d: accept %d  [", at, acc);
+            for (int k = 0; k < 7; k++) printf("%s%d", k ? ", " : "", d[k]);
+            printf("]  p [");
+            for (int k = 0; k < 7; k++) printf("%s%.2f", k ? " " : "", cf[k]);
+            printf("]\n");
+            if (df) { fwrite(d, sizeof(int32_t), 7, df); fwrite(lg, sizeof(float), (size_t)7 * 200058, df); }
+            // advance with single-token decodes (so a profile's mvs_b time is the drafter's alone)
+            int len = every < n - at ? every : n - at;
+            for (int k = 0; k < len; k++)
+                if (ink_decode(s, toks[at + k], err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        }
+        if (df) fclose(df);
+        char rep[8192];
+        if (ink_profile_report(s, rep, sizeof rep)) fputs(rep, stderr);
+        fprintf(stderr, "%d anchors, mean accepted %.2f of 7; draft %.2f ms GPU each\n", anchors,
+                (double)acc_total / (anchors ? anchors : 1), 1000 * dgpu / (anchors ? anchors : 1));
+        ink_session_free(s);
+        ink_drafter_close(dr);
+        ink_model_close(m);
+        return 0;
+    }
+
+    if (!strcmp(cmd, "generate")) {
+        if (n + gen_n + 32 > ctx) ctx = n + gen_n + 32;
+        ink_session *s = ink_session_new(m, ctx, err, sizeof err);
+        if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        if (dr && ink_session_set_drafter(s, dr, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        int32_t *prompt = malloc(n * sizeof *prompt), *out = malloc(gen_n * sizeof *out);
+        for (int i = 0; i < n; i++) prompt[i] = toks[i];
+        const int32_t stop[] = {200006};
+        ink_gen_stats st;
+        double w0 = now();
+        int got = ink_generate(s, prompt, n, out, gen_n, spec, stop, 1, &st, err, sizeof err);
+        double w = now() - w0;
+        if (got < 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        for (int i = 0; i < got; i++) printf("%s%d", i ? "," : "", out[i]);
+        printf("\n");
+        double dec = st.gpu_seconds - st.prefill_gpu_seconds;
+        fprintf(stderr, "prompt %d tokens: prefill %.1f ms GPU (%.0f tok/s)\n", n, st.prefill_gpu_seconds * 1000, n / st.prefill_gpu_seconds);
+        fprintf(stderr, "generated %d tokens in %d passes: %.1f tok/s (GPU), %.2f tokens/pass", got, st.passes,
+                got / dec, (double)got / (st.passes ? st.passes : 1));
+        if (spec) fprintf(stderr, ", drafts accepted %d/%d", st.accepted, st.drafted);
+        if (st.draft_gpu_seconds > 0) fprintf(stderr, " (drafting %.0f ms GPU)", st.draft_gpu_seconds * 1000);
+        fprintf(stderr, "; wall %.2fs\n", w);
+        char rep[8192];
+        if (ink_profile_report(s, rep, sizeof rep)) fputs(rep, stderr);
+        ink_session_free(s);
+        ink_model_close(m);
+        return 0;
+    }
     ink_session *s = ink_session_new(m, ctx, err, sizeof err);
     if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
     FILE *df = dump ? fopen(dump, "wb") : NULL;
     double gpu = 0, wall = now();
+    float *pf_all = NULL;
+    if (prefill) {
+        pf_all = malloc((size_t)n * INK_VOCAB * sizeof(float));
+        if (ink_prefill(s, toks, n, pf_all, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        gpu = ink_last_gpu_seconds(s);
+    }
     for (int i = 0; i < n; i++) {
-        if (ink_decode(s, toks[i], err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
-        gpu += ink_last_gpu_seconds(s);
-        const float *lg = ink_logits(s);
+        const float *lg;
+        if (prefill) {
+            lg = pf_all + (size_t)i * INK_VOCAB;
+            goto have_logits;
+        }
+        static const int batch_until = -2;
+        static int until = -2;
+        if (until == -2) until = getenv("INK_BATCH_UNTIL") ? atoi(getenv("INK_BATCH_UNTIL")) : n;
+        (void)batch_until;
+        if (batch > 0 && i < until) {
+            static int base = 0, len = 0;
+            if (i == base + len) {
+                base = i; len = n - i < batch ? n - i : batch;
+                if (i + len > until) len = until - i;
+                int32_t chunk[16];
+                for (int k = 0; k < len; k++) chunk[k] = toks[i + k];
+                if (ink_forward(s, chunk, len, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+                gpu += ink_last_gpu_seconds(s);
+            }
+            lg = ink_batch_logits(s) + (size_t)(i - base) * INK_VOCAB;
+        } else {
+            if (ink_decode(s, toks[i], err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+            gpu += ink_last_gpu_seconds(s);
+            lg = ink_logits(s);
+        }
+    have_logits:
         if (df) fwrite(lg, sizeof(float), INK_VOCAB, df);
         const float *dv = ink_debug_visits(s);
         if (dv && getenv("INK_DEBUG_OUT")) {
@@ -133,8 +260,8 @@ int main(int argc, char **argv) {
     wall = now() - wall;
     if (df) fclose(df);
     if (getenv("INK_DEBUG_DIR")) {
-        static const char *names[] = {"mixed", "proj", "qn", "rel", "o", "resid", "y", "router", "act", "slots", "hb0", "hb1", "hb2", "hb3", "K0", "V0"};
-        for (int k = 0; k < 16; k++) {
+        static const char *names[] = {"mixed", "proj", "qn", "rel", "o", "resid", "y", "router", "act", "slots", "hb0", "hb1", "hb2", "hb3", "K0", "V0", "p_o", "p_qn"};
+        for (int k = 0; k < 18; k++) {
             size_t nf = 0;
             const float *b = ink_debug_buffer(s, names[k], &nf);
             char fn[1024];

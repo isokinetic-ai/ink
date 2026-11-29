@@ -222,3 +222,116 @@ The Phase 2 baseline was 18.0 ms/token (55.5 tok/s) at short context and 59.8 ms
 - **Bandwidth:** about 2.9 GB of weights are read per token. The output layer streams at ~510–580 GB/s, but the cold expert kernels manage only ~380–400 GB/s, which looks limited by scattered expert rows. A weight layout made for streaming, planned with Phase 4, is the next big gain for them.
 - **KV precision:** the KV cache stays FP32. FP16 (`kv_t` in the kernels) halves KV traffic but drifts by up to about 1 log-prob on some positions. It needs evaluating on real text alongside the Phase 5 KV work.
 - **Next levers:** speculative decoding (with the MTP head or the DSpark draft) needs a batched verify pass; GPU-side sampling with pipelined command buffers would save about 0.4 ms/token of CPU.
+
+## Batched forward and speculative decoding
+
+`ink_forward(s, tokens, n)` runs up to 16 tokens in one pass, starting at the session position, and produces logits for every token. Its main pieces:
+
+- **Dense weights:** each Q8_0 block is read once and applied to all tokens (`mvs_b`).
+- **MoE:** grouped by expert. `route_group_b` builds per-expert assignment lists, so each active expert's weights are read once for all the tokens routed to it (`moe_gate_up_b`, `moe_down_b`, `moe_combine_b`).
+- **Attention:** split-K with a query-token grid dimension.
+- **Convs:** the short convs run sequentially over the batch inside their kernels and record their inputs, `[3 + L][C]` per conv per visit.
+- **Rollback:** `ink_rollback(s, keep)` restores every conv state from that history and rewinds the position. KV entries past the position are ignored. Sliding-window rings hold 1,024 + 16 slots, so a rejected batch never overwrites keys an accepted position still needs.
+
+The batched kernels follow exactly the same per-lane summation order as the decode kernels, so **batched and decode results are bitwise identical**. That's verified in every combination: all-batched, batch-then-decode, and batches of 5.
+
+This matters because MoE routing is sensitive. A 2e-5 difference can flip a near-tied expert choice and change the text. With bitwise identity, speculative decoding is lossless by construction: its output is identical to plain greedy.
+
+`ink_generate` implements greedy decoding with prompt-lookup drafts:
+- Drafts are the tokens that followed the latest earlier match of the longest suffix 4- down to 2-gram.
+- The draft length is adaptive: it doubles after full acceptance, shrinks to the accepted length plus one after a rejection, and pauses speculation after repeated misses.
+
+**Measured (M5 Max, Q4_K, 200 new tokens):**
+
+| prompt | plain greedy | prompt-lookup speculation | tokens/pass |
+|---|---|---|---|
+| code rewrite (719-token prompt) | 70.9 tok/s | **115 tok/s** | 8.0 |
+| short creative prompt | 74.7 tok/s | 72.4 tok/s | 1.02 |
+
+Output is identical to plain greedy in all cases.
+
+**Batched pass cost** (random tokens): 16.4 ms at L=1, 29.8 ms at 4, 47.9 ms at 8, 90.8 ms at 16. About 65% of it is experts: 16 tokens × top-8 touch roughly 90 distinct experts per visit, and every one must be read. Dense `mvs_b` is compute-bound at ~2.6 TFLOP/s for L=16.
+
+The learned drafter, DSpark, is described below.
+
+## Prefill (MMA)
+
+`ink_prefill(s, tokens, n, all_logits)` runs passes of up to 512 tokens.
+
+- **GEMMs:** `pf_q8` (dense Q8_0, segmented), `pf_router` (F32), `pf_gate_up` (Q4_K with fused SwiGLU) and `pf_down` (Q5_0) share one tile engine. Each threadgroup computes 64 weight rows × 32 tokens in FP32 `simdgroup_float8x8` multiply-accumulate. Weight tiles are dequantized into threadgroup memory 32 columns at a time.
+- **Experts:** routing appends each assignment to its expert's list with atomics. `pf_plan` turns the lists into 32-assignment tiles and writes indirect dispatch arguments, so the expert GEMMs launch exactly the tiles needed with no CPU round trip.
+- **Attention:** `pf_attn2` is flash attention. 4 SIMD groups (32 queries of one head) share 16-key K/V tiles, output accumulators stay in registers, and the online-softmax rescale is a multiply by a diagonal matrix. The relative bias, sink and sliding-window mask are applied per row.
+- **Short convs** are FIR filters of their inputs, so they run in parallel over tokens (`pf_conv_post`, and the k/v convs inside `pf_qkv_post`). `pf_conv_save` then stores the last three inputs as the state.
+- Only the last token's logits are computed unless `all_logits` is requested, for validation.
+
+Prefill is not bitwise identical to decode, and doesn't need to be. Against the FP32 reference over 1,100 tokens:
+- With 64-token passes, argmax agrees 1,098/1,100.
+- Per-layer outputs differ only at rounding level (≤2e-6).
+- The few larger log-prob differences (≤0.27) come from rounding flipping near-tied experts, the same MoE sensitivity seen between other paths.
+- `INK_DEBUG_ATTN_V1=1` selects the simpler 8-query attention kernel, which matches the reference to 4 decimals.
+
+**Measured (M5 Max, Q4_K):**
+
+| prompt | before (16-token batched passes) | MMA prefill |
+|---|---|---|
+| 719 tokens (code) | 175 tok/s | 723 tok/s |
+| 1,024 tokens | — | 843 tok/s |
+| 4,000 tokens | — | 715 tok/s |
+
+**MMA tiles for decode?** On the output layer, the tile kernel takes 2.17 ms at 1 token (226 GB/s) against 0.88–0.97 ms for the decode matvec. Its time is flat from 1 to 16 tokens (2.20 ms at 16, where the batched matvec takes 5.7 ms), so it's limited by the weight-tile loader, which does scalar dequantization into threadgroup memory behind a barrier. Decode can adopt the tiles, keeping batch and decode bitwise identical with fast matmuls, once the loader streams at matvec speed. That would take vectorized, double-buffered tile loads, and it would speed up prefill too.
+
+## DSpark drafter
+
+DSpark (`dspark-Inkling-2-Mini-Q8_0.gguf`, GGUF arch `dflash`, 368M parameters) proposes 7 tokens per block from the target's own hidden states. It shares the target's token embedding and lm_head. `ink_drafter_open` maps it next to the model, and `ink_session_set_drafter` attaches it to a session at position 0.
+
+**Context.** For every committed position, the drafter needs four target features:
+- the residual stream entering visits 5, 23 and 41 (the outputs of visits 4, 22 and 40);
+- the final normed hidden state (`output_norm` of the output mix).
+
+Every forward path (decode, batched, prefill) copies these taps (`d_tap`) when a drafter is attached, then injects them in the same command buffer:
+- `d_ctxmix` computes, per draft layer, `rms(Σ ctx_mix[k] · feature_k) · ctx_norm` (no softmax). A fifth mix (`markov_ctx_mix`, `markov_ctx_norm`) gives `f_rnn`, which conditions the recurrent head.
+- `attn_k_ctx` and `attn_v_ctx` project each layer's context mix into K/V (`mvs_b`, or MMA tiles for prefill passes over 16 tokens). `d_kctx_post` applies `k_ctx_norm` per head plus RoPE to K and stores both in the draft caches.
+- The caches are rings of 2,048 for the two sliding layers and the full context for the global one. `f_rnn` has its own ring.
+
+Rejected verify positions leave stale context behind. That's harmless: the next block overwrites those slots, and attention never reads past the block.
+
+**Block** (`ink_draft(s, anchor, n, …)`, with n = session position):
+- **Input:** row 0 is `rms(token_embd[anchor]) · token_embd_norm`, the drafter's own norm. Rows 1–7 are `mask_embd`, not normed.
+- **3 layers, sliding pattern [T, F, T]:** pre-norm attention with `attn_q_norm`/`attn_k_norm` per head and NeoX RoPE (base 1e6, all 128 dims), then a SwiGLU FFN (9,216).
+- **Attention:** every row sees context keys n−1024 … n−1 on sliding layers (all of them on the global layer), plus all 8 block rows, non-causally. Scale is 1/√128, with no sink or relative bias.
+- **Recurrent head**, for rows i = 1 … n, in order:
+  - `joint = joint_proj · [state | markov_w1[prev] | output_norm(h_i) | f_rnn(n−1)] + b` (768 = 3 × 256).
+  - `state = cand + σ(gate) · (state − cand)` with `cand = tanh`, and `latent = tanh`.
+  - `logits_i = softcap30(lm_head · output_norm(h_i) + markov_w2 · latent + b2)`.
+  - `prev` starts as the anchor and is then each step's argmax, first maximum on ties.
+
+Row i predicts the token at position n + i. Per step, `d_joint` runs one simdgroup per state element. `d_w2` fuses the 200,058-row correction with the base logits, softcap, and per-threadgroup max and softmax sum. `d_argmax` gives the draft token and its probability.
+
+**Validation:**
+- `tools/reference/dspark_ref.py` is the NumPy reference, and `dspark_check.py` drives it. It drafts at sampled anchors, counts acceptance against the target's greedy continuation, and with `--ink-dump` compares ink's draft tokens and logits.
+- The reference accepts 6.72 of 7 on the code prompt and 0.52 on free text, matching atomic-engine's measured 18% acceptance on free text.
+- ink agrees on 175/175 draft tokens. Its logits match the reference to 0.000 wherever the target's own features match. After position 881 of that sequence, the target itself drifts from the FP32 reference by rounding-level expert flips (argmax still 919/919), and the draft logits follow (top-1 ≤ 0.14 log-prob).
+
+**Speculation policy** (`ink_generate` with a drafter):
+- Draft up to 7 tokens, then verify the prefix with the best expected gain. That gain is accepted tokens, estimated as the drafter's cumulative probability ⁴ (which fits its observed calibration), minus the verify pass's extra cost over a decode step.
+- Verify-to-decode cost ratios (random tokens): 1.22 at 1 token, 1.59 at 2, 1.96 at 3, 2.34 at 4, 2.80 at 5, 3.20 at 6, 3.56 at 7, 3.90 at 8.
+- When no prefix pays, decode instead. Drafting then backs off, for 1, 2, 4, 8 and then 16 steps, with 3-token probes in between.
+
+**Measured (M5 Max, Q4_K, greedy, output identical in every case):**
+
+| prompt | plain greedy | prompt lookup | DSpark | tokens/pass |
+|---|---|---|---|---|
+| code rewrite (719-token prompt, 200 new) | 71.0 tok/s | 115.8 | **124.1** | 7.41 |
+| tool calls: file 6 Linear issues (646-token chat prompt, 400 new) | 70.3 | 78.1 | **97.4** | 4.26 |
+| short creative prompt (200 new) | 74.9 | 72.8 | 69.2 | 1.12 |
+
+A draft costs about 5.2 ms of GPU time for 7 tokens:
+- about 2.3 ms for the target's lm_head on 7 rows and about 2 ms for the three layers, both compute-bound in `mvs_b`;
+- 1.3 ms for the 7 `markov_w2` steps (about 570 GB/s);
+- 0.2 ms for the joint projections.
+
+On free text, probes and the occasional verify cost about 7%. iso can leave the drafter off for sessions that are mostly prose.
+
+**Next steps:**
+- A faster MMA tile loader, for prefill, decode, verify passes and the drafter's batched matmuls (all compute- or loader-bound at small token counts).
+- GPU-side argmax for the target, to remove the per-pass CPU logit scan.

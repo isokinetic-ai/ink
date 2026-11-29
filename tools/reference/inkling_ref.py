@@ -34,6 +34,7 @@ LOG_FLOOR, LOG_ALPHA = 8192.0, 0.1
 VOCAB, VOCAB_REAL = 201024, 200058
 EPS = 1e-6
 CONV = 4
+TAP_VISITS = (5, 23, 41)   # DSpark target features (plus the final normed hidden, "visit 48")
 
 
 def schedule():
@@ -279,7 +280,9 @@ class Model:
             trace.append({"layer": i, "attn_out": a, "routes": inds, "out": out})
         return out
 
-    def forward(self, tokens, trace=None):
+    def forward(self, tokens, trace=None, taps=None):
+        """taps: a list to receive the DSpark features, the residual stream entering each visit
+        in TAP_VISITS and the final normed hidden state ([L, H] each)."""
         h = np.stack([self.w.row("token_embd.weight", t) for t in tokens])
         h = self.norm("token_embd_norm.weight", h)
         blocks = []
@@ -290,9 +293,13 @@ class Model:
             elif i == LOOP_START:
                 bank = (blocks[len(prelude[1]) + 1:], urms(h))
                 h, blocks = prelude[0], list(prelude[1])
+            if taps is not None and visit in TAP_VISITS:
+                taps.append(h.copy())
             h = self.layer(i, h, blocks, bank if pss else None, trace)
         x = mix(blocks, urms(h), self.w.get("output_res_query.weight").reshape(-1, H))[:, 0]
         x = self.norm("output_norm.weight", x)
+        if taps is not None:
+            taps.append(x.copy())
         logits = softcap(x @ self.w.get("output.weight").T, LOGIT_CAP)
         logits[:, VOCAB_REAL:] = -np.inf
         return logits
