@@ -41,8 +41,9 @@ def main():
             cmd += ["--batch", str(args.batch)]
         if args.prefill:
             cmd += ["--prefill"]
-        r = subprocess.run(cmd,
-                           capture_output=True, text=True)
+        env = dict(os.environ)
+        env.setdefault("INK_KV", "f32")
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if r.returncode:
             sys.exit(f"ink failed: {r.stderr}")
         print(r.stderr.strip().splitlines()[-1])

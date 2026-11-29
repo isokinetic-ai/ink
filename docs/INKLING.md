@@ -453,7 +453,37 @@ Added full decode, batched verify (`L <= 16`), MMA prefill (`exact` / `fast` / `
 - Increasing `moe_down_q2_0` from 2 rows/SG (`H / 8 = 288` TGs) to 4 rows/SG (`H / 16 = 144` TGs) regressed 24.4 → 28.0 µs (too few TGs per core to hide cold DRAM latency).
 - Switching `lm_head_q6_K_b` from 4 SGs × `R = 2..4` rows to 8 SGs × 1 row regressed L = 1/4/8 because it doubled `x` loads per SG; instead, switching `Q6_K` from 2-element `float2` loads to 4-element `float4` loads (`+0/+64` and `+32/+96` quarter pairs with pre-multiplied `d * scale`) cut `lm_head_q6_K_b` L = 1 to **677 µs (561 GB/s)** and lifted short decode from 94.8 → **98.9 tok/s GPU**.
 
-### Remaining next steps (Phase 5+: KV quant, SSD streaming, pipelining)
-- **KV quantization (per-head Q8_0 / FP16):** head-major `[8][kv_stride][128]` is in place; evaluate Q8_0 (per-head-vector scale + `int8_t[128]`) to cut KV RAM and long-context traffic ~3.8× with minimal log-prob drift.
-- **Repacked streaming expert layout + `MTLIOCommandBuffer` SSD paging:** exploit the 3-pass core loop asymmetry (layers 6–17 = 75% of visits, 50% of weights) by pinning dense weights (~1.3 GB) + all 12 core layers' IQ2_M experts (~3.63 GB) in RAM (~5.0 GB total), streaming only cold prelude/coda experts as 16 KB-aligned contiguous `(interleaved gate_up + down)` blobs overlapped with resident-expert compute.
+### Phase 5: Q8 KV-cache quantization & 3-SG cooperative decode attention
+
+Replaced the compile-time FP32 `kv_t` with runtime-selectable `INK_KV=q8` (default), `f16`, or `f32` across all decode, batched, and prefill KV kernels (`qkv_post`, `attn_split`, `qkv_post_b`, `attn_split_b`, `pf_qkv_post`, `pf_attn`, `pf_attn2`):
+- **Contiguous interleaved per-32-dim Q8 layout (`struct kv_q8_head { half s[4]; int8_t q[128]; }`, 136 B / head-slot, 8-byte aligned):** matches `Q8_0` granularity (4 scales per 128-dim head, computed via 3-step `simd_shuffle_xor` max), stored contiguously in a single stream (eliminating two-buffer page scatter), cutting KV RAM and traffic **3.76×** vs FP32.
+- **3-SG cooperative `attn_split` (`96` threads/TG = 1 SG per GQA query head) + `ATT_CHUNK_GLOBAL = 128`:** cooperatively loads each 8-key K/V block into 4 KB TG memory across all 3 GQA query heads (3× occupancy and 3× MLP, removing the 3.2 SGs/core latency bottleneck on the 40 sliding visits) and halves global `attn_combine` chunk count and `att_scratch` size while keeping decode == batch-8 bitwise identical.
+
+**KV-cache RAM (40 sliding visits × 1,536 ring + 8 global visits × `(max_ctx + 512)`):**
+
+| `max_ctx` | `INK_KV=f32` | `INK_KV=f16` | `INK_KV=q8` (default) | savings |
+|---|---|---|---|---|
+| 4K (4,096) | 805 MB | 403 MB | **214 MB** | **−591 MB (3.76×)** |
+| 16K (16,384) | 1,611 MB | 805 MB | **428 MB** | **−1.18 GB (3.76×)** |
+| 32K (32,768) | 2,684 MB | 1,342 MB | **713 MB** | **−1.97 GB (3.76×)** |
+
+**Measured (M5 Max, `Inkling-2-Mini-AD-IQ2_M.gguf`):**
+
+| context | `INK_KV=f32` (1-SG before) | `INK_KV=f32` (3-SG) | `INK_KV=f16` (3-SG) | `INK_KV=q8` (3-SG, default) |
+|---|---|---|---|---|
+| short (1–32) | 10.11 ms GPU (98.9 tok/s) | **9.84 ms GPU (101.7 tok/s)** | **9.83 ms GPU (101.7 tok/s)** | **9.94 ms GPU (100.6 tok/s)** |
+| 4K (4001–4032) | 12.26 ms GPU (81.6 tok/s) | **11.92 ms GPU (83.9 tok/s)** | 12.20 ms GPU (81.9 tok/s) | **12.43 ms GPU (80.5 tok/s)** |
+| 16K (16001–16032) | 15.88 ms GPU (63.0 tok/s) | 14.86 ms GPU (67.3 tok/s) | 12.89 ms GPU (77.6 tok/s) | **12.67 ms GPU (78.9 tok/s, +25%)** |
+| 4K batched-8 | 47.81 ms/pass | 48.38 ms/pass | **47.59 ms/pass** | **47.63 ms/pass (168 tok/s)** |
+
+- Notice Q8 decode slows by only **0.24 ms** going from 4K (**12.43 ms**) to 16K (**12.67 ms**), while cutting 16K KV RAM by **1.18 GB**.
+- **Verification:**
+  - `decode == batch-8` **bitwise identical** (`cmp` 0 bytes diff) for all three formats (`f32`, `f16`, `q8`).
+  - `q8` vs `f32` on both validation prompts (text + Fibonacci code, 32 tokens each): **64/64 teacher-forced argmax agreement** and **64/64 exact free-running greedy token match** (median top-5 `|Δlogprob| = 0.084` text, `0.247` code).
+  - `q8` + DSpark (`--spec 7`) vs plain greedy: **identical 64 tokens** (**110.9 tok/s GPU**, 3.05 tok/pass).
+  - `pf_attn2_q8` keeps identical 18.0% prefill share vs 18.1% for `f32`.
+- **Dead end measured:** storing Q8 scales in a separate tail array (`buf + 8 * kv_stride * 128`) added a second scattered DRAM stream megabytes away from `int8_t q[128]`, making `q8` 0.3–0.6 ms slower than `f16` at 4K–16K; interleaving `{ half s[4]; int8_t q[128]; }` (136 B contiguous) + 3-SG `attn_split` flipped `q8` ahead of both `f32` and `f16` at 16K (**12.67 ms** vs **12.89 ms** `f16` vs **14.86 ms** `f32`).
+
+### Remaining next steps (Phase 6+: SSD streaming & pipelining)
+- **Repacked streaming expert layout + `MTLIOCommandBuffer` SSD paging:** exploit the 3-pass core loop asymmetry (layers 6–17 = 75% of visits, 50% of weights) by pinning dense weights (~1.3 GB) + all 12 core layers' IQ2_M experts (~3.63 GB) in RAM (~5.0 GB total + 0.21–0.43 GB Q8 KV + 35 MB scratch ≈ **5.3–5.5 GB total RAM**), streaming only cold prelude/coda experts as 16 KB-aligned contiguous `(interleaved gate_up + down)` blobs overlapped with resident-expert compute.
 - **Command-buffer pipelining + GPU-side conv rollback** to overlap CPU dispatch encoding with GPU execution.

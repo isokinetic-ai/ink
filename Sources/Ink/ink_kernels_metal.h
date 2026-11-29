@@ -12,11 +12,66 @@ using namespace mpp::tensor_ops;
 constant float EPS = 1e-6f;
 constant uint H = 2304;
 
-// KV cache element type. FP16 halves KV traffic but drifts from the FP32 reference by up to
-// ~1 log-prob on some positions (amplified through 48 visits), so FP32 is the default.
-// Keep INK_KV_BYTES in ink_engine.mm in sync.
-typedef float kv_t;
-typedef float4 kv4_t;
+// KV cache element formats (head-major [8][kv_stride][128]):
+//   KV_F32: float[8][kv_stride][128]                              (512 B / head-slot)
+//   KV_F16: half[8][kv_stride][128]                               (256 B / head-slot)
+//   KV_Q8 : struct { half s[4]; int8_t q[128]; }                  (136 B / head-slot, contiguous, 8-byte aligned)
+enum : uint { KV_F32 = 0, KV_F16 = 1, KV_Q8 = 2 };
+struct kv_q8_head { half s[4]; int8_t q[128]; };
+
+template <uint KV_FMT>
+inline void kv_store(device char *buf, ulong kv_stride, uint hk, uint slot, uint lane, float4 o) {
+    ulong idx = ulong(hk) * kv_stride + slot;
+    if constexpr (KV_FMT == KV_F32) {
+        *(device float4 *)(buf + idx * 512 + lane * 16) = o;
+    } else if constexpr (KV_FMT == KV_F16) {
+        *(device half4 *)(buf + idx * 256 + lane * 8) = half4(o);
+    } else {
+        float m = max(max(abs(o.x), abs(o.y)), max(abs(o.z), abs(o.w)));
+        m = max(m, simd_shuffle_xor(m, 1));
+        m = max(m, simd_shuffle_xor(m, 2));
+        m = max(m, simd_shuffle_xor(m, 4));
+        half sh = half(m / 127.f);
+        float sc = float(sh);
+        float inv = sc > 0.f ? 1.f / sc : 0.f;
+        char4 q = char4(clamp(rint(o * inv), -127.f, 127.f));
+        device kv_q8_head *h = (device kv_q8_head *)buf + idx;
+        *(device char4 *)(h->q + lane * 4) = q;
+        if ((lane & 7) == 0) h->s[lane >> 3] = sh;
+    }
+}
+
+template <uint KV_FMT>
+inline float4 kv_load(device const char *buf, ulong kv_stride, uint hk, uint slot, uint lane) {
+    ulong idx = ulong(hk) * kv_stride + slot;
+    if constexpr (KV_FMT == KV_F32) {
+        return *(device const float4 *)(buf + idx * 512 + lane * 16);
+    } else if constexpr (KV_FMT == KV_F16) {
+        return float4(*(device const half4 *)(buf + idx * 256 + lane * 8));
+    } else {
+        device const kv_q8_head *h = (device const kv_q8_head *)buf + idx;
+        char4 q = *(device const char4 *)(h->q + lane * 4);
+        return float4(q) * float(h->s[lane >> 3]);
+    }
+}
+
+template <uint KV_FMT>
+inline float kv_load_scalar(device const char *buf, ulong kv_stride, uint hk, uint slot, uint d) {
+    ulong idx = ulong(hk) * kv_stride + slot;
+    if constexpr (KV_FMT == KV_F32) {
+        return ((device const float *)buf)[idx * 128 + d];
+    } else if constexpr (KV_FMT == KV_F16) {
+        return float(((device const half *)buf)[idx * 128 + d]);
+    } else {
+        device const kv_q8_head *h = (device const kv_q8_head *)buf + idx;
+        return float(h->q[d]) * float(h->s[d >> 5]);
+    }
+}
+
+#define KV_INST(name, ...) \
+    template [[host_name(#name)]] kernel void name<KV_F32>(__VA_ARGS__); \
+    template [[host_name(#name "_f16")]] kernel void name<KV_F16>(__VA_ARGS__); \
+    template [[host_name(#name "_q8")]] kernel void name<KV_Q8>(__VA_ARGS__);
 
 struct block_q8_0 { half d; int8_t qs[32]; };
 struct block_q5_0 { half d; uint8_t qh[4]; uint8_t qs[16]; };
@@ -520,8 +575,9 @@ kernel void ctrl_up(device const char *W [[buffer(0)]], device const float *X [[
 // proj layout (floats): q 0, rel 3072, gate 3456, sink 6528, k 6552, v 7576, dynk 8600, dynv 8632.
 struct QKV { uint pos; uint is_global; uint slot; float tau; float conv_scale; uint kv_stride;
              ulong qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
+template <uint KV_FMT>
 kernel void qkv_post(device const char *W [[buffer(0)]], device const float *proj [[buffer(1)]],
-                     device float *state [[buffer(2)]], device kv_t *K [[buffer(3)]], device kv_t *V [[buffer(4)]],
+                     device float *state [[buffer(2)]], device char *K [[buffer(3)]], device char *V [[buffer(4)]],
                      device float *qout [[buffer(5)]], device float *rel [[buffer(6)]], constant QKV &p [[buffer(7)]],
                      uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const float QK_CLIP = 22.627416997969522f;
@@ -551,7 +607,7 @@ kernel void qkv_post(device const char *W [[buffer(0)]], device const float *pro
         float ss = simd_sum(dot(o, o));
         if (isk) o *= min(QK_CLIP / (sqrt(ss) + 1e-6f), 1.f);
         else o *= rsqrt(ss / 128.f + EPS);
-        *(device kv4_t *)((isk ? K : V) + (ulong(hk) * p.kv_stride + p.slot) * 128 + lane * 4) = kv4_t(o);
+        kv_store<KV_FMT>(isk ? K : V, p.kv_stride, hk, p.slot, lane, o);
     } else {
         uint hr = (h - 40) / 4, quarter = (h - 40) % 4;
         uint max_d = min(p.pos + 1, 1024u);
@@ -573,89 +629,88 @@ kernel void qkv_post(device const char *W [[buffer(0)]], device const float *pro
         }
     }
 }
+KV_INST(qkv_post, device const char *, device const float *, device float *, device char *, device char *, device float *, device float *, constant QKV &, uint, uint)
 
 // ---------------------------------------------------------------- attention (decode)
-// Coalesced GQA split-K decode attention: one simdgroup handles one KV head x one key-aligned chunk
-// across all 3 GQA query heads, with all 32 lanes cooperating across d = 0..127 on both K and V.
-// Keys are processed in 8-key blocks aligned to chunk boundaries so decode and batched verify are
-// bitwise identical. When nchunks == 1, merges the sink + gate directly into `o`.
+// Coalesced GQA split-K decode attention: 3 simdgroups per threadgroup (96 threads = 1 SG per GQA
+// query head) handle one KV head x one key-aligned chunk, cooperatively loading each 8-key K/V block
+// into TG memory so all 3 GQA heads run in parallel (3x occupancy + 3x MLP) while remaining bitwise
+// identical to attn_split_b. When nchunks == 1, merges sink + gate directly into `o`.
 struct ATT2 { uint pos; uint slot_mod; uint lo; uint c0; uint chunk; uint nchunks; uint kv_stride; uint pad; };
-kernel void attn_split(device const float *q [[buffer(0)]], device const kv_t *K [[buffer(1)]],
-                       device const kv_t *V [[buffer(2)]], device const float *rel [[buffer(3)]],
+template <uint KV_FMT>
+kernel void attn_split(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
+                       device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
                        device float *scratch [[buffer(4)]], device const float *proj [[buffer(5)]],
                        device float *o [[buffer(6)]], constant ATT2 &p [[buffer(7)]],
-                       uint2 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint hk = tgp.x, c = tgp.y;
-    uint h0 = hk * 3, h1 = h0 + 1, h2 = h0 + 2;
+                       uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 kv_buf[8][32];
+    uint hk = tgp.x, c = tgp.y, h = hk * 3 + sg;
     const float scale = rsqrt(128.f);
-    float4 q0 = *(device const float4 *)(q + h0 * 128 + lane * 4) * scale;
-    float4 q1 = *(device const float4 *)(q + h1 * 128 + lane * 4) * scale;
-    float4 q2 = *(device const float4 *)(q + h2 * 128 + lane * 4) * scale;
-    device const kv_t *Kbase = K + ulong(hk) * p.kv_stride * 128;
-    device const kv_t *Vbase = V + ulong(hk) * p.kv_stride * 128;
-    device const float *rel0 = rel + h0 * 1024, *rel1 = rel + h1 * 1024, *rel2 = rel + h2 * 1024;
+    float4 qv = *(device const float4 *)(q + h * 128 + lane * 4) * scale;
+    device const float *relh = rel + h * 1024;
     uint ck_lo = (p.c0 + c) * p.chunk, ck_hi = ck_lo + p.chunk;
-    float m0 = -INFINITY, l0 = 0.f, m1 = -INFINITY, l1 = 0.f, m2 = -INFINITY, l2 = 0.f;
-    float4 acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
+    float m = -INFINITY, l = 0.f;
+    float4 acc = 0.f;
     for (uint b = ck_lo; b < ck_hi; b += 8) {
         if (b > p.pos) break;
         if (b + 8 <= p.lo) continue;
-        float s0[8], s1[8], s2[8];
-        float bm0 = -INFINITY, bm1 = -INFINITY, bm2 = -INFINITY;
+        for (uint kk = sg; kk < 8; kk += 3) {
+            uint tk = b + kk;
+            if (tk >= p.lo && tk <= p.pos) {
+                uint slot = p.slot_mod ? tk % p.slot_mod : tk;
+                kv_buf[kk][lane] = kv_load<KV_FMT>(K, p.kv_stride, hk, slot, lane);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sv[8];
+        float bm = -INFINITY;
         for (uint kk = 0; kk < 8; kk++) {
             uint tk = b + kk;
-            if (tk < p.lo || tk > p.pos) { s0[kk] = s1[kk] = s2[kk] = -INFINITY; continue; }
-            uint slot = p.slot_mod ? tk % p.slot_mod : tk;
-            float4 kv = float4(*(device const kv4_t *)(Kbase + ulong(slot) * 128 + lane * 4));
-            float x0 = simd_sum(dot(q0, kv)), x1 = simd_sum(dot(q1, kv)), x2 = simd_sum(dot(q2, kv));
+            if (tk < p.lo || tk > p.pos) { sv[kk] = -INFINITY; continue; }
+            float x = simd_sum(dot(qv, kv_buf[kk][lane]));
             uint d = p.pos - tk;
-            if (d < 1024) { x0 += rel0[d]; x1 += rel1[d]; x2 += rel2[d]; }
-            s0[kk] = x0; bm0 = max(bm0, x0);
-            s1[kk] = x1; bm1 = max(bm1, x1);
-            s2[kk] = x2; bm2 = max(bm2, x2);
+            if (d < 1024) x += relh[d];
+            sv[kk] = x; bm = max(bm, x);
         }
-        float mn0 = max(m0, bm0), a0 = m0 == -INFINITY ? 0.f : exp(m0 - mn0);
-        float mn1 = max(m1, bm1), a1 = m1 == -INFINITY ? 0.f : exp(m1 - mn1);
-        float mn2 = max(m2, bm2), a2 = m2 == -INFINITY ? 0.f : exp(m2 - mn2);
-        if (bm0 > -INFINITY) { acc0 *= a0; l0 *= a0; m0 = mn0; }
-        if (bm1 > -INFINITY) { acc1 *= a1; l1 *= a1; m1 = mn1; }
-        if (bm2 > -INFINITY) { acc2 *= a2; l2 *= a2; m2 = mn2; }
+        float mn = max(m, bm), a = m == -INFINITY ? 0.f : exp(m - mn);
+        if (bm > -INFINITY) { acc *= a; l *= a; m = mn; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = sg; kk < 8; kk += 3) {
+            uint tk = b + kk;
+            if (tk >= p.lo && tk <= p.pos) {
+                uint slot = p.slot_mod ? tk % p.slot_mod : tk;
+                kv_buf[kk][lane] = kv_load<KV_FMT>(V, p.kv_stride, hk, slot, lane);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < 8; kk++) {
             uint tk = b + kk;
             if (tk < p.lo || tk > p.pos) continue;
-            float w0 = exp(s0[kk] - m0), w1 = exp(s1[kk] - m1), w2 = exp(s2[kk] - m2);
-            l0 += w0; l1 += w1; l2 += w2;
-            uint slot = p.slot_mod ? tk % p.slot_mod : tk;
-            float4 vv = float4(*(device const kv4_t *)(Vbase + ulong(slot) * 128 + lane * 4));
-            acc0 += w0 * vv; acc1 += w1 * vv; acc2 += w2 * vv;
+            float w = exp(sv[kk] - m);
+            l += w;
+            acc += w * kv_buf[kk][lane];
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (p.nchunks == 1) {
-        float ms[3] = {m0, m1, m2}, ls[3] = {l0, l1, l2};
-        float4 ac[3] = {acc0, acc1, acc2};
-        for (uint j = 0; j < 3; j++) {
-            uint h = h0 + j;
-            float sm = proj[6528 + h], sl = 1.f;
-            float4 outv = 0.f;
-            if (ls[j] > 0.f) {
-                float mn = max(sm, ms[j]);
-                float a = exp(sm - mn), b = exp(ms[j] - mn);
-                outv = ac[j] * b;
-                sl = sl * a + ls[j] * b;
-            }
-            float4 gate = *(device const float4 *)(proj + 3456 + h * 128 + lane * 4);
-            *(device float4 *)(o + h * 128 + lane * 4) = outv / sl / (1.f + exp(-gate));
+        float sm = proj[6528 + h], sl = 1.f;
+        float4 outv = 0.f;
+        if (l > 0.f) {
+            float mn = max(sm, m);
+            float a = exp(sm - mn), b = exp(m - mn);
+            outv = acc * b;
+            sl = sl * a + l * b;
         }
+        float4 gate = *(device const float4 *)(proj + 3456 + h * 128 + lane * 4);
+        *(device float4 *)(o + h * 128 + lane * 4) = outv / sl / (1.f + exp(-gate));
         return;
     }
-    device float *out0 = scratch + (h0 * p.nchunks + c) * 132;
-    device float *out1 = scratch + (h1 * p.nchunks + c) * 132;
-    device float *out2 = scratch + (h2 * p.nchunks + c) * 132;
-    if (lane == 0) { out0[0] = m0; out0[1] = l0; out1[0] = m1; out1[1] = l1; out2[0] = m2; out2[1] = l2; }
-    *(device float4 *)(out0 + 4 + lane * 4) = acc0;
-    *(device float4 *)(out1 + 4 + lane * 4) = acc1;
-    *(device float4 *)(out2 + 4 + lane * 4) = acc2;
+    device float *out = scratch + (h * p.nchunks + c) * 132;
+    if (lane == 0) { out[0] = m; out[1] = l; }
+    *(device float4 *)(out + 4 + lane * 4) = acc;
 }
+KV_INST(attn_split, device const float *, device const char *, device const char *, device const float *, device float *, device const float *, device float *, constant ATT2 &, uint2, uint, uint)
 
 // Merge the chunks with the sink (logit sink[h], value zero), then gate: o = attn * sigmoid(gate).
 kernel void attn_combine(device const float *scratch [[buffer(0)]], device const float *proj [[buffer(1)]],
@@ -1334,8 +1389,9 @@ kernel void mv_f32_b(device const char *W [[buffer(0)]], device const float *x [
 // Attention prologue over L tokens: k/v convs run sequentially over the batch (history recorded).
 struct QKVB { uint pos; uint is_global; uint ring; uint L; float conv_scale; uint kv_stride;
               ulong qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
+template <uint KV_FMT>
 kernel void qkv_post_b(device const char *W [[buffer(0)]], device const float *proj [[buffer(1)]],
-                       device float *state [[buffer(2)]], device kv_t *K [[buffer(3)]], device kv_t *V [[buffer(4)]],
+                       device float *state [[buffer(2)]], device char *K [[buffer(3)]], device char *V [[buffer(4)]],
                        device float *qout [[buffer(5)]], device float *rel [[buffer(6)]], constant QKVB &p [[buffer(7)]],
                        device float *hist [[buffer(8)]],
                        uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -1404,20 +1460,22 @@ kernel void qkv_post_b(device const char *W [[buffer(0)]], device const float *p
         if (isk) o *= min(QK_CLIP / (sqrt(ss) + 1e-6f), 1.f);
         else o *= rsqrt(ss / 128.f + EPS);
         uint slot = p.is_global ? p.pos + t : (p.pos + t) % p.ring;
-        *(device kv4_t *)((isk ? K : V) + (ulong(hk) * p.kv_stride + slot) * 128 + lane * 4) = kv4_t(o);
+        kv_store<KV_FMT>(isk ? K : V, p.kv_stride, hk, slot, lane, o);
     }
     for (uint j = 0; j < 4; j++) {
         uint c = hk * 128 + lane * 4 + j;
         st[c] = s0[j]; st[1024 + c] = s1[j]; st[2048 + c] = s2[j];
     }
 }
+KV_INST(qkv_post_b, device const char *, device const float *, device float *, device char *, device char *, device float *, device float *, constant QKVB &, device float *, uint, uint)
 
 // Coalesced GQA split-K attention over L query tokens: grid (8 KV heads, nch, ceil(L / 8)),
 // up to 8 simdgroups per threadgroup (one query token x 3 GQA heads per simdgroup).
 // All simdgroups cooperatively load each 8-key K/V block once into TG memory, matching attn_split bit for bit.
 struct ATTB { uint pos; uint slot_mod; uint c0; uint chunk; uint nchunks; uint is_global; uint L; uint kv_stride; };
-kernel void attn_split_b(device const float *q [[buffer(0)]], device const kv_t *K [[buffer(1)]],
-                         device const kv_t *V [[buffer(2)]], device const float *rel [[buffer(3)]],
+template <uint KV_FMT>
+kernel void attn_split_b(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
+                         device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
                          device float *scratch [[buffer(4)]], device const float *proj [[buffer(5)]],
                          device float *o [[buffer(6)]], constant ATTB &p [[buffer(7)]],
                          uint3 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -1438,8 +1496,6 @@ kernel void attn_split_b(device const float *q [[buffer(0)]], device const kv_t 
     uint lo = p.is_global ? 0u : (qpos >= 1023u ? qpos - 1023u : 0u);
     uint max_qpos = p.pos + p.L - 1;
     uint min_lo = p.is_global ? 0u : (p.pos >= 1023u ? p.pos - 1023u : 0u);
-    device const kv_t *Kbase = K + ulong(hk) * p.kv_stride * 128;
-    device const kv_t *Vbase = V + ulong(hk) * p.kv_stride * 128;
     device const float *rel0 = rel + (tq * 24 + h0) * 1024;
     device const float *rel1 = rel0 + 1024, *rel2 = rel0 + 2048;
     uint ck_lo = (p.c0 + c) * p.chunk, ck_hi = ck_lo + p.chunk;
@@ -1452,7 +1508,7 @@ kernel void attn_split_b(device const float *q [[buffer(0)]], device const kv_t 
             uint tk = b + kk;
             if (tk >= min_lo && tk <= max_qpos) {
                 uint slot = p.slot_mod ? tk % p.slot_mod : tk;
-                kv_buf[kk][lane] = float4(*(device const kv4_t *)(Kbase + ulong(slot) * 128 + lane * 4));
+                kv_buf[kk][lane] = kv_load<KV_FMT>(K, p.kv_stride, hk, slot, lane);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1482,7 +1538,7 @@ kernel void attn_split_b(device const float *q [[buffer(0)]], device const kv_t 
             uint tk = b + kk;
             if (tk >= min_lo && tk <= max_qpos) {
                 uint slot = p.slot_mod ? tk % p.slot_mod : tk;
-                kv_buf[kk][lane] = float4(*(device const kv4_t *)(Vbase + ulong(slot) * 128 + lane * 4));
+                kv_buf[kk][lane] = kv_load<KV_FMT>(V, p.kv_stride, hk, slot, lane);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1526,6 +1582,7 @@ kernel void attn_split_b(device const float *q [[buffer(0)]], device const kv_t 
     *(device float4 *)(out1 + 4 + lane * 4) = acc1;
     *(device float4 *)(out2 + 4 + lane * 4) = acc2;
 }
+KV_INST(attn_split_b, device const float *, device const char *, device const char *, device const float *, device float *, device const float *, device float *, constant ATTB &, uint3, uint, uint, uint)
 
 kernel void attn_combine_b(device const float *scratch [[buffer(0)]], device const float *proj [[buffer(1)]],
                            device float *o [[buffer(2)]], constant ATTB &p [[buffer(3)]],
@@ -2497,8 +2554,9 @@ kernel void pf_conv_save(device const float *x [[buffer(0)]], device float *stat
 // their inputs directly). State is saved afterwards with pf_conv_save.
 struct QKVP { uint pos; uint is_global; uint ring; uint L; float conv_scale; uint kv_stride;
               ulong qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
+template <uint KV_FMT>
 kernel void pf_qkv_post(device const char *W [[buffer(0)]], device const float *proj [[buffer(1)]],
-                        device const float *state [[buffer(2)]], device kv_t *K [[buffer(3)]], device kv_t *V [[buffer(4)]],
+                        device const float *state [[buffer(2)]], device char *K [[buffer(3)]], device char *V [[buffer(4)]],
                         device float *qout [[buffer(5)]], device float *rel [[buffer(6)]], constant QKVP &p [[buffer(7)]],
                         uint2 tgp [[threadgroup_position_in_grid]], uint2 tp [[thread_position_in_threadgroup]]) {
     const float QK_CLIP = 22.627416997969522f;
@@ -2532,7 +2590,7 @@ kernel void pf_qkv_post(device const char *W [[buffer(0)]], device const float *
         if (isk) o *= min(QK_CLIP / (sqrt(ss) + 1e-6f), 1.f);
         else o *= rsqrt(ss / 128.f + EPS);
         uint slot = p.is_global ? p.pos + t : (p.pos + t) % p.ring;
-        *(device kv4_t *)((isk ? K : V) + (ulong(hk) * p.kv_stride + slot) * 128 + lane * 4) = kv4_t(o);
+        kv_store<KV_FMT>(isk ? K : V, p.kv_stride, hk, slot, lane, o);
     } else {
         uint hr = (h - 40) / 4, quarter = (h - 40) % 4;
         uint max_d = min(p.pos + t + 1, 1024u);
@@ -2553,19 +2611,19 @@ kernel void pf_qkv_post(device const char *W [[buffer(0)]], device const float *
         }
     }
 }
+KV_INST(pf_qkv_post, device const char *, device const float *, device const float *, device char *, device char *, device float *, device float *, constant QKVP &, uint2, uint2)
 
 // Flash attention for prefill: one simdgroup per (8-query tile, query head). Scores and P.V use
 // 8x8 MMA tiles; the online softmax runs in threadgroup memory. Sink: logit sink, value zero.
 struct ATTP { uint pos; uint L; uint slot_mod; uint is_global; uint kv_stride; uint pad; };
-kernel void pf_attn(device const float *q [[buffer(0)]], device const kv_t *K [[buffer(1)]],
-                    device const kv_t *V [[buffer(2)]], device const float *rel [[buffer(3)]],
+template <uint KV_FMT>
+kernel void pf_attn(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
+                    device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
                     device const float *proj [[buffer(4)]], device float *o [[buffer(5)]],
                     constant ATTP &p [[buffer(6)]],
                     uint2 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float Qt[8 * 128], KVt[8 * 128], Ot[8 * 128], St[64], fac[8];
     uint h = tgp.x, tq0 = tgp.y * 8, hk = h / 3;
-    device const kv_t *Kbase = K + ulong(hk) * p.kv_stride * 128;
-    device const kv_t *Vbase = V + ulong(hk) * p.kv_stride * 128;
     const float scale = rsqrt(128.f);
     for (uint i = lane; i < 8 * 128; i += 32) {
         uint r = i / 128, d = i % 128;
@@ -2586,7 +2644,7 @@ kernel void pf_attn(device const float *q [[buffer(0)]], device const kv_t *K [[
         for (uint i = lane; i < 8 * 128; i += 32) {
             uint r = i / 128, d = i % 128, key = kb + r;
             uint slot = p.slot_mod ? key % p.slot_mod : key;
-            KVt[i] = key <= qlast ? float(Kbase[ulong(slot) * 128 + d]) : 0.f;
+            KVt[i] = key <= qlast ? kv_load_scalar<KV_FMT>(K, p.kv_stride, hk, slot, d) : 0.f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 s(0.f);
@@ -2622,7 +2680,7 @@ kernel void pf_attn(device const float *q [[buffer(0)]], device const kv_t *K [[
             Ot[i] *= fac[i / 128];
             uint r = i / 128, d = i % 128, key = kb + r;
             uint slot = p.slot_mod ? key % p.slot_mod : key;
-            KVt[i] = key <= qlast ? float(Vbase[ulong(slot) * 128 + d]) : 0.f;
+            KVt[i] = key <= qlast ? kv_load_scalar<KV_FMT>(V, p.kv_stride, hk, slot, d) : 0.f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 pm;
@@ -2645,13 +2703,14 @@ kernel void pf_attn(device const float *q [[buffer(0)]], device const kv_t *K [[
         o[(tq0 + r) * 3072 + h * 128 + d] = Ot[i] * fac[r] / (1.f + exp(-g));
     }
 }
+KV_INST(pf_attn, device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint)
 
 // Flash attention v2 on Metal 4 tensor units (matmul2d): 32 queries x 32 keys per step.
 // EXACT=true (default, INK_PF=exact): splits Q, K, P, V into hi+lo halves (~22 bits, matches FP32).
 // EXACT=false (INK_PF=fast): plain half tiles (~1,860-2,030 tok/s prefill).
-template <bool EXACT>
-kernel void pf_attn2_t(device const float *q [[buffer(0)]], device const kv_t *K [[buffer(1)]],
-                       device const kv_t *V [[buffer(2)]], device const float *rel [[buffer(3)]],
+template <bool EXACT, uint KV_FMT>
+kernel void pf_attn2_t(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
+                       device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
                        device const float *proj [[buffer(4)]], device float *o [[buffer(5)]],
                        constant ATTP &p [[buffer(6)]],
                        uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -2666,8 +2725,6 @@ kernel void pf_attn2_t(device const float *q [[buffer(0)]], device const kv_t *K
     threadgroup half *Ph = (threadgroup half *)St;
     threadgroup half *Pl = EXACT ? (Ph + 32 * 32) : Ph;
     uint h = tgp.x, hk = h / 3, g0 = tgp.y * 32;
-    device const kv_t *Kbase = K + ulong(hk) * p.kv_stride * 128;
-    device const kv_t *Vbase = V + ulong(hk) * p.kv_stride * 128;
     const float scale = rsqrt(128.f);
     for (uint r = tid / 32; r < 32; r += 4) {
         uint d4 = (tid % 32) * 4;
@@ -2705,8 +2762,8 @@ kernel void pf_attn2_t(device const float *q [[buffer(0)]], device const kv_t *K
             uint r = (tid / 32) + ri * 4;
             uint key = kb + r;
             uint slot = p.slot_mod ? key % p.slot_mod : key;
-            uint d4 = (tid % 32) * 4;
-            float4 kv = key <= qlast ? float4(*(device const kv4_t *)(Kbase + ulong(slot) * 128 + d4)) : float4(0.f);
+            uint ln = tid % 32, d4 = ln * 4;
+            float4 kv = key <= qlast ? kv_load<KV_FMT>(K, p.kv_stride, hk, slot, ln) : float4(0.f);
             kf[ri] = kv;
             *(threadgroup half4 *)(KVt + r * 128 + d4) = half4(kv);
         }
@@ -2769,8 +2826,8 @@ kernel void pf_attn2_t(device const float *q [[buffer(0)]], device const kv_t *K
             uint r = (tid / 32) + ri * 4;
             uint key = kb + r;
             uint slot = p.slot_mod ? key % p.slot_mod : key;
-            uint d4 = (tid % 32) * 4;
-            float4 vv = key <= qlast ? float4(*(device const kv4_t *)(Vbase + ulong(slot) * 128 + d4)) : float4(0.f);
+            uint ln = tid % 32, d4 = ln * 4;
+            float4 vv = key <= qlast ? kv_load<KV_FMT>(V, p.kv_stride, hk, slot, ln) : float4(0.f);
             kf[ri] = vv;
             *(threadgroup half4 *)(KVt + r * 128 + d4) = half4(vv);
         }
@@ -2822,8 +2879,12 @@ kernel void pf_attn2_t(device const float *q [[buffer(0)]], device const kv_t *K
         *(device float4 *)(o + (g0 + r) * 3072 + h * 128 + d4) = ov / (1.f + exp(-gv));
     }
 }
-template [[host_name("pf_attn2")]] kernel void pf_attn2_t<true>(device const float *, device const kv_t *, device const kv_t *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
-template [[host_name("pf_attn2_fast")]] kernel void pf_attn2_t<false>(device const float *, device const kv_t *, device const kv_t *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2")]] kernel void pf_attn2_t<true, KV_F32>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_f16")]] kernel void pf_attn2_t<true, KV_F16>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_q8")]] kernel void pf_attn2_t<true, KV_Q8>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_fast")]] kernel void pf_attn2_t<false, KV_F32>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_fast_f16")]] kernel void pf_attn2_t<false, KV_F16>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_fast_q8")]] kernel void pf_attn2_t<false, KV_Q8>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
 
 kernel void copy_f32(device const float *a [[buffer(0)]], device float *out [[buffer(1)]],
                      constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
