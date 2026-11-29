@@ -4,12 +4,16 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <fcntl.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #include "gguf.h"
@@ -33,21 +37,36 @@ constexpr float QK_CLIP = 22.627416997969522f, REL_CLIP = 8.0f, LOG_FLOOR = 8192
 
 inline bool is_global(int i) { return i == 5 || i == 11 || i == 17 || i == 23; }
 
-struct T {                        // a tensor in the mapped file
+struct T {                        // a tensor in the mapped file (or packed resident buffer)
     const gguf_tensor *t = nullptr;
-    uint64_t off() const { return t->offset; }
+    uint64_t res_off = 0;         // byte offset inside m->weights (equals t->offset when mmap-resident)
+    uint64_t off() const { return res_off; }
+    uint64_t file_off() const { return t->offset; }
     uint64_t rows() const { return t->ne[1]; }
     uint64_t cols() const { return t->ne[0]; }
     uint64_t row_bytes() const { return gguf_row_bytes(t->type, t->ne[0]); }
 };
 
 struct Layer {
+    bool pinned = true;           // false when experts stream via MTLIOCommandBuffer
     T attn_res_query, attn_norm, q_inp_norm, k_inp_norm, v_inp_norm;
     T q, k, v, rel, gate, sink, k_conv, v_conv, k_conv_proj, v_conv_proj;
     T q_clip, rel_clip, rel_bias, out, attn_post_conv;
     T ffn_res_query, ffn_norm, router, router_bias, gate_up, down, ffn_post_conv;
     T loop_msg_query, ctrl_down[4], ctrl_gain[4], ctrl_forget[4];   // q, k, v, ffn
 };
+
+// Optional 16 KB-aligned contiguous expert sidecar (.inkx): one single NVMe read per expert.
+struct InkxHeader {
+    char magic[8];                // "INKX0001"
+    uint64_t gguf_size;
+    uint64_t dn_off;
+    uint64_t blob_bytes[N_LAYERS];
+    uint64_t layer_off[N_LAYERS];
+    uint64_t expert_stride[N_LAYERS];
+};
+constexpr uint64_t INKX_ALIGN = 16384;
+inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
 struct MixkParams { uint32_t nblk, nq, raw; int32_t write_slot; uint32_t has_norm, idx[11]; uint64_t norm_off[4]; uint32_t rinv_base, pad; };
 struct NormsParams { uint64_t norm_off[4]; uint32_t row[4]; };
@@ -99,6 +118,23 @@ struct ink_model {
     Layer L[N_LAYERS];
     T embd, embd_norm, out_res_query, out_norm, lm_head;
     std::vector<Visit> schedule;
+    // SSD streaming (active when INK_RAM_MB or INK_CACHE_MB triggers selective pinning)
+    bool streaming = false;
+    bool has_sidecar = false;
+    id<MTLIOFileHandle> io_file = nil;
+    id<MTLIOCommandQueue> io_queue = nil;
+    id<MTLBuffer> cache_buf = nil;
+    id<MTLSharedEvent> io_ev = nil;
+    uint64_t io_ev_val = 0;
+    uint64_t dn_off = 0, slot_stride = 0, resident_bytes = 0;
+    uint32_t cache_slots = 0, n_pinned_layers = N_LAYERS;
+    uint64_t sidecar_layer_off[N_LAYERS] = {0}, sidecar_stride[N_LAYERS] = {0}, sidecar_blob[N_LAYERS] = {0};
+    struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; };
+    int32_t slot_of[N_LAYERS][128];
+    uint16_t exp_freq[N_LAYERS][128];
+    std::vector<CacheSlot> cache;
+    uint64_t lru_clock = 0, pin_gen = 0, freq_ops = 0;
+    uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0;
 };
 
 struct ink_session {
@@ -157,6 +193,7 @@ static bool want(ink_model *m, T &dst, const char *name, uint32_t type, std::vec
     }
     if (!gguf_row_bytes(t->type, t->ne[0])) { snprintf(err, errlen, "%s: unsupported type %s", name, gguf_type_name(t->type)); return false; }
     dst.t = t;
+    dst.res_off = t->offset;
     return true;
 }
 
@@ -299,6 +336,246 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     return true;
 }
 
+static bool pread_all(int fd, void *dst, size_t len, uint64_t off) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = std::min<size_t>(len - done, 128u << 20);
+        ssize_t r = pread(fd, p + done, chunk, (off_t)(off + done));
+        if (r <= 0) return false;
+        done += (size_t)r;
+    }
+    return true;
+}
+
+static bool pwrite_all(int fd, const void *src, size_t len, uint64_t off) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = std::min<size_t>(len - done, 128u << 20);
+        ssize_t w = pwrite(fd, p + done, chunk, (off_t)(off + done));
+        if (w <= 0) return false;
+        done += (size_t)w;
+    }
+    return true;
+}
+
+static void collect_dense_tensors(ink_model *m, std::vector<T *> &out) {
+    auto add = [&](T &x) { if (x.t) out.push_back(&x); };
+    add(m->embd); add(m->embd_norm); add(m->out_res_query); add(m->out_norm); add(m->lm_head);
+    for (int i = 0; i < N_LAYERS; i++) {
+        Layer &l = m->L[i];
+        add(l.attn_res_query); add(l.attn_norm); add(l.q_inp_norm); add(l.k_inp_norm); add(l.v_inp_norm);
+        add(l.q); add(l.k); add(l.v); add(l.rel); add(l.gate); add(l.sink);
+        add(l.k_conv); add(l.v_conv); add(l.k_conv_proj); add(l.v_conv_proj);
+        add(l.q_clip); add(l.rel_clip); add(l.rel_bias); add(l.out); add(l.attn_post_conv);
+        add(l.ffn_res_query); add(l.ffn_norm); add(l.router); add(l.router_bias); add(l.ffn_post_conv);
+        add(l.loop_msg_query);
+        for (int c = 0; c < 4; c++) { add(l.ctrl_down[c]); add(l.ctrl_gain[c]); add(l.ctrl_forget[c]); }
+    }
+}
+
+static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, char *err, size_t errlen) {
+    std::vector<T *> res;
+    collect_dense_tensors(m, res);
+    uint64_t dense_bytes = 0;
+    for (T *tp : res) dense_bytes = align_up(dense_bytes + tp->t->size, 64);
+
+    uint64_t gu_max = 0, dn_max = 0;
+    uint64_t layer_exp_bytes[N_LAYERS];
+    for (int i = 0; i < N_LAYERS; i++) {
+        uint64_t gu = m->L[i].gate_up.row_bytes() * m->L[i].gate_up.rows();
+        uint64_t dn = m->L[i].down.row_bytes() * m->L[i].down.rows();
+        gu_max = std::max(gu_max, gu);
+        dn_max = std::max(dn_max, dn);
+        layer_exp_bytes[i] = m->L[i].gate_up.t->size + m->L[i].down.t->size;
+    }
+    m->dn_off = align_up(gu_max, 4096);
+    m->slot_stride = align_up(m->dn_off + dn_max, 4096);
+    const uint64_t min_cache = 128ull * m->slot_stride;
+
+    // Decide per-layer pinning: always prioritize core loop (6..17, 3 visits/tok = 75% of MoE work),
+    // then smaller prelude/coda layers if RAM budget permits.
+    for (int i = 0; i < N_LAYERS; i++) m->L[i].pinned = false;
+    uint64_t cache_budget = 0;
+    if (cache_mb > 0) {
+        for (int i = LOOP_START; i < LOOP_END; i++) m->L[i].pinned = true;
+        cache_budget = std::max<uint64_t>((uint64_t)cache_mb << 20, min_cache);
+    } else {
+        const uint64_t budget = (uint64_t)ram_mb << 20;
+        const uint64_t kv_headroom = 384ull << 20;
+        uint64_t avail = budget > dense_bytes + kv_headroom ? budget - dense_bytes - kv_headroom : min_cache;
+        uint64_t total_exp = 0;
+        for (int i = 0; i < N_LAYERS; i++) total_exp += layer_exp_bytes[i];
+        if (avail >= total_exp) {
+            for (int i = 0; i < N_LAYERS; i++) m->L[i].pinned = true;
+            return true;   // everything fits in RAM, fall back to zero-copy mmap
+        }
+        std::vector<int> order;
+        for (int i = LOOP_START; i < LOOP_END; i++) order.push_back(i);
+        std::vector<int> outer;
+        for (int i = 0; i < LOOP_START; i++) outer.push_back(i);
+        for (int i = LOOP_END; i < N_LAYERS; i++) outer.push_back(i);
+        std::stable_sort(outer.begin(), outer.end(), [&](int a, int b) { return layer_exp_bytes[a] < layer_exp_bytes[b]; });
+        order.insert(order.end(), outer.begin(), outer.end());
+
+        // Keep at least min_cache (128 slots) for streamed layers, and once core is pinned leave ~1 GB
+        // (or 40% of remaining outer bytes) for the LRU cache before pinning additional outer layers.
+        uint64_t pinned_bytes = 0;
+        for (int idx = 0; idx < (int)order.size(); idx++) {
+            int i = order[idx];
+            bool is_core = i >= LOOP_START && i < LOOP_END;
+            uint64_t reserve = is_core ? min_cache : std::max<uint64_t>(min_cache, 1536ull << 20);
+            if (pinned_bytes + layer_exp_bytes[i] + reserve <= avail) {
+                m->L[i].pinned = true;
+                pinned_bytes += layer_exp_bytes[i];
+            }
+        }
+        cache_budget = avail > pinned_bytes ? std::max<uint64_t>(avail - pinned_bytes, min_cache) : min_cache;
+    }
+
+    uint32_t n_streamed = 0;
+    for (int i = 0; i < N_LAYERS; i++) {
+        if (m->L[i].pinned) { res.push_back(&m->L[i].gate_up); res.push_back(&m->L[i].down); }
+        else n_streamed++;
+    }
+    if (n_streamed == 0) return true;
+    m->n_pinned_layers = N_LAYERS - n_streamed;
+    m->streaming = true;
+    m->cache_slots = (uint32_t)std::min<uint64_t>(std::max<uint64_t>(128, cache_budget / m->slot_stride),
+                                                  (uint64_t)n_streamed * 128);
+
+    // Pack dense + pinned expert tensors into one compact MTLBuffer using F_NOCACHE pread, then munmap GGUF.
+    uint64_t cur_off = 0;
+    for (T *tp : res) {
+        cur_off = align_up(cur_off, 64);
+        tp->res_off = cur_off;
+        cur_off += tp->t->size;
+    }
+    m->resident_bytes = align_up(cur_off, 4096);
+    m->weights = [m->dev newBufferWithLength:(NSUInteger)m->resident_bytes options:MTLResourceStorageModeShared];
+    if (!m->weights) { snprintf(err, errlen, "cannot allocate %.2f GB resident buffer", m->resident_bytes / 1e9); return false; }
+    fcntl(m->f.fd, F_NOCACHE, 1);
+    uint8_t *dst = (uint8_t *)m->weights.contents;
+    for (T *tp : res) {
+        if (!pread_all(m->f.fd, dst + tp->res_off, (size_t)tp->t->size, tp->t->offset)) {
+            snprintf(err, errlen, "pread failed for %s", tp->t->name);
+            return false;
+        }
+    }
+    if (m->f.base) { munmap((void *)m->f.base, m->f.size); m->f.base = nullptr; }
+    if (m->f.fd > 0) { close(m->f.fd); m->f.fd = -1; }
+
+    // Check for optional 16 KB-aligned contiguous sidecar (INK_SIDECAR or MODEL.gguf.inkx) unless INK_NO_SIDECAR=1.
+    std::string io_path(path);
+    if (!getenv("INK_NO_SIDECAR")) {
+        const char *sc_env = getenv("INK_SIDECAR");
+        std::string sc_path = (sc_env && sc_env[0]) ? std::string(sc_env) : (io_path + ".inkx");
+        int sfd = open(sc_path.c_str(), O_RDONLY);
+        if (sfd >= 0) {
+            InkxHeader hdr{};
+            if (pread_all(sfd, &hdr, sizeof hdr, 0) && memcmp(hdr.magic, "INKX0001", 8) == 0 &&
+                hdr.gguf_size == m->f.size && hdr.dn_off == m->dn_off) {
+                m->has_sidecar = true;
+                for (int i = 0; i < N_LAYERS; i++) {
+                    m->sidecar_blob[i] = hdr.blob_bytes[i];
+                    m->sidecar_layer_off[i] = hdr.layer_off[i];
+                    m->sidecar_stride[i] = hdr.expert_stride[i];
+                }
+                io_path = sc_path;
+            }
+            close(sfd);
+        }
+    }
+
+    NSError *e = nil;
+    NSURL *url = [NSURL fileURLWithPath:@(io_path.c_str())];
+    m->io_file = [m->dev newIOFileHandleWithURL:url error:&e];
+    if (!m->io_file) { snprintf(err, errlen, "MTLIOFileHandle failed: %s", e.localizedDescription.UTF8String); return false; }
+    MTLIOCommandQueueDescriptor *qd = [MTLIOCommandQueueDescriptor new];
+    qd.type = MTLIOCommandQueueTypeConcurrent;
+    qd.priority = MTLIOPriorityHigh;
+    m->io_queue = [m->dev newIOCommandQueueWithDescriptor:qd error:&e];
+    if (!m->io_queue) { snprintf(err, errlen, "MTLIOCommandQueue failed: %s", e.localizedDescription.UTF8String); return false; }
+    m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->cache_slots * m->slot_stride)
+                                      options:MTLResourceStorageModePrivate];
+    if (!m->cache_buf) { snprintf(err, errlen, "cannot allocate %.2f GB expert cache", (m->cache_slots * m->slot_stride) / 1e9); return false; }
+    m->io_ev = [m->dev newSharedEvent];
+    for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) { m->slot_of[i][j] = -1; m->exp_freq[i][j] = 0; }
+    m->cache.assign(m->cache_slots, ink_model::CacheSlot{-1, -1, 0, 0});
+    return true;
+}
+
+static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, int count, uint32_t slot_map[128]) {
+    static const bool pure_lru = getenv("INK_CACHE_POLICY") && !strcmp(getenv("INK_CACHE_POLICY"), "lru");
+    ++m->pin_gen;
+    if ((++m->freq_ops & 4095u) == 0) {
+        for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) m->exp_freq[i][j] >>= 1;
+    }
+    uint32_t misses[128];
+    int nmiss = 0;
+    bool seen[128] = {false};
+    for (int k = 0; k < count; k++) {
+        uint32_t e = eids[k];
+        if (e >= 128 || seen[e]) continue;
+        seen[e] = true;
+        if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
+        int32_t cs = m->slot_of[layer][e];
+        if (cs >= 0) {
+            m->cache[cs].pin_gen = m->pin_gen;
+            m->cache[cs].lru = ++m->lru_clock;
+            slot_map[e] = (uint32_t)cs;
+            m->stat_hits++;
+        } else {
+            misses[nmiss++] = e;
+        }
+    }
+    if (nmiss == 0) return 0;
+
+    const Layer &l = m->L[layer];
+    const uint64_t gu_bytes = l.gate_up.row_bytes() * l.gate_up.rows();
+    const uint64_t dn_bytes = l.down.row_bytes() * l.down.rows();
+    id<MTLIOCommandBuffer> iocb = [m->io_queue commandBuffer];
+    for (int k = 0; k < nmiss; k++) {
+        uint32_t e = misses[k];
+        uint32_t victim = 0;
+        uint32_t best_freq = UINT32_MAX;
+        uint64_t best_lru = UINT64_MAX;
+        for (uint32_t cs = 0; cs < m->cache_slots; cs++) {
+            const auto &c = m->cache[cs];
+            if (c.pin_gen == m->pin_gen) continue;
+            if (c.layer < 0) { victim = cs; break; }
+            uint32_t f = pure_lru ? 0u : (uint32_t)m->exp_freq[c.layer][c.exp];
+            if (f < best_freq || (f == best_freq && c.lru < best_lru)) {
+                best_freq = f; best_lru = c.lru; victim = cs;
+            }
+        }
+        auto &sl = m->cache[victim];
+        if (sl.layer >= 0) m->slot_of[sl.layer][sl.exp] = -1;
+        sl.layer = (int16_t)layer; sl.exp = (int16_t)e; sl.lru = ++m->lru_clock; sl.pin_gen = m->pin_gen;
+        m->slot_of[layer][e] = (int32_t)victim;
+        slot_map[e] = victim;
+        m->stat_misses++;
+        const uint64_t dst_base = (uint64_t)victim * m->slot_stride;
+        if (m->has_sidecar) {
+            const uint64_t src_off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer];
+            [iocb loadBuffer:m->cache_buf offset:(NSUInteger)dst_base size:(NSUInteger)m->sidecar_blob[layer]
+                sourceHandle:m->io_file sourceHandleOffset:(NSUInteger)src_off];
+            m->stat_io_bytes += m->sidecar_blob[layer];
+        } else {
+            [iocb loadBuffer:m->cache_buf offset:(NSUInteger)dst_base size:(NSUInteger)gu_bytes
+                sourceHandle:m->io_file sourceHandleOffset:(NSUInteger)(l.gate_up.file_off() + (uint64_t)e * gu_bytes)];
+            [iocb loadBuffer:m->cache_buf offset:(NSUInteger)(dst_base + m->dn_off) size:(NSUInteger)dn_bytes
+                sourceHandle:m->io_file sourceHandleOffset:(NSUInteger)(l.down.file_off() + (uint64_t)e * dn_bytes)];
+            m->stat_io_bytes += gu_bytes + dn_bytes;
+        }
+    }
+    uint64_t sig = ++m->io_ev_val;
+    [iocb signalEvent:m->io_ev value:sig];
+    [iocb commit];
+    return sig;
+}
+
 ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
     @autoreleasepool {
         ink_model *m = new ink_model();
@@ -306,11 +583,19 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
         if (!load_layout(m, err, errlen)) { ink_model_close(m); return nullptr; }
         m->dev = MTLCreateSystemDefaultDevice();
         if (!m->dev) { snprintf(err, errlen, "no Metal device"); ink_model_close(m); return nullptr; }
-        size_t page = (size_t)getpagesize();
-        size_t len = (m->f.size + page - 1) / page * page;
-        m->weights = [m->dev newBufferWithBytesNoCopy:(void *)m->f.base length:len
-                                              options:MTLResourceStorageModeShared deallocator:nil];
-        if (!m->weights) { snprintf(err, errlen, "cannot wrap %zu-byte file as a Metal buffer", len); ink_model_close(m); return nullptr; }
+        const int ram_mb = getenv("INK_RAM_MB") ? atoi(getenv("INK_RAM_MB")) : 0;
+        const int cache_mb = getenv("INK_CACHE_MB") ? atoi(getenv("INK_CACHE_MB")) : 0;
+        if (ram_mb > 0 || cache_mb > 0) {
+            if (!setup_streaming(m, path, ram_mb, cache_mb, err, errlen)) { ink_model_close(m); return nullptr; }
+        }
+        if (!m->streaming) {
+            size_t page = (size_t)getpagesize();
+            size_t len = (m->f.size + page - 1) / page * page;
+            m->resident_bytes = m->f.size;
+            m->weights = [m->dev newBufferWithBytesNoCopy:(void *)m->f.base length:len
+                                                  options:MTLResourceStorageModeShared deallocator:nil];
+            if (!m->weights) { snprintf(err, errlen, "cannot wrap %zu-byte file as a Metal buffer", len); ink_model_close(m); return nullptr; }
+        }
         m->queue = [m->dev newCommandQueue];
         if (!build_pipelines(m, err, errlen)) { ink_model_close(m); return nullptr; }
         return m;
@@ -319,6 +604,10 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
 
 void ink_model_close(ink_model *m) {
     if (!m) return;
+    m->cache_buf = nil;
+    m->io_ev = nil;
+    m->io_queue = nil;
+    m->io_file = nil;
     m->weights = nil;
     gguf_close(&m->f);
     delete m;
@@ -330,11 +619,88 @@ size_t ink_model_describe(const ink_model *m, char *out, size_t outlen) {
         const gguf_tensor *t = &m->f.tensors[i];
         if (t->type < 64) by_type[t->type] += t->size;
     }
-    int n = snprintf(out, outlen, "inkling2_loop: %llu tensors, %.2f GB mapped, %d layer visits, device %s\n",
+    int n = snprintf(out, outlen, "inkling2_loop: %llu tensors, %.2f GB file, %d layer visits, device %s\n",
                      (unsigned long long)m->f.n_tensors, m->f.size / 1e9, (int)m->schedule.size(), m->dev.name.UTF8String);
     for (int t = 0; t < 64 && n > 0 && (size_t)n < outlen; t++)
         if (by_type[t]) n += snprintf(out + n, outlen - n, "  %-8s %6.2f GB\n", gguf_type_name(t), by_type[t] / 1e9);
+    if (m->streaming && n > 0 && (size_t)n < outlen) {
+        n += snprintf(out + n, outlen - n, "  streaming: %u/24 layers pinned (%.2f GB) + %u-slot LRU cache (%.2f GB), source=%s\n",
+                      m->n_pinned_layers, m->resident_bytes / 1e9, m->cache_slots,
+                      (m->cache_slots * m->slot_stride) / 1e9, m->has_sidecar ? "inkx sidecar" : "gguf");
+    }
     return n > 0 ? (size_t)n : 0;
+}
+
+size_t ink_memory_report(const ink_model *m, char *out, size_t outlen) {
+    task_vm_info_data_t vm{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    double phys_gb = 0.0;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS)
+        phys_gb = (double)vm.phys_footprint / (1024.0 * 1024.0 * 1024.0);
+    int n = 0;
+    if (m && m->streaming) {
+        uint64_t tot = m->stat_hits + m->stat_misses;
+        double hr = tot ? 100.0 * (double)m->stat_hits / (double)tot : 0.0;
+        n = snprintf(out, outlen,
+                     "memory: %.2f GiB phys_footprint (%.2f GB pinned + %.2f GB cache, %u/24 layers pinned, %s); "
+                     "cache hits %llu/%llu (%.1f%%), SSD read %.1f MB\n",
+                     phys_gb, m->resident_bytes / 1e9, (m->cache_slots * m->slot_stride) / 1e9, m->n_pinned_layers,
+                     m->has_sidecar ? "inkx" : "gguf",
+                     (unsigned long long)m->stat_hits, (unsigned long long)tot, hr, m->stat_io_bytes / 1e6);
+    } else {
+        n = snprintf(out, outlen, "memory: %.2f GiB phys_footprint (full mmap resident)\n", phys_gb);
+    }
+    return n > 0 ? (size_t)n : 0;
+}
+
+int ink_pack_sidecar(const char *gguf_path, const char *out_path, char *err, size_t errlen) {
+    ink_model *m = new ink_model();
+    if (gguf_open(&m->f, gguf_path, err, errlen) != 0) { delete m; return -1; }
+    if (!load_layout(m, err, errlen)) { gguf_close(&m->f); delete m; return -1; }
+    std::string dst_path = out_path ? std::string(out_path) : (std::string(gguf_path) + ".inkx");
+    int ofd = open(dst_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (ofd < 0) { snprintf(err, errlen, "cannot create %s", dst_path.c_str()); gguf_close(&m->f); delete m; return -1; }
+    fcntl(ofd, F_NOCACHE, 1);
+    fcntl(m->f.fd, F_NOCACHE, 1);
+    uint64_t gu_max = 0;
+    for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, m->L[i].gate_up.row_bytes() * m->L[i].gate_up.rows());
+    InkxHeader hdr{};
+    memcpy(hdr.magic, "INKX0001", 8);
+    hdr.gguf_size = m->f.size;
+    hdr.dn_off = align_up(gu_max, 4096);
+    uint64_t cur = INKX_ALIGN;
+    for (int i = 0; i < N_LAYERS; i++) {
+        uint64_t dn_b = m->L[i].down.row_bytes() * m->L[i].down.rows();
+        hdr.blob_bytes[i] = hdr.dn_off + dn_b;
+        hdr.expert_stride[i] = align_up(hdr.blob_bytes[i], INKX_ALIGN);
+        hdr.layer_off[i] = cur;
+        cur += 128ull * hdr.expert_stride[i];
+    }
+    std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
+    memcpy(hbuf.data(), &hdr, sizeof hdr);
+    if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) {
+        snprintf(err, errlen, "write failed for %s", dst_path.c_str());
+        close(ofd); gguf_close(&m->f); delete m; return -1;
+    }
+    std::vector<uint8_t> blob;
+    for (int i = 0; i < N_LAYERS; i++) {
+        const Layer &l = m->L[i];
+        uint64_t gu_b = l.gate_up.row_bytes() * l.gate_up.rows();
+        uint64_t dn_b = l.down.row_bytes() * l.down.rows();
+        blob.assign((size_t)hdr.expert_stride[i], 0);
+        for (uint64_t e = 0; e < 128; e++) {
+            if (!pread_all(m->f.fd, blob.data(), (size_t)gu_b, l.gate_up.file_off() + e * gu_b) ||
+                !pread_all(m->f.fd, blob.data() + hdr.dn_off, (size_t)dn_b, l.down.file_off() + e * dn_b) ||
+                !pwrite_all(ofd, blob.data(), (size_t)hdr.expert_stride[i], hdr.layer_off[i] + e * hdr.expert_stride[i])) {
+                snprintf(err, errlen, "pack failed at blk.%d expert %llu", i, (unsigned long long)e);
+                close(ofd); gguf_close(&m->f); delete m; return -1;
+            }
+        }
+    }
+    close(ofd);
+    gguf_close(&m->f);
+    delete m;
+    return 0;
 }
 
 // ------------------------------------------------------------------ session
@@ -359,7 +725,7 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_slots = pbuf(m, 8 * P * H); s->p_mixed = pbuf(m, P * 4 * H); s->p_msgs = pbuf(m, P * 4 * H); s->p_xin = pbuf(m, P * 4 * H);
     s->p_low = pbuf(m, P * 4 * 64); s->p_proj = pbuf(m, P * P_END); s->p_qn = pbuf(m, P * 3072); s->p_rel = pbuf(m, P * 24 * 1024);
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
-    s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = pbuf(m, 128);
+    s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
     s->p_lists = pbuf(m, 128 * P); s->p_tiles = pbuf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
     s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
 }
@@ -386,9 +752,9 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->b_slots = pbuf(m, 8 * B * H); s->b_mixed = pbuf(m, B * 4 * H); s->b_msgs = pbuf(m, B * 4 * H);
     s->b_xin = pbuf(m, B * 4 * H); s->b_low = pbuf(m, B * 4 * 64); s->b_proj = pbuf(m, B * P_END);
     s->b_qn = pbuf(m, B * 3072); s->b_rel = pbuf(m, B * 24 * 1024); s->b_o = pbuf(m, B * 3072);
-    s->b_resid = pbuf(m, B * H); s->b_y = pbuf(m, B * 4 * H); s->b_router = pbuf(m, B * 128);
-    s->b_ids = pbuf(m, B * 8); s->b_wts = pbuf(m, B * 8); s->b_counts = pbuf(m, 128); s->b_lists = pbuf(m, 128 * 128);
-    s->b_active = pbuf(m, 129); s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
+    s->b_resid = pbuf(m, B * H); s->b_y = pbuf(m, B * 4 * H); s->b_router = buf(m, B * 128);
+    s->b_ids = buf(m, B * 8); s->b_wts = pbuf(m, B * 8); s->b_counts = pbuf(m, 128); s->b_lists = pbuf(m, 128 * 128);
+    s->b_active = buf(m, 129); s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
     s->b_logits = buf(m, B * INK_VOCAB); s->b_rinv = pbuf(m, B * 16);
     const size_t max_ch = std::max<size_t>((max_ctx + MAXB + ATT_CHUNK_GLOBAL - 1) / ATT_CHUNK_GLOBAL + 2,
                                            (WINDOW + MAXB + ATT_CHUNK - 1) / ATT_CHUNK + 2);
@@ -659,6 +1025,28 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         int cur = 0, prelude = -1, bankb = -1;
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
+        double gpu_total = 0.0;
+        auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                return false;
+            }
+            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+            gpu_total += s->gpu_seconds;
+            if (E.prof) { record_profile(s, prof); prof.names.clear(); }
+            if (wait_val != UINT64_MAX) {
+                cb = [m->queue commandBuffer];
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                if (!E.prof) E.e = [cb computeCommandEncoder];
+            }
+            return true;
+        };
+        const uint32_t dummy_slot = 0;
+
         E.use(k_embed(m->embd.t->type, false));
         uint32_t tok = (uint32_t)token;
         E.w(m->embd, 0); E.b(s->hb[cur], 1); E.p(tok, 2); E.w(m->embd_norm, 3);
@@ -766,16 +1154,35 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             uint32_t rc[2] = {128, (uint32_t)H};
             E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); [E.e setBytes:rc length:sizeof rc atIndex:3];
             E.tgs(128, 32);
-            MoeParams gp{FF, H, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, 0};
+            uint32_t slot_map[128] = {0};
+            const bool streamed = !l.pinned;
+            if (streamed) {
+                uint32_t one = 1;
+                E.use(@"route_group_b");
+                E.b(s->router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
+                E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(one, 7);
+                E.tgs(1, 128);
+                if (!flush_cb(UINT64_MAX)) return -1;
+                uint64_t wait_val = ensure_experts(m, i, (const uint32_t *)s->b_ids.contents, 8, slot_map);
+                cb = [m->queue commandBuffer];
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                if (!E.prof) E.e = [cb computeCommandEncoder];
+            }
+            MoeParams gp{FF, H, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, streamed ? 1u : 0u};
             E.use(k_gate_up(l.gate_up.t->type));
-            E.w(l.gate_up, 0); E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
+            if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+            E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
+            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:6]; else E.p(dummy_slot, 6);
             E.tgs(TOP_K * FF / 8, 128);
             const int nh = next_h();
-            MoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, 0};
+            MoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
             E.use(k_down(l.down.t->type));
-            E.w(l.down, 0); E.b(s->act, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
+            if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+            E.b(s->act, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
             E.b(cs, 6, s_f); E.b(s->resid, 7);
             [E.e setBuffer:m->weights offset:0 atIndex:8];
+            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:9]; else E.p(dummy_slot, 9);
             E.tgs(H / 8, 128);
             cur = nh;
             if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, 1);
@@ -798,15 +1205,8 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         }
         if (s->dr) { dspark_tap(E, s, s->y, H, 3, 1); dspark_inject(E, s, 1, pos); }
 
-        [E.e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
-            return -1;
-        }
-        s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
-        if (E.prof) record_profile(s, prof);
+        if (!flush_cb(UINT64_MAX)) return -1;
+        s->gpu_seconds = gpu_total;
         s->pos++;
     }
     return 0;
@@ -912,6 +1312,28 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         int cur = 0, prelude = -1, bankb = -1;
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
+        double gpu_total = 0.0;
+        auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                return false;
+            }
+            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+            gpu_total += s->gpu_seconds;
+            if (E.prof) { record_profile(s, prof); prof.names.clear(); }
+            if (wait_val != UINT64_MAX) {
+                cb = [m->queue commandBuffer];
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                if (!E.prof) E.e = [cb computeCommandEncoder];
+            }
+            return true;
+        };
+        const uint32_t dummy_slot = 0;
+
         E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
         E.tgs(L, 192);
@@ -1006,15 +1428,30 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(L, 7);
             E.tgs(1, std::max<uint32_t>(128, 32 * L));
+            uint32_t slot_map[128] = {0};
+            const bool streamed = !l.pinned;
+            if (streamed) {
+                if (!flush_cb(UINT64_MAX)) return -1;
+                const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+                uint64_t wait_val = ensure_experts(m, i, act_ptr, (int)act_ptr[128], slot_map);
+                cb = [m->queue commandBuffer];
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                if (!E.prof) E.e = [cb computeCommandEncoder];
+            }
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
-            MoeParams gp{FF, H, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, 0};
+            MoeParams gp{FF, H, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, streamed ? 1u : 0u};
             E.use(k_gate_up_b(l.gate_up.t->type));
-            E.w(l.gate_up, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
+            if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+            E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
+            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:8]; else E.p(dummy_slot, 8);
             [E.e dispatchThreadgroups:MTLSizeMake(maxact, FF / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            MoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, 0};
+            MoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
             E.use(k_down_b(l.down.t->type));
-            E.w(l.down, 0); E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
+            if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+            E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
+            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
             [E.e dispatchThreadgroups:MTLSizeMake(maxact, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             const int nh = next_h();
             E.use(@"moe_combine_b");
@@ -1049,15 +1486,8 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.tgs(L, 1024);
         }
         if (s->dr) { dspark_tap(E, s, s->b_y, S4, 3, L); dspark_inject(E, s, L, pos); }
-        [E.e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
-            return -1;
-        }
-        s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
-        if (E.prof) record_profile(s, prof);
+        if (!flush_cb(UINT64_MAX)) return -1;
+        s->gpu_seconds = gpu_total;
         s->last_pos = s->pos;
         s->last_L = n;
         s->pos += n;
@@ -1220,6 +1650,28 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         int cur = 0, prelude = -1, bankb = -1;
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
+        double gpu_total = 0.0;
+        auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                return false;
+            }
+            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+            gpu_total += s->gpu_seconds;
+            if (E.prof) { record_profile(s, prof); prof.names.clear(); }
+            if (wait_val != UINT64_MAX) {
+                cb = [m->queue commandBuffer];
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                if (!E.prof) E.e = [cb computeCommandEncoder];
+            }
+            return true;
+        };
+        const uint32_t dummy_slot = 0;
+
         E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->p_hb[cur], 1); E.b(s->p_tokens, 2); E.w(m->embd_norm, 3);
         E.tgs(L, 192);
@@ -1314,13 +1766,30 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.b(s->p_lists, 5); E.p(cap, 6);
                 E.tgs(L, 32);
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
-                PmoeParams gp{FF, S4, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), B, 0};
+                uint32_t slot_map[128] = {0};
+                const bool streamed = !l.pinned;
+                if (streamed) {
+                    if (!flush_cb(UINT64_MAX)) return -1;
+                    const uint32_t *cnts = (const uint32_t *)s->p_counts.contents;
+                    uint32_t active_ids[128]; int nact = 0;
+                    for (uint32_t e = 0; e < 128; e++) if (cnts[e] > 0) active_ids[nact++] = e;
+                    uint64_t wait_val = ensure_experts(m, i, active_ids, nact, slot_map);
+                    cb = [m->queue commandBuffer];
+                    if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                    E.cb = cb;
+                    if (!E.prof) E.e = [cb computeCommandEncoder];
+                }
+                PmoeParams gp{FF, S4, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), B, streamed ? 1u : 0u};
                 E.use(k_gate_up_pf(l.gate_up.t->type));
-                E.w(l.gate_up, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
+                if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+                E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
+                if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                PmoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), B, 0};
+                PmoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), B, streamed ? 1u : 0u};
                 E.use(k_down_pf(l.down.t->type));
-                E.w(l.down, 0); E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
+                if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+                E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
+                if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 E.use(@"pf_moe_sum");
                 E.b(s->p_z, 0); E.b(s->p_wts, 1); E.b(s->p_m, 2); E.p(L, 3);
@@ -1354,15 +1823,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.tgs(1, 1024);
         }
         if (s->dr) { dspark_tap(E, s, s->p_y, S4, 3, L); dspark_inject(E, s, L, pos); }
-        [E.e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
-            return -1;
-        }
-        s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
-        if (E.prof) record_profile(s, prof);
+        if (!flush_cb(UINT64_MAX)) return -1;
+        s->gpu_seconds = gpu_total;
         if (all_logits) memcpy(all_logits, s->p_logits.contents, (size_t)n * INK_VOCAB * sizeof(float));
         s->pos += n;
         s->last_L = 0;
@@ -1417,6 +1879,7 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
                 return false;
             }
             dst.t = t;
+            dst.res_off = t->offset;
             return true;
         };
         const uint32_t Q8 = GGUF_TYPE_Q8_0, F32 = GGUF_TYPE_F32, BF = GGUF_TYPE_BF16;
@@ -1902,26 +2365,27 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         auto cold_type = [&](uint32_t qtype, bool down) {
             std::vector<int> layers;
             for (int i = 0; i < N_LAYERS; i++)
-                if ((down ? m->L[i].down.t->type : m->L[i].gate_up.t->type) == qtype) layers.push_back(i);
+                if (m->L[i].pinned && (down ? m->L[i].down.t->type : m->L[i].gate_up.t->type) == qtype) layers.push_back(i);
             if (layers.empty()) return;
             const Layer &L0 = m->L[layers[0]];
             double bytes = 8.0 * (down ? L0.down.row_bytes() * L0.down.rows() : L0.gate_up.row_bytes() * L0.gate_up.rows());
             NSString *kname = down ? k_down(qtype) : k_gate_up(qtype);
             char lbl[96]; snprintf(lbl, sizeof lbl, "%s (cold)", kname.UTF8String);
             int rep = 0;
+            const uint32_t dummy_slot = 0;
             run(lbl, bytes, 48, [&](Enc &E) {
                 const Layer &L = m->L[layers[rep % layers.size()]];
                 id<MTLBuffer> lr = lgs[rep++];
                 if (!down) {
                     MoeParams gp{FF, H, L.gate_up.row_bytes(), L.gate_up.row_bytes() * L.gate_up.rows(), 0, 0, 0};
                     E.use(kname);
-                    E.w(L.gate_up, 0); E.b(x, 1); E.b(y, 2); E.p(gp, 3); E.b(lr, 4); E.w(L.router_bias, 5);
+                    E.w(L.gate_up, 0); E.b(x, 1); E.b(y, 2); E.p(gp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.p(dummy_slot, 6);
                     E.tgs(TOP_K * FF / 8, 128);
                 } else {
                     MoeParams dp{FF, FF, L.down.row_bytes(), L.down.row_bytes() * L.down.rows(), L.ffn_post_conv.off(), 0.4f, 0};
                     E.use(kname);
                     E.w(L.down, 0); E.b(x, 1); E.b(y, 2); E.p(dp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.b(st, 6); E.b(x, 7);
-                    [E.e setBuffer:m->weights offset:0 atIndex:8];
+                    [E.e setBuffer:m->weights offset:0 atIndex:8]; E.p(dummy_slot, 9);
                     E.tgs(H / 8, 128);
                 }
             });

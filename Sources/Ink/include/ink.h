@@ -75,6 +75,10 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
 // Debugging: a session buffer by name (mixed, proj, qn, rel, o, resid, y, router, act, slots, hb0..hb3, K0, V0).
 const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats);
 size_t ink_microbench(ink_model *model, char *out, size_t outlen);
+// Repacks expert tensors of gguf_path into a 16 KB-aligned contiguous (gate_up + down) sidecar (.inkx).
+int ink_pack_sidecar(const char *gguf_path, const char *out_path, char *err, size_t errlen);
+// Reports physical memory footprint and (when streaming is active) expert cache hit rate and SSD I/O bytes.
+size_t ink_memory_report(const ink_model *model, char *out, size_t outlen);
 
 #ifdef __cplusplus
 }

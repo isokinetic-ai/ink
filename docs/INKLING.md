@@ -484,6 +484,40 @@ Replaced the compile-time FP32 `kv_t` with runtime-selectable `INK_KV=q8` (defau
   - `pf_attn2_q8` keeps identical 18.0% prefill share vs 18.1% for `f32`.
 - **Dead end measured:** storing Q8 scales in a separate tail array (`buf + 8 * kv_stride * 128`) added a second scattered DRAM stream megabytes away from `int8_t q[128]`, making `q8` 0.3–0.6 ms slower than `f16` at 4K–16K; interleaving `{ half s[4]; int8_t q[128]; }` (136 B contiguous) + 3-SG `attn_split` flipped `q8` ahead of both `f32` and `f16` at 16K (**12.67 ms** vs **12.89 ms** `f16` vs **14.86 ms** `f32`).
 
-### Remaining next steps (Phase 6+: SSD streaming & pipelining)
-- **Repacked streaming expert layout + `MTLIOCommandBuffer` SSD paging:** exploit the 3-pass core loop asymmetry (layers 6–17 = 75% of visits, 50% of weights) by pinning dense weights (~1.3 GB) + all 12 core layers' IQ2_M experts (~3.63 GB) in RAM (~5.0 GB total + 0.21–0.43 GB Q8 KV + 35 MB scratch ≈ **5.3–5.5 GB total RAM**), streaming only cold prelude/coda experts as 16 KB-aligned contiguous `(interleaved gate_up + down)` blobs overlapped with resident-expert compute.
-- **Command-buffer pipelining + GPU-side conv rollback** to overlap CPU dispatch encoding with GPU execution.
+### Phase 6: Selective core-loop pinning, `MTLIOCommandBuffer` SSD streaming & decayed-LFU expert cache
+
+Exploits Inkling 2 Mini's 3-pass core loop asymmetry (`blk.6..17` = 36/48 visits = **75% of all MoE compute**, **50% of expert weights**) to run **IQ2_M** (8.67 GB) and **Q4_K** (15.0 GB) strictly within a user-specified RAM budget (`INK_RAM_MB=<MiB>` or `INK_CACHE_MB=<MiB>`, default remains zero-copy full `mmap` when unset):
+- **Selective pinning & compact resident buffer:** pins all dense weights (1.39 GB IQ2_M) → all 12 core-loop layers `blk.6..17` (3.54 GB IQ2_M) → smaller outer `Q2_0` prelude/coda layers if RAM budget permits after reserving at least `1.5 GiB` for the expert cache. Copies only dense + pinned tensors via `pread` with `F_NOCACHE` into a compact `MTLBuffer`, then immediately `munmap`s and closes the GGUF fd so file-backed mappings don't inflate RSS.
+- **Direct SSD → GPU private cache via `MTLIOCommandBuffer`:** allocates a `MTLResourceStorageModePrivate` slot cache (`slot_stride = align_up(dn_off + dn_max, 4096)`, ≥ 128 slots so 512-token prefill holds any layer's full 128 experts simultaneously). All 15 MoE kernels (decode, batched verify, and prefill across `Q4_K`, `IQ2_XXS`, `Q5_0`, `Q2_0`, `IQ4_NL`) accept an optional `slot_map[128]` indirection (`use_map ? slot_map[eid] : eid`). On streamed layers, the GPU runs `route_group_b` to emit exact `top-k` expert IDs, `ensure_experts()` batches all misses into a single high-priority concurrent `MTLIOCommandBuffer` signaling a `MTLSharedEvent`, and the compute CB waits on that event (`[cb encodeWaitForEvent:]`) before executing `moe_gate_up` + `moe_down` directly out of `cache_buf`.
+- **Scan-resistant decayed-LFU eviction (`INK_CACHE_POLICY=lru` to A/B):** tracks exact per-expert frequency across all `24 × 128 = 3,072` experts (6 KB, halved every 4,096 layer visits for topic adaptation) with a `pin_gen` guard preventing eviction of in-flight experts for the active layer. Evicts minimum `(exp_freq, lru)` instead of pure LRU, eliminating cyclic scan thrashing when batched DSpark passes touch more experts than fit in small caches (6.5× higher hit rate on `512 MB` cache, −18% to −33% SSD I/O on tight budgets).
+- **Optional 16 KB-aligned `.inkx` sidecar (`ink pack MODEL.gguf [--out PATH]`):** repacks each expert's `(gate_up, down)` pair into a single 16 KB-aligned contiguous blob (`"INKX0001"`, auto-detected at `MODEL.gguf.inkx` or via `INK_SIDECAR`, disabled via `INK_NO_SIDECAR=1`).
+- **Real RAM reporting (`ink_memory_report`):** reports macOS `task_vm_info.phys_footprint`, pinned/cache breakdown, cache hit rate, and SSD MB read in `info`, `bench`, and `generate`.
+
+**Measured on M5 Max (`Inkling-2-Mini-AD-IQ2_M.gguf`, 8.67 GB, `INK_KV=q8` default):**
+
+| config | `phys_footprint` | pinned layers | decode 0-ctx (wall) | decode 4K-ctx (wall) | Fib 128 greedy (wall / hits) | Fib 128 DSpark (wall / hits) | Colors 128 DSpark (wall / hits) |
+|---|---|---|---|---|---|---|---|
+| Resident (`mmap`) | 0.44–0.63 GiB\* | 24/24 | 10.73 ms (**93.2 tok/s**) | 12.89 ms (**77.6 tok/s**) | 1.58s (**81.0 tok/s**) | 1.21s (**105.8 tok/s**) | 1.00s (**128.0 tok/s**) |
+| `INK_RAM_MB=8192` | **8.0–8.5 GiB** | 18/24 (+1.63 GB) | 12.79 ms (**78.2 tok/s**) | 13.37–13.90 ms (**72.0–74.8 tok/s**) | 1.83s (**69.9 tok/s**, 91.1%) | 1.40s (**91.4 tok/s**, 89.5%\*\*) | 1.18s (**108.5 tok/s**, 89.3%) |
+| `INK_RAM_MB=7168` | **7.0–7.5 GiB** | 14/24 (+1.64 GB) | 14.66 ms (**68.2 tok/s**) | — | 2.11s (**60.7 tok/s**, 84.3%) | 1.55s (**82.6 tok/s**, 79.5%) | 1.28s (**100.0 tok/s**, 89.1%) |
+| `INK_RAM_MB=6144` | **6.0–6.5 GiB** | 12/24 (+1.11 GB) | 16.81 ms (**59.5 tok/s**) | 17.85 ms (**56.0 tok/s**) | 2.39s (**53.6 tok/s**, 67.9%) | 1.68s (**76.2 tok/s**, 56.3%) | 1.48s (**86.5 tok/s**, 62.6%) |
+| `INK_CACHE_MB=512` | **5.5–6.0 GiB** | 12/24 (+0.54 GB) | 18.58 ms (**53.8 tok/s**) | — | 2.58s (**49.6 tok/s**, 47.5%) | 1.90s (**67.4 tok/s**, 29.4%) | 1.69s (**75.7 tok/s**, 28.6%) |
+
+\*Resident `mmap` maps clean file pages (which macOS `phys_footprint` excludes; true working set is ~8.7 GB), whereas streamed mode's pinned `MTLBuffer` + private `cache_buf` are counted in full by `phys_footprint`.
+\*\*Cold NVMe SSD first run immediately after `F_NOCACHE` `ink pack` (`6.8 GB` packed in `0.83s`): `RAM_8192` Fib 128 DSpark ran in **1.40s (91.4 tok/s wall, 1,611 MB SSD read)**; `RAM_6144` (`6.10–6.49 GiB`) ran in **2.57s (49.8 tok/s wall)** greedy and **1.73s (74.0 tok/s wall)** DSpark.
+
+**Q4_K (15.0 GB) under 8–10 GiB RAM (`bench n=64`, short ctx):**
+- `INK_RAM_MB=10240` (`10.11 GiB`, 12/24 core layers pinned + 1.21 GB cache): **22.06 ms/tok wall (45.3 tok/s)**, 57.5% hits (vs 43.7 tok/s / 49.4% LRU).
+- `INK_RAM_MB=8192` (`8.11 GiB`, 9/24 layers pinned + 0.91 GB cache): **27.51 ms/tok wall (36.3 tok/s)**, 63.4% hits (vs 33.1 tok/s / 52.0% LRU).
+
+**Cache policy & sidecar findings:**
+- **Decayed-LFU vs pure LRU:** strictly dominates across every tested budget and workload — `CACHE_512` DSpark hit rate **4.5% → 29.4%** (−26% SSD bytes), `RAM_6144` DSpark **37.8% → 56.3%** (−33% SSD bytes), `RAM_7168` DSpark **75.0% → 79.5%** (−18%), `Q4_K RAM_8192` **52.0% → 63.4%** (+10% wall tok/s, −24% SSD bytes).
+- **Raw GGUF vs `.inkx` sidecar:** `MTLIOCommandQueueTypeConcurrent` issues `gate_up` (~1.37 MB) and `down` (~1.1–1.5 MB) reads concurrently on Apple NVMe SSD with near-parity against `.inkx` (`13.90 ms` GGUF vs `13.37 ms` `.inkx` at 4K `RAM_8192`; `16.81 ms` vs `17.58 ms` at 0-ctx `RAM_6144`). Streaming directly from the GGUF requires **zero extra disk space**, while `ink pack` remains optional for single-command 16 KB-aligned I/O.
+
+**Verification:**
+- Resident vs streamed (`INK_RAM_MB=6144`, `INK_CACHE_MB=512`, and `.inkx` sidecar) `ink eval` decode, `--batch 8`, and `--prefill`: **bitwise identical** (`cmp` 0 bytes diff) on IQ2_M and Q4_K (`INK_RAM_MB=8192`).
+- Streamed (`INK_RAM_MB=6144`) `--spec 7 --dspark` vs resident plain greedy: **identical 64/64 and 128/128 output tokens**.
+- `swift test` passed.
+
+### Remaining next steps (Phase 7: pipelining & rollback)
+- **Command-buffer pipelining + GPU-side conv rollback** to overlap CPU dispatch encoding with GPU execution and remove the CPU copy on speculative-decoding rejection.

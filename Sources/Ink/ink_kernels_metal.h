@@ -736,12 +736,13 @@ kernel void attn_combine(device const float *scratch [[buffer(0)]], device const
 // Gate/up (Q4_K, [gate rows | up rows]) with top-8 routing and the softcapped SwiGLU fused.
 // Header as one uint4 load; lane covers 8 bytes (16 values); 2 superblocks per step.
 // Pre-issues header + quant loads across all 2*UNITS rows before ALU unpack/dots to hide DRAM latency.
-struct MOE { uint ff; uint cols; ulong row_bytes; ulong expert_stride; ulong conv_off; float conv_scale; uint pad; };
+struct MOE { uint ff; uint cols; ulong row_bytes; ulong expert_stride; ulong conv_off; float conv_scale; uint use_map; };
 inline uchar kbyte(uint3 w, uint k) { return uchar((w[k / 4] >> (8 * (k % 4))) & 0xFF); }
 template <uint UNITS>
 kernel void moe_gate_up_q4_K_v2(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                                 device float *act [[buffer(2)]], constant MOE &p [[buffer(3)]],
                                 device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]],
+                                constant uint *slot_map [[buffer(6)]],
                                 uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
@@ -754,7 +755,8 @@ kernel void moe_gate_up_q4_K_v2(device const char *W [[buffer(0)]], device const
     uint unit = (tg * 4 + sg) * UNITS;
     if (unit >= 8 * p.ff) return;
     uint slot = unit / p.ff, j = unit % p.ff;
-    device const char *We = W + ulong(tg_ids[slot]) * p.expert_stride;
+    uint eid = tg_ids[slot];
+    device const char *We = W + ulong(p.use_map ? slot_map[eid] : eid) * p.expert_stride;
     uint half_ = lane >> 4, g = (lane >> 2) & 3, l0 = (lane & 3) * 8;
     uint j1 = 2 * g, j2 = 2 * g + 1;
     float acc[2 * UNITS];
@@ -799,7 +801,7 @@ kernel void moe_gate_up_q4_K_v2(device const char *W [[buffer(0)]], device const
         act[slot * p.ff + j + lane] = softcap(gt, 4.f) * sigm(gt) * softcap(up, 25.f);
     }
 }
-template [[host_name("moe_gate_up_q4_K")]] kernel void moe_gate_up_q4_K_v2<2>(device const char *, device const float *, device float *, constant MOE &, device const float *, device const float *, uint, uint, uint);
+template [[host_name("moe_gate_up_q4_K")]] kernel void moe_gate_up_q4_K_v2<2>(device const char *, device const float *, device float *, constant MOE &, device const float *, device const float *, constant uint *, uint, uint, uint);
 
 
 // Down (Q5_0) over all 8 slots, weighted, then the FFN post conv and the residual:
@@ -809,7 +811,7 @@ kernel void moe_down_q5_0(device const char *W [[buffer(0)]], device const float
                           device float *hout [[buffer(2)]], constant MOE &p [[buffer(3)]],
                           device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]],
                           device float *state [[buffer(6)]], device const float *resid [[buffer(7)]],
-                          device const char *Wall [[buffer(8)]],
+                          device const char *Wall [[buffer(8)]], constant uint *slot_map [[buffer(9)]],
                           uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
@@ -825,7 +827,8 @@ kernel void moe_down_q5_0(device const char *W [[buffer(0)]], device const float
     uint nb = p.ff / 32, part = lane & 3, sh = part * 4;
     float total0 = 0.f, total1 = 0.f;
     for (uint s = 0; s < 8; s++) {
-        device const char *We = W + ulong(tg_ids[s]) * p.expert_stride;
+        uint eid = tg_ids[s];
+        device const char *We = W + ulong(p.use_map ? slot_map[eid] : eid) * p.expert_stride;
         device const block_q5_0 *bk0 = (device const block_q5_0 *)(We + ulong(row0) * p.row_bytes);
         device const block_q5_0 *bk1 = (device const block_q5_0 *)(We + ulong(row0 + 1) * p.row_bytes);
         device const float *xs = act + s * p.ff;
@@ -872,6 +875,7 @@ kernel void moe_down_q5_0(device const char *W [[buffer(0)]], device const float
 kernel void moe_gate_up_iq2_xxs(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                                 device float *act [[buffer(2)]], constant MOE &p [[buffer(3)]],
                                 device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]],
+                                constant uint *slot_map [[buffer(6)]],
                                 uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint UNITS = 2;
@@ -885,7 +889,8 @@ kernel void moe_gate_up_iq2_xxs(device const char *W [[buffer(0)]], device const
     uint unit = (tg * 4 + sg) * UNITS;
     if (unit >= 8 * p.ff) return;
     uint slot = unit / p.ff, j = unit % p.ff;
-    device const char *We = W + ulong(tg_ids[slot]) * p.expert_stride;
+    uint eid = tg_ids[slot];
+    device const char *We = W + ulong(p.use_map ? slot_map[eid] : eid) * p.expert_stride;
     uint ib32 = lane >> 2, l = lane & 3;
     float acc[2 * UNITS] = {0.f, 0.f, 0.f, 0.f};
     uint nsb = p.cols / 256;
@@ -925,7 +930,7 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
                           device float *hout [[buffer(2)]], constant MOE &p [[buffer(3)]],
                           device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]],
                           device float *state [[buffer(6)]], device const float *resid [[buffer(7)]],
-                          device const char *Wall [[buffer(8)]],
+                          device const char *Wall [[buffer(8)]], constant uint *slot_map [[buffer(9)]],
                           uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
@@ -941,7 +946,8 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
     uint nb = p.ff / 64, half_ = lane >> 4, b = lane & 15;
     float total0 = 0.f, total1 = 0.f;
     for (uint s = 0; s < 8; s++) {
-        device const char *We = W + ulong(tg_ids[s]) * p.expert_stride;
+        uint eid = tg_ids[s];
+        device const char *We = W + ulong(p.use_map ? slot_map[eid] : eid) * p.expert_stride;
         device const block_q2_0 *bk0 = (device const block_q2_0 *)(We + ulong(row0) * p.row_bytes);
         device const block_q2_0 *bk1 = (device const block_q2_0 *)(We + ulong(row0 + 1) * p.row_bytes);
         device const float *xs = act + s * p.ff;
@@ -976,7 +982,7 @@ kernel void moe_down_iq4_nl(device const char *W [[buffer(0)]], device const flo
                             device float *hout [[buffer(2)]], constant MOE &p [[buffer(3)]],
                             device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]],
                             device float *state [[buffer(6)]], device const float *resid [[buffer(7)]],
-                            device const char *Wall [[buffer(8)]],
+                            device const char *Wall [[buffer(8)]], constant uint *slot_map [[buffer(9)]],
                             uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
@@ -992,7 +998,8 @@ kernel void moe_down_iq4_nl(device const char *W [[buffer(0)]], device const flo
     uint nb = p.ff / 32, part = lane & 3, sh = part * 4;
     float total0 = 0.f, total1 = 0.f;
     for (uint s = 0; s < 8; s++) {
-        device const char *We = W + ulong(tg_ids[s]) * p.expert_stride;
+        uint eid = tg_ids[s];
+        device const char *We = W + ulong(p.use_map ? slot_map[eid] : eid) * p.expert_stride;
         device const block_iq4_nl *bk0 = (device const block_iq4_nl *)(We + ulong(row0) * p.row_bytes);
         device const block_iq4_nl *bk1 = (device const block_iq4_nl *)(We + ulong(row0 + 1) * p.row_bytes);
         device const float *xs = act + s * p.ff;
@@ -1642,13 +1649,14 @@ kernel void moe_gate_up_b(device const char *W [[buffer(0)]], device const float
                           device float *act [[buffer(2)]], constant MOE &p [[buffer(3)]],
                           device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
                           device const uint *active [[buffer(6)]], constant uint &xts [[buffer(7)]],
+                          constant uint *slot_map [[buffer(8)]],
                           uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
     if (tgp.x >= active[128]) return;
     uint e = active[tgp.x], n = counts[e];
     uint j = (tgp.y * 4 + sg) * 2;
     if (j >= p.ff) return;
-    device const char *We = W + ulong(e) * p.expert_stride;
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     uint half_ = lane >> 4, g = (lane >> 2) & 3, l0 = (lane & 3) * 8;
     uint j1 = 2 * g, j2 = 2 * g + 1;
     uint nsb = p.cols / 256;
@@ -1709,7 +1717,7 @@ kernel void moe_gate_up_b(device const char *W [[buffer(0)]], device const float
 kernel void moe_down_b(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                        device float *z [[buffer(2)]], constant MOE &p [[buffer(3)]],
                        device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                       device const uint *active [[buffer(6)]],
+                       device const uint *active [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                        uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
     if (tgp.x >= active[128]) return;
@@ -1717,7 +1725,7 @@ kernel void moe_down_b(device const char *W [[buffer(0)]], device const float *a
     uint row0 = (tgp.y * 4 + sg) * 2;
     if (row0 >= H) return;
     uint nb = p.ff / 32, part = lane & 3, sh = part * 4;
-    device const char *We = W + ulong(e) * p.expert_stride;
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     device const block_q5_0 *bk0 = (device const block_q5_0 *)(We + ulong(row0) * p.row_bytes);
     device const block_q5_0 *bk1 = (device const block_q5_0 *)(We + ulong(row0 + 1) * p.row_bytes);
     for (uint base = 0; base < n; base += 4) {
@@ -1762,13 +1770,14 @@ kernel void moe_gate_up_iq2_xxs_b(device const char *W [[buffer(0)]], device con
                                   device float *act [[buffer(2)]], constant MOE &p [[buffer(3)]],
                                   device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
                                   device const uint *active [[buffer(6)]], constant uint &xts [[buffer(7)]],
+                                  constant uint *slot_map [[buffer(8)]],
                                   uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]]) {
     if (tgp.x >= active[128]) return;
     uint e = active[tgp.x], n = counts[e];
     uint j = (tgp.y * 4 + sg) * 2;
     if (j >= p.ff) return;
-    device const char *We = W + ulong(e) * p.expert_stride;
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     uint ib32 = lane >> 2, l = lane & 3;
     uint nsb = p.cols / 256;
     for (uint base = 0; base < n; base += 4) {
@@ -1816,7 +1825,7 @@ kernel void moe_gate_up_iq2_xxs_b(device const char *W [[buffer(0)]], device con
 kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                             device float *z [[buffer(2)]], constant MOE &p [[buffer(3)]],
                             device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                            device const uint *active [[buffer(6)]],
+                            device const uint *active [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                             uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     if (tgp.x >= active[128]) return;
@@ -1824,7 +1833,7 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
     uint row0 = (tgp.y * 4 + sg) * 2;
     if (row0 >= H) return;
     uint nb = p.ff / 64, half_ = lane >> 4, b = lane & 15;
-    device const char *We = W + ulong(e) * p.expert_stride;
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     device const block_q2_0 *bk0 = (device const block_q2_0 *)(We + ulong(row0) * p.row_bytes);
     device const block_q2_0 *bk1 = (device const block_q2_0 *)(We + ulong(row0 + 1) * p.row_bytes);
     for (uint base = 0; base < n; base += 4) {
@@ -1855,7 +1864,7 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
 kernel void moe_down_iq4_nl_b(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                               device float *z [[buffer(2)]], constant MOE &p [[buffer(3)]],
                               device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                              device const uint *active [[buffer(6)]],
+                              device const uint *active [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                               uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
     if (tgp.x >= active[128]) return;
@@ -1863,7 +1872,7 @@ kernel void moe_down_iq4_nl_b(device const char *W [[buffer(0)]], device const f
     uint row0 = (tgp.y * 4 + sg) * 2;
     if (row0 >= H) return;
     uint nb = p.ff / 32, part = lane & 3, sh = part * 4;
-    device const char *We = W + ulong(e) * p.expert_stride;
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     device const block_iq4_nl *bk0 = (device const block_iq4_nl *)(We + ulong(row0) * p.row_bytes);
     device const block_iq4_nl *bk1 = (device const block_iq4_nl *)(We + ulong(row0 + 1) * p.row_bytes);
     for (uint base = 0; base < n; base += 4) {
@@ -2347,19 +2356,19 @@ kernel void pf_router(device const char *W [[buffer(0)]], device const float *x 
 }
 
 // Grouped expert GEMMs. tiles[k] = (expert, start) over each expert's assignment list (32 per tile).
-struct PMOE { uint ff; uint xts; ulong row_bytes; ulong expert_stride; uint cap; uint pad; };
+struct PMOE { uint ff; uint xts; ulong row_bytes; ulong expert_stride; uint cap; uint use_map; };
 template <uint MODE>
 kernel void pf_gate_up(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                        device float *act [[buffer(2)]], constant PMOE &p [[buffer(3)]],
                        device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                       device const uint2 *tiles [[buffer(6)]],
+                       device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                        uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sm[TGF];
     uint2 tl = tiles[tgp.x];
     uint e = tl.x, start = tl.y, n = counts[e], j0 = tgp.y * 32;
     device const uint *list = lists + e * p.cap;
-    WQ4KGlu wl{W + ulong(e) * p.expert_stride, p.row_bytes, j0, p.ff};
+    WQ4KGlu wl{W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride, p.row_bytes, j0, p.ff};
     XGather xl{x, p.xts, list, start, n, 8};
     gemm_run<MODE>(wl, xl, H, sm, tid, sg);
     for (uint i = tid; i < PT * 32; i += 128) {
@@ -2373,14 +2382,14 @@ template <uint MODE>
 kernel void pf_down(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                     device float *z [[buffer(2)]], constant PMOE &p [[buffer(3)]],
                     device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                    device const uint2 *tiles [[buffer(6)]],
+                    device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                     uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sm[TGF];
     uint2 tl = tiles[tgp.x];
     uint e = tl.x, start = tl.y, n = counts[e], row0 = tgp.y * PR;
     device const uint *list = lists + e * p.cap;
-    WQ5 wl{W + ulong(e) * p.expert_stride, p.row_bytes, row0};
+    WQ5 wl{W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride, p.row_bytes, row0};
     XGather xl{act, p.ff, list, start, n, 1};
     gemm_run<MODE>(wl, xl, p.ff, sm, tid, sg);
     for (uint i = tid; i < PT * PR; i += 128) {
@@ -2393,8 +2402,8 @@ kernel void pf_down(device const char *W [[buffer(0)]], device const float *act 
     template [[host_name(#name "_fast")]] kernel void name<PF_FAST>(__VA_ARGS__); \
     template [[host_name(#name "_f32")]] kernel void name<PF_F32>(__VA_ARGS__);
 PF_INST(pf_q8, device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint, uint)
-PF_INST(pf_gate_up, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, uint2, uint, uint)
-PF_INST(pf_down, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, uint2, uint, uint)
+PF_INST(pf_gate_up, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
+PF_INST(pf_down, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
 
 template <uint MODE>
 kernel void pf_q6_K(device const char *W [[buffer(0)]], device const float *x0 [[buffer(1)]],
@@ -2424,14 +2433,14 @@ template <uint MODE>
 kernel void pf_gate_up_iq2_xxs(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                                device float *act [[buffer(2)]], constant PMOE &p [[buffer(3)]],
                                device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                               device const uint2 *tiles [[buffer(6)]],
+                               device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                                uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sm[TGF];
     uint2 tl = tiles[tgp.x];
     uint e = tl.x, start = tl.y, n = counts[e], j0 = tgp.y * 32;
     device const uint *list = lists + e * p.cap;
-    WIQ2XXSGlu wl{W + ulong(e) * p.expert_stride, p.row_bytes, j0, p.ff};
+    WIQ2XXSGlu wl{W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride, p.row_bytes, j0, p.ff};
     XGather xl{x, p.xts, list, start, n, 8};
     gemm_run<MODE>(wl, xl, H, sm, tid, sg);
     for (uint i = tid; i < PT * 32; i += 128) {
@@ -2445,14 +2454,14 @@ template <uint MODE>
 kernel void pf_down_q2_0(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                          device float *z [[buffer(2)]], constant PMOE &p [[buffer(3)]],
                          device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                         device const uint2 *tiles [[buffer(6)]],
+                         device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                          uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sm[TGF];
     uint2 tl = tiles[tgp.x];
     uint e = tl.x, start = tl.y, n = counts[e], row0 = tgp.y * PR;
     device const uint *list = lists + e * p.cap;
-    WQ2_0 wl{W + ulong(e) * p.expert_stride, p.row_bytes, row0};
+    WQ2_0 wl{W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride, p.row_bytes, row0};
     XGather xl{act, p.ff, list, start, n, 1};
     gemm_run<MODE>(wl, xl, p.ff, sm, tid, sg);
     for (uint i = tid; i < PT * PR; i += 128) {
@@ -2464,14 +2473,14 @@ template <uint MODE>
 kernel void pf_down_iq4_nl(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                            device float *z [[buffer(2)]], constant PMOE &p [[buffer(3)]],
                            device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
-                           device const uint2 *tiles [[buffer(6)]],
+                           device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
                            uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sm[TGF];
     uint2 tl = tiles[tgp.x];
     uint e = tl.x, start = tl.y, n = counts[e], row0 = tgp.y * PR;
     device const uint *list = lists + e * p.cap;
-    WIQ4NL wl{W + ulong(e) * p.expert_stride, p.row_bytes, row0};
+    WIQ4NL wl{W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride, p.row_bytes, row0};
     XGather xl{act, p.ff, list, start, n, 1};
     gemm_run<MODE>(wl, xl, p.ff, sm, tid, sg);
     for (uint i = tid; i < PT * PR; i += 128) {
@@ -2480,9 +2489,9 @@ kernel void pf_down_iq4_nl(device const char *W [[buffer(0)]], device const floa
     }
 }
 PF_INST(pf_q6_K, device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint, uint)
-PF_INST(pf_gate_up_iq2_xxs, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, uint2, uint, uint)
-PF_INST(pf_down_q2_0, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, uint2, uint, uint)
-PF_INST(pf_down_iq4_nl, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, uint2, uint, uint)
+PF_INST(pf_gate_up_iq2_xxs, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
+PF_INST(pf_down_q2_0, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
+PF_INST(pf_down_iq4_nl, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
 
 // Routing for prefill: grid (L) x 32. counts must be zeroed first (pf_clear).
 kernel void pf_clear(device uint *counts [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < 128) counts[i] = 0; }

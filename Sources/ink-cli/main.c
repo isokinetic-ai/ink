@@ -22,6 +22,7 @@ static double now(void) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ink info MODEL.gguf\n"
+                    "       ink pack MODEL.gguf [--out MODEL.gguf.inkx]\n"
                     "       ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32]\n"
                     "       ink bench MODEL.gguf [--n 64] [--fill N]\n"
                     "       ink kernels MODEL.gguf\n"
@@ -49,11 +50,12 @@ static void top5(const float *logits, int *ids, float *lp) {
 int main(int argc, char **argv) {
     if (argc < 3) return usage();
     const char *cmd = argv[1], *path = argv[2];
-    const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL;
+    const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL;
     int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i + 1 < argc) tokens_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--n") && i + 1 < argc) bench_n = gen_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fill") && i + 1 < argc) fill = atoi(argv[++i]);
@@ -69,14 +71,20 @@ int main(int argc, char **argv) {
 
     char err[512] = {0};
     double t0 = now();
+    if (!strcmp(cmd, "pack")) {
+        if (ink_pack_sidecar(path, out_path, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        fprintf(stderr, "packed sidecar in %.2fs\n", now() - t0);
+        return 0;
+    }
     ink_model *m = ink_model_open(path, err, sizeof err);
     if (!m) { fprintf(stderr, "ink: %s\n", err); return 1; }
     fprintf(stderr, "opened in %.2fs\n", now() - t0);
 
     if (!strcmp(cmd, "info")) {
-        char out[4096];
+        char out[4096], mem[512];
         ink_model_describe(m, out, sizeof out);
         fputs(out, stdout);
+        if (ink_memory_report(m, mem, sizeof mem)) fputs(mem, stdout);
         ink_model_close(m);
         return 0;
     }
@@ -114,6 +122,8 @@ int main(int argc, char **argv) {
         if (batch > 0) printf("batched forward, %d tokens per pass: %.2f ms/pass GPU\n", batch, 1000 * gpu / passes);
         printf("decode at context %d..%d: %.2f ms/token wall (%.1f tok/s), %.2f ms/token GPU (%.1f tok/s)\n",
                fill + 1, fill + bench_n, 1000 * wall / bench_n, bench_n / wall, 1000 * gpu / bench_n, bench_n / gpu);
+        char mem[512];
+        if (ink_memory_report(m, mem, sizeof mem)) fputs(mem, stdout);
         char rep[8192];
         if (ink_profile_report(s, rep, sizeof rep)) fputs(rep, stdout);
         ink_session_free(s);
@@ -203,6 +213,8 @@ int main(int argc, char **argv) {
         if (spec) fprintf(stderr, ", drafts accepted %d/%d", st.accepted, st.drafted);
         if (st.draft_gpu_seconds > 0) fprintf(stderr, " (drafting %.0f ms GPU)", st.draft_gpu_seconds * 1000);
         fprintf(stderr, "; wall %.2fs\n", w);
+        char mem[512];
+        if (ink_memory_report(m, mem, sizeof mem)) fputs(mem, stderr);
         char rep[8192];
         if (ink_profile_report(s, rep, sizeof rep)) fputs(rep, stderr);
         ink_session_free(s);
