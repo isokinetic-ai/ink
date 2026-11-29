@@ -149,7 +149,7 @@ const char *gguf_type_name(uint32_t type) {
         case GGUF_TYPE_Q5_0: return "Q5_0"; case GGUF_TYPE_Q8_0: return "Q8_0";
         case GGUF_TYPE_Q4_K: return "Q4_K"; case GGUF_TYPE_Q6_K: return "Q6_K";
         case GGUF_TYPE_IQ2_XXS: return "IQ2_XXS"; case GGUF_TYPE_IQ4_NL: return "IQ4_NL";
-        case GGUF_TYPE_BF16: return "BF16";
+        case GGUF_TYPE_BF16: return "BF16"; case GGUF_TYPE_Q2_0: return "Q2_0";
         default: return "?";
     }
 }
@@ -164,6 +164,7 @@ uint64_t gguf_row_bytes(uint32_t type, uint64_t ne0) {
         case GGUF_TYPE_Q6_K: return ne0 / 256 * 210;
         case GGUF_TYPE_IQ4_NL: return ne0 / 32 * 18;
         case GGUF_TYPE_IQ2_XXS: return ne0 / 256 * 66;
+        case GGUF_TYPE_Q2_0: return ne0 / 64 * 18;
         default: return 0;
     }
 }

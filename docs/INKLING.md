@@ -419,7 +419,41 @@ Target: **> 50 tok/s on <= 8–10 GB RAM** (with IQ2_M + SSD streaming + KV quan
 - 32 lanes/superblock + `UNITS = 4` in `moe_gate_up_q4_K` regressed 59.7 → 87.4 µs (doubled Q4_K scale-unpack ALU and halved load width from `uint2` to `uint`).
 - Fusing `ctrl_up` + `norm_rows` into 1 TG per controller slot regressed 9.3 → 32.1 ms across 17 tokens because 1–3 GPU cores couldn't saturate memory bandwidth for `ctrl_gain`/`ctrl_forget`; keeping `ctrl_up` multi-TG (36–108 TGs) with `packed_char4` + 192-thread `norm_rows` won cleanly.
 
-### Remaining next steps (Phase 4 / 5: IQ2_M, SSD streaming & KV quant)
-- **IQ2_M support + streaming expert layout:** exploit the 3-pass core loop asymmetry (layers 6–17 = 75% of visits, 50% of weights) by pinning dense weights (~1.3 GB) + all 12 core layers' IQ2_M experts (~3.75 GB) in RAM (~5.05 GB total), streaming only cold prelude/coda experts as 16 KB-aligned contiguous `(gate_up + down)` blobs via `MTLIOCommandBuffer` overlapped with resident-expert compute.
-- **KV quantization (FP16 / Q8_0 / Q4):** head-major `[8][kv_stride][128]` is now in place; evaluate FP16/Q8 KV accuracy on real text to cut KV RAM and traffic 2–4×.
+### Phase 4: IQ2_M support (`Inkling-2-Mini-AD-IQ2_M.gguf`, 8.67 GB)
+
+Added full decode, batched verify (`L <= 16`), MMA prefill (`exact` / `fast` / `f32`), and DSpark drafter support for the mixed-quantization **IQ2_M** GGUF:
+- `token_embd.weight`: `Q4_K` (0.26 GB) → `embed_norm_q4_K`, `embed_norm_q4_K_b`
+- `output.weight` (`lm_head`): `Q6_K` (0.38 GB) → `lm_head_q6_K`, `lm_head_q6_K_b_{4,8,16}` (32 lanes/superblock, `float4` loads on `+0/+64` and `+32/+96` pairs), `pf_q6_K`, and `d_q6_tc` (`16 × 64 × 32` tensor-unit DSpark head)
+- `blk.0..23.ffn_gate_up_exps.weight`: `IQ2_XXS` (4.20 GB) → `moe_gate_up_iq2_xxs`, `moe_gate_up_iq2_xxs_b`, `pf_gate_up_iq2_xxs` (32 lanes/superblock, `packed_ushort4` loads, branchless `popcount` even-parity sign bit, `select` sign flip)
+- `blk.*.ffn_down_exps.weight`: mixed per-layer `Q2_0` (custom GGUF type 42, 64 vals / 18 B block, 16 layers, 1.53 GB) + `IQ4_NL` (8 layers, 1.53 GB) → `moe_down_q2_0{,_b}`, `pf_down_q2_0` (16 lanes/block, 2 rows/SG, 9 exact iterations) and `moe_down_iq4_nl{,_b}`, `pf_down_iq4_nl` (4 lanes/block, 2 rows/SG).
+
+**Measured (M5 Max, `Inkling-2-Mini-AD-IQ2_M.gguf` vs `Q4_K`):**
+
+| workload | Q4_K (15.0 GB) | IQ2_M (8.67 GB) | gain |
+|---|---|---|---|
+| decode, short context (1–32) | 11.89 ms wall / 11.52 ms GPU (84.1 / 86.8 tok/s) | **10.54 ms wall / 10.11 ms GPU (94.9 / 98.9 tok/s)** | **+13–14%** |
+| decode, 4K context (4001–4032) | 14.17 ms wall / 13.74 ms GPU (70.6 / 72.8 tok/s) | **12.68 ms wall / 12.26 ms GPU (78.9 / 81.6 tok/s)** | **+12%** |
+| batched forward, L = 8 | 38.06 ms/pass | **35.91 ms/pass (222.8 tok/s GPU)** | +6% |
+| `moe_gate_up` (cold) | 54.2–56.3 µs (`Q4_K`) | **37.6 µs (`IQ2_XXS`, 291 GB/s)** | **+32%** |
+| `moe_down` (cold) | 31.3 µs (`Q5_0`) | **24.4–25.8 µs (`Q2_0`), 31.1 µs (`IQ4_NL`)** | **+22% (`Q2_0`)** |
+| `lm_head` batched L = 1 / L = 4 | 975–1,068 µs (`Q8_0` L=4) | **677 µs (561 GB/s) / 1,059 µs (`Q6_K`)** | **peak BW** |
+| prefill 1K / 4K (`INK_PF=exact`) | 1,096 / 981 tok/s | **1,085 / 952 tok/s** | parity |
+| prefill 1K / 4K (`INK_PF=fast`) | 2,030 / 1,859 tok/s | **2,072 / 1,714 tok/s** | parity |
+| DSpark generate (Fibonacci, 64 new) | — | **110.3 tok/s GPU** (2.91 tok/pass, vs 87.8 plain) | +26% |
+
+**Verification:**
+- `ink eval` vs `atomic-engine` (`llama-server -fa off -ctk f32 -ctv f32`) on both validation prompts: **32/32 argmax agreement**, max top-5 `|Δlogprob| = 0.00021` (text) and `0.00005` (code).
+- `ink eval` decode vs `--batch 8`: **bitwise identical** (`cmp` 0 bytes diff).
+- `ink eval` decode vs `--prefill` (`INK_PF=exact`): max abs logit diff `4.2e-5`.
+- `ink generate` plain vs `--spec 7 --dspark`: **identical 64 tokens**.
+- Q4_K regression check: decode == batch-8 bitwise identical, `swift test` passed.
+
+**IQ2_M dead ends measured:**
+- Constant-memory `ksign4[16]` lookup table for `IQ2_XXS` sign application regressed `moe_gate_up_iq2_xxs` 37.6 → 44.3 µs (divergent lane indices serialize constant-memory lookups; `select(g0, -g0, ...)` is pure register ALU).
+- Increasing `moe_down_q2_0` from 2 rows/SG (`H / 8 = 288` TGs) to 4 rows/SG (`H / 16 = 144` TGs) regressed 24.4 → 28.0 µs (too few TGs per core to hide cold DRAM latency).
+- Switching `lm_head_q6_K_b` from 4 SGs × `R = 2..4` rows to 8 SGs × 1 row regressed L = 1/4/8 because it doubled `x` loads per SG; instead, switching `Q6_K` from 2-element `float2` loads to 4-element `float4` loads (`+0/+64` and `+32/+96` quarter pairs with pre-multiplied `d * scale`) cut `lm_head_q6_K_b` L = 1 to **677 µs (561 GB/s)** and lifted short decode from 94.8 → **98.9 tok/s GPU**.
+
+### Remaining next steps (Phase 5+: KV quant, SSD streaming, pipelining)
+- **KV quantization (per-head Q8_0 / FP16):** head-major `[8][kv_stride][128]` is in place; evaluate Q8_0 (per-head-vector scale + `int8_t[128]`) to cut KV RAM and long-context traffic ~3.8× with minimal log-prob drift.
+- **Repacked streaming expert layout + `MTLIOCommandBuffer` SSD paging:** exploit the 3-pass core loop asymmetry (layers 6–17 = 75% of visits, 50% of weights) by pinning dense weights (~1.3 GB) + all 12 core layers' IQ2_M experts (~3.63 GB) in RAM (~5.0 GB total), streaming only cold prelude/coda experts as 16 KB-aligned contiguous `(interleaved gate_up + down)` blobs overlapped with resident-expert compute.
 - **Command-buffer pipelining + GPU-side conv rollback** to overlap CPU dispatch encoding with GPU execution.

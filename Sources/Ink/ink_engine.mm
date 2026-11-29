@@ -168,8 +168,16 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
     const uint32_t F32 = GGUF_TYPE_F32, Q8 = GGUF_TYPE_Q8_0, ANY = UINT32_MAX;
     char n[128];
 #define W(dst, type, ...) (snprintf(n, sizeof n, __VA_ARGS__), want(m, dst, n, type, {}, err, errlen))
-    if (!want(m, m->embd, "token_embd.weight", Q8, {H, 201024}, err, errlen)) return false;
-    if (!want(m, m->lm_head, "output.weight", Q8, {H, 201024}, err, errlen)) return false;
+    if (!want(m, m->embd, "token_embd.weight", ANY, {H, 201024}, err, errlen)) return false;
+    if (m->embd.t->type != GGUF_TYPE_Q8_0 && m->embd.t->type != GGUF_TYPE_Q4_K) {
+        snprintf(err, errlen, "token_embd.weight is %s; expected Q8_0 or Q4_K", gguf_type_name(m->embd.t->type));
+        return false;
+    }
+    if (!want(m, m->lm_head, "output.weight", ANY, {H, 201024}, err, errlen)) return false;
+    if (m->lm_head.t->type != GGUF_TYPE_Q8_0 && m->lm_head.t->type != GGUF_TYPE_Q6_K) {
+        snprintf(err, errlen, "output.weight is %s; expected Q8_0 or Q6_K", gguf_type_name(m->lm_head.t->type));
+        return false;
+    }
     if (!W(m->embd_norm, F32, "token_embd_norm.weight") || !W(m->out_res_query, F32, "output_res_query.weight") ||
         !W(m->out_norm, F32, "output_norm.weight")) return false;
     static const char *ctrl[4] = {"q", "k", "v", "ffn"};
@@ -195,8 +203,10 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
               W(l.gate_up, ANY, "blk.%d.ffn_gate_up_exps.weight", i) && W(l.down, ANY, "blk.%d.ffn_down_exps.weight", i) &&
               W(l.ffn_post_conv, F32, "blk.%d.ffn_post_conv.weight", i);
         if (!ok) return false;
-        if (l.gate_up.t->type != GGUF_TYPE_Q4_K || l.down.t->type != GGUF_TYPE_Q5_0) {
-            snprintf(err, errlen, "blk.%d experts are %s/%s; this build supports Q4_K/Q5_0 (the Q4_K GGUF)", i,
+        const bool gu_ok = l.gate_up.t->type == GGUF_TYPE_Q4_K || l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
+        const bool dn_ok = l.down.t->type == GGUF_TYPE_Q5_0 || l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL;
+        if (!gu_ok || !dn_ok) {
+            snprintf(err, errlen, "blk.%d experts are %s/%s; supported: Q4_K|IQ2_XXS / Q5_0|Q2_0|IQ4_NL", i,
                      gguf_type_name(l.gate_up.t->type), gguf_type_name(l.down.t->type));
             return false;
         }
@@ -227,6 +237,35 @@ static NSString *pf_gemm(NSString *name) {
         return @"";
     }();
     return [name stringByAppendingString:suffix];
+}
+
+static NSString *k_embed(uint32_t type, bool batched) {
+    if (type == GGUF_TYPE_Q4_K) return batched ? @"embed_norm_q4_K_b" : @"embed_norm_q4_K";
+    return batched ? @"embed_norm_b" : @"embed_norm";
+}
+static NSString *k_gate_up(uint32_t type) {
+    return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs" : @"moe_gate_up_q4_K";
+}
+static NSString *k_gate_up_b(uint32_t type) {
+    return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
+}
+static NSString *k_gate_up_pf(uint32_t type) {
+    return pf_gemm(type == GGUF_TYPE_IQ2_XXS ? @"pf_gate_up_iq2_xxs" : @"pf_gate_up");
+}
+static NSString *k_down(uint32_t type) {
+    if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0";
+    if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl";
+    return @"moe_down_q5_0";
+}
+static NSString *k_down_b(uint32_t type) {
+    if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_b";
+    if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b";
+    return @"moe_down_b";
+}
+static NSString *k_down_pf(uint32_t type) {
+    if (type == GGUF_TYPE_Q2_0) return pf_gemm(@"pf_down_q2_0");
+    if (type == GGUF_TYPE_IQ4_NL) return pf_gemm(@"pf_down_iq4_nl");
+    return pf_gemm(@"pf_down");
 }
 
 static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
@@ -462,6 +501,28 @@ struct Enc {
         p(pr, 8);
         tgs((row / (r4 ? 4 : 1) + 3) / 4, 128);
     }
+    // Single-token lm_head (Q8_0 or Q6_K) + per-TG argmax -> part. Returns number of per-TG partials.
+    uint32_t lm_head_decode(id<MTLBuffer> x, size_t xoff, id<MTLBuffer> logits, id<MTLBuffer> part, uint32_t ep) {
+        if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+            MvsParams pr{};
+            pr.nseg = 1;
+            pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+            pr.cols = (uint32_t)m->lm_head.cols();
+            pr.total_rows = (uint32_t)m->lm_head.rows();
+            pr.row_bytes = m->lm_head.row_bytes();
+            pr.ep = ep;
+            uint32_t nparts = (pr.total_rows / 4 + 3) / 4;
+            use(@"lm_head_q6_K");
+            [e setBuffer:m->weights offset:0 atIndex:0];
+            b(x, 1, xoff); b(logits, 2); b(part, 3); p(pr, 4);
+            tgs(nparts, 128);
+            return nparts;
+        }
+        id<MTLBuffer> xo[3] = {x, nil, nil};
+        size_t xz[3] = {xoff, 0, 0};
+        mvs({{&m->lm_head, {0, 0}}}, xo, xz, logits, 0, ep, nullptr, 0, nil, 0, nil, part);
+        return ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
+    }
     id<MTLBuffer> rinv = nil;
     void mixk(id<MTLBuffer> slots, const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq,
               id<MTLBuffer> out, bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rinv_base = 15) {
@@ -581,7 +642,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         int cur = 0, prelude = -1, bankb = -1;
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
-        E.use(@"embed_norm");
+        E.use(k_embed(m->embd.t->type, false));
         uint32_t tok = (uint32_t)token;
         E.w(m->embd, 0); E.b(s->hb[cur], 1); E.p(tok, 2); E.w(m->embd_norm, 3);
         E.tgs(1, 192);
@@ -688,12 +749,12 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); [E.e setBytes:rc length:sizeof rc atIndex:3];
             E.tgs(128, 32);
             MoeParams gp{FF, H, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, 0};
-            E.use(@"moe_gate_up_q4_K");
+            E.use(k_gate_up(l.gate_up.t->type));
             E.w(l.gate_up, 0); E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
             E.tgs(TOP_K * FF / 8, 128);
             const int nh = next_h();
             MoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, 0};
-            E.use(@"moe_down_q5_0");
+            E.use(k_down(l.down.t->type));
             E.w(l.down, 0); E.b(s->act, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
             E.b(cs, 6, s_f); E.b(s->resid, 7);
             [E.e setBuffer:m->weights offset:0 atIndex:8];
@@ -712,10 +773,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         // output: mix + norm, lm_head + softcap (or greedy-only argmax)
         E.mixk(s->slots, blocks, s->hb[cur], &m->out_res_query, 1, s->y, false, -1, {&m->out_norm});
         {
-            id<MTLBuffer> xo[3] = {s->y, nil, nil};
-            size_t xz[3] = {0, 0, 0};
-            E.mvs({{&m->lm_head, {0, 0}}}, xo, xz, s->logits, 0, s->greedy_only ? 4u : 1u, nullptr, 0, nil, 0, nil, s->lm_part);
-            uint32_t nparts = ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
+            uint32_t nparts = E.lm_head_decode(s->y, 0, s->logits, s->lm_part, s->greedy_only ? 4u : 1u);
             E.use(@"lm_argmax");
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(1, 1024);
@@ -836,7 +894,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         int cur = 0, prelude = -1, bankb = -1;
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
-        E.use(@"embed_norm_b");
+        E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
         E.tgs(L, 192);
 
@@ -931,12 +989,12 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.tgs(1, std::max<uint32_t>(128, 32 * L));
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
             MoeParams gp{FF, H, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, 0};
-            E.use(@"moe_gate_up_b");
+            E.use(k_gate_up_b(l.gate_up.t->type));
             E.w(l.gate_up, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
             [E.e dispatchThreadgroups:MTLSizeMake(maxact, FF / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             MoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, 0};
-            E.use(@"moe_down_b");
+            E.use(k_down_b(l.down.t->type));
             E.w(l.down, 0); E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             [E.e dispatchThreadgroups:MTLSizeMake(maxact, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             const int nh = next_h();
@@ -950,11 +1008,23 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
         {
-            const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
-            mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, s->greedy_only ? 4u : 1u,
-                 nullptr, 0, nil, 0, nil, s->lm_part);
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
+            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                MvsbParams pr{};
+                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
+                pr.ep = s->greedy_only ? 4u : 1u; pr.L = L;
+                pr.xts[0] = S4; pr.yts = INK_VOCAB;
+                E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
+                W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
+                E.tgs(nparts, 128);
+            } else {
+                const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, s->greedy_only ? 4u : 1u,
+                     nullptr, 0, nil, 0, nil, s->lm_part);
+            }
             E.use(@"lm_argmax");
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(L, 1024);
@@ -1131,7 +1201,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         int cur = 0, prelude = -1, bankb = -1;
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
-        E.use(@"embed_norm_b");
+        E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->p_hb[cur], 1); E.b(s->p_tokens, 2); E.w(m->embd_norm, 3);
         E.tgs(L, 192);
 
@@ -1226,11 +1296,11 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.tgs(L, 32);
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), B, 0};
-                E.use(pf_gemm(@"pf_gate_up"));
+                E.use(k_gate_up_pf(l.gate_up.t->type));
                 E.w(l.gate_up, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 PmoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), B, 0};
-                E.use(pf_gemm(@"pf_down"));
+                E.use(k_down_pf(l.down.t->type));
                 E.w(l.down, 0); E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 E.use(@"pf_moe_sum");
@@ -1246,13 +1316,20 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
 
         mixb(blocks, s->p_hb[cur], &m->out_res_query, 1, s->p_y, false, -1, {&m->out_norm}, RI_OUT);
         if (all_logits) {
-            const In xo[3] = {{s->p_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
-            gemm({{&m->lm_head, {0, 0}}}, xo, s->p_logits, INK_VOCAB, 1);
+            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                PsegParams pr{};
+                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1; pr.xts[0] = S4;
+                E.use(pf_gemm(@"pf_q6_K"));
+                W0(0); E.b(s->p_y, 1); E.b(s->p_y, 2); E.b(s->p_y, 3); E.b(s->p_logits, 4); E.p(pr, 5);
+                grid2(((uint32_t)m->lm_head.rows() + 63) / 64, ttiles, 128);
+            } else {
+                const In xo[3] = {{s->p_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                gemm({{&m->lm_head, {0, 0}}}, xo, s->p_logits, INK_VOCAB, 1);
+            }
         } else {
-            id<MTLBuffer> xo[3] = {s->p_y, nil, nil};
-            size_t xz[3] = {(size_t)(L - 1) * S4, 0, 0};
-            E.mvs({{&m->lm_head, {0, 0}}}, xo, xz, s->logits, 0, s->greedy_only ? 4u : 1u, nullptr, 0, nil, 0, nil, s->lm_part);
-            uint32_t nparts = ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
+            uint32_t nparts = E.lm_head_decode(s->p_y, (size_t)(L - 1) * S4, s->logits, s->lm_part, s->greedy_only ? 4u : 1u);
             E.use(@"lm_argmax");
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(1, 1024);
@@ -1523,7 +1600,7 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         const size_t z3[3] = {0, 0, 0};
 
         // block input: normed anchor embedding, then the 7 mask embeddings
-        E.use(@"embed_norm_b");
+        E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
         E.tgs(1, 192);
         E.use(@"d_mask_rows");
@@ -1568,9 +1645,32 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         norm(s->d_h, s->d_hid, d->out_norm);
         // the target's lm_head on draft rows 1..n (no softcap: the head's correction is added first)
         {
-            id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
-            const size_t xo[3] = {(size_t)H, 0, 0};
-            dmm(E, m->weights, {{&m->lm_head, 0, 0}}, xh, xo, ts1, s->d_base, INK_VOCAB, (uint32_t)n);
+            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                if (n >= 4) {
+                    PsegParams pr{};
+                    pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                    pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                    pr.ntok = (uint32_t)n; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
+                    E.use(@"d_q6_tc");
+                    [E.e setBuffer:m->weights offset:0 atIndex:0];
+                    E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
+                    [E.e dispatchThreadgroups:MTLSizeMake(((uint32_t)m->lm_head.rows() + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    MvsbParams pr{};
+                    pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                    pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                    pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
+                    pr.ep = 0; pr.L = (uint32_t)n; pr.xts[0] = H; pr.yts = INK_VOCAB;
+                    E.use(@"lm_head_q6_K_b_4");
+                    [E.e setBuffer:m->weights offset:0 atIndex:0];
+                    E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.p(pr, 4);
+                    E.tgs(pr.total_rows / 16, 128);
+                }
+            } else {
+                id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
+                const size_t xo[3] = {(size_t)H, 0, 0};
+                dmm(E, m->weights, {{&m->lm_head, 0, 0}}, xh, xo, ts1, s->d_base, INK_VOCAB, (uint32_t)n);
+            }
         }
         // recurrent head, one step per draft token
         for (int i = 1; i <= n; i++) {
@@ -1765,26 +1865,33 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         const Layer &l = m->L[1];
         id<MTLBuffer> xs[3] = {x, x, x};
         size_t xz[3] = {0, 0, 0};
-        run("lm_head Q8_0 201024x2304", (double)m->lm_head.t->size, 20, [&](Enc &E) { E.mvs({{&m->lm_head, {0, 0}}}, xs, xz, y, 0, 1, nullptr, 0, nil, 0, nil, part); });
+        char lm_lbl[64];
+        snprintf(lm_lbl, sizeof lm_lbl, "lm_head %s 201024x2304", gguf_type_name(m->lm_head.t->type));
+        run(lm_lbl, (double)m->lm_head.t->size, 20, [&](Enc &E) { E.lm_head_decode(x, 0, y, part, 1); });
         run("attn_q Q8_0 3072x2304", (double)l.q.t->size, 200, [&](Enc &E) { E.mvs({{&l.q, {0, 0}}}, xs, xz, y, 0); });
         double proj = (double)(l.q.t->size + l.rel.t->size + l.gate.t->size + l.sink.t->size + l.k.t->size + l.v.t->size);
         run("projections Q8_0 (6 segments)", proj, 200, [&](Enc &E) {
             E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}}, {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xs, xz, y, 0);
         });
-        double gu = 8.0 * l.gate_up.row_bytes() * l.gate_up.rows(), dn = 8.0 * l.down.row_bytes() * l.down.rows();
-        // Cold expert kernels: every repetition uses another layer and different routing logits.
+        // Cold expert kernels: every repetition uses another layer of matching quant type and different routing logits.
         std::vector<id<MTLBuffer>> lgs;
         for (int r = 0; r < 48; r++) {
             id<MTLBuffer> b2 = buf(m, 128);
             for (int i = 0; i < 128; i++) ((float *)b2.contents)[i] = sinf(i * 0.7f + r * 1.9f) * 3.f;
             lgs.push_back(b2);
         }
-        int rep = 0;
-        auto cold = [&](NSString *kname, bool down) {
+        auto cold_type = [&](uint32_t qtype, bool down) {
+            std::vector<int> layers;
+            for (int i = 0; i < N_LAYERS; i++)
+                if ((down ? m->L[i].down.t->type : m->L[i].gate_up.t->type) == qtype) layers.push_back(i);
+            if (layers.empty()) return;
+            const Layer &L0 = m->L[layers[0]];
+            double bytes = 8.0 * (down ? L0.down.row_bytes() * L0.down.rows() : L0.gate_up.row_bytes() * L0.gate_up.rows());
+            NSString *kname = down ? k_down(qtype) : k_gate_up(qtype);
             char lbl[96]; snprintf(lbl, sizeof lbl, "%s (cold)", kname.UTF8String);
-            rep = 0;
-            run(lbl, down ? dn : gu, 48, [&](Enc &E) {
-                const Layer &L = m->L[rep % N_LAYERS];
+            int rep = 0;
+            run(lbl, bytes, 48, [&](Enc &E) {
+                const Layer &L = m->L[layers[rep % layers.size()]];
                 id<MTLBuffer> lr = lgs[rep++];
                 if (!down) {
                     MoeParams gp{FF, H, L.gate_up.row_bytes(), L.gate_up.row_bytes() * L.gate_up.rows(), 0, 0, 0};
@@ -1800,23 +1907,33 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                 }
             });
         };
-        cold(@"moe_gate_up_q4_K", false);
-        cold(@"moe_down_q5_0", true);
-        // batched lm_head (mvs_b) at several batch sizes
+        cold_type(GGUF_TYPE_Q4_K, false);
+        cold_type(GGUF_TYPE_IQ2_XXS, false);
+        cold_type(GGUF_TYPE_Q5_0, true);
+        cold_type(GGUF_TYPE_Q2_0, true);
+        cold_type(GGUF_TYPE_IQ4_NL, true);
+        // batched lm_head at several batch sizes
         {
             id<MTLBuffer> xb = buf(m, MAXB * 4 * H), yb = buf(m, (size_t)MAXB * INK_VOCAB);
+            const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
             for (uint32_t L : {1u, 4u, 8u, 16u}) {
-                char lbl[64]; snprintf(lbl, sizeof lbl, "lm_head mvs_b L=%u", L);
+                char lbl[64]; snprintf(lbl, sizeof lbl, "lm_head %s_b L=%u", is_q6 ? "q6_K" : "mvs", L);
                 run(lbl, (double)m->lm_head.t->size, 5, [&](Enc &E) {
                     MvsbParams pr{};
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                     pr.cols = H; pr.row_bytes = m->lm_head.row_bytes(); pr.total_rows = (uint32_t)m->lm_head.rows();
                     pr.ep = 1; pr.L = L; pr.xts[0] = pr.xts[1] = pr.xts[2] = 4 * H; pr.yts = INK_VOCAB;
                     const uint32_t tg_rows = L <= 4 ? 16 : 8;
-                    E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
-                    [E.e setBuffer:m->weights offset:0 atIndex:0];
-                    for (int k = 1; k <= 3; k++) E.b(xb, k);
-                    E.b(yb, 4); E.b(yb, 5); E.b(yb, 6); E.b(part, 7); E.p(pr, 8); E.b(yb, 9);
+                    if (is_q6) {
+                        E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
+                        [E.e setBuffer:m->weights offset:0 atIndex:0];
+                        E.b(xb, 1); E.b(yb, 2); E.b(part, 3); E.p(pr, 4);
+                    } else {
+                        E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
+                        [E.e setBuffer:m->weights offset:0 atIndex:0];
+                        for (int k = 1; k <= 3; k++) E.b(xb, k);
+                        E.b(yb, 4); E.b(yb, 5); E.b(yb, 6); E.b(part, 7); E.p(pr, 8); E.b(yb, 9);
+                    }
                     E.tgs(pr.total_rows / tg_rows, 128);
                 });
             }
@@ -1824,6 +1941,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         // MMA-tiled GEMM (prefill kernel) on lm_head at small token counts, vs the decode matvec above
         {
             id<MTLBuffer> xb = buf(m, PB * 4 * H), yb = buf(m, (size_t)16 * INK_VOCAB);
+            const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
             for (uint32_t L : {1u, 8u, 16u}) {
                 char lbl[64]; snprintf(lbl, sizeof lbl, "lm_head MMA tiles L=%u", L);
                 run(lbl, (double)m->lm_head.t->size, 5, [&](Enc &E) {
@@ -1831,7 +1949,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                     pr.cols = H; pr.row_bytes = m->lm_head.row_bytes(); pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1;
                     pr.xts[0] = pr.xts[1] = pr.xts[2] = 4 * H;
-                    E.use(pf_gemm(@"pf_q8"));
+                    E.use(pf_gemm(is_q6 ? @"pf_q6_K" : @"pf_q8"));
                     [E.e setBuffer:m->weights offset:0 atIndex:0];
                     for (int k = 1; k <= 3; k++) E.b(xb, k);
                     E.b(yb, 4); E.p(pr, 5);
