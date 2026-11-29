@@ -191,3 +191,34 @@ Names are `blk.N.*`, and the shapes listed are GGUF `ne` order (input dimension 
 - **Sliding visits (40):** a K/V ring buffer of 1024 × 8 heads × 128.
 - **Global visits (8):** layers 5 and 23 once each, and layers 11 and 17 three times each. Their K/V grows with context: 8 visits × 8 heads × 128 × 2 (K and V) = 16K values per token, which is 32 KB at fp16 and 8 KB at q4.
 - **Conv state (every visit):** 3 rows each of k (1024), v (1024), attention output (2304) and FFN output (2304).
+
+## Decode performance (Phase 3)
+
+Measured on an M5 Max with the Q4_K GGUF, greedy decode, everything in RAM, exact against the FP32 reference:
+
+| context | ms/token | tok/s |
+|---|---|---|
+| 1–64 | 12.6 | 79.5 |
+| ~1K | 15.7 | 63.6 |
+| ~4K | 18.1 | 55.2 |
+
+The Phase 2 baseline was 18.0 ms/token (55.5 tok/s) at short context and 59.8 ms (16.7 tok/s) at 4K.
+
+**What changed:**
+- **Fusion:** a visit is now about 9 dispatches, or 16 with a loop bank, down from about 55. Decode went from ~2,600 dispatches per token to ~620.
+  - `mixk` does the attention-residual mix together with its own `urms`, the block append, the RMSNorm epilogue and the inverse RMS of its output.
+  - `mvs` is a segmented Q8_0 matvec. It runs all of a visit's projections in one dispatch, and its epilogues fold in the output projection's post-conv and residual, and the softcap on the final logits.
+  - `qkv_post` handles per-head clip and RMS, the k/v convs with their state, the KV store and the relative-bias table.
+  - Attention applies the sigmoid gate directly.
+  - Gate/up does top-8 routing and the softcapped SwiGLU in the same kernel.
+  - Down sums over all 8 experts with their weights, then applies the post-conv and residual.
+  - The loop controllers are two dispatches for q, k and v together.
+- **Matrix-vector kernels:**
+  - Q8_0 computes 4 rows per SIMD group, with 4 lanes per block and `packed_char4` loads.
+  - Q4_K reads each block header as one `uint4`, with 16 values per lane per header and two superblocks per step.
+- **Attention:** split-K flash decoding, with 128-key chunks per KV head. Each lane scores its own key, and a combine pass merges the chunks with the sink.
+
+**Where it stands:**
+- **Bandwidth:** about 2.9 GB of weights are read per token. The output layer streams at ~510–580 GB/s, but the cold expert kernels manage only ~380–400 GB/s, which looks limited by scattered expert rows. A weight layout made for streaming, planned with Phase 4, is the next big gain for them.
+- **KV precision:** the KV cache stays FP32. FP16 (`kv_t` in the kernels) halves KV traffic but drifts by up to about 1 log-prob on some positions. It needs evaluating on real text alongside the Phase 5 KV work.
+- **Next levers:** speculative decoding (with the MTP head or the DSpark draft) needs a batched verify pass; GPU-side sampling with pipelined command buffers would save about 0.4 ms/token of CPU.

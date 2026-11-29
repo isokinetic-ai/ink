@@ -31,6 +31,15 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen);
 const float *ink_logits(const ink_session *s);
 // Seconds spent in the last ink_decode on the GPU.
 double ink_last_gpu_seconds(const ink_session *s);
+// With INK_PROFILE=1 in the environment: per-kernel GPU time summed over decoded tokens.
+// (Each dispatch is timed in its own encoder, so totals run higher than a normal decode.)
+size_t ink_profile_report(const ink_session *s, char *out, size_t outlen);
+// Times individual kernels on real weights and reports effective bandwidth.
+// With INK_DEBUG=1: the residual stream after each of the 48 visits for the last token ([48][2304]).
+const float *ink_debug_visits(const ink_session *s);
+// Debugging: a session buffer by name (mixed, proj, qn, rel, o, resid, y, router, act, slots, hb0..hb3, K0, V0).
+const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats);
+size_t ink_microbench(ink_model *model, char *out, size_t outlen);
 
 #ifdef __cplusplus
 }
