@@ -258,7 +258,15 @@ The learned drafter, DSpark, is described below.
 
 `ink_prefill(s, tokens, n, all_logits)` runs passes of up to 512 tokens.
 
-- **GEMMs:** `pf_q8` (dense Q8_0, segmented), `pf_router` (F32), `pf_gate_up` (Q4_K with fused SwiGLU) and `pf_down` (Q5_0) share one tile engine. Each threadgroup computes 64 weight rows × 32 tokens in FP32 `simdgroup_float8x8` multiply-accumulate. Weight tiles are dequantized into threadgroup memory 32 columns at a time.
+- **GEMMs:** `pf_q8` (dense Q8_0, segmented), `pf_router` (F32), `pf_gate_up` (Q4_K with fused SwiGLU) and `pf_down` (Q5_0) share one tile engine. Each threadgroup computes 64 weight rows × 32 tokens, 32 columns of K per step. Loaders split into `fetch`, which issues the next step's vectorized global reads before the current step's matmuls, and `deq`, which decodes into FP32 with the decode kernels' formulas.
+- **Tensor units:** the tiles run on the M5's GPU matrix units through Metal 4 `matmul2d` (MetalPerformancePrimitives), not `simdgroup_matrix`. Measured on M5 Max:
+  - half×half→float tensor ops: 60 TFLOPS (bf16 the same);
+  - `simdgroup_matrix`: 16 TFLOPS at any precision, the same as plain FP32 FMA, because it runs on the shader ALUs and dequantization competes with it.
+
+  Plain half tiles lose too much: the 48-visit loop amplifies the rounding into near-tie argmax flips. So by default (`INK_PF=exact`) both operands are split into hi and lo halves: x = xh + xl, and w·256 = wh + wl (the ×256 keeps wl clear of half underflow). One K=96 matmul per step computes `[xh | xh | xl] · [wh | wl | wh]ᵀ`. The dropped xl·wl term is about 2⁻²² relative, so results match the FP32 path to rounding.
+  - The router always uses the FP32 path, because it picks the experts.
+  - `INK_PF=fast` uses plain half tiles (K=32), about 1.5× faster still.
+  - `INK_PF=f32` uses the shader-ALU FP32 MMAs. It is bitwise identical to the previous prefill.
 - **Experts:** routing appends each assignment to its expert's list with atomics. `pf_plan` turns the lists into 32-assignment tiles and writes indirect dispatch arguments, so the expert GEMMs launch exactly the tiles needed with no CPU round trip.
 - **Attention:** `pf_attn2` is flash attention. 4 SIMD groups (32 queries of one head) share 16-key K/V tiles, output accumulators stay in registers, and the online-softmax rescale is a multiply by a diagonal matrix. The relative bias, sink and sliding-window mask are applied per row.
 - **Short convs** are FIR filters of their inputs, so they run in parallel over tokens (`pf_conv_post`, and the k/v convs inside `pf_qkv_post`). `pf_conv_save` then stores the last three inputs as the state.
@@ -270,15 +278,42 @@ Prefill is not bitwise identical to decode, and doesn't need to be. Against the 
 - The few larger log-prob differences (≤0.27) come from rounding flipping near-tied experts, the same MoE sensitivity seen between other paths.
 - `INK_DEBUG_ATTN_V1=1` selects the simpler 8-query attention kernel, which matches the reference to 4 decimals.
 
-**Measured (M5 Max, Q4_K):**
+**Accuracy** against the FP32 reference over 300 tokens of the code prompt:
 
-| prompt | before (16-token batched passes) | MMA prefill |
-|---|---|---|
-| 719 tokens (code) | 175 tok/s | 723 tok/s |
-| 1,024 tokens | — | 843 tok/s |
-| 4,000 tokens | — | 715 tok/s |
+| `INK_PF` | argmax | top-1 \|Δlogprob\| mean / max | worst top-5 \|Δ\| |
+|---|---|---|---|
+| `f32` | 300/300 | 0.0000 / 0.0000 | 0.0001 |
+| `exact` (default) | 300/300 | 0.0000 / 0.0000 | 0.0001 |
+| `fast` | 296/300 | 0.014 / 0.42 | 3.7 |
 
-**MMA tiles for decode?** On the output layer, the tile kernel takes 2.17 ms at 1 token (226 GB/s) against 0.88–0.97 ms for the decode matvec. Its time is flat from 1 to 16 tokens (2.20 ms at 16, where the batched matvec takes 5.7 ms), so it's limited by the weight-tile loader, which does scalar dequantization into threadgroup memory behind a barrier. Decode can adopt the tiles, keeping batch and decode bitwise identical with fast matmuls, once the loader streams at matvec speed. That would take vectorized, double-buffered tile loads, and it would speed up prefill too.
+Greedy generation of 200 tokens after the code, tool-call and prose prompts:
+- `exact` gives the same tokens as `f32` on all three.
+- `fast` diverges on two of the three.
+- Making any one GEMM kind lossy on its own (Q8, gate/up or down) already costs 0.1–0.4 log-prob, so the sensitivity isn't confined to one place.
+
+**Measured (M5 Max, Q4_K, tok/s; run-to-run noise about ±5%, thermal):**
+
+| prompt | `f32` | `exact` | `fast` |
+|---|---|---|---|
+| 719 tokens (code) | 721 | 862–898 | 1,323 |
+| 1,024 tokens | 781 | 940 | 1,407 |
+| 4,000 tokens | 667 | 701–772 | 1,005 |
+
+At 4,000 tokens, attention (`pf_attn2`, still shader-ALU MMAs) takes about a third of the time. The exact split triples the matmul work, which caps its gain over FP32 at about 1.5×.
+
+What was tried on the tile loader, all keeping FP32 output bitwise identical:
+- prefetching the next step into registers;
+- padding the tile rows against bank conflicts;
+- double-buffering the threadgroup tiles;
+- half-precision weight tiles.
+
+None of them helped by more than 3%. With dequantization and FP32 MMAs sharing the same ALUs, there is no latency left to hide.
+
+On the int8 path, the tensor units accept int8 quants directly (half×int8, 54 TFLOPS), but the per-block scale then has to be folded in every 32 columns. An elementwise pass over the cooperative accumulator costs about 2.5× the matmul, so the exact hi/lo split wins.
+
+The profiler bills `pf_conv_save` with the preceding kernels' tail: removing it doesn't change the total.
+
+**Tensor tiles for decode?** Not as they stand. The decode matvecs are bandwidth-bound (0.9 ms for the output layer, where a tile kernel took 2.2 ms at 1 token), and verify passes must stay bitwise identical to decode for exact speculation. Tensor-unit attention (`pf_attn2` on matmul2d with the same hi/lo split) is the next prefill lever.
 
 ## DSpark drafter
 

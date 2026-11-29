@@ -212,10 +212,24 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
     return true;
 }
 
+// Prefill GEMM variant (docs/INKLING.md, "Prefill"): INK_PF=exact (default; tensor units, hi/lo
+// split, matches FP32), fast (tensor units, plain half; small drift) or f32 (shader-ALU MMAs).
+static NSString *pf_gemm(NSString *name) {
+    static NSString *suffix = [] {
+        const char *v = getenv("INK_PF");
+        if (v && !strcmp(v, "fast")) return @"_fast";
+        if (v && !strcmp(v, "f32")) return @"_f32";
+        return @"";
+    }();
+    return [name stringByAppendingString:suffix];
+}
+
 static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     NSError *e = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.mathMode = MTLMathModeSafe;
+    if (@available(macOS 26.0, *)) opts.languageVersion = MTLLanguageVersion4_0;     // tensor ops (matmul2d) for the prefill GEMMs
+    else { snprintf(err, errlen, "ink needs macOS 26 (Metal 4 tensor ops)"); return false; }
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
     if (!lib) { snprintf(err, errlen, "Metal compile failed: %s", e.localizedDescription.UTF8String); return false; }
     m->pso = [NSMutableDictionary new];
@@ -1022,7 +1036,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
             pr.ntok = L; pr.yts = yts; pr.ep = ep;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
-            E.use(@"pf_q8");
+            E.use(pf_gemm(@"pf_q8"));
             W0(0);
             for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
             E.b(y, 4); E.p(pr, 5);
@@ -1139,11 +1153,11 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.tgs(L, 32);
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(), l.gate_up.row_bytes() * l.gate_up.rows(), PB, 0};
-                E.use(@"pf_gate_up");
+                E.use(pf_gemm(@"pf_gate_up"));
                 E.w(l.gate_up, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 PmoeParams dp{FF, FF, l.down.row_bytes(), l.down.row_bytes() * l.down.rows(), PB, 0};
-                E.use(@"pf_down");
+                E.use(pf_gemm(@"pf_down"));
                 E.w(l.down, 0); E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 E.use(@"pf_moe_sum");
@@ -1307,7 +1321,7 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
         pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
         for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
         memcpy(pr.seg, sg, sizeof sg);
-        E.use(@"pf_q8");
+        E.use(pf_gemm(@"pf_q8"));
         [E.e setBuffer:W offset:0 atIndex:0];
         for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         E.b(y, 4); E.p(pr, 5);
@@ -1668,7 +1682,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                     pr.cols = H; pr.row_bytes = m->lm_head.row_bytes(); pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1;
                     pr.xts[0] = pr.xts[1] = pr.xts[2] = 4 * H;
-                    E.use(@"pf_q8");
+                    E.use(pf_gemm(@"pf_q8"));
                     [E.e setBuffer:m->weights offset:0 atIndex:0];
                     for (int k = 1; k <= 3; k++) E.b(xb, k);
                     E.b(yb, 4); E.p(pr, 5);

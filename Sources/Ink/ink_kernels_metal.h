@@ -4,7 +4,10 @@
 R"INKMETAL(
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+using namespace mpp::tensor_ops;
 
 constant float EPS = 1e-6f;
 constant uint H = 2304;
@@ -1025,106 +1028,155 @@ kernel void moe_combine_b(device const float *z [[buffer(0)]], device const floa
     state[c] = s0; state[H + c] = s1; state[2 * H + c] = s2;
 }
 
-// ================================================================ prefill (MMA tiles)
-// GEMM tiles: 64 weight rows x 32 tokens per threadgroup (4 simdgroups, each 16 rows x 32 tokens as
-// 2 x 4 simdgroup_float8x8 accumulators). K advances 32 columns at a time; the weight tile is
-// dequantized into threadgroup memory Wt[64][32] and the token tile staged in Xt[32][32].
-constant uint PT = 32, PR = 64;
+// ================================================================ prefill (GEMM tiles)
+// GEMM tiles: 64 weight rows x 32 tokens per threadgroup of 4 simdgroups; K advances 32 columns
+// (one quant block) per step. The tiles run on the tensor units (gemm_tile_tc) by default, or on
+// shader-ALU simdgroup_float8x8 MMAs (gemm_tile, INK_PF=f32).
+constexpr constant uint PT = 32, PR = 64;
+constexpr constant uint WS = 36;   // FP32 path: threadgroup row stride for Wt/Xt; the padding spreads the tile writes over banks
+constexpr constant uint TGF = (PR + PT) * 96 / 2;   // threadgroup floats per GEMM kernel: the TC tiles (the largest), FP32 tiles or result
+constexpr constant float WSCALE = 256.f;   // TC path: weights are split as w * 256 so the lo half stays clear of half underflow
 
+// Loaders split into fetch (global reads into registers, issued before the current K-step's
+// matmuls so their latency overlaps the math) and deq (decode into 16 FP32 values). The decode
+// formulas match the decode kernels'. Thread tid owns weight row tid / 2, columns (tid % 2) * 16 .. +15,
+// and token tid / 4, columns (tid % 4) * 8 .. +7.
 struct XDense {
     device const float *x; uint xts; uint ntok; uint tok0;
-    void load(threadgroup float *Xt, uint tid, uint k0) const {
+    struct Raw { float4 a, b; };
+    void fetch(thread Raw &r, uint tid, uint k0) const {
         uint j = tid / 4, c = (tid % 4) * 8;
-        float4 a = 0.f, b = 0.f;
+        r.a = 0.f; r.b = 0.f;
         if (tok0 + j < ntok) {
             device const float4 *src = (device const float4 *)(x + (tok0 + j) * xts + k0 + c);
-            a = src[0]; b = src[1];
+            r.a = src[0]; r.b = src[1];
         }
-        *(threadgroup float4 *)(Xt + j * 32 + c) = a; *(threadgroup float4 *)(Xt + j * 32 + c + 4) = b;
     }
 };
 // Rows gathered through an assignment list (t * 8 + k); row = list[start + j] / div.
 struct XGather {
     device const float *x; uint xts; device const uint *list; uint start; uint count; uint div;
-    void load(threadgroup float *Xt, uint tid, uint k0) const {
+    struct Raw { float4 a, b; };
+    void fetch(thread Raw &r, uint tid, uint k0) const {
         uint j = tid / 4, c = (tid % 4) * 8;
-        float4 a = 0.f, b = 0.f;
+        r.a = 0.f; r.b = 0.f;
         if (start + j < count) {
             device const float4 *src = (device const float4 *)(x + (list[start + j] / div) * xts + k0 + c);
-            a = src[0]; b = src[1];
+            r.a = src[0]; r.b = src[1];
         }
-        *(threadgroup float4 *)(Xt + j * 32 + c) = a; *(threadgroup float4 *)(Xt + j * 32 + c + 4) = b;
     }
 };
 
-// Weight tile loaders: thread tid fills row tid / 2, columns (tid % 2) * 16 .. +15.
 struct WQ8 {
     device const char *base; ulong row_bytes; uint nvalid;
-    void load(threadgroup float *Wt, uint tid, uint k0) const {
+    struct Raw { half d; ushort q[8]; };        // Q8_0 blocks are 34 bytes, so quants are only 2-byte aligned
+    void fetch(thread Raw &r, uint tid, uint k0) const {
         uint i = tid / 2, h = (tid % 2) * 16;
-        threadgroup float *dst = Wt + i * 32 + h;
+        r.d = 0.h;
+        for (uint j = 0; j < 8; j++) r.q[j] = 0;
         if (i < nvalid) {
             device const block_q8_0 *b = (device const block_q8_0 *)(base + ulong(i) * row_bytes) + k0 / 32;
-            float d = float(b->d);
-            for (uint j = 0; j < 16; j++) dst[j] = d * float(b->qs[h + j]);
-        } else {
-            for (uint j = 0; j < 16; j++) dst[j] = 0.f;
+            r.d = b->d;
+            device const ushort *q = (device const ushort *)(b->qs + h);
+            for (uint j = 0; j < 8; j++) r.q[j] = q[j];
+        }
+    }
+    void deq(thread float *v, thread const Raw &r, uint, uint) const {
+        float d = float(r.d);
+        for (uint j = 0; j < 8; j++) {
+            char2 c = as_type<char2>(r.q[j]);
+            v[2 * j] = d * float(c.x); v[2 * j + 1] = d * float(c.y);
         }
     }
 };
 struct WF32 {
     device const char *base; ulong row_bytes; uint nvalid;
-    void load(threadgroup float *Wt, uint tid, uint k0) const {
+    struct Raw { float4 v[4]; };
+    void fetch(thread Raw &r, uint tid, uint k0) const {
         uint i = tid / 2, h = (tid % 2) * 16;
-        device const float *src = (device const float *)(base + ulong(i) * row_bytes) + k0 + h;
-        for (uint j = 0; j < 16; j++) Wt[i * 32 + h + j] = i < nvalid ? src[j] : 0.f;
+        device const float4 *src = (device const float4 *)((device const float *)(base + ulong(i) * row_bytes) + k0 + h);
+        for (uint j = 0; j < 4; j++) r.v[j] = i < nvalid ? src[j] : 0.f;
+    }
+    void deq(thread float *v, thread const Raw &r, uint, uint) const {
+        for (uint j = 0; j < 4; j++) for (uint c = 0; c < 4; c++) v[4 * j + c] = r.v[j][c];
     }
 };
 // Q4_K gate/up for units j0 .. j0+31: tile rows 0-31 are gate rows j0+i, rows 32-63 up rows ff+j0+i.
 struct WQ4KGlu {
     device const char *We; ulong row_bytes; uint j0; uint ff;
-    void load(threadgroup float *Wt, uint tid, uint k0) const {
+    // s0..s2: the scale bytes this 32-column sub-block needs (see get_scale_min_k4)
+    struct Raw { half d, dmin; uchar s0, s1, s2; uint4 q; };
+    void fetch(thread Raw &r, uint tid, uint k0) const {
         uint i = tid / 2, h = (tid % 2) * 16;
         uint row = i < 32 ? j0 + i : ff + j0 + (i - 32);
         uint sb = k0 / 256, js = (k0 % 256) / 32;
         device const block_q4_K *b = (device const block_q4_K *)(We + ulong(row) * row_bytes) + sb;
+        r.d = b->d; r.dmin = b->dmin;
+        if (js < 4) { r.s0 = b->scales[js]; r.s1 = b->scales[js + 4]; r.s2 = 0; }
+        else { r.s0 = b->scales[js + 4]; r.s1 = b->scales[js - 4]; r.s2 = b->scales[js]; }
+        r.q = *(device const uint4 *)(b->qs + (js / 2) * 32 + h);
+    }
+    void deq(thread float *v, thread const Raw &r, uint, uint k0) const {
+        uint js = (k0 % 256) / 32;
         float sc, m;
-        if (js < 4) { sc = float(b->scales[js] & 63); m = float(b->scales[js + 4] & 63); }
-        else { sc = float((b->scales[js + 4] & 0xF) | ((b->scales[js - 4] >> 6) << 4)); m = float((b->scales[js + 4] >> 4) | ((b->scales[js] >> 6) << 4)); }
-        float d = float(b->d) * sc, dm = float(b->dmin) * m;
-        device const uint8_t *q = b->qs + (js / 2) * 32 + h;
-        for (uint j = 0; j < 16; j++) Wt[i * 32 + h + j] = d * float((js & 1) ? (q[j] >> 4) : (q[j] & 0xF)) - dm;
+        if (js < 4) { sc = float(r.s0 & 63); m = float(r.s1 & 63); }
+        else { sc = float((r.s0 & 0xF) | ((r.s1 >> 6) << 4)); m = float((r.s0 >> 4) | ((r.s2 >> 6) << 4)); }
+        float d = float(r.d) * sc, dm = float(r.dmin) * m;
+        uint sh = (js & 1) ? 4 : 0;
+        for (uint w = 0; w < 4; w++) {
+            uint x = r.q[w];
+            for (uint j = 0; j < 4; j++) v[4 * w + j] = d * float((x >> (8 * j + sh)) & 0xF) - dm;
+        }
     }
 };
 struct WQ5 {
     device const char *We; ulong row_bytes; uint row0;
-    void load(threadgroup float *Wt, uint tid, uint k0) const {
-        uint i = tid / 2, h = tid % 2;
+    struct Raw { half d; ushort qh0, qh1; ushort q[8]; };     // 22-byte blocks: 2-byte aligned
+    void fetch(thread Raw &r, uint tid, uint k0) const {
+        uint i = tid / 2;
         device const block_q5_0 *b = (device const block_q5_0 *)(We + ulong(row0 + i) * row_bytes) + k0 / 32;
-        uint qh = uint(b->qh[0]) | (uint(b->qh[1]) << 8) | (uint(b->qh[2]) << 16) | (uint(b->qh[3]) << 24);
-        float d = float(b->d);
-        for (uint j = 0; j < 16; j++) {
-            int v = h ? int((b->qs[j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) : int((b->qs[j] & 0xF) | (((qh >> j) & 1) << 4));
-            Wt[i * 32 + h * 16 + j] = d * float(v - 16);
+        r.d = b->d;
+        device const ushort *qh = (device const ushort *)b->qh;
+        r.qh0 = qh[0]; r.qh1 = qh[1];
+        device const ushort *q = (device const ushort *)b->qs;
+        for (uint j = 0; j < 8; j++) r.q[j] = q[j];
+    }
+    void deq(thread float *v, thread const Raw &r, uint tid, uint) const {
+        uint h = tid % 2;
+        uint qh = (h ? uint(r.qh1) : uint(r.qh0));       // bits j (h = 0) or j + 16 (h = 1)
+        float d = float(r.d);
+        for (uint j = 0; j < 8; j++) {
+            uchar2 c = as_type<uchar2>(r.q[j]);
+            uint lo = h ? (c.x >> 4) : (c.x & 0xF), hi = h ? (c.y >> 4) : (c.y & 0xF);
+            v[2 * j] = d * float(int(lo | (((qh >> (2 * j)) & 1) << 4)) - 16);
+            v[2 * j + 1] = d * float(int(hi | (((qh >> (2 * j + 1)) & 1) << 4)) - 16);
         }
     }
 };
 
+// FP32 path (INK_PF_FP32=1): C = X . W^T for a 64-row x 32-token tile with simdgroup_float8x8 MMAs,
+// which run on the shader ALUs (16 TFLOPS on M5 Max). Threadgroup tiles Wt[64][WS], Xt[32][WS].
 template <typename WL, typename XL>
 inline void gemm_tile(thread const WL &wl, thread const XL &xl, uint K, threadgroup float *Wt, threadgroup float *Xt,
                       uint tid, uint sg, thread simdgroup_float8x8 *acc) {
     for (uint k = 0; k < 8; k++) acc[k] = simdgroup_float8x8(0.f);
+    typename WL::Raw wr; typename XL::Raw xr;
+    wl.fetch(wr, tid, 0); xl.fetch(xr, tid, 0);
+    uint wi = tid / 2, wh = (tid % 2) * 16, xj = tid / 4, xc = (tid % 4) * 8;
     for (uint k0 = 0; k0 < K; k0 += 32) {
-        wl.load(Wt, tid, k0);
-        xl.load(Xt, tid, k0);
+        float v[16];
+        wl.deq(v, wr, tid, k0);
+        for (uint j = 0; j < 16; j += 4) *(threadgroup float4 *)(Wt + wi * WS + wh + j) = float4(v[j], v[j + 1], v[j + 2], v[j + 3]);
+        *(threadgroup float4 *)(Xt + xj * WS + xc) = xr.a; *(threadgroup float4 *)(Xt + xj * WS + xc + 4) = xr.b;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 32 < K) { wl.fetch(wr, tid, k0 + 32); xl.fetch(xr, tid, k0 + 32); }
         for (uint kk = 0; kk < 4; kk++) {
             simdgroup_float8x8 b0, b1;
-            simdgroup_load(b0, Wt + (sg * 16) * 32 + kk * 8, 32, ulong2(0, 0), true);
-            simdgroup_load(b1, Wt + (sg * 16 + 8) * 32 + kk * 8, 32, ulong2(0, 0), true);
+            simdgroup_load(b0, Wt + (sg * 16) * WS + kk * 8, WS, ulong2(0, 0), true);
+            simdgroup_load(b1, Wt + (sg * 16 + 8) * WS + kk * 8, WS, ulong2(0, 0), true);
             for (uint tt = 0; tt < 4; tt++) {
                 simdgroup_float8x8 a;
-                simdgroup_load(a, Xt + tt * 8 * 32 + kk * 8, 32);
+                simdgroup_load(a, Xt + tt * 8 * WS + kk * 8, WS);
                 simdgroup_multiply_accumulate(acc[tt], a, b0, acc[tt]);
                 simdgroup_multiply_accumulate(acc[4 + tt], a, b1, acc[4 + tt]);
             }
@@ -1132,7 +1184,7 @@ inline void gemm_tile(thread const WL &wl, thread const XL &xl, uint K, threadgr
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
-// Store the 32-token x 64-row result into Ct[32][64] (aliases Wt after the K loop).
+// Store the 32-token x 64-row result into Ct[32][64] (aliases the tiles after the K loop).
 inline void gemm_store(thread simdgroup_float8x8 *acc, threadgroup float *Ct, uint sg) {
     for (uint tt = 0; tt < 4; tt++) {
         simdgroup_store(acc[tt], Ct + (tt * 8) * 64 + sg * 16, 64);
@@ -1141,16 +1193,82 @@ inline void gemm_store(thread simdgroup_float8x8 *acc, threadgroup float *Ct, ui
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// Tensor-unit paths: the same tile on the GPU's matrix units (Metal 4 matmul2d), half x half with
+// FP32 accumulation, ~60 TFLOPS on M5 Max against 16 for the shader-ALU MMAs.
+// - KS = 96, exact (default): both operands split into hi + lo halves (x = xh + xl, w * 256 = wh + wl,
+//   ~22 bits each), and one K = 96 matmul per 32-column step computes xh.wh + xh.wl + xl.wh as
+//   [xh | xh | xl] . [wh | wl | wh]^T. The dropped xl.wl term is ~2^-22 relative, so results match the
+//   FP32 path to rounding. Costs 3x the matmul work.
+// - KS = 32, fast: plain half tiles. ~1.5x faster again, but the 48-visit loop amplifies the half
+//   rounding: a few near-tied argmax flips per 300 tokens, mean top-1 drift ~0.01 log-prob.
+// sm (TGF floats): the half tiles Wt (64 x KS) and Xt (32 x KS) during the K loop, then the
+// 32-token x 64-row FP32 result Ct[t * 64 + r].
+template <uint KS, typename WL, typename XL>
+inline void gemm_tile_tc(thread const WL &wl, thread const XL &xl, uint K, threadgroup float *sm, uint tid) {
+    threadgroup half *Wt = (threadgroup half *)sm, *Xt = Wt + PR * KS;
+    constexpr auto desc = matmul2d_descriptor(PT, PR, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tX = tensor<threadgroup half, extents<int32_t, KS, PT>, tensor_inline>(Xt, extents<int32_t, KS, PT>());   // (k, token)
+    auto tW = tensor<threadgroup half, extents<int32_t, KS, PR>, tensor_inline>(Wt, extents<int32_t, KS, PR>());   // (k, row), transposed
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.f;
+    typename WL::Raw wr; typename XL::Raw xr;
+    wl.fetch(wr, tid, 0); xl.fetch(xr, tid, 0);
+    uint wo = (tid / 2) * KS + (tid % 2) * 16, xo = (tid / 4) * KS + (tid % 4) * 8;
+    for (uint k0 = 0; k0 < K; k0 += 32) {
+        float v[16];
+        wl.deq(v, wr, tid, k0);
+        for (uint j = 0; j < 16; j += 4) {
+            float4 w = float4(v[j], v[j + 1], v[j + 2], v[j + 3]) * WSCALE;
+            half4 hi = half4(w), lo = half4(w - float4(hi));
+            *(threadgroup half4 *)(Wt + wo + j) = hi;
+            if (KS == 96) { *(threadgroup half4 *)(Wt + wo + 32 + j) = lo; *(threadgroup half4 *)(Wt + wo + 64 + j) = hi; }
+        }
+        half4 ha = half4(xr.a), hb = half4(xr.b);
+        *(threadgroup half4 *)(Xt + xo) = ha; *(threadgroup half4 *)(Xt + xo + 4) = hb;
+        if (KS == 96) {
+            *(threadgroup half4 *)(Xt + xo + 32) = ha; *(threadgroup half4 *)(Xt + xo + 36) = hb;
+            *(threadgroup half4 *)(Xt + xo + 64) = half4(xr.a - float4(ha)); *(threadgroup half4 *)(Xt + xo + 68) = half4(xr.b - float4(hb));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 32 < K) { wl.fetch(wr, tid, k0 + 32); xl.fetch(xr, tid, k0 + 32); }
+        op.run(tX, tW, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] *= 1.f / WSCALE;
+    auto tC = tensor<threadgroup float, extents<int32_t, PR, PT>, tensor_inline>(sm, extents<int32_t, PR, PT>());  // (row, token)
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Each GEMM kernel is a template on the tile path (INK_PF selects it): host name pf_* is the exact
+// tensor-unit path (default), pf_*_fast the plain-half one, pf_*_f32 the shader-ALU FP32 one.
+enum : uint { PF_F32 = 0, PF_EXACT = 1, PF_FAST = 2 };
+template <uint MODE, typename WL, typename XL>
+inline void gemm_run(thread const WL &wl, thread const XL &xl, uint K, threadgroup float *sm, uint tid, uint sg) {
+    if constexpr (MODE == PF_EXACT) {
+        gemm_tile_tc<96>(wl, xl, K, sm, tid);
+    } else if constexpr (MODE == PF_FAST) {
+        gemm_tile_tc<32>(wl, xl, K, sm, tid);
+    } else {
+        simdgroup_float8x8 acc[8];
+        gemm_tile(wl, xl, K, sm, sm + PR * WS, tid, sg, acc);
+        gemm_store(acc, sm, sg);
+    }
+}
+
 // Dense segmented Q8_0 (segments host-aligned to 64 rows): grid (row tiles, token tiles).
 // ep 0: y[t * yts + out_off + row]; ep 1: final logits (softcap, padded vocab -inf).
 struct PSEG { uint ntok; uint cols; ulong row_bytes; uint xts[3]; uint yts; uint nseg; uint ep; SEG seg[8]; };
+template <uint MODE>
 kernel void pf_q8(device const char *W [[buffer(0)]], device const float *x0 [[buffer(1)]],
                   device const float *x1 [[buffer(2)]], device const float *x2 [[buffer(3)]],
                   device float *y [[buffer(4)]], constant PSEG &p [[buffer(5)]],
                   uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                   uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float Wt[PR * 32];
-    threadgroup float Xt[PT * 32];
+    threadgroup float sm[TGF];
     uint row_tg = tgp.x * PR, tok0 = tgp.y * PT;
     uint k = 0;
     while (k + 1 < p.nseg && row_tg >= p.seg[k + 1].row0) k++;
@@ -1160,84 +1278,83 @@ kernel void pf_q8(device const char *W [[buffer(0)]], device const float *x0 [[b
     if (nvalid == 0) return;
     WQ8 wl{W + s.w_off + ulong(local0) * p.row_bytes, p.row_bytes, nvalid};
     XDense xl{s.in == 0 ? x0 : s.in == 1 ? x1 : x2, p.xts[s.in], p.ntok, tok0};
-    simdgroup_float8x8 acc[8];
-    gemm_tile(wl, xl, p.cols, Wt, Xt, tid, sg, acc);
-    gemm_store(acc, Wt, sg);
+    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
         if (tok0 + t >= p.ntok || r >= nvalid) continue;
-        float v = Wt[t * 64 + r];
+        float v = sm[t * 64 + r];
         uint row = local0 + r;
         if (p.ep == 0) y[(tok0 + t) * p.yts + s.out_off + row] = v;
         else y[(tok0 + t) * p.yts + row] = row < 200058 ? softcap(v, 30.f) : -INFINITY;
     }
 }
 
-// Router (F32, 128 rows): y[t * 128 + row]. grid (2, token tiles).
+// Router (F32, 128 rows): y[t * 128 + row]. grid (2, token tiles). Always the FP32 path: routing
+// decides expert choice, so it keeps full precision.
 kernel void pf_router(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                       device float *y [[buffer(2)]], constant uint2 &p [[buffer(3)]],     // ntok, xts
                       uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float Wt[PR * 32];
-    threadgroup float Xt[PT * 32];
+    threadgroup float sm[TGF];
     uint row0 = tgp.x * PR, tok0 = tgp.y * PT;
     WF32 wl{W + ulong(row0) * H * 4, ulong(H) * 4, PR};
     XDense xl{x, p.y, p.x, tok0};
-    simdgroup_float8x8 acc[8];
-    gemm_tile(wl, xl, H, Wt, Xt, tid, sg, acc);
-    gemm_store(acc, Wt, sg);
+    gemm_run<PF_F32>(wl, xl, H, sm, tid, sg);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
-        if (tok0 + t < p.x) y[(tok0 + t) * 128 + row0 + r] = Wt[t * 64 + r];
+        if (tok0 + t < p.x) y[(tok0 + t) * 128 + row0 + r] = sm[t * 64 + r];
     }
 }
 
 // Grouped expert GEMMs. tiles[k] = (expert, start) over each expert's assignment list (32 per tile).
 struct PMOE { uint ff; uint xts; ulong row_bytes; ulong expert_stride; uint cap; uint pad; };
+template <uint MODE>
 kernel void pf_gate_up(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                        device float *act [[buffer(2)]], constant PMOE &p [[buffer(3)]],
                        device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
                        device const uint2 *tiles [[buffer(6)]],
                        uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float Wt[PR * 32];
-    threadgroup float Xt[PT * 32];
+    threadgroup float sm[TGF];
     uint2 tl = tiles[tgp.x];
     uint e = tl.x, start = tl.y, n = counts[e], j0 = tgp.y * 32;
     device const uint *list = lists + e * p.cap;
     WQ4KGlu wl{W + ulong(e) * p.expert_stride, p.row_bytes, j0, p.ff};
     XGather xl{x, p.xts, list, start, n, 8};
-    simdgroup_float8x8 acc[8];
-    gemm_tile(wl, xl, H, Wt, Xt, tid, sg, acc);
-    gemm_store(acc, Wt, sg);
+    gemm_run<MODE>(wl, xl, H, sm, tid, sg);
     for (uint i = tid; i < PT * 32; i += 128) {
         uint t = i / 32, u = i % 32;
         if (start + t >= n) continue;
-        float g = Wt[t * 64 + u], up = Wt[t * 64 + 32 + u];
+        float g = sm[t * 64 + u], up = sm[t * 64 + 32 + u];
         act[list[start + t] * p.ff + j0 + u] = softcap(g, 4.f) * sigm(g) * softcap(up, 25.f);
     }
 }
+template <uint MODE>
 kernel void pf_down(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                     device float *z [[buffer(2)]], constant PMOE &p [[buffer(3)]],
                     device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
                     device const uint2 *tiles [[buffer(6)]],
                     uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float Wt[PR * 32];
-    threadgroup float Xt[PT * 32];
+    threadgroup float sm[TGF];
     uint2 tl = tiles[tgp.x];
     uint e = tl.x, start = tl.y, n = counts[e], row0 = tgp.y * PR;
     device const uint *list = lists + e * p.cap;
     WQ5 wl{W + ulong(e) * p.expert_stride, p.row_bytes, row0};
     XGather xl{act, p.ff, list, start, n, 1};
-    simdgroup_float8x8 acc[8];
-    gemm_tile(wl, xl, p.ff, Wt, Xt, tid, sg, acc);
-    gemm_store(acc, Wt, sg);
+    gemm_run<MODE>(wl, xl, p.ff, sm, tid, sg);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
-        if (start + t < n) z[list[start + t] * H + row0 + r] = Wt[t * 64 + r];
+        if (start + t < n) z[list[start + t] * H + row0 + r] = sm[t * 64 + r];
     }
 }
+#define PF_INST(name, ...) \
+    template [[host_name(#name)]] kernel void name<PF_EXACT>(__VA_ARGS__); \
+    template [[host_name(#name "_fast")]] kernel void name<PF_FAST>(__VA_ARGS__); \
+    template [[host_name(#name "_f32")]] kernel void name<PF_F32>(__VA_ARGS__);
+PF_INST(pf_q8, device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint, uint)
+PF_INST(pf_gate_up, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, uint2, uint, uint)
+PF_INST(pf_down, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, uint2, uint, uint)
 
 // Routing for prefill: grid (L) x 32. counts must be zeroed first (pf_clear).
 kernel void pf_clear(device uint *counts [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < 128) counts[i] = 0; }
