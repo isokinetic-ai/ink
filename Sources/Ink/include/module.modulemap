@@ -1,0 +1,4 @@
+module Ink {
+    header "ink.h"
+    export *
+}
