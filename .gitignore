@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+__pycache__/
+*.gguf
+*.inkx
+*.f32
+*.bin

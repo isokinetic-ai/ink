@@ -365,7 +365,7 @@ A draft costs about 5.2 ms of GPU time for 7 tokens:
 - 1.3 ms for the 7 `markov_w2` steps (about 570 GB/s);
 - 0.2 ms for the joint projections.
 
-On free text, probes and the occasional verify cost about 7%. iso can leave the drafter off for sessions that are mostly prose.
+On free text, probes and the occasional verify cost about 7%. A host app can leave the drafter off for sessions that are mostly prose.
 
 **Next steps:**
 - A faster MMA tile loader, for prefill, decode, verify passes and the drafter's batched matmuls (all compute- or loader-bound at small token counts).

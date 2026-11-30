@@ -19,6 +19,10 @@
 #include "gguf.h"
 #include "ink.h"
 
+#if !__has_feature(objc_arc)
+#error "ink_engine.mm must be compiled with ARC (-fobjc-arc)"
+#endif
+
 static const char *kKernelSource =
 #include "ink_kernels_metal.h"
     ;
