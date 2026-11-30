@@ -21,10 +21,10 @@ To add a machine, run these and send a PR with a new section like the one below:
 |---|---|---|---|
 | Decode, short context | 100 tok/s (103 GPU) | 87 tok/s | 42 tok/s |
 | Decode at 4K / 16K context | 90 / 81 tok/s | 75 / 70 tok/s | |
-| Batched forward, 8 tokens per pass | 214 tok/s | 205 tok/s | |
+| Batched forward, 8 tokens per pass | 258–262 tok/s (265 GPU) | 218–222 tok/s | |
 | Prefill 1K tokens, exact / fast | 1192 / 2296 tok/s GPU (901 / 1760 warm) | 893 / 1801 tok/s | 737 tok/s |
 | Prefill 16K tokens, exact / fast | 688 / 1796 tok/s | 665 / 1220 tok/s | |
-| Code prompt, 128 new tokens: plain / DSpark | 93 / 106–113 tok/s | 80 / 86–99 tok/s | |
+| 128 new tokens: plain / DSpark (prose / code / JSON) | 97 / 115 / 156 / 199 tok/s GPU | 80 / 86–99 tok/s | |
 
 ### SSD streaming (IQ2_M)
 

@@ -3164,10 +3164,17 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
     st->prefill_gpu_seconds = gpu;
     int produced = 0;
     auto is_stop = [&](int t) { for (int k = 0; k < n_stop; k++) if (stop[k] == t) return true; return false; };
-    // Adaptive draft length and online verify-cost calibration. Output is identical either way.
+    // Adaptive draft length and online verify-cost calibration (scale-invariant across M4/M5 and streaming).
+    // Output is identical regardless of draft length.
+    auto wall_ms = []() -> double {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+    };
     int k_now = std::min(spec_k, s->dr ? spec_k : 4), misses = 0, cooldown = 0, backoff = 0;
-    double dec_ms_ema = 12.5;
-    float extra[DBLOCK + 1] = {0, 0.15f, 0.45f, 0.78f, 1.10f, 1.45f, 1.80f, 2.10f, 2.40f};
+    bool have_dec_ms = false;
+    double dec_ms_ema = 0.0;
+    float extra[DBLOCK + 1] = {0, 0.12f, 0.35f, 0.60f, 0.85f, 1.15f, 1.45f, 1.75f, 2.05f};
     while (produced < max_new) {
         out[produced++] = next;
         hist.push_back(next);
@@ -3191,12 +3198,13 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                     if (nd < 0) { restore_greedy(); return -1; }
                     gpu += s->gpu_seconds;
                     st->draft_gpu_seconds += s->gpu_seconds;
-                    float cum = 1.f, gain = 0.f, best = 0.f;
+                    float cum = 1.f, gain = 0.f, best_rate = 1.0f;
                     int keep = 0;
                     for (int j = 0; j < nd; j++) {
                         cum *= conf[j];
-                        gain += cum * cum * cum * cum;
-                        if (gain - extra[1 + j + 1] > best) { best = gain - extra[1 + j + 1]; keep = j + 1; }
+                        gain += cum;
+                        float rate = (1.0f + gain) / (1.0f + extra[1 + j + 1]);
+                        if (rate > best_rate) { best_rate = rate; keep = j + 1; }
                     }
                     nd = keep;
                     if (nd == 0) { cooldown = 1 << std::min(backoff, 4); backoff++; }
@@ -3209,16 +3217,21 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         }
         if (cooldown > 0) cooldown--;
         if (nd == 0) {
+            double t0 = wall_ms();
             if (ink_decode(s, next, err, errlen)) { restore_greedy(); return -1; }
-            dec_ms_ema = 0.7 * dec_ms_ema + 0.3 * (s->gpu_seconds * 1000.0);
+            double dt = wall_ms() - t0;
+            dec_ms_ema = have_dec_ms ? (0.7 * dec_ms_ema + 0.3 * dt) : dt;
+            have_dec_ms = true;
             st->passes++;
             gpu += s->gpu_seconds;
             next = gpu_toks[0];
             continue;
         }
+        double t0 = wall_ms();
         if (ink_forward(s, batch, 1 + nd, err, errlen)) { restore_greedy(); return -1; }
-        if (1 + nd <= (int)DBLOCK && dec_ms_ema > 0.1) {
-            float obs = (float)std::max(0.0, s->gpu_seconds * 1000.0 / dec_ms_ema - 1.0);
+        double dt = wall_ms() - t0;
+        if (1 + nd <= (int)DBLOCK && have_dec_ms && dec_ms_ema > 0.1) {
+            float obs = (float)std::max(0.05, std::min(4.0, dt / dec_ms_ema - 1.0));
             extra[1 + nd] = 0.75f * extra[1 + nd] + 0.25f * obs;
         }
         st->passes++; st->drafted += nd;

@@ -1327,24 +1327,39 @@ kernel void mvs_b_t(device const char *W [[buffer(0)]], device const float *x0 [
     uint xts = p.xts[s.in];
     uint nb = p.cols / 32, part = lane & 3, L = p.L;
     float acc[R][MAXT];
-    for (uint r = 0; r < R; r++) for (uint t = 0; t < MAXT; t++) acc[r][t] = 0.f;
+    #pragma unroll
+    for (uint r = 0; r < R; r++) {
+        #pragma unroll
+        for (uint t = 0; t < MAXT; t++) acc[r][t] = 0.f;
+    }
     if (active) {
         device const char *wbase = W + s.w_off + ulong(local0) * p.row_bytes;
         for (uint ib = lane >> 2; ib < nb; ib += 8) {
             float wd[R]; float4 wa[R], wb[R];
+            #pragma unroll
             for (uint r = 0; r < R; r++) {
                 device const block_q8_0 *bk = (device const block_q8_0 *)(wbase + ulong(r) * p.row_bytes) + ib;
                 device const packed_char4 *qq = (device const packed_char4 *)(bk->qs + part * 8);
                 wd[r] = float(bk->d); wa[r] = float4(char4(qq[0])); wb[r] = float4(char4(qq[1]));
             }
             uint xoff = ib * 32 + part * 8;
-            for (uint t = 0; t < L; t++) {
+            #pragma unroll
+            for (uint t = 0; t < MAXT; t++) {
+                if (t >= L) break;
                 device const float4 *xv = (device const float4 *)(xs + t * xts + xoff);
                 float4 xa = xv[0], xb = xv[1];
+                #pragma unroll
                 for (uint r = 0; r < R; r++) acc[r][t] += wd[r] * (dot(wa[r], xa) + dot(wb[r], xb));
             }
         }
-        for (uint r = 0; r < R; r++) for (uint t = 0; t < L; t++) acc[r][t] = simd_sum(acc[r][t]);
+        #pragma unroll
+        for (uint r = 0; r < R; r++) {
+            #pragma unroll
+            for (uint t = 0; t < MAXT; t++) {
+                if (t >= L) break;
+                acc[r][t] = simd_sum(acc[r][t]);
+            }
+        }
     }
     if (p.ep == 1 || p.ep == 4) {
         uint nparts = p.total_rows / (4 * R);
@@ -1418,30 +1433,52 @@ kernel void lm_head_q6_K_b_t(device const char *W [[buffer(0)]], device const fl
     uint qh_sh0 = 2 * qp, qh_sh1 = 4 + 2 * qp;
     uint nsb = p.cols / 256;
     float acc[R][MAXT];
-    for (uint r = 0; r < R; r++) for (uint t = 0; t < MAXT; t++) acc[r][t] = 0.f;
+    #pragma unroll
+    for (uint r = 0; r < R; r++) {
+        #pragma unroll
+        for (uint t = 0; t < MAXT; t++) acc[r][t] = 0.f;
+    }
     if (active) {
         device const char *wbase = W + s.w_off + ulong(local0) * p.row_bytes;
         for (uint sb = 0; sb < nsb; sb++) {
-            float4 wa[R], wb[R];
+            half dh[R]; uchar4 qlr[R], qhr[R]; char sc0r[R], sc1r[R];
+            #pragma unroll
             for (uint r = 0; r < R; r++) {
                 device const block_q6_K *bk = (device const block_q6_K *)(wbase + ulong(r) * p.row_bytes) + sb;
-                float d = float(bk->d);
-                uchar4 ql = uchar4(*(device const packed_uchar4 *)(bk->ql + ql_off));
-                uchar4 qh = uchar4(*(device const packed_uchar4 *)(bk->qh + qh_off));
-                float ds0 = d * float(bk->scales[sc_off]);
-                float ds1 = d * float(bk->scales[sc_off + 4]);
-                wa[r] = float4(int4((ql & 0xF) | (((qh >> qh_sh0) & 3) << 4)) - 32) * ds0;
-                wb[r] = float4(int4((ql >>  4) | (((qh >> qh_sh1) & 3) << 4)) - 32) * ds1;
+                dh[r] = bk->d;
+                qlr[r] = uchar4(*(device const packed_uchar4 *)(bk->ql + ql_off));
+                qhr[r] = uchar4(*(device const packed_uchar4 *)(bk->qh + qh_off));
+                sc0r[r] = bk->scales[sc_off];
+                sc1r[r] = bk->scales[sc_off + 4];
+            }
+            float4 wa[R], wb[R];
+            #pragma unroll
+            for (uint r = 0; r < R; r++) {
+                float d = float(dh[r]);
+                float ds0 = d * float(sc0r[r]);
+                float ds1 = d * float(sc1r[r]);
+                wa[r] = float4(int4((qlr[r] & 0xF) | (((qhr[r] >> qh_sh0) & 3) << 4)) - 32) * ds0;
+                wb[r] = float4(int4((qlr[r] >>  4) | (((qhr[r] >> qh_sh1) & 3) << 4)) - 32) * ds1;
             }
             uint xoff = sb * 256 + n * 128 + 32 * qp + l;
-            for (uint t = 0; t < L; t++) {
+            #pragma unroll
+            for (uint t = 0; t < MAXT; t++) {
+                if (t >= L) break;
                 device const float *xb = x0 + t * xts + xoff;
                 float4 xa = *(device const float4 *)(xb);
                 float4 xb4 = *(device const float4 *)(xb + 64);
+                #pragma unroll
                 for (uint r = 0; r < R; r++) acc[r][t] += dot(wa[r], xa) + dot(wb[r], xb4);
             }
         }
-        for (uint r = 0; r < R; r++) for (uint t = 0; t < L; t++) acc[r][t] = simd_sum(acc[r][t]);
+        #pragma unroll
+        for (uint r = 0; r < R; r++) {
+            #pragma unroll
+            for (uint t = 0; t < MAXT; t++) {
+                if (t >= L) break;
+                acc[r][t] = simd_sum(acc[r][t]);
+            }
+        }
     }
     if (p.ep == 0) {
         if (lane != 0) return;
@@ -1811,20 +1848,24 @@ kernel void moe_gate_up_b(device const char *W [[buffer(0)]], device const float
     uint half_ = lane >> 4, g = (lane >> 2) & 3, l0 = (lane & 3) * 8;
     uint j1 = 2 * g, j2 = 2 * g + 1;
     uint nsb = p.cols / 256;
-    for (uint base = 0; base < n; base += 4) {
-        uint m = min(4u, n - base);
-        uint asgn[4];
-        for (uint i = 0; i < m; i++) asgn[i] = lists[e * 128 + base + i];
-        float acc[4][4];
-        for (uint r = 0; r < 4; r++) for (uint i = 0; i < 4; i++) acc[r][i] = 0.f;
+    if (n == 1) {
+        uint asgn0 = lists[e * 128];
+        device const float *xb0 = x + (asgn0 / 8) * xts;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
         for (uint sb = half_; sb < nsb; sb += 2) {
+            device const float *xb = xb0 + sb * 256;
+            float4 xl0 = *(device const float4 *)(xb + j1 * 32 + l0), xl1 = *(device const float4 *)(xb + j1 * 32 + l0 + 4);
+            float4 xh0 = *(device const float4 *)(xb + j2 * 32 + l0), xh1 = *(device const float4 *)(xb + j2 * 32 + l0 + 4);
+            float slo = dot(xl0 + xl1, float4(1.f)), shi = dot(xh0 + xh1, float4(1.f));
             uint4 hds[4]; uint2 qss[4];
+            #pragma unroll
             for (uint r = 0; r < 4; r++) {
                 uint row = r < 2 ? j + r : p.ff + j + (r - 2);
                 device const char *bk = We + ulong(row) * p.row_bytes + sb * 144;
                 hds[r] = *(device const uint4 *)bk;
                 qss[r] = *(device const uint2 *)(bk + 16 + g * 32 + l0);
             }
+            #pragma unroll
             for (uint r = 0; r < 4; r++) {
                 uint4 hd = hds[r];
                 half2 dd = as_type<half2>(hd.x);
@@ -1842,18 +1883,77 @@ kernel void moe_gate_up_b(device const char *W [[buffer(0)]], device const float
                 uchar4 a = as_type<uchar4>(qss[r].x), b = as_type<uchar4>(qss[r].y);
                 float4 wl0 = float4(a & 0xF), wl1 = float4(b & 0xF), wh0 = float4(a >> 4), wh1 = float4(b >> 4);
                 float d = float(dd.x), dm = float(dd.y);
-                for (uint i = 0; i < m; i++) {
-                    device const float *xb = x + (asgn[i] / 8) * xts + sb * 256;
-                    float4 xl0 = *(device const float4 *)(xb + j1 * 32 + l0), xl1 = *(device const float4 *)(xb + j1 * 32 + l0 + 4);
-                    float4 xh0 = *(device const float4 *)(xb + j2 * 32 + l0), xh1 = *(device const float4 *)(xb + j2 * 32 + l0 + 4);
-                    float slo = dot(xl0 + xl1, float4(1.f)), shi = dot(xh0 + xh1, float4(1.f));
-                    float lo = dot(wl0, xl0) + dot(wl1, xl1);
-                    float hi = dot(wh0, xh0) + dot(wh1, xh1);
-                    acc[r][i] += d * (sc1 * lo + sc2 * hi) - dm * (m1 * slo + m2 * shi);
+                float lo = dot(wl0, xl0) + dot(wl1, xl1);
+                float hi = dot(wh0, xh0) + dot(wh1, xh1);
+                acc[r] += d * (sc1 * lo + sc2 * hi) - dm * (m1 * slo + m2 * shi);
+            }
+        }
+        float a0 = simd_sum(acc[0]), a1 = simd_sum(acc[1]), u0 = simd_sum(acc[2]), u1 = simd_sum(acc[3]);
+        if (lane < 2) {
+            float gt = lane ? a1 : a0, up = lane ? u1 : u0;
+            act[asgn0 * p.ff + j + lane] = softcap(gt, 4.f) * sigm(gt) * softcap(up, 25.f);
+        }
+        return;
+    }
+    for (uint base = 0; base < n; base += 4) {
+        uint m = min(4u, n - base);
+        uint asgn[4], xoff[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            uint a = lists[e * 128 + base + (i < m ? i : 0)];
+            asgn[i] = a;
+            xoff[i] = (a / 8) * xts;
+        }
+        float acc[4][4];
+        #pragma unroll
+        for (uint r = 0; r < 4; r++) {
+            #pragma unroll
+            for (uint i = 0; i < 4; i++) acc[r][i] = 0.f;
+        }
+        for (uint sb = half_; sb < nsb; sb += 2) {
+            uint4 hds[4]; uint2 qss[4];
+            #pragma unroll
+            for (uint r = 0; r < 4; r++) {
+                uint row = r < 2 ? j + r : p.ff + j + (r - 2);
+                device const char *bk = We + ulong(row) * p.row_bytes + sb * 144;
+                hds[r] = *(device const uint4 *)bk;
+                qss[r] = *(device const uint2 *)(bk + 16 + g * 32 + l0);
+            }
+            #pragma unroll
+            for (uint r = 0; r < 4; r++) {
+                uint4 hd = hds[r];
+                half2 dd = as_type<half2>(hd.x);
+                uint3 q = hd.yzw;
+                float sc1, m1, sc2, m2;
+                if (g < 2) {
+                    sc1 = float(kbyte(q, j1) & 63); m1 = float(kbyte(q, j1 + 4) & 63);
+                    sc2 = float(kbyte(q, j2) & 63); m2 = float(kbyte(q, j2 + 4) & 63);
+                } else {
+                    sc1 = float((kbyte(q, j1 + 4) & 0xF) | ((kbyte(q, j1 - 4) >> 6) << 4));
+                    m1  = float((kbyte(q, j1 + 4) >> 4) | ((kbyte(q, j1) >> 6) << 4));
+                    sc2 = float((kbyte(q, j2 + 4) & 0xF) | ((kbyte(q, j2 - 4) >> 6) << 4));
+                    m2  = float((kbyte(q, j2 + 4) >> 4) | ((kbyte(q, j2) >> 6) << 4));
+                }
+                uchar4 a = as_type<uchar4>(qss[r].x), b = as_type<uchar4>(qss[r].y);
+                float4 wl0 = float4(a & 0xF), wl1 = float4(b & 0xF), wh0 = float4(a >> 4), wh1 = float4(b >> 4);
+                float d = float(dd.x), dm = float(dd.y);
+                #pragma unroll
+                for (uint i = 0; i < 4; i++) {
+                    if (i < m) {
+                        device const float *xb = x + xoff[i] + sb * 256;
+                        float4 xl0 = *(device const float4 *)(xb + j1 * 32 + l0), xl1 = *(device const float4 *)(xb + j1 * 32 + l0 + 4);
+                        float4 xh0 = *(device const float4 *)(xb + j2 * 32 + l0), xh1 = *(device const float4 *)(xb + j2 * 32 + l0 + 4);
+                        float slo = dot(xl0 + xl1, float4(1.f)), shi = dot(xh0 + xh1, float4(1.f));
+                        float lo = dot(wl0, xl0) + dot(wl1, xl1);
+                        float hi = dot(wh0, xh0) + dot(wh1, xh1);
+                        acc[r][i] += d * (sc1 * lo + sc2 * hi) - dm * (m1 * slo + m2 * shi);
+                    }
                 }
             }
         }
-        for (uint i = 0; i < m; i++) {
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (i >= m) break;
             float a0 = simd_sum(acc[0][i]), a1 = simd_sum(acc[1][i]), u0 = simd_sum(acc[2][i]), u1 = simd_sum(acc[3][i]);
             if (lane < 2) {
                 float gt = lane ? a1 : a0, up = lane ? u1 : u0;
@@ -1879,10 +1979,42 @@ kernel void moe_down_b(device const char *W [[buffer(0)]], device const float *a
     device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     device const block_q5_0 *bk0 = (device const block_q5_0 *)(We + ulong(row0) * p.row_bytes);
     device const block_q5_0 *bk1 = (device const block_q5_0 *)(We + ulong(row0 + 1) * p.row_bytes);
+    if (n == 1) {
+        uint asgn0 = lists[e * 128];
+        device const float *ab0 = act + asgn0 * p.ff;
+        float acc0 = 0.f, acc1 = 0.f;
+        for (uint ib = lane >> 2; ib < nb; ib += 8) {
+            device const block_q5_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
+            half d0h = b0->d, d1h = b1->d;
+            device const ushort *qh0p = (device const ushort *)b0->qh;
+            device const ushort *qh1p = (device const ushort *)b1->qh;
+            uint qh0 = uint(qh0p[0]) | (uint(qh0p[1]) << 16);
+            uint qh1 = uint(qh1p[0]) | (uint(qh1p[1]) << 16);
+            uchar4 q0 = uchar4(*(device const packed_uchar4 *)(b0->qs + sh));
+            uchar4 q1 = uchar4(*(device const packed_uchar4 *)(b1->qs + sh));
+            float d0 = float(d0h), d1 = float(d1h);
+            float4 lo0 = float4(float((q0.x & 0xF) | (((qh0 >> (sh + 0)) & 1) << 4)), float((q0.y & 0xF) | (((qh0 >> (sh + 1)) & 1) << 4)),
+                                float((q0.z & 0xF) | (((qh0 >> (sh + 2)) & 1) << 4)), float((q0.w & 0xF) | (((qh0 >> (sh + 3)) & 1) << 4))) - 16.f;
+            float4 hi0 = float4(float((q0.x >> 4) | (((qh0 >> (sh + 16)) & 1) << 4)), float((q0.y >> 4) | (((qh0 >> (sh + 17)) & 1) << 4)),
+                                float((q0.z >> 4) | (((qh0 >> (sh + 18)) & 1) << 4)), float((q0.w >> 4) | (((qh0 >> (sh + 19)) & 1) << 4))) - 16.f;
+            float4 lo1 = float4(float((q1.x & 0xF) | (((qh1 >> (sh + 0)) & 1) << 4)), float((q1.y & 0xF) | (((qh1 >> (sh + 1)) & 1) << 4)),
+                                float((q1.z & 0xF) | (((qh1 >> (sh + 2)) & 1) << 4)), float((q1.w & 0xF) | (((qh1 >> (sh + 3)) & 1) << 4))) - 16.f;
+            float4 hi1 = float4(float((q1.x >> 4) | (((qh1 >> (sh + 16)) & 1) << 4)), float((q1.y >> 4) | (((qh1 >> (sh + 17)) & 1) << 4)),
+                                float((q1.z >> 4) | (((qh1 >> (sh + 18)) & 1) << 4)), float((q1.w >> 4) | (((qh1 >> (sh + 19)) & 1) << 4))) - 16.f;
+            device const float *xs = ab0 + ib * 32;
+            float4 xl = *(device const float4 *)(xs + sh), xh = *(device const float4 *)(xs + 16 + sh);
+            acc0 += d0 * (dot(lo0, xl) + dot(hi0, xh));
+            acc1 += d1 * (dot(lo1, xl) + dot(hi1, xh));
+        }
+        float v0 = simd_sum(acc0), v1 = simd_sum(acc1);
+        if (lane < 2) z[asgn0 * H + row0 + lane] = lane == 0 ? v0 : v1;
+        return;
+    }
     for (uint base = 0; base < n; base += 4) {
         uint m = min(4u, n - base);
         uint asgn[4];
-        for (uint i = 0; i < m; i++) asgn[i] = lists[e * 128 + base + i];
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) asgn[i] = lists[e * 128 + base + (i < m ? i : 0)];
         float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
         for (uint ib = lane >> 2; ib < nb; ib += 8) {
             device const block_q5_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
@@ -1902,14 +2034,19 @@ kernel void moe_down_b(device const char *W [[buffer(0)]], device const float *a
                                 float((q1.z & 0xF) | (((qh1 >> (sh + 2)) & 1) << 4)), float((q1.w & 0xF) | (((qh1 >> (sh + 3)) & 1) << 4))) - 16.f;
             float4 hi1 = float4(float((q1.x >> 4) | (((qh1 >> (sh + 16)) & 1) << 4)), float((q1.y >> 4) | (((qh1 >> (sh + 17)) & 1) << 4)),
                                 float((q1.z >> 4) | (((qh1 >> (sh + 18)) & 1) << 4)), float((q1.w >> 4) | (((qh1 >> (sh + 19)) & 1) << 4))) - 16.f;
-            for (uint i = 0; i < m; i++) {
-                device const float *xs = act + asgn[i] * p.ff + ib * 32;
-                float4 xl = *(device const float4 *)(xs + sh), xh = *(device const float4 *)(xs + 16 + sh);
-                acc0[i] += d0 * (dot(lo0, xl) + dot(hi0, xh));
-                acc1[i] += d1 * (dot(lo1, xl) + dot(hi1, xh));
+            #pragma unroll
+            for (uint i = 0; i < 4; i++) {
+                if (i < m) {
+                    device const float *xs = act + asgn[i] * p.ff + ib * 32;
+                    float4 xl = *(device const float4 *)(xs + sh), xh = *(device const float4 *)(xs + 16 + sh);
+                    acc0[i] += d0 * (dot(lo0, xl) + dot(hi0, xh));
+                    acc1[i] += d1 * (dot(lo1, xl) + dot(hi1, xh));
+                }
             }
         }
-        for (uint i = 0; i < m; i++) {
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (i >= m) break;
             float v0 = simd_sum(acc0[i]), v1 = simd_sum(acc1[i]);
             if (lane < 2) z[asgn[i] * H + row0 + lane] = lane == 0 ? v0 : v1;
         }
@@ -1931,20 +2068,24 @@ kernel void moe_gate_up_iq2_xxs_b(device const char *W [[buffer(0)]], device con
     device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     uint ib32 = lane >> 2, l = lane & 3;
     uint nsb = p.cols / 256;
-    for (uint base = 0; base < n; base += 4) {
-        uint m = min(4u, n - base);
-        uint asgn[4];
-        for (uint i = 0; i < m; i++) asgn[i] = lists[e * 128 + base + i];
-        float acc[4][4];
-        for (uint r = 0; r < 4; r++) for (uint i = 0; i < 4; i++) acc[r][i] = 0.f;
+    device const block_iq2_xxs *r0 = (device const block_iq2_xxs *)(We + ulong(j) * p.row_bytes);
+    device const block_iq2_xxs *r1 = (device const block_iq2_xxs *)(We + ulong(j + 1) * p.row_bytes);
+    device const block_iq2_xxs *r2 = (device const block_iq2_xxs *)(We + ulong(p.ff + j) * p.row_bytes);
+    device const block_iq2_xxs *r3 = (device const block_iq2_xxs *)(We + ulong(p.ff + j + 1) * p.row_bytes);
+    if (n == 1) {
+        uint asgn0 = lists[e * 128];
+        device const float *xb0 = x + (asgn0 / 8) * xts + lane * 8;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
         for (uint sb = 0; sb < nsb; sb++) {
+            device const float4 *xv = (device const float4 *)(xb0 + sb * 256);
+            float4 x0 = xv[0], x1 = xv[1];
             half ds[4]; ushort4 qraw[4];
-            for (uint r = 0; r < 4; r++) {
-                uint row = r < 2 ? j + r : p.ff + j + (r - 2);
-                device const block_iq2_xxs *bk = (device const block_iq2_xxs *)(We + ulong(row) * p.row_bytes) + sb;
-                ds[r] = bk->d;
-                qraw[r] = ushort4(*(device const packed_ushort4 *)(bk->qs + ib32 * 4));
-            }
+            device const block_iq2_xxs *b0 = r0 + sb, *b1 = r1 + sb, *b2 = r2 + sb, *b3 = r3 + sb;
+            ds[0] = b0->d; qraw[0] = ushort4(*(device const packed_ushort4 *)(b0->qs + ib32 * 4));
+            ds[1] = b1->d; qraw[1] = ushort4(*(device const packed_ushort4 *)(b1->qs + ib32 * 4));
+            ds[2] = b2->d; qraw[2] = ushort4(*(device const packed_ushort4 *)(b2->qs + ib32 * 4));
+            ds[3] = b3->d; qraw[3] = ushort4(*(device const packed_ushort4 *)(b3->qs + ib32 * 4));
+            #pragma unroll
             for (uint r = 0; r < 4; r++) {
                 uint aux0 = uint(qraw[r].x) | (uint(qraw[r].y) << 16);
                 uint aux1 = uint(qraw[r].z) | (uint(qraw[r].w) << 16);
@@ -1956,13 +2097,62 @@ kernel void moe_gate_up_iq2_xxs_b(device const char *W [[buffer(0)]], device con
                 float4 g1 = float4(as_type<uchar4>(gv.y));
                 float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
                 float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
-                for (uint i = 0; i < m; i++) {
-                    device const float4 *xv = (device const float4 *)(x + (asgn[i] / 8) * xts + sb * 256 + lane * 8);
-                    acc[r][i] += db * (dot(w0, xv[0]) + dot(w1, xv[1]));
+                acc[r] += db * (dot(w0, x0) + dot(w1, x1));
+            }
+        }
+        float a0 = simd_sum(acc[0]), a1 = simd_sum(acc[1]), u0 = simd_sum(acc[2]), u1 = simd_sum(acc[3]);
+        if (lane < 2) {
+            float gt = lane ? a1 : a0, up = lane ? u1 : u0;
+            act[asgn0 * p.ff + j + lane] = softcap(gt, 4.f) * sigm(gt) * softcap(up, 25.f);
+        }
+        return;
+    }
+    for (uint base = 0; base < n; base += 4) {
+        uint m = min(4u, n - base);
+        uint asgn[4], xoff[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            uint a = lists[e * 128 + base + (i < m ? i : 0)];
+            asgn[i] = a;
+            xoff[i] = (a / 8) * xts + lane * 8;
+        }
+        float acc[4][4];
+        #pragma unroll
+        for (uint r = 0; r < 4; r++) {
+            #pragma unroll
+            for (uint i = 0; i < 4; i++) acc[r][i] = 0.f;
+        }
+        for (uint sb = 0; sb < nsb; sb++) {
+            half ds[4]; ushort4 qraw[4];
+            device const block_iq2_xxs *b0 = r0 + sb, *b1 = r1 + sb, *b2 = r2 + sb, *b3 = r3 + sb;
+            ds[0] = b0->d; qraw[0] = ushort4(*(device const packed_ushort4 *)(b0->qs + ib32 * 4));
+            ds[1] = b1->d; qraw[1] = ushort4(*(device const packed_ushort4 *)(b1->qs + ib32 * 4));
+            ds[2] = b2->d; qraw[2] = ushort4(*(device const packed_ushort4 *)(b2->qs + ib32 * 4));
+            ds[3] = b3->d; qraw[3] = ushort4(*(device const packed_ushort4 *)(b3->qs + ib32 * 4));
+            #pragma unroll
+            for (uint r = 0; r < 4; r++) {
+                uint aux0 = uint(qraw[r].x) | (uint(qraw[r].y) << 16);
+                uint aux1 = uint(qraw[r].z) | (uint(qraw[r].w) << 16);
+                uint2 gv = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+                uint s7 = (aux1 >> (7 * l)) & 0x7Fu;
+                uint signs = s7 | ((popcount(s7) & 1u) << 7);
+                float db = float(ds[r]) * (0.5f + float(aux1 >> 28)) * 0.25f;
+                float4 g0 = float4(as_type<uchar4>(gv.x));
+                float4 g1 = float4(as_type<uchar4>(gv.y));
+                float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
+                float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+                #pragma unroll
+                for (uint i = 0; i < 4; i++) {
+                    if (i < m) {
+                        device const float4 *xv = (device const float4 *)(x + xoff[i] + sb * 256);
+                        acc[r][i] += db * (dot(w0, xv[0]) + dot(w1, xv[1]));
+                    }
                 }
             }
         }
-        for (uint i = 0; i < m; i++) {
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (i >= m) break;
             float a0 = simd_sum(acc[0][i]), a1 = simd_sum(acc[1][i]), u0 = simd_sum(acc[2][i]), u1 = simd_sum(acc[3][i]);
             if (lane < 2) {
                 float gt = lane ? a1 : a0, up = lane ? u1 : u0;
@@ -1987,10 +2177,29 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
     device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     device const block_q2_0 *bk0 = (device const block_q2_0 *)(We + ulong(row0) * p.row_bytes);
     device const block_q2_0 *bk1 = (device const block_q2_0 *)(We + ulong(row0 + 1) * p.row_bytes);
+    if (n == 1) {
+        uint asgn0 = lists[e * 128];
+        device const float *ab0 = act + asgn0 * p.ff + b * 4;
+        float acc0 = 0.f, acc1 = 0.f;
+        for (uint ib = half_; ib < nb; ib += 2) {
+            device const block_q2_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
+            float d0 = float(b0->d), d1 = float(b1->d);
+            uchar q0 = b0->qs[b], q1 = b1->qs[b];
+            float4 w0 = float4(q0 & 3, (q0 >> 2) & 3, (q0 >> 4) & 3, q0 >> 6) - 1.f;
+            float4 w1 = float4(q1 & 3, (q1 >> 2) & 3, (q1 >> 4) & 3, q1 >> 6) - 1.f;
+            float4 xv = *(device const float4 *)(ab0 + ib * 64);
+            acc0 += d0 * dot(w0, xv);
+            acc1 += d1 * dot(w1, xv);
+        }
+        float v0 = simd_sum(acc0), v1 = simd_sum(acc1);
+        if (lane < 2) z[asgn0 * H + row0 + lane] = lane == 0 ? v0 : v1;
+        return;
+    }
     for (uint base = 0; base < n; base += 4) {
         uint m = min(4u, n - base);
         uint asgn[4];
-        for (uint i = 0; i < m; i++) asgn[i] = lists[e * 128 + base + i];
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) asgn[i] = lists[e * 128 + base + (i < m ? i : 0)];
         float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
         for (uint ib = half_; ib < nb; ib += 2) {
             device const block_q2_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
@@ -1998,13 +2207,18 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
             uchar q0 = b0->qs[b], q1 = b1->qs[b];
             float4 w0 = float4(q0 & 3, (q0 >> 2) & 3, (q0 >> 4) & 3, q0 >> 6) - 1.f;
             float4 w1 = float4(q1 & 3, (q1 >> 2) & 3, (q1 >> 4) & 3, q1 >> 6) - 1.f;
-            for (uint i = 0; i < m; i++) {
-                float4 xv = *(device const float4 *)(act + asgn[i] * p.ff + ib * 64 + b * 4);
-                acc0[i] += d0 * dot(w0, xv);
-                acc1[i] += d1 * dot(w1, xv);
+            #pragma unroll
+            for (uint i = 0; i < 4; i++) {
+                if (i < m) {
+                    float4 xv = *(device const float4 *)(act + asgn[i] * p.ff + ib * 64 + b * 4);
+                    acc0[i] += d0 * dot(w0, xv);
+                    acc1[i] += d1 * dot(w1, xv);
+                }
             }
         }
-        for (uint i = 0; i < m; i++) {
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (i >= m) break;
             float v0 = simd_sum(acc0[i]), v1 = simd_sum(acc1[i]);
             if (lane < 2) z[asgn[i] * H + row0 + lane] = lane == 0 ? v0 : v1;
         }
@@ -2026,10 +2240,33 @@ kernel void moe_down_iq4_nl_b(device const char *W [[buffer(0)]], device const f
     device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
     device const block_iq4_nl *bk0 = (device const block_iq4_nl *)(We + ulong(row0) * p.row_bytes);
     device const block_iq4_nl *bk1 = (device const block_iq4_nl *)(We + ulong(row0 + 1) * p.row_bytes);
+    if (n == 1) {
+        uint asgn0 = lists[e * 128];
+        device const float *ab0 = act + asgn0 * p.ff;
+        float acc0 = 0.f, acc1 = 0.f;
+        for (uint ib = lane >> 2; ib < nb; ib += 8) {
+            device const block_iq4_nl *b0 = bk0 + ib, *b1 = bk1 + ib;
+            float d0 = float(b0->d), d1 = float(b1->d);
+            uchar4 q0 = uchar4(*(device const packed_uchar4 *)(b0->qs + sh));
+            uchar4 q1 = uchar4(*(device const packed_uchar4 *)(b1->qs + sh));
+            float4 lo0 = float4(kvalues_iq4nl[q0.x & 0xF], kvalues_iq4nl[q0.y & 0xF], kvalues_iq4nl[q0.z & 0xF], kvalues_iq4nl[q0.w & 0xF]);
+            float4 hi0 = float4(kvalues_iq4nl[q0.x >> 4],  kvalues_iq4nl[q0.y >> 4],  kvalues_iq4nl[q0.z >> 4],  kvalues_iq4nl[q0.w >> 4]);
+            float4 lo1 = float4(kvalues_iq4nl[q1.x & 0xF], kvalues_iq4nl[q1.y & 0xF], kvalues_iq4nl[q1.z & 0xF], kvalues_iq4nl[q1.w & 0xF]);
+            float4 hi1 = float4(kvalues_iq4nl[q1.x >> 4],  kvalues_iq4nl[q1.y >> 4],  kvalues_iq4nl[q1.z >> 4],  kvalues_iq4nl[q1.w >> 4]);
+            device const float *xs = ab0 + ib * 32;
+            float4 xl = *(device const float4 *)(xs + sh), xh = *(device const float4 *)(xs + 16 + sh);
+            acc0 += d0 * (dot(lo0, xl) + dot(hi0, xh));
+            acc1 += d1 * (dot(lo1, xl) + dot(hi1, xh));
+        }
+        float v0 = simd_sum(acc0), v1 = simd_sum(acc1);
+        if (lane < 2) z[asgn0 * H + row0 + lane] = lane == 0 ? v0 : v1;
+        return;
+    }
     for (uint base = 0; base < n; base += 4) {
         uint m = min(4u, n - base);
         uint asgn[4];
-        for (uint i = 0; i < m; i++) asgn[i] = lists[e * 128 + base + i];
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) asgn[i] = lists[e * 128 + base + (i < m ? i : 0)];
         float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
         for (uint ib = lane >> 2; ib < nb; ib += 8) {
             device const block_iq4_nl *b0 = bk0 + ib, *b1 = bk1 + ib;
@@ -2040,14 +2277,19 @@ kernel void moe_down_iq4_nl_b(device const char *W [[buffer(0)]], device const f
             float4 hi0 = float4(kvalues_iq4nl[q0.x >> 4],  kvalues_iq4nl[q0.y >> 4],  kvalues_iq4nl[q0.z >> 4],  kvalues_iq4nl[q0.w >> 4]);
             float4 lo1 = float4(kvalues_iq4nl[q1.x & 0xF], kvalues_iq4nl[q1.y & 0xF], kvalues_iq4nl[q1.z & 0xF], kvalues_iq4nl[q1.w & 0xF]);
             float4 hi1 = float4(kvalues_iq4nl[q1.x >> 4],  kvalues_iq4nl[q1.y >> 4],  kvalues_iq4nl[q1.z >> 4],  kvalues_iq4nl[q1.w >> 4]);
-            for (uint i = 0; i < m; i++) {
-                device const float *xs = act + asgn[i] * p.ff + ib * 32;
-                float4 xl = *(device const float4 *)(xs + sh), xh = *(device const float4 *)(xs + 16 + sh);
-                acc0[i] += d0 * (dot(lo0, xl) + dot(hi0, xh));
-                acc1[i] += d1 * (dot(lo1, xl) + dot(hi1, xh));
+            #pragma unroll
+            for (uint i = 0; i < 4; i++) {
+                if (i < m) {
+                    device const float *xs = act + asgn[i] * p.ff + ib * 32;
+                    float4 xl = *(device const float4 *)(xs + sh), xh = *(device const float4 *)(xs + 16 + sh);
+                    acc0[i] += d0 * (dot(lo0, xl) + dot(hi0, xh));
+                    acc1[i] += d1 * (dot(lo1, xl) + dot(hi1, xh));
+                }
             }
         }
-        for (uint i = 0; i < m; i++) {
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (i >= m) break;
             float v0 = simd_sum(acc0[i]), v1 = simd_sum(acc1[i]);
             if (lane < 2) z[asgn[i] * H + row0 + lane] = lane == 0 ? v0 : v1;
         }

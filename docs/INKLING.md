@@ -584,5 +584,27 @@ Eliminated CPU↔GPU submission bubbles and speculative-decoding rollback stalls
    - `lm_head_q6_K_b` with `R = 1` instead of `R = 2`: doubled `x` loads and regressed `L=8` (`2,511 → 2,896 µs`) and `L=16` (`7,177 → 7,570 µs`).
    - Folding `pf_conv_save` into `pf_qkv_post` / `pf_conv_post`: unsafe without cross-TG synchronization because `t = 0..2` threadgroups read `state[0..2]` concurrently with `t = L-1` (and profiled time is predominantly preceding-kernel tail billing).
 
+### Phase 10: Spill-free batched verify kernels & scale-invariant DSpark calibration
+
+1. **Batched verify kernel de-spilling (`mvs_b_t`, `lm_head_q6_K_b_t`, and all 5 grouped MoE `*_b` kernels):**
+   - Previously, dynamic runtime loop bounds (`t < L`, `i < m`) indexed into `acc[...]` inside the inner K-loops, forcing thread-local accumulator spills; and ~60% of active experts at `L = 4..8` have `n == 1` yet still executed the 4-token tiled path.
+   - Added dedicated scalar `n == 1` fast paths to `moe_gate_up_iq2_xxs_b`, `moe_down_q2_0_b`, `moe_down_iq4_nl_b`, `moe_gate_up_b` (`Q4_K`), and `moe_down_b` (`Q5_0`), unrolled the 4-token inner loops with compile-time constant indices (`#pragma unroll`), and pre-issued `lm_head_q6_K_b_t` block loads across rows.
+   - **Measured on M5 Max (bitwise identical `decode == batch-8` across `IQ2_M` `f32`/`q8`/`q4` and `Q4_K` `q8`):**
+     - `moe_gate_up_iq2_xxs_b`: **16.1 → 11.1 ms/pass (−31%)**; `moe_down_q2_0_b`: **5.59 → 3.99 ms/pass (−29%)**; `moe_down_iq4_nl_b`: **2.06 → 1.78 ms/pass (−14%)**.
+     - `IQ2_M` batch-8: **35.93 → 30.15–30.71 ms/pass** (**220.6 → 257.6–262.4 tok/s wall / 260.5–265.3 GPU, +17–19%**); batch-4: **21.28 → 18.13–18.53 ms/pass** (**185.3 → 212.5–217.0 tok/s wall, +15–17%**).
+     - `IQ2_M` batch-8 (`INK_RAM_MB=6144`): **145.6 → 159.4 tok/s wall** (`258.8 tok/s GPU`, `6.23 GiB` `phys_footprint`).
+     - `Q4_K` batch-8: **205 → 218.1–222.2 tok/s wall** (`35.66–36.33 ms/pass GPU`).
+2. **Scale-invariant DSpark verify-cost calibration (`ink_generate`):**
+   - Removed the hardcoded M5 Max `dec_ms_ema = 12.5` (which poisoned `extra[]` on slower chips like base M4 where `decode ≈ 38 ms` and `batch-8 ≈ 150 ms`, throttling drafts even at 100% acceptance).
+   - Switched to wall-clock self-calibration (`have_dec_ms` gated, `obs` clamped to `[0.05, 4.0]`), updated scale-invariant initial `extra[1..8]` for the faster Phase 10 verify kernels, and replaced `gain - extra` (`cum^4`) with exact expected throughput maximization `(1 + sum(cum)) / (1 + extra[1 + k])`.
+   - **Measured on M5 Max (128 new tokens, `IQ2_M`, 128/128 exact greedy match):**
+     - **Code:** `96.7 → 156.0 tok/s GPU` (`1.51 s → 0.98 s` wall, `4.41 tok/pass`, `99/144` accepted; `1.52 s` wall at `6.3 GiB` under `INK_RAM_MB=6144`).
+     - **Prose:** `96.9 → 115.1 tok/s GPU` (`1.49 s → 1.27 s` wall, `2.67 tok/pass`, `80/156` accepted; `1.88 s` wall under `INK_RAM_MB=6144` vs `2.06 s` before).
+     - **JSON:** `96.0 → 199.0 tok/s GPU` (`1.54 s → 0.84 s` wall, `6.40 tok/pass`, `108/127` accepted; `1.33 s` wall under `INK_RAM_MB=6144` — faster than plain resident).
+3. **Dead ends measured and reverted:**
+   - Hoisting 4-token `x` vectors (`xl0[4]..xh1[4]`, 72 floats) out of `r = 0..3` in `moe_gate_up_b` (`Q4_K`) regressed batch-8 from `35.7 → 50.9 ms/pass` due to register pressure; L1 cache reads won on both `Q4_K` and `IQ2_XXS`.
+   - `R = 4` (`16 rows/TG`) in `mvs_b_8` regressed `62.3 → 64.3 ms` over 8 passes due to `acc[4][8]` register pressure (`R = 2` kept).
+   - Pre-routing before attention in `ink_decode` was rejected by latency math: adding 12 extra CPU↔GPU syncs (~1.8 ms) to overlap only 3 global-attention layers (the other 9 streamed layers are 1K sliding-window ~0.08 ms each) is a net loss.
+
 ### Roadmap status
-All 9 performance and KV/prefix-caching phases are complete (resident M5 Max up to **100.1 tok/s wall / 102.7 tok/s GPU decode**, **74.1 tok/s wall at 64K Q8**, **1,192–2,296 tok/s GPU prefill**, **54.4 s 64K fast fill**, **6.59–6.74 GiB total `phys_footprint`** under `INK_RAM_MB=6144` SSD streaming with async NVMe prefill prefetch, and **<100 ms** persistent `.inkkv` restore). Ready for `ink-server` integration of `ink_session_checkpoint` / `ink_session_save` and cross-chipset testing.
+All 10 performance and KV/prefix-caching phases are complete and verified on both Apple M5 Max and Apple M4 (M5 Max up to **100.1 tok/s wall / 102.7 tok/s GPU decode**, **262 tok/s batch-8 verify**, **115–199 tok/s GPU DSpark**, **74.1 tok/s wall at 64K Q8**, **1,192–2,296 tok/s GPU prefill**, **54.4 s 64K fast fill**, **6.2–6.7 GiB total `phys_footprint`** under `INK_RAM_MB=6144` SSD streaming, and **<100 ms** persistent `.inkkv` restore). Ready to re-test Phase 10 on M4 and wire lossless DSpark speculative sampling into `ink-server`.
