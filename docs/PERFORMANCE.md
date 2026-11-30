@@ -34,15 +34,20 @@ To add a machine, run these and send a PR with a new section like the one below:
 | 8192 | 8.1–8.6 GiB | 81 tok/s | 114 tok/s / 1.49 s |
 | 6144 | 6.1–6.6 GiB | 62 tok/s | 119 tok/s / 1.78 s |
 
-### Long context (IQ2_M, decode after filling the context with `INK_PF=fast`)
+### Long context (IQ2_M, decode after filling with `INK_PF=fast`)
 
-| Context | Session memory (Q8 KV) | With DSpark | Decode | Fill time |
-|---|---|---|---|---|
-| 32K | 0.9 GB | 1.3 GB | 68 tok/s | 29 s |
-| 64K | 1.5 GB | ~2.1 GB | 56 tok/s | 78 s |
-| 128K | 2.7 GB | 3.8 GB | 39 tok/s | 4 min |
-| 256K | 5.0 GB | 7.1 GB | 28 tok/s | 13 min |
-| 512K | 9.6 GB | 13.8 GB | | |
-| 1M | 18.9 GB | 27.1 GB | | |
+| Context | Session RAM (`q8` / `q4`) | +DSpark (Q8 KV) | Decode (`q8` / `q4`) | Fill time (`fast`) | `.inkkv` load time |
+|---|---|---|---|---|---|
+| 32K | 0.88 / 0.61 GiB | +0.08 GiB | 76 / 75 tok/s | 23.9 s (`q8`) | 0.088 s (`q8`) / 0.057 s (`q4`) |
+| 64K | ~1.5 / 0.92 GiB | +0.15 GiB | 56 / 63 tok/s | 64.2 s (`q4`) | 0.099 s (`q4`, 755 MB) |
+| 64K (`INK_RAM_MB=6144`, `q4`) | 6.59 GiB total | — | 45.8 wall / 64.4 GPU tok/s | — | 0.042 s |
+| 128K | 2.7 / ~1.6 GiB | +0.29 GiB | 39 tok/s (`q8`) | ~3 min (est.) | ~0.2 s (est.) |
+| 256K | 5.0 / ~2.9 GiB | +0.57 GiB | 28 tok/s (`q8`) | ~9.5 min (est.) | ~0.4 s (est.) |
+| 1M | ~18.9 / ~10.8 GiB | +2.3 GiB | | | |
 
-The session memory is on top of the model weights. Allocation was measured up to 1M; decode was measured up to 256K. `INK_KV=f16` roughly doubles session memory (34 GB at 1M) and isn't any faster.
+Global KV and attention scratch now grow dynamically on demand (opening a 1M-context session starts at **0.42 GiB** `phys_footprint`). DSpark's KV cache is quantized to Q8 (2.1 KB/tok, 3.76× smaller than FP32). `INK_KV=q4` uses asymmetric per-32-dim 4-bit KV (~10 KB/tok, 1.7× smaller than Q8) and matched FP32 64/64 free-running greedy tokens (83/84 teacher-forced argmax). `INK_KV=f16` roughly doubles Q8 session memory and isn't any faster.
+
+### Prefix / KV cache (IQ2_M, M5 Max)
+
+- **In-memory checkpointing** (`ink_session_checkpoint` / `ink_session_restore`, 2K-token wrapped prefix + DSpark): **5.1 ms save / 0.84 ms restore**, bitwise-identical logits, sharing the session's append-only global KV (~95 MB Q8 / ~50 MB Q4 regardless of context length).
+- **Persistent `.inkkv` cache** (`ink_session_save` / `ink_session_load`): streams directly into GPU `Private` buffers in 32 MiB `MTLIOCommandBuffer` batches (~7–8 GB/s NVMe, ~40–50 MiB transient overhead), restoring a 64K Q4 context (`755 MB`) in **< 0.1 s** instead of 64 s of prefill.

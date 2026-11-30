@@ -1,13 +1,14 @@
 # ink
 
-ink is an inference engine for one model, [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), on Apple Silicon. Inkling 2 Mini is a 26B-parameter looped mixture-of-experts model with about 3.4B active parameters per token. ink is C and Objective-C++ with hand-written Metal kernels, reads GGUF files directly, and has no dependency on llama.cpp or GGML. Any other model is rejected when it's opened.
+ink is an inference engine for one model, [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) targeting Apple Silicon for the moment and very much inspired by antirez's work on [DwarfStar (ds4)](https://github.com/antirez/ds4). With a lot of help from Opus 5.5 and Gemini Neon the idea is to implement an engine that is highly optimized from the kernels on up for Inkling.
 
-It takes its approach from antirez's [DwarfStar (ds4)](https://github.com/antirez/ds4): build an engine for one model and tune every kernel for it.
+This started as part of a different personal project where I had been looking at using Atomic Chat's [atomic-engine](https://github.com/AtomicBot-ai/atomic-engine) inference engine to minimize the footprint required by Inkling since my existing oMLX served version takes around 20GB of RAM all told. I have a beefy personal laptop, but for the project I was working on having that much RAM as a baseline footprint is not ideal.
 
-On an M5 Max it decodes at about 100 tokens/s from the 8.7 GB IQ2_M GGUF. That's about 2.4× atomic-engine (llama.cpp) on the same file. It can also run in about 6 GB of RAM by streaming experts from the SSD. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+One thing led to another and I ended up adopting a ds4-style approach with the goal of getting 50t/s on realistic context windows with a footprint of around 8GB. This would actually make it feasible to have around on, say, a Mac Mini and still do other things with the machine. Out of the gate atomic-engine wasn't too far off (around 35t/s at a 7GB footprint) so I figured I had a decent chance. And if it didn't work I'd at least have a very fast 20GB server I could use in place of oMLX. Many thanks to the Atomic Chat folks for releasing there version and for creating the models I'm still using in this version!
 
-**Status: early and experimental.** ink has only been tested on an M5 Max. The `ink` CLI takes token IDs and decodes greedily; `ink-server` takes text through an OpenAI-compatible API, with sampling and streaming.
+On an M5 Max it decodes at about 100 tokens/s from the 8.7 GB IQ2_M GGUF and we can get down to about a 6GB footprint using the atomic-engine style of SSD streaming. See the full results from various tests in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
+There's still a ton to do. I've only been tested things on my M5 Max MBP, but I've got an M4 Mac Mini which is currently on CNC duty that I can use for testing there. There's a CLI and a little server to use.
 ## Requirements
 
 - macOS 26 (Metal 4) on Apple Silicon
@@ -32,6 +33,8 @@ ink info MODEL.gguf
 ink eval MODEL.gguf --tokens 371,150396,152354              # top-5 log-probs per position
 ink generate MODEL.gguf --tokens 1,2,3 --n 200              # greedy generation
 ink generate MODEL.gguf --tokens 1,2,3 --n 200 --spec 7 --dspark DSPARK.gguf   # speculative, same output
+ink generate MODEL.gguf --tokens 1,2,3 --n 0 --save-cache prefix.inkkv      # save persistent KV/prefix cache
+ink generate MODEL.gguf --tokens 1,2,3,4,5 --n 200 --load-cache prefix.inkkv # resume from cached prefix
 ink bench MODEL.gguf --n 64 --fill 4000                     # decode speed at a given context
 ink bench MODEL.gguf --batch 8 --n 64                       # batched verify pass
 ink kernels MODEL.gguf                                      # per-kernel bandwidth
@@ -42,7 +45,7 @@ Environment variables:
 
 | Variable | Effect |
 |---|---|
-| `INK_KV=q8\|f16\|f32` | KV-cache format (default `q8`, about 18 KB per token of context) |
+| `INK_KV=q8\|q4\|f16\|f32` | KV-cache format (default `q8`, ~18 KB/tok; `q4` is ~10 KB/tok and faster at long context) |
 | `INK_PF=exact\|fast\|f32` | Prefill precision. `fast` is about 2× faster with slightly lower accuracy |
 | `INK_RAM_MB=N` | Keep ink within about N MiB: pin the hottest layers and stream the other experts from the SSD |
 | `INK_CACHE_MB=N` | Set the expert cache size directly |
@@ -87,10 +90,7 @@ python tools/reference/compare_ink.py MODEL.gguf --tokens 1,2,3 --gguf-py PATH/T
 
 ## Roadmap
 
-- Speculative decoding (DSpark / prompt lookup) in `ink-server`
-- Reusing the KV cache for any shared prompt prefix, not only exact extensions
-- A persistent prefix/KV cache, which makes long contexts practical (prefilling 256K takes about 13 minutes)
-- A Q8 KV cache for the DSpark drafter (it uses FP32 today, an extra 8 KB per token)
+- Speculative decoding (DSpark / prompt lookup) and checkpointed prefix reuse in `ink-server` (engine APIs are in [`ink.h`](Sources/Ink/include/ink.h))
 - Testing on M1 through M4
 - Constrained decoding and LoRA adapters
 

@@ -24,9 +24,9 @@ static int usage(void) {
     fprintf(stderr, "usage: ink info MODEL.gguf\n"
                     "       ink pack MODEL.gguf [--out MODEL.gguf.inkx]\n"
                     "       ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32]\n"
-                    "       ink bench MODEL.gguf [--n 64] [--fill N]\n"
+                    "       ink bench MODEL.gguf [--n 64] [--fill N] [--save-cache P] [--load-cache P]\n"
                     "       ink kernels MODEL.gguf\n"
-                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf]\n"
+                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf] [--save-cache P] [--load-cache P]\n"
                     "       ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
     return 2;
 }
@@ -51,11 +51,14 @@ int main(int argc, char **argv) {
     if (argc < 3) return usage();
     const char *cmd = argv[1], *path = argv[2];
     const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL;
+    const char *save_cache = NULL, *load_cache = NULL;
     int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i + 1 < argc) tokens_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
+        else if (!strcmp(argv[i], "--save-cache") && i + 1 < argc) save_cache = argv[++i];
+        else if (!strcmp(argv[i], "--load-cache") && i + 1 < argc) load_cache = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--n") && i + 1 < argc) bench_n = gen_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fill") && i + 1 < argc) fill = atoi(argv[++i]);
@@ -96,9 +99,19 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(cmd, "bench")) {
-        if (fill + bench_n + 1 > ctx) ctx = fill + bench_n + 1;
+        int cached_pos = 0;
+        if (load_cache) {
+            cached_pos = ink_cache_inspect(m, load_cache, NULL, 0, NULL, NULL, err, sizeof err);
+            if (cached_pos < 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        }
+        if (cached_pos + fill + bench_n + 1 > ctx) ctx = cached_pos + fill + bench_n + 1;
         ink_session *s = ink_session_new(m, ctx, err, sizeof err);
         if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        if (load_cache) {
+            double lt0 = now();
+            if (ink_session_load(s, load_cache, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+            fprintf(stderr, "loaded cache (%d tokens) in %.3fs\n", ink_session_pos(s), now() - lt0);
+        }
         unsigned seed = 7;
         if (fill > 0) {
             int32_t *ft = malloc((size_t)fill * sizeof *ft);
@@ -106,6 +119,12 @@ int main(int argc, char **argv) {
             if (ink_prefill(s, ft, fill, NULL, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); free(ft); return 1; }
             free(ft);
         }
+        if (save_cache) {
+            double st0 = now();
+            if (ink_session_save(s, save_cache, NULL, 0, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+            fprintf(stderr, "saved cache (%d tokens) in %.3fs\n", ink_session_pos(s), now() - st0);
+        }
+        int base_pos = ink_session_pos(s);
         if (ink_decode(s, 1000, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }   // warm-up
         double gpu = 0, wall = now();
         int passes = 0;
@@ -121,7 +140,7 @@ int main(int argc, char **argv) {
         wall = now() - wall;
         if (batch > 0) printf("batched forward, %d tokens per pass: %.2f ms/pass GPU\n", batch, 1000 * gpu / passes);
         printf("decode at context %d..%d: %.2f ms/token wall (%.1f tok/s), %.2f ms/token GPU (%.1f tok/s)\n",
-               fill + 1, fill + bench_n, 1000 * wall / bench_n, bench_n / wall, 1000 * gpu / bench_n, bench_n / gpu);
+               base_pos + 1, base_pos + bench_n, 1000 * wall / bench_n, bench_n / wall, 1000 * gpu / bench_n, bench_n / gpu);
         char mem[512];
         if (ink_memory_report(m, mem, sizeof mem)) fputs(mem, stdout);
         char rep[8192];
@@ -192,27 +211,57 @@ int main(int argc, char **argv) {
     }
 
     if (!strcmp(cmd, "generate")) {
+        int cached_pos = 0;
+        if (load_cache) {
+            cached_pos = ink_cache_inspect(m, load_cache, NULL, 0, NULL, NULL, err, sizeof err);
+            if (cached_pos < 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        }
         if (n + gen_n + 32 > ctx) ctx = n + gen_n + 32;
+        if (cached_pos + gen_n + 32 > ctx) ctx = cached_pos + gen_n + 32;
         ink_session *s = ink_session_new(m, ctx, err, sizeof err);
         if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
         if (dr && ink_session_set_drafter(s, dr, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
-        int32_t *prompt = malloc(n * sizeof *prompt), *out = malloc(gen_n * sizeof *out);
+        if (load_cache) {
+            double lt0 = now();
+            if (ink_session_load(s, load_cache, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+            fprintf(stderr, "loaded cache (%d tokens) in %.3fs\n", ink_session_pos(s), now() - lt0);
+        }
+        int32_t *prompt = malloc(n * sizeof *prompt), *out = malloc((gen_n > 0 ? gen_n : 1) * sizeof *out);
         for (int i = 0; i < n; i++) prompt[i] = toks[i];
         const int32_t stop[] = {200006};
-        ink_gen_stats st;
+        ink_gen_stats st = {0};
         double w0 = now();
-        int got = ink_generate(s, prompt, n, out, gen_n, spec, stop, 1, &st, err, sizeof err);
+        int got = 0;
+        if (gen_n == 0) {
+            int start_pos = ink_session_pos(s);
+            if (n > start_pos) {
+                if (ink_prefill(s, prompt + start_pos, n - start_pos, NULL, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+                st.prefill_gpu_seconds = st.gpu_seconds = ink_last_gpu_seconds(s);
+            }
+        } else {
+            got = ink_generate(s, prompt, n, out, gen_n, spec, stop, 1, &st, err, sizeof err);
+        }
         double w = now() - w0;
         if (got < 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        if (save_cache) {
+            double st0 = now();
+            if (ink_session_save(s, save_cache, NULL, 0, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
+            fprintf(stderr, "saved cache (%d tokens) in %.3fs\n", ink_session_pos(s), now() - st0);
+        }
         for (int i = 0; i < got; i++) printf("%s%d", i ? "," : "", out[i]);
         printf("\n");
         double dec = st.gpu_seconds - st.prefill_gpu_seconds;
-        fprintf(stderr, "prompt %d tokens: prefill %.1f ms GPU (%.0f tok/s)\n", n, st.prefill_gpu_seconds * 1000, n / st.prefill_gpu_seconds);
-        fprintf(stderr, "generated %d tokens in %d passes: %.1f tok/s (GPU), %.2f tokens/pass", got, st.passes,
-                got / dec, (double)got / (st.passes ? st.passes : 1));
-        if (spec) fprintf(stderr, ", drafts accepted %d/%d", st.accepted, st.drafted);
-        if (st.draft_gpu_seconds > 0) fprintf(stderr, " (drafting %.0f ms GPU)", st.draft_gpu_seconds * 1000);
-        fprintf(stderr, "; wall %.2fs\n", w);
+        if (st.prefill_gpu_seconds > 0)
+            fprintf(stderr, "prompt %d tokens: prefill %.1f ms GPU (%.0f tok/s)\n", n, st.prefill_gpu_seconds * 1000, n / st.prefill_gpu_seconds);
+        else
+            fprintf(stderr, "prompt %d tokens: 100%% cached (0.0 ms prefill)\n", n);
+        if (got > 0) {
+            fprintf(stderr, "generated %d tokens in %d passes: %.1f tok/s (GPU), %.2f tokens/pass", got, st.passes,
+                    got / (dec > 0 ? dec : 1e-9), (double)got / (st.passes ? st.passes : 1));
+            if (spec) fprintf(stderr, ", drafts accepted %d/%d", st.accepted, st.drafted);
+            if (st.draft_gpu_seconds > 0) fprintf(stderr, " (drafting %.0f ms GPU)", st.draft_gpu_seconds * 1000);
+            fprintf(stderr, "; wall %.2fs\n", w);
+        }
         char mem[512];
         if (ink_memory_report(m, mem, sizeof mem)) fputs(mem, stderr);
         char rep[8192];

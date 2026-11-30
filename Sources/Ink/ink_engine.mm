@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <string>
@@ -74,6 +75,30 @@ struct InkxHeader {
 constexpr uint64_t INKX_ALIGN = 16384;
 inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
+// Persistent prefix/KV cache header (.inkkv): all GPU payload sections are 16 KB-aligned so
+// ink_session_load streams directly into Private Metal buffers via MTLIOCommandBuffer (0 staging RAM).
+struct InkkvHeader {
+    char magic[8];           // "INKV0001"
+    uint64_t gguf_size;
+    uint64_t model_hash;
+    uint32_t kv_fmt;
+    uint32_t pos;
+    uint32_t n_tokens;
+    uint32_t slide_slots;    // min(pos, RING)
+    uint32_t has_drafter;
+    uint32_t d_slide_slots;  // min(pos, DRING) if has_drafter
+    int32_t  last_argmax;
+    uint32_t has_logits;
+    uint64_t off_tokens;
+    uint64_t off_logits;
+    uint64_t off_conv;
+    uint64_t off_slide;
+    uint64_t off_global;
+    uint64_t off_drafter;
+    uint64_t total_bytes;
+};
+static_assert(sizeof(InkkvHeader) <= INKX_ALIGN, "InkkvHeader fits in 16 KB");
+
 struct MixkParams { uint32_t nblk, nq, raw; int32_t write_slot; uint32_t has_norm, idx[11]; uint64_t norm_off[4]; uint32_t rinv_base, pad; };
 struct NormsParams { uint64_t norm_off[4]; uint32_t row[4]; };
 struct Seg { uint32_t row0, rows, in, out_off; uint64_t w_off; };
@@ -83,9 +108,11 @@ struct CtrlParams { uint32_t nslot, pad; uint64_t down_off[4], gain_off[4], forg
 constexpr uint32_t RI_MIXED = 0, RI_MSGS = 4, RI_FFN = 8, RI_OUT = 9;
 struct QkvParams { uint32_t pos, is_global, slot; float tau, conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
 struct Att2Params { uint32_t pos, slot_mod, lo, c0, chunk, nchunks, kv_stride, pad; };
-constexpr uint32_t ATT_CHUNK = 64, ATT_CHUNK_GLOBAL = 128;
-enum { KV_F32 = 0, KV_F16 = 1, KV_Q8 = 2 };
-inline size_t kv_slot_floats(int fmt) { return fmt == KV_F32 ? 1024u : fmt == KV_F16 ? 512u : 272u; }
+constexpr uint32_t ATT_CHUNK = 64, ATT_CHUNK_GLOBAL = 256;
+enum { KV_F32 = 0, KV_F16 = 1, KV_Q8 = 2, KV_Q4 = 3 };
+inline size_t kv_head_bytes(int fmt) { return fmt == KV_F32 ? 512u : fmt == KV_F16 ? 256u : fmt == KV_Q8 ? 136u : 80u; }
+inline size_t kv_slot_floats(int fmt) { return kv_head_bytes(fmt) * 8u / 4u; }
+constexpr size_t DKV_SLOT_FLOATS = 272u;   // DSpark Q8 KV: 8 heads * 136 B / 4 = 272 floats (1088 B / slot)
 struct MoeParams { uint32_t ff, cols; uint64_t row_bytes, expert_stride, conv_off; float conv_scale; uint32_t pad; };
 struct ConvRbParams { uint32_t n_visits, keep, L, conv_stride, hist_stride, pad; };
 
@@ -118,6 +145,7 @@ struct DLayer { T attn_norm, q, k, v, out, k_ctx, v_ctx, q_norm, k_norm, k_ctx_n
 
 struct ink_model {
     gguf_file f;
+    uint64_t model_hash = 0;
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLBuffer> weights;
@@ -147,6 +175,10 @@ struct ink_model {
 struct ink_session {
     ink_model *m;
     int max_ctx, pos, kv_fmt;
+    uint32_t kv_cap = 0;                       // current allocated slot stride for global K/V visits
+    uint32_t b_att_ch = 0, b_att_L = 0;        // current allocated (chunks, batch-L) capacity in s->b_att
+    uint64_t prefix_epoch = 1;                 // incremented on reset/load to guard in-session checkpoints
+    std::vector<int32_t> tok_hist;             // committed token IDs [0..pos)
     double gpu_seconds;
     id<MTLBuffer> hb[4];                       // rotating residual-stream buffers
     id<MTLBuffer> slots, mixed, msgs, xin, low, proj, qn, rel, o, resid, y, router, act, logits;
@@ -290,19 +322,20 @@ static int select_kv_fmt() {
     const char *v = getenv("INK_KV");
     if (v && !strcmp(v, "f32")) return KV_F32;
     if (v && !strcmp(v, "f16")) return KV_F16;
+    if (v && !strcmp(v, "q4")) return KV_Q4;
     return KV_Q8;
 }
 static NSString *k_kv(NSString *base, int fmt) {
     if (fmt == KV_F32) return base;
-    if ([base isEqualToString:@"qkv_post"]) return fmt == KV_F16 ? @"qkv_post_f16" : @"qkv_post_q8";
-    if ([base isEqualToString:@"attn_split"]) return fmt == KV_F16 ? @"attn_split_f16" : @"attn_split_q8";
-    if ([base isEqualToString:@"qkv_post_b"]) return fmt == KV_F16 ? @"qkv_post_b_f16" : @"qkv_post_b_q8";
-    if ([base isEqualToString:@"attn_split_b"]) return fmt == KV_F16 ? @"attn_split_b_f16" : @"attn_split_b_q8";
-    if ([base isEqualToString:@"pf_qkv_post"]) return fmt == KV_F16 ? @"pf_qkv_post_f16" : @"pf_qkv_post_q8";
-    if ([base isEqualToString:@"pf_attn"]) return fmt == KV_F16 ? @"pf_attn_f16" : @"pf_attn_q8";
-    if ([base isEqualToString:@"pf_attn2"]) return fmt == KV_F16 ? @"pf_attn2_f16" : @"pf_attn2_q8";
-    if ([base isEqualToString:@"pf_attn2_fast"]) return fmt == KV_F16 ? @"pf_attn2_fast_f16" : @"pf_attn2_fast_q8";
-    return fmt == KV_F16 ? [base stringByAppendingString:@"_f16"] : [base stringByAppendingString:@"_q8"];
+    if ([base isEqualToString:@"qkv_post"]) return fmt == KV_F16 ? @"qkv_post_f16" : fmt == KV_Q8 ? @"qkv_post_q8" : @"qkv_post_q4";
+    if ([base isEqualToString:@"attn_split"]) return fmt == KV_F16 ? @"attn_split_f16" : fmt == KV_Q8 ? @"attn_split_q8" : @"attn_split_q4";
+    if ([base isEqualToString:@"qkv_post_b"]) return fmt == KV_F16 ? @"qkv_post_b_f16" : fmt == KV_Q8 ? @"qkv_post_b_q8" : @"qkv_post_b_q4";
+    if ([base isEqualToString:@"attn_split_b"]) return fmt == KV_F16 ? @"attn_split_b_f16" : fmt == KV_Q8 ? @"attn_split_b_q8" : @"attn_split_b_q4";
+    if ([base isEqualToString:@"pf_qkv_post"]) return fmt == KV_F16 ? @"pf_qkv_post_f16" : fmt == KV_Q8 ? @"pf_qkv_post_q8" : @"pf_qkv_post_q4";
+    if ([base isEqualToString:@"pf_attn"]) return fmt == KV_F16 ? @"pf_attn_f16" : fmt == KV_Q8 ? @"pf_attn_q8" : @"pf_attn_q4";
+    if ([base isEqualToString:@"pf_attn2"]) return fmt == KV_F16 ? @"pf_attn2_f16" : fmt == KV_Q8 ? @"pf_attn2_q8" : @"pf_attn2_q4";
+    if ([base isEqualToString:@"pf_attn2_fast"]) return fmt == KV_F16 ? @"pf_attn2_fast_f16" : fmt == KV_Q8 ? @"pf_attn2_fast_q8" : @"pf_attn2_fast_q4";
+    return [base stringByAppendingString:fmt == KV_F16 ? @"_f16" : fmt == KV_Q8 ? @"_q8" : @"_q4"];
 }
 static inline id<MTLCommandBuffer> new_cb(ink_model *m) {
     static const bool retained = getenv("INK_RETAINED_CB") != nullptr;
@@ -600,11 +633,45 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
     return sig;
 }
 
+static uint64_t compute_model_hash(const gguf_file *f) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix_bytes = [&](const void *p, size_t n) {
+        const uint8_t *b = (const uint8_t *)p;
+        for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    };
+    mix_bytes(&f->size, sizeof f->size);
+    mix_bytes(&f->n_tensors, sizeof f->n_tensors);
+    for (uint64_t i = 0; i < f->n_tensors; i++) {
+        const gguf_tensor *t = &f->tensors[i];
+        mix_bytes(t->name, strlen(t->name));
+        mix_bytes(&t->type, sizeof t->type);
+        mix_bytes(t->ne, sizeof t->ne);
+        mix_bytes(&t->offset, sizeof t->offset);
+        mix_bytes(&t->size, sizeof t->size);
+    }
+    return h;
+}
+
+static bool ensure_io_queue(ink_model *m, char *err, size_t errlen) {
+    if (m->io_queue) return true;
+    NSError *e = nil;
+    MTLIOCommandQueueDescriptor *qd = [MTLIOCommandQueueDescriptor new];
+    qd.type = MTLIOCommandQueueTypeConcurrent;
+    qd.priority = MTLIOPriorityHigh;
+    m->io_queue = [m->dev newIOCommandQueueWithDescriptor:qd error:&e];
+    if (!m->io_queue) {
+        if (err && errlen) snprintf(err, errlen, "MTLIOCommandQueue failed: %s", e.localizedDescription.UTF8String);
+        return false;
+    }
+    return true;
+}
+
 ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
     @autoreleasepool {
         ink_model *m = new ink_model();
         if (gguf_open(&m->f, path, err, errlen) != 0) { delete m; return nullptr; }
         if (!load_layout(m, err, errlen)) { ink_model_close(m); return nullptr; }
+        m->model_hash = compute_model_hash(&m->f);
         m->dev = MTLCreateSystemDefaultDevice();
         if (!m->dev) { snprintf(err, errlen, "no Metal device"); ink_model_close(m); return nullptr; }
         const int ram_mb = getenv("INK_RAM_MB") ? atoi(getenv("INK_RAM_MB")) : 0;
@@ -764,6 +831,112 @@ static void release_prefill_scratch(ink_session *s) {
     s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = nil;
 }
 
+static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, char *err, size_t errlen) {
+    ink_model *m = s->m;
+    const uint32_t max_cap = (uint32_t)align_up((uint64_t)s->max_ctx, 1024u);
+    const bool need_kv = needed_end > s->kv_cap;
+    const bool need_d = s->dr != nullptr && (needed_end + DBLOCK + MAXB > s->d_slots);
+    const uint32_t eff_end = std::max<uint32_t>(needed_end, s->kv_cap);
+    const uint32_t want_ch = std::max<uint32_t>({
+        (eff_end + ATT_CHUNK_GLOBAL - 1u) / ATT_CHUNK_GLOBAL + 2u,
+        (WINDOW + MAXB + ATT_CHUNK - 1u) / ATT_CHUNK + 2u,
+        s->dr ? 128u : 32u
+    });
+    const uint32_t eff_L = std::max<uint32_t>(want_L, s->dr ? DBLOCK : 1u);
+    const bool need_att = want_ch > s->b_att_ch || eff_L > s->b_att_L;
+    if (!need_kv && !need_d && !need_att) return true;
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> blit_cb = nil;
+        id<MTLBlitCommandEncoder> blit = nil;
+        auto get_blit = [&]() -> id<MTLBlitCommandEncoder> {
+            if (!blit) {
+                blit_cb = [m->queue commandBuffer];
+                blit = [blit_cb blitCommandEncoder];
+            }
+            return blit;
+        };
+
+        if (need_kv) {
+            uint32_t target = s->kv_cap == 0
+                ? std::max<uint32_t>(std::min<uint32_t>((uint32_t)s->max_ctx, 4096u), needed_end)
+                : std::max<uint32_t>(s->kv_cap * 2u, needed_end);
+            uint32_t new_cap = (uint32_t)std::min<uint64_t>(align_up(target, 1024u), std::max<uint64_t>(max_cap, align_up(needed_end, 1024u)));
+            if (new_cap < needed_end) new_cap = needed_end;
+            const size_t hb = kv_head_bytes(s->kv_fmt);
+            const size_t old_head_stride = (size_t)s->kv_cap * hb;
+            const size_t new_head_stride = (size_t)new_cap * hb;
+            const size_t copy_bytes = (size_t)s->pos * hb;
+            std::vector<id<MTLBuffer>> newK(m->schedule.size(), nil), newV(m->schedule.size(), nil);
+            for (size_t v = 0; v < m->schedule.size(); v++) {
+                if (!is_global(m->schedule[v].layer)) continue;
+                newK[v] = pbuf(m, (size_t)new_cap * kv_slot_floats(s->kv_fmt));
+                newV[v] = pbuf(m, (size_t)new_cap * kv_slot_floats(s->kv_fmt));
+                if (!newK[v] || !newV[v]) {
+                    if (err && errlen) snprintf(err, errlen, "cannot grow global KV cache to %u tokens", new_cap);
+                    return false;
+                }
+                if (copy_bytes > 0 && s->K[v] && s->V[v]) {
+                    id<MTLBlitCommandEncoder> be = get_blit();
+                    for (uint32_t hk = 0; hk < 8; hk++) {
+                        [be copyFromBuffer:s->K[v] sourceOffset:hk * old_head_stride toBuffer:newK[v] destinationOffset:hk * new_head_stride size:copy_bytes];
+                        [be copyFromBuffer:s->V[v] sourceOffset:hk * old_head_stride toBuffer:newV[v] destinationOffset:hk * new_head_stride size:copy_bytes];
+                    }
+                }
+            }
+            if (blit) { [blit endEncoding]; [blit_cb commit]; [blit_cb waitUntilCompleted]; blit = nil; blit_cb = nil; }
+            for (size_t v = 0; v < m->schedule.size(); v++) {
+                if (is_global(m->schedule[v].layer)) { s->K[v] = newK[v]; s->V[v] = newV[v]; }
+            }
+            s->kv_cap = new_cap;
+        }
+
+        if (need_d) {
+            uint32_t want_d = needed_end + DBLOCK + MAXB;
+            uint32_t target = s->d_slots == 0
+                ? std::max<uint32_t>(s->kv_cap + DBLOCK + MAXB, want_d)
+                : std::max<uint32_t>(s->d_slots * 2u, want_d);
+            uint32_t new_slots = (uint32_t)align_up(target, 1024u);
+            const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
+            id<MTLBuffer> newDK = pbuf(m, (size_t)(2 * DRING + new_slots) * DKV_SLOT_FLOATS);
+            id<MTLBuffer> newDV = pbuf(m, (size_t)(2 * DRING + new_slots) * DKV_SLOT_FLOATS);
+            if (!newDK || !newDV) {
+                if (err && errlen) snprintf(err, errlen, "cannot grow DSpark KV cache to %u tokens", new_slots);
+                return false;
+            }
+            if (s->pos > 0 && s->d_K && s->d_V) {
+                id<MTLBlitCommandEncoder> be = get_blit();
+                const size_t ring_bytes = (size_t)DRING * d_row_bytes;
+                const size_t g_bytes = (size_t)s->pos * d_row_bytes;
+                const size_t old_l2 = (size_t)(DRING + s->d_slots) * d_row_bytes;
+                const size_t new_l2 = (size_t)(DRING + new_slots) * d_row_bytes;
+                [be copyFromBuffer:s->d_K sourceOffset:0 toBuffer:newDK destinationOffset:0 size:ring_bytes];
+                [be copyFromBuffer:s->d_V sourceOffset:0 toBuffer:newDV destinationOffset:0 size:ring_bytes];
+                [be copyFromBuffer:s->d_K sourceOffset:ring_bytes toBuffer:newDK destinationOffset:ring_bytes size:g_bytes];
+                [be copyFromBuffer:s->d_V sourceOffset:ring_bytes toBuffer:newDV destinationOffset:ring_bytes size:g_bytes];
+                [be copyFromBuffer:s->d_K sourceOffset:old_l2 toBuffer:newDK destinationOffset:new_l2 size:ring_bytes];
+                [be copyFromBuffer:s->d_V sourceOffset:old_l2 toBuffer:newDV destinationOffset:new_l2 size:ring_bytes];
+                [be endEncoding]; [blit_cb commit]; [blit_cb waitUntilCompleted]; blit = nil; blit_cb = nil;
+            }
+            s->d_K = newDK; s->d_V = newDV; s->d_slots = new_slots;
+        }
+
+        if (need_att) {
+            uint32_t new_ch = std::max<uint32_t>(want_ch, s->b_att_ch ? s->b_att_ch * 2u : want_ch);
+            uint32_t new_L = std::max<uint32_t>(eff_L, s->b_att_L);
+            s->b_att = pbuf(m, (size_t)new_L * N_HEAD * new_ch * 132);
+            if (!s->b_att) {
+                if (err && errlen) snprintf(err, errlen, "cannot allocate attention scratch (%u x %u)", new_L, new_ch);
+                return false;
+            }
+            s->att_scratch = s->b_att;
+            s->b_att_ch = new_ch;
+            s->b_att_L = new_L;
+        }
+    }
+    return true;
+}
+
 ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen) {
     if (max_ctx < 1) { snprintf(err, errlen, "max_ctx must be positive"); return nullptr; }
     ink_session *s = new ink_session();
@@ -780,9 +953,6 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->b_ids = buf(m, B * 8); s->b_wts = pbuf(m, B * 8); s->b_counts = pbuf(m, 128); s->b_lists = pbuf(m, 128 * 128);
     s->b_active = buf(m, 129); s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
     s->b_logits = buf(m, B * INK_VOCAB); s->b_rinv = pbuf(m, B * 16);
-    const size_t max_ch = std::max<size_t>((max_ctx + MAXB + ATT_CHUNK_GLOBAL - 1) / ATT_CHUNK_GLOBAL + 2,
-                                           (WINDOW + MAXB + ATT_CHUNK - 1) / ATT_CHUNK + 2);
-    s->b_att = pbuf(m, B * N_HEAD * max_ch * 132);
     s->lm_part = pbuf(m, B * ((INK_VOCAB + 7) / 8) * 2);
     s->argmax_tok = buf(m, B);
     // Alias decode scratch onto batched scratch (decode and batched never run concurrently).
@@ -790,17 +960,21 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->slots = s->b_slots; s->mixed = s->b_mixed; s->msgs = s->b_msgs; s->xin = s->b_xin;
     s->low = s->b_low; s->proj = s->b_proj; s->qn = s->b_qn; s->rel = s->b_rel;
     s->o = s->b_o; s->resid = s->b_resid; s->y = s->b_y; s->router = s->b_router;
-    s->act = s->b_act; s->logits = s->b_logits; s->rinv = s->b_rinv; s->att_scratch = s->b_att;
+    s->act = s->b_act; s->logits = s->b_logits; s->rinv = s->b_rinv;
     s->conv_buf = pbuf(m, m->schedule.size() * CONV_VISIT_FLOATS);
     s->hist_buf = pbuf(m, m->schedule.size() * HIST_VISIT_FLOATS);
     s->needs_conv_zero = true;
     if (getenv("INK_DEBUG")) s->debug = buf(m, m->schedule.size() * H);
     const size_t kv_sf = kv_slot_floats(s->kv_fmt);
+    s->K.resize(m->schedule.size(), nil);
+    s->V.resize(m->schedule.size(), nil);
     for (size_t v = 0; v < m->schedule.size(); v++) {
-        size_t slots = is_global(m->schedule[v].layer) ? (size_t)max_ctx + PB : (size_t)RING;
-        s->K.push_back(pbuf(m, slots * kv_sf));
-        s->V.push_back(pbuf(m, slots * kv_sf));
+        if (!is_global(m->schedule[v].layer)) {
+            s->K[v] = pbuf(m, (size_t)RING * kv_sf);
+            s->V[v] = pbuf(m, (size_t)RING * kv_sf);
+        }
     }
+    if (!ensure_kv_cap(s, (uint32_t)std::min(max_ctx, 4096), 1u, err, errlen)) { delete s; return nullptr; }
     return s;
 }
 
@@ -812,6 +986,8 @@ void ink_session_reset(ink_session *s) {
     s->pending_rb_keep = 0;
     s->pending_rb_L = 0;
     s->needs_conv_zero = true;
+    s->tok_hist.clear();
+    s->prefix_epoch++;
 }
 
 int ink_session_pos(const ink_session *s) { return s->pos; }
@@ -1052,6 +1228,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
     ink_model *m = s->m;
     if (token < 0 || token >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", token); return -1; }
     if (s->pos >= s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
+    if (!ensure_kv_cap(s, (uint32_t)s->pos + 1u, 1u, err, errlen)) return -1;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
@@ -1173,7 +1350,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                        {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, xoff, s->proj, 0);
 
             // per-head norms, k/v convs, KV store, relative-bias table
-            const uint32_t kv_stride = global ? (uint32_t)(s->max_ctx + PB) : (uint32_t)RING;
+            const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
             const float tau = global ? 1.f + LOG_ALPHA * logf(fmaxf((pos + 1) / LOG_FLOOR, 1.f)) : 1.f;
             QkvParams qp{pos, global ? 1u : 0u, global ? pos : pos % RING, tau, global ? dconv : sconv, kv_stride,
                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
@@ -1186,7 +1363,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             {
                 const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
                 const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
-                const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1;
+                const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
                 Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
                 E.use(k_kv(@"attn_split", s->kv_fmt));
                 E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
@@ -1195,7 +1372,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 if (nch > 1) {
                     E.use(@"attn_combine");
                     E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
-                    E.tgs(N_HEAD, 32);
+                    E.tgs(N_HEAD, 128);
                 }
             }
 
@@ -1281,6 +1458,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         if (!flush_cb(UINT64_MAX)) return -1;
         s->gpu_seconds = gpu_total;
         s->pos++;
+        s->tok_hist.push_back(token);
     }
     return 0;
 }
@@ -1296,6 +1474,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
     if (s->pos + n > s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     for (int i = 0; i < n; i++)
         if (tokens[i] < 0 || tokens[i] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[i]); return -1; }
+    if (!ensure_kv_cap(s, (uint32_t)(s->pos + n), (uint32_t)n, err, errlen)) return -1;
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
@@ -1476,7 +1655,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                 mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
 
-            const uint32_t kv_stride = global ? (uint32_t)(s->max_ctx + PB) : (uint32_t)RING;
+            const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
             QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
                           l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(k_kv(@"qkv_post_b", s->kv_fmt));
@@ -1487,7 +1666,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             {
                 const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
                 const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
-                const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1) / ch, nch = c1 - c0 + 1;
+                const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1u) / ch, nch = c1 - c0 + 1u;
                 AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride};
                 const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
                 E.use(k_kv(@"attn_split_b", s->kv_fmt));
@@ -1497,7 +1676,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                 if (nch > 1) {
                     E.use(@"attn_combine_b");
                     E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
-                    [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, L, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
             }
             {
@@ -1590,6 +1769,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         s->last_pos = s->pos;
         s->last_L = n;
         s->pos += n;
+        s->tok_hist.insert(s->tok_hist.end(), tokens, tokens + n);
     }
     return 0;
 }
@@ -1604,6 +1784,7 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
     s->pending_rb_keep = keep;
     s->pending_rb_L = s->last_L;
     s->pos = s->last_pos + keep;
+    s->tok_hist.resize((size_t)s->pos);
     s->last_L = 0;
     return 0;
 }
@@ -1831,7 +2012,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 gemm({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->p_proj, P_END, 0);
 
-            const uint32_t kv_stride = global ? (uint32_t)(s->max_ctx + PB) : (uint32_t)RING;
+            const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
             QkvpParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
                           l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(k_kv(@"pf_qkv_post", s->kv_fmt));
@@ -1846,7 +2027,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             static const bool attn_fast = getenv("INK_PF") && !strcmp(getenv("INK_PF"), "fast");
             E.use(k_kv(attn_v1 ? @"pf_attn" : attn_fast ? @"pf_attn2_fast" : @"pf_attn2", s->kv_fmt));
             E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3); E.b(s->p_proj, 4); E.b(s->p_o, 5); E.p(ap, 6);
-            if (attn_v1) grid2(N_HEAD, (L + 7) / 8, 32); else grid2(N_HEAD, (L + 31) / 32, 128);
+            if (attn_v1) grid2(N_HEAD, (L + 7) / 8, 32);
+            else if (attn_fast) grid2(N_HEAD, (L + 63) / 64, 128);
+            else grid2(N_HEAD, (L + 31) / 32, 128);
             static const int pf_stop = getenv("INK_DEBUG_PF_STOP") ? atoi(getenv("INK_DEBUG_PF_STOP")) : -1;   // debugging
             if ((int)vi == pf_stop) break;
 
@@ -1944,6 +2127,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         s->gpu_seconds = gpu_total;
         if (all_logits) memcpy(all_logits, s->p_logits.contents, (size_t)n * INK_VOCAB * sizeof(float));
         s->pos += n;
+        s->tok_hist.insert(s->tok_hist.end(), tokens, tokens + n);
         s->last_L = 0;
     }
     return 0;
@@ -1954,6 +2138,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     if (s->pos + n > s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     for (int i = 0; i < n; i++)
         if (tokens[i] < 0 || tokens[i] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[i]); return -1; }
+    if (!ensure_kv_cap(s, (uint32_t)(s->pos + n), 1u, err, errlen)) return -1;
     // Validation passes default to 64 tokens (INK_PREFILL_CHUNK overrides, up to PB).
     static const int vchunk = getenv("INK_PREFILL_CHUNK") ? std::max(1, std::min(PB, atoi(getenv("INK_PREFILL_CHUNK")))) : 64;
     const int chunk = all_logits ? vchunk : PB;
@@ -2072,15 +2257,14 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     s->dr = d;
     if (!d || s->d_feat) return 0;
     ink_model *m = s->m;
-    s->d_slots = (uint32_t)s->max_ctx + DBLOCK + MAXB;
-    s->d_feat = buf(m, (size_t)PB * 4 * H); s->d_ctx = buf(m, (size_t)PB * 4 * H); s->d_kvp = buf(m, (size_t)PB * 6144);
-    s->d_K = buf(m, (size_t)(2 * DRING + s->d_slots) * KV_DIM); s->d_V = buf(m, (size_t)(2 * DRING + s->d_slots) * KV_DIM);
-    s->d_frnn = buf(m, (size_t)DRING * H);
-    s->d_h = buf(m, DBLOCK * H); s->d_a = buf(m, DBLOCK * H); s->d_qkv = buf(m, DBLOCK * 5120); s->d_q = buf(m, DBLOCK * 3072);
-    s->d_o = buf(m, DBLOCK * 3072); s->d_y = buf(m, DBLOCK * H); s->d_gu = buf(m, DBLOCK * 18432); s->d_act = buf(m, DBLOCK * 9216);
-    s->d_hid = buf(m, DBLOCK * H); s->d_base = buf(m, (size_t)DBLOCK * INK_VOCAB); s->d_st = buf(m, 512); s->d_lat = buf(m, 256);
-    s->d_lg = buf(m, (size_t)(DBLOCK - 1) * VOCAB_REAL); s->d_part = buf(m, 4 * DPARTS); s->d_tok = buf(m, DBLOCK);
+    s->d_feat = pbuf(m, (size_t)PB * 4 * H); s->d_ctx = pbuf(m, (size_t)PB * 4 * H); s->d_kvp = pbuf(m, (size_t)PB * 6144);
+    s->d_frnn = pbuf(m, (size_t)DRING * H);
+    s->d_h = pbuf(m, DBLOCK * H); s->d_a = pbuf(m, DBLOCK * H); s->d_qkv = pbuf(m, DBLOCK * 5120); s->d_q = pbuf(m, DBLOCK * 3072);
+    s->d_o = pbuf(m, DBLOCK * 3072); s->d_y = pbuf(m, DBLOCK * H); s->d_gu = pbuf(m, DBLOCK * 18432); s->d_act = pbuf(m, DBLOCK * 9216);
+    s->d_hid = pbuf(m, DBLOCK * H); s->d_base = pbuf(m, (size_t)DBLOCK * INK_VOCAB); s->d_st = buf(m, 512); s->d_lat = pbuf(m, 256);
+    s->d_lg = buf(m, (size_t)(DBLOCK - 1) * VOCAB_REAL); s->d_part = pbuf(m, 4 * DPARTS); s->d_tok = buf(m, DBLOCK);
     s->d_conf = buf(m, DBLOCK);
+    if (!ensure_kv_cap(s, std::max<uint32_t>(s->kv_cap, 1u), DBLOCK, err, errlen)) return -1;
     return 0;
 }
 
@@ -2217,7 +2401,8 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD + 8, DBLOCK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             const uint32_t lo = li == 1 ? 0u : (pos > (uint32_t)WINDOW ? pos - (uint32_t)WINDOW : 0u);
             const uint32_t nkeys = pos + DBLOCK - lo;
-            const uint32_t dchunk = 256, dnch = (nkeys + dchunk - 1) / dchunk;
+            const uint32_t dchunk = std::max<uint32_t>(256u, ((nkeys + 127u) / 128u + 7u) & ~7u);
+            const uint32_t dnch = (nkeys + dchunk - 1) / dchunk;
             DattParams ap{pos, lo, li, DRING, s->d_slots, dchunk, dnch, 0};
             E.use(@"d_attn_split");
             E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->b_att, 3); E.b(s->d_o, 4); E.p(ap, 5);
@@ -2307,6 +2492,549 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
     return n;
 }
 
+// ------------------------------------------------------------------ prefix / KV cache
+
+struct ink_checkpoint {
+    ink_session *owner = nullptr;
+    uint64_t epoch = 0;
+    int pos = 0;
+    int kv_fmt = 0;
+    uint32_t slide_slots = 0;
+    bool has_drafter = false;
+    uint32_t d_slide_slots = 0;
+    int32_t last_argmax = 0;
+    std::vector<int32_t> tokens;
+    std::vector<float> last_logits;
+    id<MTLBuffer> conv_buf = nil;
+    std::vector<id<MTLBuffer>> slide_K, slide_V;
+    id<MTLBuffer> d_slide_K = nil, d_slide_V = nil, d_frnn_row = nil;
+};
+
+static bool flush_session_conv(ink_session *s, char *err, size_t errlen) {
+    if (!s->needs_conv_zero && s->pending_rb_keep == 0) return true;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [s->m->queue commandBuffer];
+        Enc E{s->m, [cb computeCommandEncoder], cb, nullptr};
+        flush_pending_conv(E, s);
+        [E.e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (err && errlen) snprintf(err, errlen, "GPU error flushing conv state: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+            return false;
+        }
+    }
+    return true;
+}
+
+int ink_session_tokens(const ink_session *s, int32_t *tokens_out, int max_tokens) {
+    if (!s) return 0;
+    int n = (int)s->tok_hist.size();
+    if (tokens_out && max_tokens > 0 && n > 0) {
+        int cp = std::min(n, max_tokens);
+        memcpy(tokens_out, s->tok_hist.data(), (size_t)cp * sizeof(int32_t));
+    }
+    return n;
+}
+
+ink_checkpoint *ink_session_checkpoint(ink_session *s, char *err, size_t errlen) {
+    if (!s) { snprintf(err, errlen, "null session"); return nullptr; }
+    if (!flush_session_conv(s, err, errlen)) return nullptr;
+    @autoreleasepool {
+        ink_model *m = s->m;
+        ink_checkpoint *cp = new ink_checkpoint();
+        cp->owner = s;
+        cp->epoch = s->prefix_epoch;
+        cp->pos = s->pos;
+        cp->kv_fmt = s->kv_fmt;
+        cp->slide_slots = (uint32_t)std::min<int>(s->pos, RING);
+        cp->has_drafter = s->dr != nullptr;
+        cp->d_slide_slots = cp->has_drafter ? (uint32_t)std::min<int>(s->pos, (int)DRING) : 0u;
+        cp->tokens = s->tok_hist;
+        cp->last_argmax = ((const int32_t *)s->argmax_tok.contents)[0];
+        if (s->pos > 0) {
+            cp->last_logits.resize(INK_VOCAB);
+            memcpy(cp->last_logits.data(), s->logits.contents, (size_t)INK_VOCAB * sizeof(float));
+        }
+
+        const size_t conv_bytes = m->schedule.size() * CONV_VISIT_FLOATS * 4u;
+        cp->conv_buf = pbuf(m, m->schedule.size() * CONV_VISIT_FLOATS);
+        const size_t hb = kv_head_bytes(s->kv_fmt);
+        const size_t src_head_stride = (size_t)RING * hb;
+        const size_t dst_head_stride = (size_t)cp->slide_slots * hb;
+        const size_t sf = kv_slot_floats(s->kv_fmt);
+
+        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:s->conv_buf sourceOffset:0 toBuffer:cp->conv_buf destinationOffset:0 size:conv_bytes];
+
+        if (cp->slide_slots > 0) {
+            for (size_t v = 0; v < m->schedule.size(); v++) {
+                if (is_global(m->schedule[v].layer)) continue;
+                id<MTLBuffer> bk = pbuf(m, (size_t)cp->slide_slots * sf);
+                id<MTLBuffer> bv = pbuf(m, (size_t)cp->slide_slots * sf);
+                if (!bk || !bv) { [blit endEncoding]; delete cp; snprintf(err, errlen, "OOM creating checkpoint"); return nullptr; }
+                if (cp->slide_slots == (uint32_t)RING) {
+                    [blit copyFromBuffer:s->K[v] sourceOffset:0 toBuffer:bk destinationOffset:0 size:8u * src_head_stride];
+                    [blit copyFromBuffer:s->V[v] sourceOffset:0 toBuffer:bv destinationOffset:0 size:8u * src_head_stride];
+                } else {
+                    for (uint32_t hk = 0; hk < 8; hk++) {
+                        [blit copyFromBuffer:s->K[v] sourceOffset:hk * src_head_stride toBuffer:bk destinationOffset:hk * dst_head_stride size:dst_head_stride];
+                        [blit copyFromBuffer:s->V[v] sourceOffset:hk * src_head_stride toBuffer:bv destinationOffset:hk * dst_head_stride size:dst_head_stride];
+                    }
+                }
+                cp->slide_K.push_back(bk);
+                cp->slide_V.push_back(bv);
+            }
+        }
+        if (cp->has_drafter && cp->pos > 0) {
+            const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
+            const size_t copy_bytes = (size_t)cp->d_slide_slots * d_row_bytes;
+            cp->d_slide_K = pbuf(m, (size_t)2u * cp->d_slide_slots * DKV_SLOT_FLOATS);
+            cp->d_slide_V = pbuf(m, (size_t)2u * cp->d_slide_slots * DKV_SLOT_FLOATS);
+            cp->d_frnn_row = pbuf(m, H);
+            const size_t l2_off = (size_t)(DRING + s->d_slots) * d_row_bytes;
+            [blit copyFromBuffer:s->d_K sourceOffset:0 toBuffer:cp->d_slide_K destinationOffset:0 size:copy_bytes];
+            [blit copyFromBuffer:s->d_V sourceOffset:0 toBuffer:cp->d_slide_V destinationOffset:0 size:copy_bytes];
+            [blit copyFromBuffer:s->d_K sourceOffset:l2_off toBuffer:cp->d_slide_K destinationOffset:copy_bytes size:copy_bytes];
+            [blit copyFromBuffer:s->d_V sourceOffset:l2_off toBuffer:cp->d_slide_V destinationOffset:copy_bytes size:copy_bytes];
+            const size_t frnn_off = (size_t)((cp->pos - 1) % DRING) * H * 4u;
+            [blit copyFromBuffer:s->d_frnn sourceOffset:frnn_off toBuffer:cp->d_frnn_row destinationOffset:0 size:(size_t)H * 4u];
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            delete cp;
+            snprintf(err, errlen, "GPU error in checkpoint: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+            return nullptr;
+        }
+        return cp;
+    }
+}
+
+int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, size_t errlen) {
+    if (!s || !cp) { snprintf(err, errlen, "null session or checkpoint"); return -1; }
+    if (cp->owner != s || cp->epoch != s->prefix_epoch) {
+        snprintf(err, errlen, "checkpoint does not belong to this active session epoch");
+        return -1;
+    }
+    if (cp->kv_fmt != s->kv_fmt || cp->has_drafter != (s->dr != nullptr)) {
+        snprintf(err, errlen, "checkpoint format/drafter mismatch");
+        return -1;
+    }
+    if (s->pos < cp->pos || s->tok_hist.size() < cp->tokens.size() ||
+        !std::equal(cp->tokens.begin(), cp->tokens.end(), s->tok_hist.begin())) {
+        snprintf(err, errlen, "checkpoint prefix was overwritten (session pos %d, checkpoint pos %d)", s->pos, cp->pos);
+        return -1;
+    }
+    @autoreleasepool {
+        ink_model *m = s->m;
+        const size_t conv_bytes = m->schedule.size() * CONV_VISIT_FLOATS * 4u;
+        const size_t hb = kv_head_bytes(s->kv_fmt);
+        const size_t dst_head_stride = (size_t)RING * hb;
+        const size_t src_head_stride = (size_t)cp->slide_slots * hb;
+
+        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:cp->conv_buf sourceOffset:0 toBuffer:s->conv_buf destinationOffset:0 size:conv_bytes];
+        if (cp->slide_slots > 0) {
+            size_t si = 0;
+            for (size_t v = 0; v < m->schedule.size(); v++) {
+                if (is_global(m->schedule[v].layer)) continue;
+                id<MTLBuffer> bk = cp->slide_K[si], bv = cp->slide_V[si];
+                si++;
+                if (cp->slide_slots == (uint32_t)RING) {
+                    [blit copyFromBuffer:bk sourceOffset:0 toBuffer:s->K[v] destinationOffset:0 size:8u * dst_head_stride];
+                    [blit copyFromBuffer:bv sourceOffset:0 toBuffer:s->V[v] destinationOffset:0 size:8u * dst_head_stride];
+                } else {
+                    for (uint32_t hk = 0; hk < 8; hk++) {
+                        [blit copyFromBuffer:bk sourceOffset:hk * src_head_stride toBuffer:s->K[v] destinationOffset:hk * dst_head_stride size:src_head_stride];
+                        [blit copyFromBuffer:bv sourceOffset:hk * src_head_stride toBuffer:s->V[v] destinationOffset:hk * dst_head_stride size:src_head_stride];
+                    }
+                }
+            }
+        }
+        if (cp->has_drafter && cp->pos > 0) {
+            const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
+            const size_t copy_bytes = (size_t)cp->d_slide_slots * d_row_bytes;
+            const size_t l2_off = (size_t)(DRING + s->d_slots) * d_row_bytes;
+            [blit copyFromBuffer:cp->d_slide_K sourceOffset:0 toBuffer:s->d_K destinationOffset:0 size:copy_bytes];
+            [blit copyFromBuffer:cp->d_slide_V sourceOffset:0 toBuffer:s->d_V destinationOffset:0 size:copy_bytes];
+            [blit copyFromBuffer:cp->d_slide_K sourceOffset:copy_bytes toBuffer:s->d_K destinationOffset:l2_off size:copy_bytes];
+            [blit copyFromBuffer:cp->d_slide_V sourceOffset:copy_bytes toBuffer:s->d_V destinationOffset:l2_off size:copy_bytes];
+            const size_t frnn_off = (size_t)((cp->pos - 1) % DRING) * H * 4u;
+            [blit copyFromBuffer:cp->d_frnn_row sourceOffset:0 toBuffer:s->d_frnn destinationOffset:frnn_off size:(size_t)H * 4u];
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            snprintf(err, errlen, "GPU error restoring checkpoint: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+            return -1;
+        }
+        s->pos = cp->pos;
+        s->tok_hist = cp->tokens;
+        s->last_L = 0;
+        s->pending_rb_keep = 0;
+        s->pending_rb_L = 0;
+        s->needs_conv_zero = (cp->pos == 0);
+        ((int32_t *)s->argmax_tok.contents)[0] = cp->last_argmax;
+        if (!cp->last_logits.empty()) memcpy(s->logits.contents, cp->last_logits.data(), (size_t)INK_VOCAB * sizeof(float));
+    }
+    return 0;
+}
+
+int ink_checkpoint_pos(const ink_checkpoint *cp) { return cp ? cp->pos : 0; }
+void ink_checkpoint_free(ink_checkpoint *cp) { delete cp; }
+
+int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, int n_tokens, char *err, size_t errlen) {
+    if (!s || !path || !path[0]) { snprintf(err, errlen, "invalid arguments to ink_session_save"); return -1; }
+    if (s->pos < 1) { snprintf(err, errlen, "cannot save empty session (pos == 0)"); return -1; }
+    if (tokens && n_tokens != s->pos) {
+        snprintf(err, errlen, "token count %d does not match session pos %d", n_tokens, s->pos);
+        return -1;
+    }
+    if (!flush_session_conv(s, err, errlen)) return -1;
+
+    @autoreleasepool {
+        ink_model *m = s->m;
+        const int32_t *tok_ptr = tokens ? tokens : (s->tok_hist.size() == (size_t)s->pos ? s->tok_hist.data() : nullptr);
+        const uint32_t n_tok = tok_ptr ? (uint32_t)s->pos : 0u;
+        const uint32_t slide_slots = (uint32_t)std::min<int>(s->pos, RING);
+        const bool has_dr = s->dr != nullptr;
+        const uint32_t d_slide = has_dr ? (uint32_t)std::min<int>(s->pos, (int)DRING) : 0u;
+        const size_t hb = kv_head_bytes(s->kv_fmt);
+        const uint64_t conv_bytes = (uint64_t)m->schedule.size() * CONV_VISIT_FLOATS * 4ull;
+        const uint64_t slide_buf_bytes = 8ull * slide_slots * hb;
+        const uint64_t global_buf_bytes = 8ull * (uint64_t)s->pos * hb;
+        const uint64_t d_row_bytes = DKV_SLOT_FLOATS * 4ull;
+
+        uint32_t n_slide = 0, n_global = 0;
+        for (const Visit &v : m->schedule) { if (is_global(v.layer)) n_global++; else n_slide++; }
+
+        InkkvHeader hdr{};
+        memcpy(hdr.magic, "INKV0001", 8);
+        hdr.gguf_size = m->f.size;
+        hdr.model_hash = m->model_hash;
+        hdr.kv_fmt = (uint32_t)s->kv_fmt;
+        hdr.pos = (uint32_t)s->pos;
+        hdr.n_tokens = n_tok;
+        hdr.slide_slots = slide_slots;
+        hdr.has_drafter = has_dr ? 1u : 0u;
+        hdr.d_slide_slots = d_slide;
+        hdr.last_argmax = ((const int32_t *)s->argmax_tok.contents)[0];
+        hdr.has_logits = 1u;
+
+        uint64_t cur = INKX_ALIGN;
+        hdr.off_tokens = cur;
+        cur += (uint64_t)n_tok * sizeof(int32_t);
+        cur = align_up(cur, 4096);
+        hdr.off_logits = cur;
+        cur += (uint64_t)INK_VOCAB * sizeof(float);
+        cur = align_up(cur, INKX_ALIGN);
+        hdr.off_conv = cur;
+        cur += align_up(conv_bytes, INKX_ALIGN);
+        hdr.off_slide = cur;
+        cur += align_up((uint64_t)n_slide * 2ull * slide_buf_bytes, INKX_ALIGN);
+        hdr.off_global = cur;
+        cur += align_up((uint64_t)n_global * 2ull * global_buf_bytes, INKX_ALIGN);
+        hdr.off_drafter = cur;
+        if (has_dr) {
+            const uint64_t d_one_bytes = (2ull * d_slide + (uint64_t)s->pos) * d_row_bytes;
+            cur += INKX_ALIGN;   // frnn_row (H*4) padded to 16 KB
+            cur += align_up(2ull * d_one_bytes, INKX_ALIGN);
+        }
+        hdr.total_bytes = cur;
+
+        std::string tmp_path = std::string(path) + ".tmp." + std::to_string((long)getpid());
+        int ofd = open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (ofd < 0) { snprintf(err, errlen, "cannot create %s", tmp_path.c_str()); return -1; }
+        fcntl(ofd, F_NOCACHE, 1);
+
+        // Single 16 MiB Shared staging buffer keeps save RAM overhead tiny even for multi-GB caches.
+        const size_t STAGE = 16u << 20;
+        id<MTLBuffer> stage = [m->dev newBufferWithLength:STAGE options:MTLResourceStorageModeShared];
+        if (!stage) { close(ofd); unlink(tmp_path.c_str()); snprintf(err, errlen, "OOM allocating save staging buffer"); return -1; }
+        auto fail = [&](const char *msg) {
+            close(ofd); unlink(tmp_path.c_str());
+            snprintf(err, errlen, "%s", msg);
+            return -1;
+        };
+
+        // Write header, tokens, and last logits.
+        std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
+        memcpy(hbuf.data(), &hdr, sizeof hdr);
+        if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) return fail("failed writing cache header");
+        if (n_tok > 0 && !pwrite_all(ofd, tok_ptr, (size_t)n_tok * sizeof(int32_t), hdr.off_tokens))
+            return fail("failed writing cached tokens");
+        if (!pwrite_all(ofd, s->logits.contents, (size_t)INK_VOCAB * sizeof(float), hdr.off_logits))
+            return fail("failed writing cached logits");
+
+        // Helper: stream a contiguous slice of a Private GPU buffer to disk in <= 16 MiB chunks.
+        auto dump_slice = [&](id<MTLBuffer> src, uint64_t src_off, uint64_t bytes, uint64_t file_off) -> bool {
+            uint64_t done = 0;
+            while (done < bytes) {
+                size_t chunk = (size_t)std::min<uint64_t>(bytes - done, STAGE);
+                id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl copyFromBuffer:src sourceOffset:(NSUInteger)(src_off + done) toBuffer:stage destinationOffset:0 size:chunk];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) return false;
+                if (!pwrite_all(ofd, stage.contents, chunk, file_off + done)) return false;
+                done += chunk;
+            }
+            return true;
+        };
+
+        if (!dump_slice(s->conv_buf, 0, conv_bytes, hdr.off_conv)) return fail("failed writing conv state");
+
+        uint64_t foff = hdr.off_slide;
+        const uint64_t ring_head_bytes = (uint64_t)RING * hb;
+        const uint64_t s_head_bytes = (uint64_t)slide_slots * hb;
+        for (size_t v = 0; v < m->schedule.size(); v++) {
+            if (is_global(m->schedule[v].layer)) continue;
+            for (int is_v = 0; is_v < 2; is_v++) {
+                id<MTLBuffer> b = is_v ? s->V[v] : s->K[v];
+                if (slide_slots == (uint32_t)RING) {
+                    if (!dump_slice(b, 0, slide_buf_bytes, foff)) return fail("failed writing sliding KV");
+                    foff += slide_buf_bytes;
+                } else {
+                    for (uint32_t hk = 0; hk < 8; hk++) {
+                        if (!dump_slice(b, hk * ring_head_bytes, s_head_bytes, foff)) return fail("failed writing sliding KV");
+                        foff += s_head_bytes;
+                    }
+                }
+            }
+        }
+
+        foff = hdr.off_global;
+        const uint64_t g_cap_head = (uint64_t)s->kv_cap * hb;
+        const uint64_t g_head_bytes = (uint64_t)s->pos * hb;
+        for (size_t v = 0; v < m->schedule.size(); v++) {
+            if (!is_global(m->schedule[v].layer)) continue;
+            for (int is_v = 0; is_v < 2; is_v++) {
+                id<MTLBuffer> b = is_v ? s->V[v] : s->K[v];
+                for (uint32_t hk = 0; hk < 8; hk++) {
+                    if (!dump_slice(b, hk * g_cap_head, g_head_bytes, foff)) return fail("failed writing global KV");
+                    foff += g_head_bytes;
+                }
+            }
+        }
+
+        if (has_dr) {
+            const uint64_t frnn_off = (uint64_t)((s->pos - 1) % DRING) * H * 4ull;
+            if (!dump_slice(s->d_frnn, frnn_off, (uint64_t)H * 4ull, hdr.off_drafter)) return fail("failed writing DSpark frnn");
+            foff = hdr.off_drafter + INKX_ALIGN;
+            const uint64_t d_slide_bytes = (uint64_t)d_slide * d_row_bytes;
+            const uint64_t d_glob_bytes = (uint64_t)s->pos * d_row_bytes;
+            const uint64_t l1_off = (uint64_t)DRING * d_row_bytes;
+            const uint64_t l2_off = (uint64_t)(DRING + s->d_slots) * d_row_bytes;
+            for (int is_v = 0; is_v < 2; is_v++) {
+                id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
+                if (!dump_slice(b, 0, d_slide_bytes, foff)) return fail("failed writing DSpark L0 KV");
+                foff += d_slide_bytes;
+                if (!dump_slice(b, l1_off, d_glob_bytes, foff)) return fail("failed writing DSpark L1 KV");
+                foff += d_glob_bytes;
+                if (!dump_slice(b, l2_off, d_slide_bytes, foff)) return fail("failed writing DSpark L2 KV");
+                foff += d_slide_bytes;
+            }
+        }
+
+        if (ftruncate(ofd, (off_t)hdr.total_bytes) != 0) return fail("failed finalizing cache file size");
+        close(ofd);
+        if (rename(tmp_path.c_str(), path) != 0) {
+            unlink(tmp_path.c_str());
+            snprintf(err, errlen, "cannot rename %s to %s", tmp_path.c_str(), path);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out, int max_tokens,
+                      int *out_n_tokens, int *out_has_drafter, char *err, size_t errlen) {
+    if (!m || !path || !path[0]) { snprintf(err, errlen, "invalid arguments to ink_cache_inspect"); return -1; }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { snprintf(err, errlen, "cannot open %s", path); return -1; }
+    struct stat st{};
+    InkkvHeader hdr{};
+    if (fstat(fd, &st) != 0 || !pread_all(fd, &hdr, sizeof hdr, 0)) {
+        close(fd); snprintf(err, errlen, "cannot read header of %s", path); return -1;
+    }
+    if (memcmp(hdr.magic, "INKV0001", 8) != 0) {
+        close(fd); snprintf(err, errlen, "%s: not an ink KV cache file", path); return -1;
+    }
+    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->model_hash) {
+        close(fd); snprintf(err, errlen, "%s: cache belongs to a different model GGUF", path); return -1;
+    }
+    if ((uint64_t)st.st_size != hdr.total_bytes) {
+        close(fd); snprintf(err, errlen, "%s: truncated cache file", path); return -1;
+    }
+    if (out_n_tokens) *out_n_tokens = (int)hdr.n_tokens;
+    if (out_has_drafter) *out_has_drafter = (int)hdr.has_drafter;
+    if (tokens_out && max_tokens > 0 && hdr.n_tokens > 0) {
+        int cp = std::min<int>((int)hdr.n_tokens, max_tokens);
+        if (!pread_all(fd, tokens_out, (size_t)cp * sizeof(int32_t), hdr.off_tokens)) {
+            close(fd); snprintf(err, errlen, "%s: failed reading cached tokens", path); return -1;
+        }
+    }
+    close(fd);
+    return (int)hdr.pos;
+}
+
+int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen) {
+    if (!s || !path || !path[0]) { snprintf(err, errlen, "invalid arguments to ink_session_load"); return -1; }
+    ink_model *m = s->m;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { snprintf(err, errlen, "cannot open %s", path); return -1; }
+    struct stat st{};
+    InkkvHeader hdr{};
+    if (fstat(fd, &st) != 0 || !pread_all(fd, &hdr, sizeof hdr, 0)) {
+        close(fd); snprintf(err, errlen, "cannot read header of %s", path); return -1;
+    }
+    if (memcmp(hdr.magic, "INKV0001", 8) != 0) {
+        close(fd); snprintf(err, errlen, "%s: not an ink KV cache file", path); return -1;
+    }
+    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->model_hash) {
+        close(fd); snprintf(err, errlen, "%s: cache belongs to a different model GGUF", path); return -1;
+    }
+    if ((int)hdr.kv_fmt != s->kv_fmt) {
+        close(fd); snprintf(err, errlen, "%s: cache KV format (%u) differs from session (%d)", path, hdr.kv_fmt, s->kv_fmt); return -1;
+    }
+    if ((int)hdr.pos > s->max_ctx) {
+        close(fd); snprintf(err, errlen, "%s: cached pos %u exceeds session max_ctx %d", path, hdr.pos, s->max_ctx); return -1;
+    }
+    if ((uint64_t)st.st_size != hdr.total_bytes) {
+        close(fd); snprintf(err, errlen, "%s: truncated cache file", path); return -1;
+    }
+    if (s->dr && !hdr.has_drafter) {
+        close(fd); snprintf(err, errlen, "%s: cache has no DSpark state (re-save with drafter or detach drafter)", path); return -1;
+    }
+
+    std::vector<int32_t> toks(hdr.n_tokens);
+    if (hdr.n_tokens > 0 && !pread_all(fd, toks.data(), (size_t)hdr.n_tokens * sizeof(int32_t), hdr.off_tokens)) {
+        close(fd); snprintf(err, errlen, "%s: failed reading cached tokens", path); return -1;
+    }
+    if (hdr.has_logits && !pread_all(fd, s->logits.contents, (size_t)INK_VOCAB * sizeof(float), hdr.off_logits)) {
+        close(fd); snprintf(err, errlen, "%s: failed reading cached logits", path); return -1;
+    }
+    close(fd);
+
+    // Ensure session global KV / DSpark buffers are large enough before direct SSD -> GPU load.
+    s->pos = 0;   // avoid blitting old contents during growth
+    if (!ensure_kv_cap(s, hdr.pos, 1u, err, errlen)) return -1;
+    if (!ensure_io_queue(m, err, errlen)) return -1;
+
+    @autoreleasepool {
+        NSError *e = nil;
+        id<MTLIOFileHandle> fh = [m->dev newIOFileHandleWithURL:[NSURL fileURLWithPath:@(path)] error:&e];
+        if (!fh) { snprintf(err, errlen, "MTLIOFileHandle failed for %s: %s", path, e.localizedDescription.UTF8String); return -1; }
+        // Commit MTLIOCommandBuffer in <= 32 MiB batches so Metal's internal IO staging pool stays small
+        // even when restoring multi-GB long-context caches under a tight RAM cap.
+        const uint64_t IO_BATCH = 32ull << 20;
+        id<MTLIOCommandBuffer> iocb = [m->io_queue commandBuffer];
+        uint64_t batch_bytes = 0;
+        auto flush_io = [&]() -> bool {
+            if (batch_bytes == 0) return true;
+            [iocb commit];
+            [iocb waitUntilCompleted];
+            if (iocb.status != MTLIOStatusComplete) {
+                snprintf(err, errlen, "MTLIO load failed for %s: %s", path, iocb.error.localizedDescription.UTF8String ?: "unknown");
+                return false;
+            }
+            iocb = [m->io_queue commandBuffer];
+            batch_bytes = 0;
+            return true;
+        };
+        auto enqueue_io = [&](id<MTLBuffer> dst, uint64_t dst_off, uint64_t sz, uint64_t src_off) -> bool {
+            uint64_t done = 0;
+            while (done < sz) {
+                uint64_t chunk = std::min<uint64_t>(sz - done, IO_BATCH);
+                if (batch_bytes > 0 && batch_bytes + chunk > IO_BATCH) {
+                    if (!flush_io()) return false;
+                }
+                [iocb loadBuffer:dst offset:(NSUInteger)(dst_off + done) size:(NSUInteger)chunk
+                    sourceHandle:fh sourceHandleOffset:(NSUInteger)(src_off + done)];
+                batch_bytes += chunk;
+                done += chunk;
+            }
+            return true;
+        };
+
+        const size_t hb = kv_head_bytes(s->kv_fmt);
+        const uint64_t conv_bytes = (uint64_t)m->schedule.size() * CONV_VISIT_FLOATS * 4ull;
+        if (!enqueue_io(s->conv_buf, 0, conv_bytes, hdr.off_conv)) return -1;
+
+        uint64_t foff = hdr.off_slide;
+        const uint64_t ring_head_bytes = (uint64_t)RING * hb;
+        const uint64_t s_head_bytes = (uint64_t)hdr.slide_slots * hb;
+        const uint64_t slide_buf_bytes = 8ull * s_head_bytes;
+        for (size_t v = 0; v < m->schedule.size(); v++) {
+            if (is_global(m->schedule[v].layer)) continue;
+            for (int is_v = 0; is_v < 2; is_v++) {
+                id<MTLBuffer> b = is_v ? s->V[v] : s->K[v];
+                if (hdr.slide_slots == (uint32_t)RING) {
+                    if (!enqueue_io(b, 0, slide_buf_bytes, foff)) return -1;
+                    foff += slide_buf_bytes;
+                } else {
+                    for (uint32_t hk = 0; hk < 8; hk++) {
+                        if (!enqueue_io(b, hk * ring_head_bytes, s_head_bytes, foff)) return -1;
+                        foff += s_head_bytes;
+                    }
+                }
+            }
+        }
+
+        foff = hdr.off_global;
+        const uint64_t g_cap_head = (uint64_t)s->kv_cap * hb;
+        const uint64_t g_head_bytes = (uint64_t)hdr.pos * hb;
+        for (size_t v = 0; v < m->schedule.size(); v++) {
+            if (!is_global(m->schedule[v].layer)) continue;
+            for (int is_v = 0; is_v < 2; is_v++) {
+                id<MTLBuffer> b = is_v ? s->V[v] : s->K[v];
+                for (uint32_t hk = 0; hk < 8; hk++) {
+                    if (!enqueue_io(b, hk * g_cap_head, g_head_bytes, foff)) return -1;
+                    foff += g_head_bytes;
+                }
+            }
+        }
+
+        if (s->dr && hdr.has_drafter) {
+            const uint64_t frnn_off = (uint64_t)((hdr.pos - 1u) % DRING) * H * 4ull;
+            if (!enqueue_io(s->d_frnn, frnn_off, (uint64_t)H * 4ull, hdr.off_drafter)) return -1;
+            foff = hdr.off_drafter + INKX_ALIGN;
+            const uint64_t d_row_bytes = DKV_SLOT_FLOATS * 4ull;
+            const uint64_t d_slide_bytes = (uint64_t)hdr.d_slide_slots * d_row_bytes;
+            const uint64_t d_glob_bytes = (uint64_t)hdr.pos * d_row_bytes;
+            const uint64_t l1_off = (uint64_t)DRING * d_row_bytes;
+            const uint64_t l2_off = (uint64_t)(DRING + s->d_slots) * d_row_bytes;
+            for (int is_v = 0; is_v < 2; is_v++) {
+                id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
+                if (!enqueue_io(b, 0, d_slide_bytes, foff)) return -1;
+                foff += d_slide_bytes;
+                if (!enqueue_io(b, l1_off, d_glob_bytes, foff)) return -1;
+                foff += d_glob_bytes;
+                if (!enqueue_io(b, l2_off, d_slide_bytes, foff)) return -1;
+                foff += d_slide_bytes;
+            }
+        }
+
+        if (!flush_io()) return -1;
+        s->pos = (int)hdr.pos;
+        s->tok_hist = std::move(toks);
+        s->last_L = 0;
+        s->pending_rb_keep = 0;
+        s->pending_rb_L = 0;
+        s->needs_conv_zero = false;
+        s->prefix_epoch++;
+        ((int32_t *)s->argmax_tok.contents)[0] = hdr.last_argmax;
+    }
+    return 0;
+}
+
 // ------------------------------------------------------------------ greedy generation
 
 static int argmax_logits(const float *lg) {
@@ -2338,15 +3066,24 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
     if (!st) st = &z;
     *st = ink_gen_stats{};
     if (n_prompt < 1) { snprintf(err, errlen, "empty prompt"); return -1; }
+    if (s->pos > 0) {
+        if (n_prompt < s->pos || s->tok_hist.size() != (size_t)s->pos ||
+            memcmp(prompt, s->tok_hist.data(), (size_t)s->pos * sizeof(int32_t)) != 0) {
+            snprintf(err, errlen, "session prefix (%d tokens) does not match prompt (reset or restore session first)", s->pos);
+            return -1;
+        }
+    }
     spec_k = std::max(0, std::min(spec_k, s->dr ? (int)DBLOCK - 1 : MAXB - 1));
     std::vector<int32_t> hist(prompt, prompt + n_prompt);
     double gpu = 0;
     s->greedy_only = true;
     auto restore_greedy = [&]() { s->greedy_only = false; };
     const int32_t *gpu_toks = (const int32_t *)s->argmax_tok.contents;
-    // prefill (MMA path); last-token argmax lands in s->argmax_tok[0]
-    if (ink_prefill(s, prompt, n_prompt, nullptr, err, errlen)) { restore_greedy(); return -1; }
-    gpu += s->gpu_seconds;
+    // Prefill only the uncached suffix (0 tokens if session already holds the full prompt).
+    if (n_prompt > s->pos) {
+        if (ink_prefill(s, prompt + s->pos, n_prompt - s->pos, nullptr, err, errlen)) { restore_greedy(); return -1; }
+        gpu += s->gpu_seconds;
+    }
     int next = gpu_toks[0];
     st->prefill_gpu_seconds = gpu;
     int produced = 0;

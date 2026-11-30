@@ -53,12 +53,41 @@ typedef struct {
     int generated, passes, drafted, accepted;
     double prefill_gpu_seconds, gpu_seconds, draft_gpu_seconds;   // gpu_seconds includes the others
 } ink_gen_stats;
-// Greedy generation from a fresh session position: prefills the prompt in batches, then decodes up
-// to max_new tokens into out. With spec_k > 0, drafts up to spec_k tokens per step (with the
+// Greedy generation from the current session position: prefills any uncached suffix of `prompt`
+// (if the session already holds a matching prefix, prefill skips it automatically), then decodes
+// up to max_new tokens into out. With spec_k > 0, drafts up to spec_k tokens per step (with the
 // session's DSpark drafter if one is attached, at most 7, otherwise by prompt lookup) and verifies
 // them in one batched pass. Output is identical to plain greedy decoding either way. Stops early at any of the stop tokens. Returns the count.
 int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *out, int max_new, int spec_k,
                  const int32_t *stop, int n_stop, ink_gen_stats *stats, char *err, size_t errlen);
+
+// Lightweight in-session checkpoint for prefix reuse / branching (saves conv state + sliding-window
+// rings, sharing the session's append-only global KV cache: ~95 MB in Q8 / ~50 MB in Q4 regardless
+// of context length). Restoring rewinds the same session back to checkpoint_pos in <1 ms as long as
+// global KV slots 0..pos-1 were not overwritten by a reset, load, or divergent branch.
+typedef struct ink_checkpoint ink_checkpoint;
+ink_checkpoint *ink_session_checkpoint(ink_session *s, char *err, size_t errlen);
+int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, size_t errlen);
+int ink_checkpoint_pos(const ink_checkpoint *cp);
+void ink_checkpoint_free(ink_checkpoint *cp);
+
+// Persistent full session snapshot on disk (.inkkv): saves complete session state at s->pos
+// (model fingerprint, token IDs, conv state, sliding + global KV, optional DSpark state, and last
+// token logits/argmax) with F_NOCACHE streaming writes (~16 MB staging RAM), and restores directly
+// into GPU Private buffers via MTLIOCommandBuffer (zero CPU staging RAM).
+// `tokens` (length n_tokens == s->pos) is optional; if NULL, the session's tracked token history is saved.
+int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, int n_tokens,
+                     char *err, size_t errlen);
+int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen);
+
+// Inspects an .inkkv cache file header (and optionally copies up to max_tokens cached token IDs)
+// without loading KV buffers. Returns cached position (>= 0) on success, or -1 on error / mismatch.
+int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out, int max_tokens,
+                      int *out_n_tokens, int *out_has_drafter, char *err, size_t errlen);
+
+// Returns the number of committed tokens currently tracked in the session and optionally copies up
+// to max_tokens of them into tokens_out (for prefix matching in servers).
+int ink_session_tokens(const ink_session *s, int32_t *tokens_out, int max_tokens);
 
 // DSpark drafter (a separate GGUF, e.g. dspark-Inkling-2-Mini-Q8_0.gguf). It shares the model's
 // token embedding and lm_head, and needs the target's hidden states for every committed position,
