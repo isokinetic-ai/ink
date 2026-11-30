@@ -15,7 +15,7 @@ INK_RAM_MB=6144 ink bench MODEL.gguf --n 64      # SSD streaming under a RAM bud
 
 To add a machine, run these and send a PR with a new section like the one below: chip, GPU core count, RAM, macOS version and the ink commit.
 
-## Apple M5 Max, 128 GB, macOS 26 (ink 2026-11-29)
+## Apple M5 Max (40-core GPU), 128 GB, macOS 26 (ink 2026-11-29)
 
 | | IQ2_M (8.7 GB) | Q4_K (16.5 GB) | atomic-engine, IQ2_M |
 |---|---|---|---|
@@ -66,4 +66,4 @@ Metal 4 `matmul2d` (both 4-SG `exact` and 8-SG `64×64` `fast` prefill), SSD str
 | Speculative decode with DSpark (16-tok prompt, 64 gen) | 39.6 tok/s GPU (36/36 drafts accepted) |
 | `INK_RAM_MB=6144` decode, 0-ctx / 4K ctx | 19.9 / 19.4 tok/s wall (5.93 / 6.42 GiB `phys_footprint`) |
 
-Decode scales linearly with memory bandwidth (M4 is ~0.26× of M5 Max on ~0.22× bandwidth), while prefill reflects M5's dedicated Neural Accelerators (~10× gap on 1K fast prefill). On M4, `INK_PF=fast` gives a **2.45×** prefill speedup over `exact` (228 vs 93 tok/s).
+Comparing a base 10-core M4 (~120 GB/s) against a 40-core M5 Max (~546 GB/s): decode scales with memory bandwidth (0.26× speed on ~0.22× bandwidth), while 1K fast prefill is ~10× slower overall — roughly 4× from having a quarter as many GPU cores and ~2.5× per GPU core from M5's dedicated Neural Accelerators vs M4's `simdgroup_matrix` lowering. On M4, `INK_PF=fast` gives a **2.45×** prefill speedup over `exact` (228 vs 93 tok/s).
