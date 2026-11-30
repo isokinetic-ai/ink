@@ -110,9 +110,10 @@ static void disk_scan(kvcache *c) {
         size_t l = strlen(ent->d_name);
         if (l < 6 || strcmp(ent->d_name + l - 6, ".inkkv")) continue;
         snprintf(path, sizeof path, "%s/%s", c->o.dir, ent->d_name);
-        int n_tok = 0;
-        int pos = ink_cache_inspect(c->m, path, NULL, 0, &n_tok, NULL, err, sizeof err);
+        int n_tok = 0, has_dr = 0;
+        int pos = ink_cache_inspect(c->m, path, NULL, 0, &n_tok, &has_dr, err, sizeof err);
         if (pos <= 0 || n_tok != pos) continue;   // other models' caches are left alone
+        if (c->o.has_drafter && !has_dr) continue;   // cannot restore non-drafter cache into a drafter session
         int32_t *toks = malloc((size_t)pos * sizeof *toks);
         struct stat st;
         if (ink_cache_inspect(c->m, path, toks, pos, NULL, NULL, err, sizeof err) == pos && !stat(path, &st))
@@ -132,7 +133,8 @@ static int disk_has(const kvcache *c, const int32_t *toks, int pos) {
 static int disk_save(kvcache *c, int pos, double *save_s) {
     if (disk_has(c, c->hist, pos)) return 0;
     char path[2048], err[512];
-    snprintf(path, sizeof path, "%s/%016llx-%d.inkkv", c->o.dir, (unsigned long long)hash_tokens(c->hist, pos), pos);
+    snprintf(path, sizeof path, "%s/%016llx-%d%s.inkkv", c->o.dir,
+             (unsigned long long)hash_tokens(c->hist, pos), pos, c->o.has_drafter ? "-ds" : "");
     double t0 = now_s();
     if (ink_session_save(c->s, path, NULL, 0, err, sizeof err)) {
         fprintf(stderr, "kvcache: save failed: %s\n", err);

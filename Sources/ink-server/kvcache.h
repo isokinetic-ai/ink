@@ -17,6 +17,7 @@ typedef struct {
     const char *dir;          // directory for .inkkv files, or NULL for no disk tier
     uint64_t max_disk_bytes;  // disk tier budget; least recently used files go first
     int min_save_tokens;      // smallest state worth saving to disk
+    int has_drafter;          // 1 when the session has a DSpark drafter attached
 } kvcache_opts;
 
 typedef struct {

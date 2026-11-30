@@ -1799,6 +1799,12 @@ const float *ink_batch_logits(const ink_session *s) { return (const float *)s->b
 // GPU-side conv-state restoration into the next pass's command buffer (zero CPU copy or sync).
 int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
     if (keep < 1 || keep > s->last_L) { snprintf(err, errlen, "rollback keep %d of %d", keep, s->last_L); return -1; }
+    int32_t *am = (int32_t *)s->argmax_tok.contents;
+    am[0] = am[keep - 1];
+    // s->logits aliases s->b_logits[0], so sync the last kept token's logits after caller finishes reading b_logits.
+    if (!s->greedy_only && keep > 1)
+        memcpy(s->logits.contents, (const float *)s->b_logits.contents + (size_t)(keep - 1) * INK_VOCAB,
+               (size_t)INK_VOCAB * sizeof(float));
     if (keep == s->last_L) return 0;
     s->pending_rb_keep = keep;
     s->pending_rb_L = s->last_L;

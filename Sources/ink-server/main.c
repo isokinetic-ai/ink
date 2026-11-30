@@ -30,16 +30,24 @@
 // ------------------------------------------------------------------ globals
 
 static ink_model *g_model;
+static ink_drafter *g_drafter;
 static ink_session *g_sess;
 static ink_tokenizer *g_tok;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_ctx = 32768, g_vocab;
+static int g_ctx = 32768, g_vocab, g_spec = 0;
 static const char *g_name = "inkling-2-mini", *g_effort = NULL;
 static int g_verbose;
 
 static kvcache *g_kv;
 static float *g_work;      // sampling scratch, g_vocab floats
 static int32_t *g_counts;  // per-token counts of generated tokens, for penalties
+
+typedef struct {
+    int have_dec_ms;
+    double dec_ms_ema;
+    float extra[9];
+} spec_cal_t;
+static spec_cal_t g_cal = { 0, 0.0, {0, 0.12f, 0.35f, 0.60f, 0.85f, 1.15f, 1.45f, 1.75f, 2.05f} };
 
 static int32_t T_USER, T_MODEL, T_SYSTEM, T_TOOL, T_TEXT, T_THINK, T_END, T_EOS, T_EOT, T_XML, T_TOOLJSON;
 
@@ -489,7 +497,17 @@ static int cmp_cand(const void *a, const void *b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
-static int sample(const float *logits, samp_t *sp, const int32_t *gen, int n_gen) {
+static double rand01(uint64_t *rng) {
+    return (double)(splitmix(rng) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// Samples one token from `logits` under `sp`. When draft_tok >= 0, performs exact lossless
+// speculative rejection sampling against the point-mass draft distribution q = delta_{draft_tok}:
+// accepts draft_tok with probability p(draft_tok), otherwise samples from p(v) / (1 - p(draft_tok))
+// over v != draft_tok. The resulting token distribution is mathematically identical to plain sample().
+static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen, int n_gen,
+                            int32_t draft_tok, int *accepted) {
+    if (accepted) *accepted = 0;
     float *w = g_work;
     memcpy(w, logits, (size_t)g_vocab * sizeof *w);
     if (sp->logit_bias && sp->logit_bias->t == J_OBJ)
@@ -508,7 +526,10 @@ static int sample(const float *logits, samp_t *sp, const int32_t *gen, int n_gen
         for (int i = 0; i < n_gen; i++) if (g_counts[gen[i]] < 0) g_counts[gen[i]] = -g_counts[gen[i]];
     int best = 0;
     for (int i = 1; i < g_vocab; i++) if (w[i] > w[best]) best = i;
-    if (sp->temperature <= 0 || sp->top_k == 1) return best;
+    if (sp->temperature <= 0 || sp->top_k == 1) {
+        if (accepted && draft_tok >= 0 && best == draft_tok) *accepted = 1;
+        return best;
+    }
 
     const float inv = 1.f / sp->temperature, mx = w[best];
     const int trunc = sp->top_k > 0 || sp->top_p < 1.f;
@@ -543,12 +564,53 @@ static int sample(const float *logits, samp_t *sp, const int32_t *gen, int n_gen
         sum = 0;
         for (int i = 0; i < n; i++) sum += c[i].p;
     }
-    double r = (double)(splitmix(&sp->rng) >> 11) * (1.0 / 9007199254740992.0) * sum;
+    if (draft_tok >= 0 && sum > 0) {
+        int di = -1;
+        for (int i = 0; i < n; i++) if (c[i].id == draft_tok) { di = i; break; }
+        double pd = di >= 0 ? (double)c[di].p / sum : 0.0;
+        if (rand01(&sp->rng) < pd) {
+            if (accepted) *accepted = 1;
+            return draft_tok;
+        }
+        double rem = sum - (di >= 0 ? (double)c[di].p : 0.0);
+        if (rem <= 0.0) {
+            if (accepted) *accepted = 1;
+            return draft_tok;
+        }
+        double r = rand01(&sp->rng) * rem;
+        int last = -1;
+        for (int i = 0; i < n; i++) {
+            if (i == di) continue;
+            last = i;
+            r -= c[i].p;
+            if (r <= 0) return c[i].id;
+        }
+        return last >= 0 ? c[last].id : best;
+    }
+    double r = rand01(&sp->rng) * sum;
     for (int i = 0; i < n; i++) {
         r -= c[i].p;
         if (r <= 0) return c[i].id;
     }
     return n ? c[n - 1].id : best;
+}
+
+static int lookup_draft(const int32_t *hist, int n_hist, int want, int32_t *out, int min_n) {
+    if (want <= 0 || n_hist < min_n + 1) return 0;
+    for (int ng = 4; ng >= min_n; ng--) {
+        if (n_hist < ng + 1) continue;
+        const int32_t *tail = hist + n_hist - ng;
+        for (int p = n_hist - ng - 1; p >= 0; p--) {
+            int ok = 1;
+            for (int k = 0; k < ng; k++) if (hist[p + k] != tail[k]) { ok = 0; break; }
+            if (!ok) continue;
+            int avail = n_hist - (p + ng);
+            int take = avail < want ? avail : want;
+            memcpy(out, hist + p + ng, (size_t)take * sizeof *out);
+            return take;
+        }
+    }
+    return 0;
 }
 
 // ------------------------------------------------------------------ output parsing and streaming
@@ -732,6 +794,7 @@ static int on_token(gen_ctx *g, int32_t t) {
 
 typedef struct {
     int prompt, cached, completion;
+    int passes, drafted, accepted;
     double prefill_s, decode_s;
     kvcache_stats kv;
 } gen_stats;
@@ -746,13 +809,132 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
     int n_gen = 0, rc = 0;
     double t0 = now_s();
     g->finish = "length";
-    while (n_gen < max_new) {
-        int32_t t = sample(ink_logits(g_sess), sp, gen, n_gen);
-        g_counts[t]++;
-        gen[n_gen++] = t;
-        if (on_token(g, t)) break;
-        if (n_gen >= max_new || ink_session_pos(g_sess) + 1 > g_ctx) { g->finish = "length"; break; }
-        if (ink_decode(g_sess, t, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
+
+    const int spec_k = g_spec > 0 ? (g_drafter ? (g_spec < 7 ? g_spec : 7) : (g_spec < 15 ? g_spec : 15)) : 0;
+    if (spec_k == 0) {
+        while (n_gen < max_new) {
+            int32_t t = sample_or_accept(ink_logits(g_sess), sp, gen, n_gen, -1, NULL);
+            g_counts[t]++;
+            gen[n_gen++] = t;
+            if (on_token(g, t)) break;
+            if (n_gen >= max_new || ink_session_pos(g_sess) + 1 > g_ctx) { g->finish = "length"; break; }
+            if (ink_decode(g_sess, t, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
+            st->passes++;
+        }
+    } else {
+        int hist_cap = n_prompt + (max_new > 0 ? max_new : 1);
+        int32_t *hist = malloc((size_t)hist_cap * sizeof *hist);
+        memcpy(hist, prompt, (size_t)n_prompt * sizeof *hist);
+        int n_hist = n_prompt;
+        int k_now = g_drafter ? spec_k : (spec_k < 4 ? spec_k : 4);
+        int misses = 0, cooldown = 0, backoff = 0;
+        int32_t next = max_new > 0 ? sample_or_accept(ink_logits(g_sess), sp, gen, n_gen, -1, NULL) : 0;
+        while (n_gen < max_new) {
+            g_counts[next]++;
+            gen[n_gen++] = next;
+            hist[n_hist++] = next;
+            if (on_token(g, next)) break;
+            int pos = ink_session_pos(g_sess);
+            if (n_gen >= max_new || pos + 1 > g_ctx) { g->finish = "length"; break; }
+
+            int32_t batch[16];
+            batch[0] = next;
+            int nd = 0, from_lookup = 0;
+            int rem_new = max_new - n_gen;
+            int rem_ctx = g_ctx - (pos + 1);
+            int max_draft = rem_new < rem_ctx ? rem_new : rem_ctx;
+            if (max_draft > spec_k) max_draft = spec_k;
+
+            if (cooldown == 0 && max_draft > 0) {
+                int want = k_now < max_draft ? k_now : max_draft;
+                if (g_drafter) {
+                    int lk = lookup_draft(hist, n_hist, max_draft, batch + 1, 3);
+                    if (lk >= 2) {
+                        nd = lk;
+                        from_lookup = 1;
+                    } else if (pos + 8 <= g_ctx) {
+                        if (backoff > 0 && want > 3) want = 3;
+                        float conf[8];
+                        nd = ink_draft(g_sess, next, want, batch + 1, conf, NULL, err, errlen);
+                        if (nd < 0) { ink_session_reset(g_sess); rc = -1; break; }
+                        float cum = 1.f, gain = 0.f, best_rate = 1.0f;
+                        int keep = 0;
+                        float tpow = sp->temperature > 1.0f ? sp->temperature : 1.0f;
+                        for (int j = 0; j < nd; j++) {
+                            float pj = tpow > 1.0f ? powf(conf[j], tpow) : conf[j];
+                            cum *= pj;
+                            gain += cum;
+                            float rate = (1.0f + gain) / (1.0f + g_cal.extra[1 + j + 1]);
+                            if (rate > best_rate) { best_rate = rate; keep = j + 1; }
+                        }
+                        nd = keep;
+                        if (nd == 0) { cooldown = 1 << (backoff < 4 ? backoff : 4); backoff++; }
+                        else backoff = 0;
+                    }
+                } else {
+                    nd = lookup_draft(hist, n_hist, want, batch + 1, 2);
+                    from_lookup = nd > 0;
+                }
+            }
+            if (cooldown > 0) cooldown--;
+
+            if (nd == 0) {
+                double dt0 = now_s();
+                if (ink_decode(g_sess, next, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
+                double dt_ms = (now_s() - dt0) * 1e3;
+                g_cal.dec_ms_ema = g_cal.have_dec_ms ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
+                g_cal.have_dec_ms = 1;
+                st->passes++;
+                next = sample_or_accept(ink_logits(g_sess), sp, gen, n_gen, -1, NULL);
+                continue;
+            }
+
+            double ft0 = now_s();
+            if (ink_forward(g_sess, batch, 1 + nd, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
+            double ft_ms = (now_s() - ft0) * 1e3;
+            if (1 + nd <= 8 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
+                double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
+                if (obs < 0.05) obs = 0.05;
+                if (obs > 4.0) obs = 4.0;
+                g_cal.extra[1 + nd] = 0.75f * g_cal.extra[1 + nd] + 0.25f * (float)obs;
+            }
+            st->passes++;
+            st->drafted += nd;
+
+            const float *bl = ink_batch_logits(g_sess);
+            int acc = 0, stopped = 0;
+            int32_t pred = 0;
+            for (int j = 0; j < nd; j++) {
+                int ok = 0;
+                pred = sample_or_accept(bl + (size_t)j * INK_VOCAB, sp, gen, n_gen, batch[1 + j], &ok);
+                if (!ok) break;
+                acc++;
+                g_counts[pred]++;
+                gen[n_gen++] = pred;
+                hist[n_hist++] = pred;
+                if (on_token(g, pred)) { stopped = 1; break; }
+                if (n_gen >= max_new) { g->finish = "length"; stopped = 1; break; }
+            }
+            if (!stopped && acc == nd) {
+                pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, sp, gen, n_gen, -1, NULL);
+            }
+            st->accepted += acc;
+            if (ink_rollback(g_sess, 1 + acc, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
+            if (stopped) break;
+
+            if (g_drafter && !from_lookup) {
+                k_now = (acc == nd) ? spec_k : (acc + 2 > 3 ? acc + 2 : 3);
+            } else if (!g_drafter) {
+                if (acc == nd) { k_now = k_now * 2 < spec_k ? k_now * 2 : spec_k; misses = 0; }
+                else {
+                    k_now = acc + 1 > 2 ? acc + 1 : 2;
+                    if (acc == 0 && ++misses >= 2) cooldown = 8 << ((misses - 2) < 3 ? (misses - 2) : 3);
+                    if (acc > 0) misses = 0;
+                }
+            }
+            next = pred;
+        }
+        free(hist);
     }
     for (int i = 0; i < n_gen; i++) g_counts[gen[i]] = 0;
     free(gen);
@@ -863,12 +1045,14 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     pthread_mutex_unlock(&g_lock);
     if (g.state == ST_TOOL && rc == 0) finish_tool(&g);   // tool call cut off by max_tokens
     if (g.n_tools && !strcmp(g.finish ? g.finish : "", "stop")) g.finish = "tool_calls";
-    char saved[64] = "";
+    char saved[64] = "", spec[80] = "";
     if (st.kv.saved) snprintf(saved, sizeof saved, ", %d saved to disk in %.0f ms", st.kv.saved, st.kv.save_s * 1e3);
-    fprintf(stderr, "%s: prompt %d tokens (%d from %s cache in %.0f ms%s), prefill %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s), %s%s\n",
+    if (st.drafted > 0 && st.passes > 0)
+        snprintf(spec, sizeof spec, ", spec %d/%d acc, %.2f tok/pass", st.accepted, st.drafted, (double)st.completion / st.passes);
+    fprintf(stderr, "%s: prompt %d tokens (%d from %s cache in %.0f ms%s), prefill %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s%s), %s%s\n",
             g.id, st.prompt, st.cached, st.kv.source ? st.kv.source : "no", st.kv.restore_s * 1e3,
             saved, st.prefill_s, st.prefill_s > 0 ? (st.prompt - st.cached) / st.prefill_s : 0,
-            st.completion, st.decode_s, st.decode_s > 0 ? st.completion / st.decode_s : 0, g.finish ? g.finish : "?",
+            st.completion, st.decode_s, st.decode_s > 0 ? st.completion / st.decode_s : 0, spec, g.finish ? g.finish : "?",
             g.client_gone ? " (client disconnected)" : "");
 
     if (g.stream) {
@@ -995,7 +1179,8 @@ static int route(int fd, http_req *r) {
         pthread_mutex_lock(&g_lock);
         kvcache_describe(g_kv, kv, sizeof kv);
         pthread_mutex_unlock(&g_lock);
-        sb_printf(&b, "{\"status\":\"ok\",\"cache\":%s}", kv);
+        sb_printf(&b, "{\"status\":\"ok\",\"speculative\":{\"dspark\":%s,\"spec\":%d},\"cache\":%s}",
+                  g_drafter ? "true" : "false", g_spec, kv);
         send_json(fd, 200, &b, ka);
         sb_free(&b);
         return 0;
@@ -1057,6 +1242,7 @@ static void *conn_thread(void *arg) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--name NAME]\n"
+                    "                  [--dspark DSPARK.gguf] [--spec K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
     return 2;
@@ -1064,14 +1250,16 @@ static int usage(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) return usage();
-    const char *path = argv[1], *host = "127.0.0.1";
-    int port = 8080;
-    kvcache_opts kvo = { 4, NULL, 20ull << 30, 512 };
+    const char *path = argv[1], *host = "127.0.0.1", *dspark_path = NULL;
+    int port = 8080, spec_set = 0;
+    kvcache_opts kvo = { 4, NULL, 20ull << 30, 512, 0 };
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) g_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) g_name = argv[++i];
+        else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) dspark_path = argv[++i];
+        else if (!strcmp(argv[i], "--spec") && i + 1 < argc) { g_spec = atoi(argv[++i]); spec_set = 1; }
         else if (!strcmp(argv[i], "--reasoning-effort") && i + 1 < argc) g_effort = argv[++i];
         else if (!strcmp(argv[i], "--checkpoints") && i + 1 < argc) kvo.max_checkpoints = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) kvo.dir = argv[++i];
@@ -1080,6 +1268,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-v")) g_verbose = 1;
         else return usage();
     }
+    if (dspark_path && !spec_set) g_spec = 7;
+    if (g_spec < 0) g_spec = 0;
+    if (dspark_path && g_spec > 7) g_spec = 7;
+    if (!dspark_path && g_spec > 15) g_spec = 15;
     char err[512] = "", efftxt[48];
     if (g_effort && effort_text(NULL, g_effort, efftxt, sizeof efftxt, err, sizeof err)) { fprintf(stderr, "ink-server: %s\n", err); return 2; }
     signal(SIGPIPE, SIG_IGN);
@@ -1102,12 +1294,20 @@ int main(int argc, char **argv) {
     if (!g_model) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
     g_sess = ink_session_new(g_model, g_ctx, err, sizeof err);
     if (!g_sess) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
+    if (dspark_path) {
+        g_drafter = ink_drafter_open(g_model, dspark_path, err, sizeof err);
+        if (!g_drafter) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
+        if (ink_session_set_drafter(g_sess, g_drafter, err, sizeof err)) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
+        kvo.has_drafter = 1;
+    }
     g_kv = kvcache_new(g_model, g_sess, &kvo);
     g_work = malloc((size_t)g_vocab * sizeof *g_work);
     g_counts = calloc((size_t)g_vocab, sizeof *g_counts);
-    char kvd[256];
+    char kvd[256], specd[64] = "";
     kvcache_describe(g_kv, kvd, sizeof kvd);
-    fprintf(stderr, "ink-server: loaded %s in %.2fs (context %d, cache %s%s%s)\n", path, now_s() - t0, g_ctx, kvd,
+    if (g_drafter) snprintf(specd, sizeof specd, ", dspark spec=%d", g_spec);
+    else if (g_spec > 0) snprintf(specd, sizeof specd, ", lookup spec=%d", g_spec);
+    fprintf(stderr, "ink-server: loaded %s in %.2fs (context %d%s, cache %s%s%s)\n", path, now_s() - t0, g_ctx, specd, kvd,
             kvo.dir ? " in " : "", kvo.dir ? kvo.dir : "");
 
     int ls = socket(AF_INET, SOCK_STREAM, 0);
