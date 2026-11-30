@@ -1,4 +1,5 @@
 module Ink {
     header "ink.h"
+    header "ink_tokenizer.h"
     export *
 }

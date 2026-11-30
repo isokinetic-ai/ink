@@ -6,7 +6,7 @@ It takes its approach from antirez's [DwarfStar (ds4)](https://github.com/antire
 
 On an M5 Max it decodes at about 100 tokens/s from the 8.7 GB IQ2_M GGUF. That's about 2.4× atomic-engine (llama.cpp) on the same file. It can also run in about 6 GB of RAM by streaming experts from the SSD. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
-**Status: early and experimental.** ink has only been tested on an M5 Max. It takes token IDs, not text, and decodes greedily. A tokenizer, sampling and a server are next (see [Roadmap](#roadmap)).
+**Status: early and experimental.** ink has only been tested on an M5 Max. The `ink` CLI takes token IDs and decodes greedily; `ink-server` takes text through an OpenAI-compatible API, with sampling and streaming.
 
 ## Requirements
 
@@ -20,10 +20,10 @@ On an M5 Max it decodes at about 100 tokens/s from the 8.7 GB IQ2_M GGUF. That's
 ## Build
 
 ```bash
-make            # or: swift build -c release --product ink
+make            # or: swift build -c release --product ink (and --product ink-server)
 ```
 
-The binary is `.build/release/ink`. The `Ink` library product can also be used from other SwiftPM packages, through the C API in [`Sources/Ink/include/ink.h`](Sources/Ink/include/ink.h).
+The binaries are `.build/release/ink` and `.build/release/ink-server`. The `Ink` library product can also be used from other SwiftPM packages, through the C API in [`Sources/Ink/include/ink.h`](Sources/Ink/include/ink.h).
 
 ## Use
 
@@ -50,6 +50,27 @@ Environment variables:
 
 `ink pack MODEL.gguf` writes an optional 16 KB-aligned `.inkx` sidecar for streaming. Streaming straight from the GGUF is nearly as fast.
 
+## Server
+
+```bash
+ink-server MODEL.gguf --port 8080 --ctx 32768
+```
+
+`ink-server` serves an OpenAI-compatible API on `127.0.0.1` (`--host` to change it, `--api-key KEY` or `INK_API_KEY` to require a bearer token):
+
+| Endpoint | |
+|---|---|
+| `POST /v1/chat/completions` | Chat, streaming or not. Thinking comes back as `reasoning_content`; tool calls as `tool_calls` |
+| `POST /v1/completions` | Raw completion of a string (control tokens like `<\|end_message\|>` are parsed) or a token-ID array |
+| `GET /v1/models`, `GET /health` | |
+| `POST /tokenize`, `/detokenize`, `/apply-template` | Debugging, in llama-server's request format |
+
+- The tokenizer (byte-level BPE with the o200k pre-tokenizer, read from the GGUF) matches llama.cpp's on every sample tested. The chat template is Inkling 2's, rendered in C, and matches llama-server's `/apply-template`. Text in messages is never parsed for control tokens.
+- Sampling: `temperature` (0 = greedy, identical to `ink generate`), `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `stop`, `max_tokens`.
+- `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or 0–0.99; also accepted in `chat_template_kwargs`) sets the template's thinking effort. The default is 0.9, or `--reasoning-effort`.
+- Requests are served one at a time. When a prompt extends exactly the tokens already in the session (the usual case for a multi-turn chat whose client sends back `reasoning_content`), only the new tokens are prefilled.
+- No images, no `n > 1`, no `response_format` or other constrained decoding, and no speculative decoding yet.
+
 ## Correctness
 
 [`tools/reference`](tools/reference) has an FP32 NumPy forward pass of the whole model and of the DSpark drafter, plus scripts that compare ink against it and against a running `llama-server`. These checks back up every optimization:
@@ -66,9 +87,8 @@ python tools/reference/compare_ink.py MODEL.gguf --tokens 1,2,3 --gguf-py PATH/T
 
 ## Roadmap
 
-- Tokenizer and chat template, so ink takes text
-- Sampling (temperature, top-p, min-p)
-- `ink-server`: an OpenAI-compatible streaming chat API that reuses the prompt prefix across requests
+- Speculative decoding (DSpark / prompt lookup) in `ink-server`
+- Reusing the KV cache for any shared prompt prefix, not only exact extensions
 - A persistent prefix/KV cache, which makes long contexts practical (prefilling 256K takes about 13 minutes)
 - A Q8 KV cache for the DSpark drafter (it uses FP32 today, an extra 8 KB per token)
 - Testing on M1 through M4

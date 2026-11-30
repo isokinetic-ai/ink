@@ -8,6 +8,7 @@ let package = Package(
     products: [
         .library(name: "Ink", targets: ["Ink"]),
         .executable(name: "ink", targets: ["InkCLI"]),
+        .executable(name: "ink-server", targets: ["InkServer"]),
     ],
     targets: [
         // Inkling 2 Mini inference engine (C/Objective-C++ + Metal). See docs/INKLING.md.
@@ -16,5 +17,7 @@ let package = Package(
             linkerSettings: [.linkedFramework("Metal"), .linkedFramework("Foundation")]
         ),
         .executableTarget(name: "InkCLI", dependencies: ["Ink"], path: "Sources/ink-cli"),
+        // OpenAI-compatible HTTP server (chat template, sampling, SSE streaming).
+        .executableTarget(name: "InkServer", dependencies: ["Ink"], path: "Sources/ink-server"),
     ]
 )
