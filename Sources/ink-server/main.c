@@ -25,6 +25,7 @@
 #include "ink.h"
 #include "ink_tokenizer.h"
 #include "json.h"
+#include "kvcache.h"
 
 // ------------------------------------------------------------------ globals
 
@@ -36,9 +37,7 @@ static int g_ctx = 32768, g_vocab;
 static const char *g_name = "inkling-2-mini", *g_api_key, *g_effort = NULL;
 static int g_verbose;
 
-// Tokens currently in the session's KV cache (the last prompt plus what was generated after it).
-static int32_t *g_cache;
-static int g_cache_n;
+static kvcache *g_kv;
 static float *g_work;      // sampling scratch, g_vocab floats
 static int32_t *g_counts;  // per-token counts of generated tokens, for penalties
 
@@ -207,6 +206,7 @@ typedef struct {
     sbuf pending;    // text not yet tokenized
     int32_t *toks;
     int n, cap;
+    int last_msg;    // token index where the last message starts (a checkpoint boundary)
 } prompt_t;
 
 static void pt_push(prompt_t *p, int32_t t) {
@@ -375,6 +375,8 @@ static int render_chat(const jval *req, prompt_t *p, char *err, size_t errlen) {
         } else if (is_asst && nonempty_str(json_get(m, "name"))) {
             hname = json_get(m, "name")->str;
         }
+        pt_flush(p);
+        p->last_msg = p->n;
 #define HEADER() do { pt_special(p, rt); if (hname) pt_texts(p, hname); } while (0)
         const jval *rc = json_get(m, "reasoning_content");
         if (!nonempty_str(rc)) rc = json_get(m, "reasoning");
@@ -734,29 +736,15 @@ static int on_token(gen_ctx *g, int32_t t) {
 typedef struct {
     int prompt, cached, completion;
     double prefill_s, decode_s;
+    kvcache_stats kv;
 } gen_stats;
 
-// Brings the session to the end of the prompt. The KV cache is reused only when the prompt
-// extends exactly what the session already holds; otherwise the session is reset.
-static int feed_prompt(const int32_t *prompt, int n, gen_stats *st, char *err, size_t errlen) {
-    int reuse = 0;
-    if (g_cache_n > 0 && g_cache_n < n && !memcmp(g_cache, prompt, (size_t)g_cache_n * sizeof *prompt)) reuse = g_cache_n;
-    if (!reuse) { ink_session_reset(g_sess); g_cache_n = 0; }
-    st->cached = reuse;
-    double t0 = now_s();
-    int rc = n - reuse == 1 ? ink_decode(g_sess, prompt[reuse], err, errlen)
-                            : ink_prefill(g_sess, prompt + reuse, n - reuse, NULL, err, errlen);
-    st->prefill_s = now_s() - t0;
-    if (rc) { ink_session_reset(g_sess); g_cache_n = 0; return -1; }
-    memcpy(g_cache + reuse, prompt + reuse, (size_t)(n - reuse) * sizeof *prompt);
-    g_cache_n = n;
-    return 0;
-}
-
-static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int max_new, samp_t *sp, gen_stats *st,
+static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, int max_new, samp_t *sp, gen_stats *st,
                     char *err, size_t errlen) {
     st->prompt = n_prompt;
-    if (feed_prompt(prompt, n_prompt, st, err, errlen)) return -1;
+    if (kvcache_feed(g_kv, prompt, n_prompt, split, &st->kv, err, errlen)) return -1;
+    st->cached = st->kv.reused;
+    st->prefill_s = st->kv.prefill_s;
     int32_t *gen = malloc((size_t)(max_new > 0 ? max_new : 1) * sizeof *gen);
     int n_gen = 0, rc = 0;
     double t0 = now_s();
@@ -766,9 +754,8 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int max_new
         g_counts[t]++;
         gen[n_gen++] = t;
         if (on_token(g, t)) break;
-        if (n_gen >= max_new || g_cache_n + 1 > g_ctx) { g->finish = "length"; break; }
-        if (ink_decode(g_sess, t, err, errlen)) { ink_session_reset(g_sess); g_cache_n = 0; rc = -1; break; }
-        g_cache[g_cache_n++] = t;
+        if (n_gen >= max_new || ink_session_pos(g_sess) + 1 > g_ctx) { g->finish = "length"; break; }
+        if (ink_decode(g_sess, t, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
     }
     for (int i = 0; i < n_gen; i++) g_counts[gen[i]] = 0;
     free(gen);
@@ -875,12 +862,15 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
 
     gen_stats st = {0};
     pthread_mutex_lock(&g_lock);
-    int rc = g.client_gone ? 0 : generate(&g, p.toks, p.n, max_new, &sp, &st, err, sizeof err);
+    int rc = g.client_gone ? 0 : generate(&g, p.toks, p.n, chat ? p.last_msg : -1, max_new, &sp, &st, err, sizeof err);
     pthread_mutex_unlock(&g_lock);
     if (g.state == ST_TOOL && rc == 0) finish_tool(&g);   // tool call cut off by max_tokens
     if (g.n_tools && !strcmp(g.finish ? g.finish : "", "stop")) g.finish = "tool_calls";
-    fprintf(stderr, "%s: prompt %d tokens (%d cached) in %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s), %s%s\n",
-            g.id, st.prompt, st.cached, st.prefill_s, st.prefill_s > 0 ? (st.prompt - st.cached) / st.prefill_s : 0,
+    char saved[64] = "";
+    if (st.kv.saved) snprintf(saved, sizeof saved, ", %d saved to disk in %.0f ms", st.kv.saved, st.kv.save_s * 1e3);
+    fprintf(stderr, "%s: prompt %d tokens (%d from %s cache in %.0f ms%s), prefill %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s), %s%s\n",
+            g.id, st.prompt, st.cached, st.kv.source ? st.kv.source : "no", st.kv.restore_s * 1e3,
+            saved, st.prefill_s, st.prefill_s > 0 ? (st.prompt - st.cached) / st.prefill_s : 0,
             st.completion, st.decode_s, st.decode_s > 0 ? st.completion / st.decode_s : 0, g.finish ? g.finish : "?",
             g.client_gone ? " (client disconnected)" : "");
 
@@ -1004,7 +994,11 @@ static int route(int fd, http_req *r) {
     if (!strcmp(r->method, "OPTIONS")) return send_response(fd, 204, "text/plain", "", 0, ka);
     if (!strcmp(r->path, "/health")) {
         sbuf b = {0};
-        sb_puts(&b, "{\"status\":\"ok\"}");
+        char kv[256];
+        pthread_mutex_lock(&g_lock);
+        kvcache_describe(g_kv, kv, sizeof kv);
+        pthread_mutex_unlock(&g_lock);
+        sb_printf(&b, "{\"status\":\"ok\",\"cache\":%s}", kv);
         send_json(fd, 200, &b, ka);
         sb_free(&b);
         return 0;
@@ -1070,7 +1064,8 @@ static void *conn_thread(void *arg) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--name NAME]\n"
-                    "                  [--api-key KEY] [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99] [-v]\n");
+                    "                  [--api-key KEY] [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
+                    "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
     return 2;
 }
 
@@ -1078,6 +1073,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     const char *path = argv[1], *host = "127.0.0.1";
     int port = 8080;
+    kvcache_opts kvo = { 4, NULL, 20ull << 30, 512 };
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
@@ -1085,6 +1081,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) g_name = argv[++i];
         else if (!strcmp(argv[i], "--api-key") && i + 1 < argc) g_api_key = argv[++i];
         else if (!strcmp(argv[i], "--reasoning-effort") && i + 1 < argc) g_effort = argv[++i];
+        else if (!strcmp(argv[i], "--checkpoints") && i + 1 < argc) kvo.max_checkpoints = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) kvo.dir = argv[++i];
+        else if (!strcmp(argv[i], "--cache-max-gb") && i + 1 < argc) kvo.max_disk_bytes = (uint64_t)(atof(argv[++i]) * (1ull << 30));
+        else if (!strcmp(argv[i], "--cache-min-tokens") && i + 1 < argc) kvo.min_save_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-v")) g_verbose = 1;
         else return usage();
     }
@@ -1112,10 +1112,13 @@ int main(int argc, char **argv) {
     if (!g_model) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
     g_sess = ink_session_new(g_model, g_ctx, err, sizeof err);
     if (!g_sess) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
-    g_cache = malloc((size_t)g_ctx * sizeof *g_cache);
+    g_kv = kvcache_new(g_model, g_sess, &kvo);
     g_work = malloc((size_t)g_vocab * sizeof *g_work);
     g_counts = calloc((size_t)g_vocab, sizeof *g_counts);
-    fprintf(stderr, "ink-server: loaded %s in %.2fs (context %d)\n", path, now_s() - t0, g_ctx);
+    char kvd[256];
+    kvcache_describe(g_kv, kvd, sizeof kvd);
+    fprintf(stderr, "ink-server: loaded %s in %.2fs (context %d, cache %s%s%s)\n", path, now_s() - t0, g_ctx, kvd,
+            kvo.dir ? " in " : "", kvo.dir ? kvo.dir : "");
 
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;

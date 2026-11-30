@@ -72,7 +72,8 @@ ink-server MODEL.gguf --port 8080 --ctx 32768
 - The tokenizer (byte-level BPE with the o200k pre-tokenizer, read from the GGUF) matches llama.cpp's on every sample tested. The chat template is Inkling 2's, rendered in C, and matches llama-server's `/apply-template`. Text in messages is never parsed for control tokens.
 - Sampling: `temperature` (0 = greedy, identical to `ink generate`), `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `stop`, `max_tokens`.
 - `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or 0–0.99; also accepted in `chat_template_kwargs`) sets the template's thinking effort. The default is 0.9, or `--reasoning-effort`.
-- Requests are served one at a time. When a prompt extends exactly the tokens already in the session (the usual case for a multi-turn chat whose client sends back `reasoning_content`), only the new tokens are prefilled.
+- Requests are served one at a time. Prompt prefixes are reused through engine checkpoints: one at the end of each prompt and one at the start of its last message (on a first turn, the end of the system prompt). A follow-up turn, a regenerate, an edited last message or a new question on the same system prompt restores in about 2 ms instead of prefilling (4.7K tokens: 5.1 s). `--checkpoints N` keeps N in memory (default 4).
+- With `--cache-dir DIR`, before a request leaves the current conversation, its checkpoints (512+ tokens beyond the shared part, `--cache-min-tokens`) are saved there as `.inkkv` files, and later requests load the longest one that prefixes their prompt (10–50 ms). The directory is indexed at startup, so the cache survives restarts; `--cache-max-gb` (default 20) bounds it, least recently used first. Cached and uncached runs give identical greedy output.
 - No images, no `n > 1`, no `response_format` or other constrained decoding, and no speculative decoding yet.
 
 ## Correctness
@@ -91,7 +92,7 @@ python tools/reference/compare_ink.py MODEL.gguf --tokens 1,2,3 --gguf-py PATH/T
 
 ## Roadmap
 
-- Speculative decoding (DSpark / prompt lookup) and checkpointed prefix reuse in `ink-server` (engine APIs are in [`ink.h`](Sources/Ink/include/ink.h))
+- Speculative decoding (DSpark / prompt lookup) in `ink-server` (engine APIs are in [`ink.h`](Sources/Ink/include/ink.h))
 - Testing on M1 through M4
 - Constrained decoding and LoRA adapters
 
