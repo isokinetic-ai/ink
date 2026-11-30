@@ -4,11 +4,12 @@ ink is an inference engine for one model, [Inkling 2 Mini](https://huggingface.c
 
 This started as part of a different personal project where I had been looking at using Atomic Chat's [atomic-engine](https://github.com/AtomicBot-ai/atomic-engine) inference engine to minimize the footprint required by Inkling since my existing oMLX served version takes around 20GB of RAM all told. I have a beefy personal laptop, but for the project I was working on having that much RAM as a baseline footprint is not ideal.
 
-One thing led to another and I ended up adopting a ds4-style approach with the goal of getting 50t/s on realistic context windows with a footprint of around 8GB. This would actually make it feasible to have around on, say, a Mac Mini and still do other things with the machine. Out of the gate atomic-engine wasn't too far off (around 35t/s at a 7GB footprint) so I figured I had a decent chance. And if it didn't work I'd at least have a very fast 20GB server I could use in place of oMLX. Many thanks to the Atomic Chat folks for releasing there version and for creating the models I'm still using in this version!
+One thing led to another and I ended up adopting a ds4-style approach with the goal of getting 50t/s on realistic context windows with a footprint of around 8GB. This would actually make it feasible to have around on, say, a Mac Mini and still do other things with the machine. Out of the gate atomic-engine wasn't too far off (around 35t/s at a 7GB footprint) so I figured I had a decent chance. And if it didn't work I'd at least have a very fast 20GB server I could use in place of oMLX. Many thanks to the Atomic Chat folks for releasing their version and for creating the models I'm still using in this version!
 
 On an M5 Max it decodes at about 100 tokens/s from the 8.7 GB IQ2_M GGUF and we can get down to about a 6GB footprint using the atomic-engine style of SSD streaming. See the full results from various tests in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
-There's still a ton to do. I've only been tested things on my M5 Max MBP, but I've got an M4 Mac Mini which is currently on CNC duty that I can use for testing there. There's a CLI and a little server to use.
+There's still a ton to do. I've only been testing things on my M5 Max MBP, but I've got an M4 Mac Mini which is currently on CNC duty that I can use for testing there. There's a CLI and a little server to use.
+
 ## Requirements
 
 - macOS 26 (Metal 4) on Apple Silicon
