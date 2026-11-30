@@ -160,11 +160,12 @@ struct ink_model {
     id<MTLIOCommandQueue> io_queue = nil;
     id<MTLBuffer> cache_buf = nil;
     id<MTLSharedEvent> io_ev = nil;
-    uint64_t io_ev_val = 0;
+    id<MTLSharedEvent> gpu_ev = nil;
+    uint64_t io_ev_val = 0, gpu_ev_val = 0;
     uint64_t dn_off = 0, slot_stride = 0, resident_bytes = 0;
     uint32_t cache_slots = 0, n_pinned_layers = N_LAYERS;
     uint64_t sidecar_layer_off[N_LAYERS] = {0}, sidecar_stride[N_LAYERS] = {0}, sidecar_blob[N_LAYERS] = {0};
-    struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; };
+    struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; uint64_t gpu_done; };
     int32_t slot_of[N_LAYERS][128];
     uint16_t exp_freq[N_LAYERS][128];
     std::vector<CacheSlot> cache;
@@ -191,7 +192,7 @@ struct ink_session {
     id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
     // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
     id<MTLBuffer> p_tokens, p_hb[4], p_slots, p_mixed, p_msgs, p_xin, p_low, p_proj, p_qn, p_rel, p_o, p_a, p_resid, p_y;
-    id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits;
+    id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh;
     size_t p_cap = 0;
     int last_L = 0, last_pos = 0;
     int pending_rb_keep = 0, pending_rb_L = 0; // deferred GPU-side conv rollback
@@ -558,14 +559,19 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                                       options:MTLResourceStorageModePrivate];
     if (!m->cache_buf) { snprintf(err, errlen, "cannot allocate %.2f GB expert cache", (m->cache_slots * m->slot_stride) / 1e9); return false; }
     m->io_ev = [m->dev newSharedEvent];
+    m->gpu_ev = [m->dev newSharedEvent];
     for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) { m->slot_of[i][j] = -1; m->exp_freq[i][j] = 0; }
-    m->cache.assign(m->cache_slots, ink_model::CacheSlot{-1, -1, 0, 0});
+    m->cache.assign(m->cache_slots, ink_model::CacheSlot{-1, -1, 0, 0, 0});
     return true;
 }
 
-static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, int count, uint32_t slot_map[128]) {
+static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, int count, uint32_t slot_map[128],
+                               uint64_t keep_pin1 = 0, uint64_t keep_pin2 = 0, uint64_t *out_pin_gen = nullptr,
+                               __strong id<MTLIOCommandBuffer> *out_iocb = nullptr) {
+    if (out_iocb) *out_iocb = nil;
     static const bool pure_lru = getenv("INK_CACHE_POLICY") && !strcmp(getenv("INK_CACHE_POLICY"), "lru");
     ++m->pin_gen;
+    if (out_pin_gen) *out_pin_gen = m->pin_gen;
     if ((++m->freq_ops & 4095u) == 0) {
         for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) m->exp_freq[i][j] >>= 1;
     }
@@ -592,7 +598,8 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
     const Layer &l = m->L[layer];
     const uint64_t gu_bytes = l.gate_up.row_bytes() * l.gate_up.rows();
     const uint64_t dn_bytes = l.down.row_bytes() * l.down.rows();
-    id<MTLIOCommandBuffer> iocb = [m->io_queue commandBuffer];
+    uint32_t victims[128];
+    uint64_t max_gpu_wait = 0;
     for (int k = 0; k < nmiss; k++) {
         uint32_t e = misses[k];
         uint32_t victim = 0;
@@ -600,7 +607,7 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
         uint64_t best_lru = UINT64_MAX;
         for (uint32_t cs = 0; cs < m->cache_slots; cs++) {
             const auto &c = m->cache[cs];
-            if (c.pin_gen == m->pin_gen) continue;
+            if (c.pin_gen == m->pin_gen || (keep_pin1 && c.pin_gen == keep_pin1) || (keep_pin2 && c.pin_gen == keep_pin2)) continue;
             if (c.layer < 0) { victim = cs; break; }
             uint32_t f = pure_lru ? 0u : (uint32_t)m->exp_freq[c.layer][c.exp];
             if (f < best_freq || (f == best_freq && c.lru < best_lru)) {
@@ -608,11 +615,18 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
             }
         }
         auto &sl = m->cache[victim];
+        if (sl.gpu_done > max_gpu_wait) max_gpu_wait = sl.gpu_done;
         if (sl.layer >= 0) m->slot_of[sl.layer][sl.exp] = -1;
-        sl.layer = (int16_t)layer; sl.exp = (int16_t)e; sl.lru = ++m->lru_clock; sl.pin_gen = m->pin_gen;
+        sl.layer = (int16_t)layer; sl.exp = (int16_t)e; sl.lru = ++m->lru_clock; sl.pin_gen = m->pin_gen; sl.gpu_done = 0;
         m->slot_of[layer][e] = (int32_t)victim;
         slot_map[e] = victim;
+        victims[k] = victim;
         m->stat_misses++;
+    }
+    id<MTLIOCommandBuffer> iocb = [m->io_queue commandBuffer];
+    if (max_gpu_wait > 0 && m->gpu_ev) [iocb waitForEvent:m->gpu_ev value:max_gpu_wait];
+    for (int k = 0; k < nmiss; k++) {
+        uint32_t e = misses[k], victim = victims[k];
         const uint64_t dst_base = (uint64_t)victim * m->slot_stride;
         if (m->has_sidecar) {
             const uint64_t src_off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer];
@@ -630,6 +644,7 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
     uint64_t sig = ++m->io_ev_val;
     [iocb signalEvent:m->io_ev value:sig];
     [iocb commit];
+    if (out_iocb) *out_iocb = iocb;
     return sig;
 }
 
@@ -696,6 +711,7 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
 void ink_model_close(ink_model *m) {
     if (!m) return;
     m->cache_buf = nil;
+    m->gpu_ev = nil;
     m->io_ev = nil;
     m->io_queue = nil;
     m->io_file = nil;
@@ -819,6 +835,7 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
     s->p_lists = pbuf(m, 128 * P); s->p_tiles = pbuf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
     s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
+    s->p_qh = pbuf(m, align_up(P, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
 }
 
 static void release_prefill_scratch(ink_session *s) {
@@ -828,7 +845,7 @@ static void release_prefill_scratch(ink_session *s) {
     for (int k = 0; k < 4; k++) s->p_hb[k] = nil;
     s->p_slots = s->p_mixed = s->p_msgs = s->p_xin = s->p_low = s->p_proj = s->p_qn = s->p_rel = nil;
     s->p_o = s->p_a = s->p_resid = s->p_y = s->p_router = s->p_ids = s->p_wts = s->p_counts = nil;
-    s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = nil;
+    s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = s->p_qh = nil;
 }
 
 static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, char *err, size_t errlen) {
@@ -1278,6 +1295,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             }
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
+            for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
             if (E.prof) { record_profile(s, prof); prof.names.clear(); }
@@ -1593,6 +1611,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             }
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
+            for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
             if (E.prof) { record_profile(s, prof); prof.names.clear(); }
@@ -1951,6 +1970,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
+            for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
             if (E.prof) { record_profile(s, prof); prof.names.clear(); }
@@ -1963,6 +1983,32 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             return true;
         };
         const uint32_t dummy_slot = 0;
+
+        // Hardware-synchronized 1-layer-ahead async NVMe prefetch for streamed prefill (L >= 64, >= 256 cache slots):
+        // Keeps at most ONE MTLIOCommandBuffer in flight at a time so Metal's internal IO staging pool stays <= ~250 MiB,
+        // while overlapping next-layer NVMe reads behind GPU compute (and blk.18 behind the 36 pinned core visits).
+        const bool async_pf = m->streaming && L >= 64 && m->cache_slots >= 256 && !getenv("INK_SYNC_PREFILL");
+        struct PfSlot { size_t vi; uint32_t slot_map[128]; uint64_t io_wait; uint64_t pin_gen; id<MTLIOCommandBuffer> iocb; };
+        std::vector<size_t> streamed_vis;
+        std::vector<PfSlot> pf_q;
+        size_t pf_q_head = 0, pf_next_sv = 0;
+        uint32_t all_128[128];
+        for (uint32_t e = 0; e < 128; e++) all_128[e] = e;
+        auto enqueue_pf = [&]() {
+            if (!async_pf || pf_next_sv >= streamed_vis.size()) return;
+            size_t tvi = streamed_vis[pf_next_sv++];
+            int tlayer = m->schedule[tvi].layer;
+            uint64_t kp1 = (pf_q_head < pf_q.size()) ? pf_q[pf_q_head].pin_gen : 0;
+            PfSlot ps{};
+            ps.vi = tvi;
+            ps.io_wait = ensure_experts(m, tlayer, all_128, 128, ps.slot_map, kp1, 0, &ps.pin_gen, &ps.iocb);
+            pf_q.push_back(ps);
+        };
+        if (async_pf) {
+            for (size_t vi = 0; vi < m->schedule.size(); vi++)
+                if (!m->L[m->schedule[vi].layer].pinned) streamed_vis.push_back(vi);
+            enqueue_pf();
+        }
 
         flush_pending_conv(E, s);
         E.use(k_embed(m->embd.t->type, true));
@@ -2021,15 +2067,21 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             conv_save(s->p_proj, P_K, P_END, KV_DIM, cs, cs_base);
             conv_save(s->p_proj, P_V, P_END, KV_DIM, cs, cs_base + 3 * KV_DIM);
 
-            AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, 0};
+            const uint32_t L_pad = ((L + 63u) / 64u) * 64u;
+            AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, L_pad};
             static const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr ||
                                         (getenv("INK_PF") && !strcmp(getenv("INK_PF"), "f32"));
             static const bool attn_fast = getenv("INK_PF") && !strcmp(getenv("INK_PF"), "fast");
             E.use(k_kv(attn_v1 ? @"pf_attn" : attn_fast ? @"pf_attn2_fast" : @"pf_attn2", s->kv_fmt));
             E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3); E.b(s->p_proj, 4); E.b(s->p_o, 5); E.p(ap, 6);
-            if (attn_v1) grid2(N_HEAD, (L + 7) / 8, 32);
-            else if (attn_fast) grid2(N_HEAD, (L + 63) / 64, 128);
-            else grid2(N_HEAD, (L + 31) / 32, 128);
+            if (!attn_v1 && attn_fast) {
+                E.b(s->p_qh, 7);
+                grid2(N_HEAD, (L + 63) / 64, 256);
+            } else if (attn_v1) {
+                grid2(N_HEAD, (L + 7) / 8, 32);
+            } else {
+                grid2(N_HEAD, (L + 31) / 32, 128);
+            }
             static const int pf_stop = getenv("INK_DEBUG_PF_STOP") ? atoi(getenv("INK_DEBUG_PF_STOP")) : -1;   // debugging
             if ((int)vi == pf_stop) break;
 
@@ -2064,7 +2116,18 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
                 uint32_t slot_map[128] = {0};
                 const bool streamed = !l.pinned;
-                if (streamed) {
+                uint64_t async_sig_val = 0;
+                if (streamed && async_pf) {
+                    PfSlot &cur_ps = pf_q[pf_q_head++];
+                    memcpy(slot_map, cur_ps.slot_map, sizeof slot_map);
+                    if (cur_ps.iocb) {
+                        // Wait for current layer's IO (which was prefetched during the prior layer's compute)
+                        // so its staging buffer is reclaimed immediately before issuing the next layer's prefetch.
+                        [cur_ps.iocb waitUntilCompleted];
+                        cur_ps.iocb = nil;
+                    }
+                    async_sig_val = ++m->gpu_ev_val;
+                } else if (streamed) {
                     if (!flush_cb(UINT64_MAX)) return -1;
                     const uint32_t *cnts = (const uint32_t *)s->p_counts.contents;
                     uint32_t active_ids[128]; int nact = 0;
@@ -2087,6 +2150,19 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
                 [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (streamed && async_pf) {
+                    if (E.e) { [E.e endEncoding]; E.e = nil; }
+                    [cb encodeSignalEvent:m->gpu_ev value:async_sig_val];
+                    [cb commit];
+                    inflight_cbs.push_back(cb);
+                    for (uint32_t e = 0; e < 128; e++) m->cache[slot_map[e]].gpu_done = async_sig_val;
+                    cb = new_cb(m);
+                    E.cb = cb;
+                    if (!E.prof) E.e = [cb computeCommandEncoder];
+                    visits_in_cb = 0;
+                    kicked_run = false;
+                    enqueue_pf();
+                }
                 E.use(@"pf_moe_sum");
                 E.b(s->p_z, 0); E.b(s->p_wts, 1); E.b(s->p_m, 2); E.p(L, 3);
                 [E.e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

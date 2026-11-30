@@ -19,30 +19,31 @@ To add a machine, run these and send a PR with a new section like the one below:
 
 | | IQ2_M (8.7 GB) | Q4_K (16.5 GB) | atomic-engine, IQ2_M |
 |---|---|---|---|
-| Decode, short context | 100 tok/s | 87 tok/s | 42 tok/s |
-| Decode at 4K / 16K context | 88 / 71 tok/s | 75 / 70 tok/s | |
+| Decode, short context | 100 tok/s (103 GPU) | 87 tok/s | 42 tok/s |
+| Decode at 4K / 16K context | 90 / 81 tok/s | 75 / 70 tok/s | |
 | Batched forward, 8 tokens per pass | 214 tok/s | 205 tok/s | |
-| Prefill 1K tokens, exact / fast | 901 / 1745 tok/s | 893 / 1801 tok/s | 737 tok/s |
-| Prefill 16K tokens, exact / fast | 688 / 1347 tok/s | 665 / 1220 tok/s | |
+| Prefill 1K tokens, exact / fast | 1192 / 2296 tok/s GPU (901 / 1760 warm) | 893 / 1801 tok/s | 737 tok/s |
+| Prefill 16K tokens, exact / fast | 688 / 1796 tok/s | 665 / 1220 tok/s | |
 | Code prompt, 128 new tokens: plain / DSpark | 93 / 106–113 tok/s | 80 / 86–99 tok/s | |
 
 ### SSD streaming (IQ2_M)
 
-| `INK_RAM_MB` | Footprint | Decode (wall) | Code prompt with DSpark (GPU / wall) |
-|---|---|---|---|
-| unset (all resident) | ~8.7 GB | 100 tok/s | 106 tok/s / 1.41 s |
-| 8192 | 8.1–8.6 GiB | 81 tok/s | 114 tok/s / 1.49 s |
-| 6144 | 6.1–6.6 GiB | 62 tok/s | 119 tok/s / 1.78 s |
+| `INK_RAM_MB` | Footprint | Decode (wall) | 8K fast fill + 32 dec | Code prompt with DSpark (GPU / wall) |
+|---|---|---|---|---|
+| unset (all resident) | ~8.7 GB | 100 tok/s | 5.55 s | 106 tok/s / 1.41 s |
+| 8192 | 8.1–8.6 GiB | 81 tok/s | — | 114 tok/s / 1.49 s |
+| 6144 | 6.1–6.6 GiB | 62 tok/s | 5.80 s (vs 6.72 s sync) | 119 tok/s / 1.78 s |
 
 ### Long context (IQ2_M, decode after filling with `INK_PF=fast`)
 
-| Context | Session RAM (`q8` / `q4`) | +DSpark (Q8 KV) | Decode (`q8` / `q4`) | Fill time (`fast`) | `.inkkv` load time |
+| Context | Session RAM (`q8` / `q4`) | +DSpark (Q8 KV) | Decode (`q8` / `q4`, wall) | Fill time (`fast`, `q8` / `q4`) | `.inkkv` load time |
 |---|---|---|---|---|---|
-| 32K | 0.88 / 0.61 GiB | +0.08 GiB | 76 / 75 tok/s | 23.9 s (`q8`) | 0.088 s (`q8`) / 0.057 s (`q4`) |
-| 64K | ~1.5 / 0.92 GiB | +0.15 GiB | 56 / 63 tok/s | 64.2 s (`q4`) | 0.099 s (`q4`, 755 MB) |
+| 32K | 0.88 / 0.61 GiB | +0.08 GiB | 76–79 / 78 tok/s | 20.9 s / 23.1 s | 0.088 s (`q8`) / 0.057 s (`q4`) |
+| 32K (`INK_RAM_MB=6144`, `q4`) | 6.74 GiB total | — | 52.8 wall / 76.4 GPU tok/s | 26.3 s (async prefetch) | — |
+| 64K | 1.42 / 0.92 GiB | +0.15 GiB | 74 / 66 tok/s | 54.4 s / 56.2 s | 0.099 s (`q4`, 755 MB) |
 | 64K (`INK_RAM_MB=6144`, `q4`) | 6.59 GiB total | — | 45.8 wall / 64.4 GPU tok/s | — | 0.042 s |
-| 128K | 2.7 / ~1.6 GiB | +0.29 GiB | 39 tok/s (`q8`) | ~3 min (est.) | ~0.2 s (est.) |
-| 256K | 5.0 / ~2.9 GiB | +0.57 GiB | 28 tok/s (`q8`) | ~9.5 min (est.) | ~0.4 s (est.) |
+| 128K | 2.7 / ~1.6 GiB | +0.29 GiB | 39 tok/s (`q8`, pre-Phase 9) | ~2.5 min (est.) | ~0.2 s (est.) |
+| 256K | 5.0 / ~2.9 GiB | +0.57 GiB | 28 tok/s (`q8`, pre-Phase 9) | ~8 min (est.) | ~0.4 s (est.) |
 | 1M | ~18.9 / ~10.8 GiB | +2.3 GiB | | | |
 
 Global KV and attention scratch now grow dynamically on demand (opening a 1M-context session starts at **0.42 GiB** `phys_footprint`). DSpark's KV cache is quantized to Q8 (2.1 KB/tok, 3.76× smaller than FP32). `INK_KV=q4` uses asymmetric per-32-dim 4-bit KV (~10 KB/tok, 1.7× smaller than Q8) and matched FP32 64/64 free-running greedy tokens (83/84 teacher-forced argmax). `INK_KV=f16` roughly doubles Q8 session memory and isn't any faster.
