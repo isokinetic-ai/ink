@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare ink's decode logits with the FP32 reference on the same tokens.
 
-    python compare_ink.py MODEL.gguf --tokens 1,2,3 --ink .build/release/ink --gguf-py ~/Sources/atomic-engine/gguf-py
+    python compare_ink.py MODEL.gguf --tokens 1,2,3 --ink .build/release/ink --gguf-py PATH/TO/gguf-py
 
 ink decodes one token at a time (KV and conv caches); the reference evaluates the whole
 sequence at once. They must agree on every position's argmax, with small log-prob error.

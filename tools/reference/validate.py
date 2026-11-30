@@ -6,7 +6,7 @@ generated token. The reference evaluates prompt + continuation in one pass and m
 the same argmax at every generated position, and close log-probabilities.
 
     llama-server -m MODEL.gguf -c 4096 -np 1 -fa on -ngl all --port 8092 &
-    python validate.py MODEL.gguf --server http://127.0.0.1:8092 --gguf-py ~/Sources/atomic-engine/gguf-py
+    python validate.py MODEL.gguf --server http://127.0.0.1:8092 --gguf-py PATH/TO/gguf-py
 """
 
 from __future__ import annotations

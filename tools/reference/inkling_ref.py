@@ -315,7 +315,7 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--tokens", required=True, help="comma-separated token ids")
     ap.add_argument("--w13", choices=["split", "interleaved"], default="split")
-    ap.add_argument("--gguf-py", help="path to gguf-py (e.g. ~/Sources/atomic-engine/gguf-py)")
+    ap.add_argument("--gguf-py", help="path to gguf-py (llama.cpp's gguf-py directory)")
     ap.add_argument("--dump", help="write logits and per-visit outputs to this .npz")
     args = ap.parse_args()
     if args.gguf_py:

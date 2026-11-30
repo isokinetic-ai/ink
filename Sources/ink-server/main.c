@@ -1,5 +1,5 @@
 // ink-server: an OpenAI-compatible HTTP server for Inkling 2 Mini on ink.
-//   ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--api-key KEY]
+//   ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768]
 //                         [--reasoning-effort high] [--name inkling-2-mini]
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 //            POST /tokenize, POST /detokenize, POST /apply-template.
@@ -34,7 +34,7 @@ static ink_session *g_sess;
 static ink_tokenizer *g_tok;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_ctx = 32768, g_vocab;
-static const char *g_name = "inkling-2-mini", *g_api_key, *g_effort = NULL;
+static const char *g_name = "inkling-2-mini", *g_effort = NULL;
 static int g_verbose;
 
 static kvcache *g_kv;
@@ -76,7 +76,6 @@ typedef struct {
 
 typedef struct {
     char method[16], path[512];
-    char auth[512];
     char *body;
     size_t body_len;
     int keep_alive;
@@ -98,7 +97,6 @@ static const char *status_text(int code) {
         case 200: return "OK";
         case 204: return "No Content";
         case 400: return "Bad Request";
-        case 401: return "Unauthorized";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
@@ -180,7 +178,6 @@ static int read_request(conn *c, http_req *r) {
             while (*v == ' ' || *v == '\t') v++;
             if (!strcasecmp(h, "content-length")) clen = (size_t)strtoull(v, NULL, 10);
             else if (!strcasecmp(h, "connection")) r->keep_alive = strcasecmp(v, "close") != 0;
-            else if (!strcasecmp(h, "authorization")) snprintf(r->auth, sizeof r->auth, "%s", v);
             else if (!strcasecmp(h, "transfer-encoding") && strcasecmp(v, "identity")) return 400;
         }
         h = e ? e + 2 : NULL;
@@ -1003,10 +1000,6 @@ static int route(int fd, http_req *r) {
         sb_free(&b);
         return 0;
     }
-    if (g_api_key) {
-        const char *a = r->auth;
-        if (strncasecmp(a, "Bearer ", 7) || strcmp(a + 7, g_api_key)) return send_error(fd, 401, "authentication_error", "invalid API key", ka);
-    }
     if (!strcmp(r->path, "/v1/models") || !strcmp(r->path, "/models")) {
         sbuf b = {0};
         sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
@@ -1064,7 +1057,7 @@ static void *conn_thread(void *arg) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--name NAME]\n"
-                    "                  [--api-key KEY] [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
+                    "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
     return 2;
 }
@@ -1079,7 +1072,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) g_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) g_name = argv[++i];
-        else if (!strcmp(argv[i], "--api-key") && i + 1 < argc) g_api_key = argv[++i];
         else if (!strcmp(argv[i], "--reasoning-effort") && i + 1 < argc) g_effort = argv[++i];
         else if (!strcmp(argv[i], "--checkpoints") && i + 1 < argc) kvo.max_checkpoints = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) kvo.dir = argv[++i];
@@ -1088,8 +1080,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-v")) g_verbose = 1;
         else return usage();
     }
-    if (!g_api_key) g_api_key = getenv("INK_API_KEY");
-    if (g_api_key && !g_api_key[0]) g_api_key = NULL;
     char err[512] = "", efftxt[48];
     if (g_effort && effort_text(NULL, g_effort, efftxt, sizeof efftxt, err, sizeof err)) { fprintf(stderr, "ink-server: %s\n", err); return 2; }
     signal(SIGPIPE, SIG_IGN);

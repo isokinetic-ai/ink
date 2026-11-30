@@ -15,7 +15,7 @@ DSpark proposes 7 tokens per block from the target's hidden states:
 
 Check against the target's greedy continuation (acceptance needs only the target reference):
 
-    python dspark_check.py TARGET.gguf DSPARK.gguf --tokens PROMPT+CONTINUATION --start N --gguf-py ~/Sources/atomic-engine/gguf-py
+    python dspark_check.py TARGET.gguf DSPARK.gguf --tokens PROMPT+CONTINUATION --start N --gguf-py PATH/TO/gguf-py
 """
 
 from __future__ import annotations

@@ -2,7 +2,7 @@
 """Check the DSpark drafter against the target's greedy continuation, and optionally against ink.
 
     python dspark_check.py TARGET.gguf DSPARK.gguf --tokens PROMPT+CONTINUATION --start N \
-        [--ink-dump drafts.f32] --gguf-py ~/Sources/atomic-engine/gguf-py
+        [--ink-dump drafts.f32] --gguf-py PATH/TO/gguf-py
 
 The tokens should be a prompt followed by the target's own greedy continuation, so that
 tokens[n+1..n+7] is what the target would produce after anchor tokens[n]. For each anchor

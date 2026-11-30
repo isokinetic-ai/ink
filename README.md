@@ -14,7 +14,7 @@ There's still a ton to do. I've only been testing things on my M5 Max MBP, but I
 
 - macOS 26 (Metal 4) on Apple Silicon
 - Xcode 26 or the matching Swift toolchain
-- One of the Inkling 2 Mini GGUFs from [AtomicChat/Inkling-2-Mini-GGUF](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF):
+- One of the Inkling 2 Mini GGUFs from [AtomicChat/Inkling-2-Mini-GGUF](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF) (Apache-2.0, like the base model; Thinking Machines also publishes a [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/)):
   - `Inkling-2-Mini-AD-IQ2_M.gguf` (8.7 GB)
   - `Inkling-2-Mini-AD-Q4_K.gguf` (16.5 GB)
   - optionally `dspark-Inkling-2-Mini-Q8_0.gguf`, the DSpark speculative drafter (0.5 GB)
@@ -65,7 +65,7 @@ Environment variables:
 ink-server MODEL.gguf --port 8080 --ctx 32768
 ```
 
-`ink-server` serves an OpenAI-compatible API on `127.0.0.1` (`--host` to change it, `--api-key KEY` or `INK_API_KEY` to require a bearer token):
+`ink-server` serves an OpenAI-compatible API on `127.0.0.1` (`--host` to change it). It has no authentication or TLS and is meant for local use; clients that insist on an API key can send any value:
 
 | Endpoint | |
 |---|---|
@@ -108,9 +108,10 @@ Numbers from other machines are the most useful thing right now. Run `ink bench`
 ## Credits
 
 - [antirez/ds4](https://github.com/antirez/ds4), for the shape of the project
-- [atomic-engine](https://github.com/AtomicBot-ai/atomic-engine) and llama.cpp: the Inkling graph, the GGUF quantizations and the baseline benchmarks
+- [atomic-engine](https://github.com/AtomicBot-ai/atomic-engine) and llama.cpp: the Inkling graph and the baseline benchmarks
 - oMLX's Inkling 2 implementation (Apache-2.0), a reference for the architecture
-- Thinking Machines, for Inkling 2 Mini (Apache-2.0)
+- Thinking Machines, for Inkling 2 Mini and its DSpark drafter (Apache-2.0)
+- [AtomicChat](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF), for the GGUF quantizations (Apache-2.0)
 
 ## License
 
