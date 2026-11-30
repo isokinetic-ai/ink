@@ -52,3 +52,18 @@ Global KV and attention scratch now grow dynamically on demand (opening a 1M-con
 
 - **In-memory checkpointing** (`ink_session_checkpoint` / `ink_session_restore`, 2K-token wrapped prefix + DSpark): **5.1 ms save / 0.84 ms restore**, bitwise-identical logits, sharing the session's append-only global KV (~95 MB Q8 / ~50 MB Q4 regardless of context length).
 - **Persistent `.inkkv` cache** (`ink_session_save` / `ink_session_load`): streams directly into GPU `Private` buffers in 32 MiB `MTLIOCommandBuffer` batches (~7–8 GB/s NVMe, ~40–50 MiB transient overhead), restoring a 64K Q4 context (`755 MB`) in **< 0.1 s** instead of 64 s of prefill.
+
+## Apple M4 (10-core GPU), 32 GB, macOS 27.2.1 (ink `1e5b80a`)
+
+Metal 4 `matmul2d` (both 4-SG `exact` and 8-SG `64×64` `fast` prefill), SSD streaming (`MTLIOCommandBuffer`), and DSpark all run cleanly out of the box on Apple M4 (`decode == batch-8` bitwise identical, matching M5 Max).
+
+| | IQ2_M (8.7 GB) |
+|---|---|
+| Decode, short context | 26.2 tok/s wall (26.4 GPU) |
+| Decode at 4K / 16K context | 24.1 / 22.8 tok/s wall |
+| Batched forward, 8 tokens per pass | 53.1 tok/s wall (53.3 GPU) |
+| Prefill 1K tokens, exact / fast | 93 / 228 tok/s GPU (11.1 s / 4.65 s wall) |
+| Speculative decode with DSpark (16-tok prompt, 64 gen) | 39.6 tok/s GPU (36/36 drafts accepted) |
+| `INK_RAM_MB=6144` decode, 0-ctx / 4K ctx | 19.9 / 19.4 tok/s wall (5.93 / 6.42 GiB `phys_footprint`) |
+
+Decode scales linearly with memory bandwidth (M4 is ~0.26× of M5 Max on ~0.22× bandwidth), while prefill reflects M5's dedicated Neural Accelerators (~10× gap on 1K fast prefill). On M4, `INK_PF=fast` gives a **2.45×** prefill speedup over `exact` (228 vs 93 tok/s).
