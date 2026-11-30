@@ -2,6 +2,8 @@
 .swiftpm/
 __pycache__/
 *.gguf
+*.gguf.part
 *.inkx
+*.inkkv
 *.f32
 *.bin

@@ -19,6 +19,11 @@ There's still a ton to do. I've only been testing things on my M5 Max MBP, but I
   - `Inkling-2-Mini-AD-Q4_K.gguf` (16.5 GB)
   - optionally `dspark-Inkling-2-Mini-Q8_0.gguf`, the DSpark speculative drafter (0.5 GB)
 
+```bash
+./tools/download-models.sh                   # downloads IQ2_M + DSpark into ./models
+./tools/download-models.sh all --verify      # also Q4_K, with SHA-256 verification
+```
+
 ## Build
 
 ```bash
