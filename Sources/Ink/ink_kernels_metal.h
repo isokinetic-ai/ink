@@ -2559,6 +2559,36 @@ kernel void pf_conv_save(device const float *x [[buffer(0)]], device float *stat
     for (int r = 0; r < 3; r++) state[uint(r) * p.y + c] = v[r];
 }
 
+// GPU-side conv-state rollback and zeroing across all visits in one dispatch (contiguous private buffers).
+struct ConvRbParams { uint n_visits; uint keep; uint L; uint conv_stride; uint hist_stride; uint pad; };
+kernel void conv_rollback(device float4 *conv_buf [[buffer(0)]], device const float4 *hist_buf [[buffer(1)]],
+                          constant ConvRbParams &p [[buffer(2)]],
+                          uint vi [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+    if (vi >= p.n_visits) return;
+    const uint KV4 = 1024 / 4;          // 256 float4s
+    const uint H4 = 2304 / 4;           // 576 float4s
+    const uint s_v = 3 * KV4;
+    const uint s_a = 6 * KV4;
+    const uint s_f = 6 * KV4 + 3 * H4;
+    const uint h_v = (3 + p.L) * KV4;
+    const uint h_a = 2 * (3 + p.L) * KV4;
+    const uint h_f = h_a + (3 + p.L) * H4;
+    device float4 *cs = conv_buf + vi * (p.conv_stride / 4);
+    device const float4 *hs = hist_buf + vi * (p.hist_stride / 4);
+    for (uint i = tid; i < 3 * KV4; i += 256) {
+        cs[i] = hs[p.keep * KV4 + i];
+        cs[s_v + i] = hs[h_v + p.keep * KV4 + i];
+    }
+    for (uint i = tid; i < 3 * H4; i += 256) {
+        cs[s_a + i] = hs[h_a + p.keep * H4 + i];
+        cs[s_f + i] = hs[h_f + p.keep * H4 + i];
+    }
+}
+kernel void conv_zero(device float4 *conv_buf [[buffer(0)]], constant uint &total_f4 [[buffer(1)]],
+                      uint gid [[thread_position_in_grid]]) {
+    if (gid < total_f4) conv_buf[gid] = float4(0.f);
+}
+
 // Attention prologue for prefill: grid (136 head-roles, L tokens), fully parallel (k/v convs read
 // their inputs directly). State is saved afterwards with pf_conv_save.
 struct QKVP { uint pos; uint is_global; uint ring; uint L; float conv_scale; uint kv_stride;

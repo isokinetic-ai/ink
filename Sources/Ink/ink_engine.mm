@@ -33,6 +33,8 @@ constexpr int FF = 1152, TOP_K = 8, WINDOW = 1024, VOCAB_REAL = 200058;
 // (or of an accepted position after a speculative rollback).
 constexpr int MAXB = 16, PB = 512, RING = WINDOW + PB;   // PB: prefill chunk (tokens per pass)
 constexpr int N_VISITS = LOOP_START + (LOOP_END - LOOP_START) * LOOP_PASSES + (N_LAYERS - LOOP_END);
+constexpr size_t CONV_VISIT_FLOATS = 3 * (2 * KV_DIM + 2 * H);           // 19,968 floats (79,872 B, 256-aligned)
+constexpr size_t HIST_VISIT_FLOATS = (3 + MAXB) * (2 * KV_DIM + 2 * H);  // 126,464 floats (505,856 B, 256-aligned)
 constexpr float QK_CLIP = 22.627416997969522f, REL_CLIP = 8.0f, LOG_FLOOR = 8192.f, LOG_ALPHA = 0.1f;
 
 inline bool is_global(int i) { return i == 5 || i == 11 || i == 17 || i == 23; }
@@ -81,6 +83,7 @@ constexpr uint32_t ATT_CHUNK = 64, ATT_CHUNK_GLOBAL = 128;
 enum { KV_F32 = 0, KV_F16 = 1, KV_Q8 = 2 };
 inline size_t kv_slot_floats(int fmt) { return fmt == KV_F32 ? 1024u : fmt == KV_F16 ? 512u : 272u; }
 struct MoeParams { uint32_t ff, cols; uint64_t row_bytes, expert_stride, conv_off; float conv_scale; uint32_t pad; };
+struct ConvRbParams { uint32_t n_visits, keep, L, conv_stride, hist_stride, pad; };
 
 struct MixbParams { uint32_t nblk, nq, raw; int32_t write_slot; uint32_t has_norm, idx[11]; uint64_t norm_off[4]; uint32_t rinv_base, B; };
 struct NormsbParams { uint64_t norm_off[4]; uint32_t row[4]; uint32_t tstride, pad; };
@@ -149,12 +152,14 @@ struct ink_session {
     id<MTLBuffer> b_router, b_ids, b_wts, b_counts, b_lists, b_active, b_act, b_z, b_logits, b_rinv, b_att;
     id<MTLBuffer> lm_part, argmax_tok;         // GPU-side argmax partials & output tokens [MAXB]
     bool greedy_only = false;                  // skip softcap + logit writes inside ink_generate
-    std::vector<id<MTLBuffer>> hist;           // per visit: k [(3+L)][1024] | v | attn [(3+L)][H] | ffn
+    id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
     // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
     id<MTLBuffer> p_tokens, p_hb[4], p_slots, p_mixed, p_msgs, p_xin, p_low, p_proj, p_qn, p_rel, p_o, p_a, p_resid, p_y;
     id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits;
     size_t p_cap = 0;
     int last_L = 0, last_pos = 0;
+    int pending_rb_keep = 0, pending_rb_L = 0; // deferred GPU-side conv rollback
+    bool needs_conv_zero = true;               // deferred GPU-side conv_buf zeroing
     // DSpark drafter (when attached): taps and context of the latest pass, draft caches, block buffers
     ink_drafter *dr = nullptr;
     uint32_t d_slots = 0;
@@ -162,7 +167,7 @@ struct ink_session {
     id<MTLBuffer> d_h, d_a, d_qkv, d_q, d_o, d_y, d_gu, d_act, d_hid, d_base, d_st, d_lat, d_lg, d_part, d_tok, d_conf;
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
-    std::vector<id<MTLBuffer>> conv_state;     // per visit: [k 3x1024 | v 3x1024 | attn 3x2304 | ffn 3x2304]
+    id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
     std::vector<id<MTLBuffer>> K, V;           // per visit
     // profiling (INK_PROFILE=1): GPU seconds and dispatch counts per kernel, summed over tokens
     NSMutableArray<id<MTLCounterSampleBuffer>> *samples;
@@ -284,9 +289,24 @@ static int select_kv_fmt() {
     return KV_Q8;
 }
 static NSString *k_kv(NSString *base, int fmt) {
-    if (fmt == KV_F16) return [base stringByAppendingString:@"_f16"];
-    if (fmt == KV_Q8) return [base stringByAppendingString:@"_q8"];
-    return base;
+    if (fmt == KV_F32) return base;
+    if ([base isEqualToString:@"qkv_post"]) return fmt == KV_F16 ? @"qkv_post_f16" : @"qkv_post_q8";
+    if ([base isEqualToString:@"attn_split"]) return fmt == KV_F16 ? @"attn_split_f16" : @"attn_split_q8";
+    if ([base isEqualToString:@"qkv_post_b"]) return fmt == KV_F16 ? @"qkv_post_b_f16" : @"qkv_post_b_q8";
+    if ([base isEqualToString:@"attn_split_b"]) return fmt == KV_F16 ? @"attn_split_b_f16" : @"attn_split_b_q8";
+    if ([base isEqualToString:@"pf_qkv_post"]) return fmt == KV_F16 ? @"pf_qkv_post_f16" : @"pf_qkv_post_q8";
+    if ([base isEqualToString:@"pf_attn"]) return fmt == KV_F16 ? @"pf_attn_f16" : @"pf_attn_q8";
+    if ([base isEqualToString:@"pf_attn2"]) return fmt == KV_F16 ? @"pf_attn2_f16" : @"pf_attn2_q8";
+    if ([base isEqualToString:@"pf_attn2_fast"]) return fmt == KV_F16 ? @"pf_attn2_fast_f16" : @"pf_attn2_fast_q8";
+    return fmt == KV_F16 ? [base stringByAppendingString:@"_f16"] : [base stringByAppendingString:@"_q8"];
+}
+static inline id<MTLCommandBuffer> new_cb(ink_model *m) {
+    static const bool retained = getenv("INK_RETAINED_CB") != nullptr;
+    return retained ? [m->queue commandBuffer] : [m->queue commandBufferWithUnretainedReferences];
+}
+static inline int cb_split_visits() {
+    static const int k = getenv("INK_CB_SPLIT") ? atoi(getenv("INK_CB_SPLIT")) : 4;
+    return k;
 }
 
 static NSString *k_embed(uint32_t type, bool batched) {
@@ -767,11 +787,12 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->low = s->b_low; s->proj = s->b_proj; s->qn = s->b_qn; s->rel = s->b_rel;
     s->o = s->b_o; s->resid = s->b_resid; s->y = s->b_y; s->router = s->b_router;
     s->act = s->b_act; s->logits = s->b_logits; s->rinv = s->b_rinv; s->att_scratch = s->b_att;
-    for (size_t v = 0; v < m->schedule.size(); v++) s->hist.push_back(buf(m, (3 + B) * (2 * KV_DIM + 2 * H)));
+    s->conv_buf = pbuf(m, m->schedule.size() * CONV_VISIT_FLOATS);
+    s->hist_buf = pbuf(m, m->schedule.size() * HIST_VISIT_FLOATS);
+    s->needs_conv_zero = true;
     if (getenv("INK_DEBUG")) s->debug = buf(m, m->schedule.size() * H);
     const size_t kv_sf = kv_slot_floats(s->kv_fmt);
     for (size_t v = 0; v < m->schedule.size(); v++) {
-        s->conv_state.push_back(buf(m, 3 * (2 * KV_DIM + 2 * H)));
         size_t slots = is_global(m->schedule[v].layer) ? (size_t)max_ctx + PB : (size_t)RING;
         s->K.push_back(pbuf(m, slots * kv_sf));
         s->V.push_back(pbuf(m, slots * kv_sf));
@@ -783,7 +804,10 @@ void ink_session_free(ink_session *s) { delete s; }
 
 void ink_session_reset(ink_session *s) {
     s->pos = 0;
-    for (id<MTLBuffer> b : s->conv_state) memset(b.contents, 0, b.length);
+    s->last_L = 0;
+    s->pending_rb_keep = 0;
+    s->pending_rb_L = 0;
+    s->needs_conv_zero = true;
 }
 
 int ink_session_pos(const ink_session *s) { return s->pos; }
@@ -859,7 +883,7 @@ struct Enc {
     template <class P> void p(const P &v, int idx) { [e setBytes:&v length:sizeof v atIndex:idx]; }
 
     // Segmented Q8_0 matvec (see mvs_q8_0). Inputs x[0..2]; epilogue buffers optional.
-    void mvs(const std::vector<std::pair<const T *, std::pair<uint32_t, uint32_t>>> &segs,   // tensor, (input, out_off)
+    void mvs(std::initializer_list<std::pair<const T *, std::pair<uint32_t, uint32_t>>> segs,   // tensor, (input, out_off)
              id<MTLBuffer> const x[3], const size_t xoff[3], id<MTLBuffer> y, size_t yoff, uint32_t ep = 0,
              const T *conv = nullptr, float scale = 0, id<MTLBuffer> state = nil, size_t soff = 0,
              id<MTLBuffer> resid = nil, id<MTLBuffer> yout = nil) {
@@ -1001,12 +1025,31 @@ static void record_profile(ink_session *s, const Profiler &prof) {
 static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L);
 static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos);
 
+static void flush_pending_conv(Enc &E, ink_session *s) {
+    const uint32_t nv = (uint32_t)s->m->schedule.size();
+    if (s->needs_conv_zero) {
+        uint32_t total_f4 = nv * (uint32_t)(CONV_VISIT_FLOATS / 4);
+        E.use(@"conv_zero");
+        E.b(s->conv_buf, 0); E.p(total_f4, 1);
+        E.grid1(total_f4, 256);
+        s->needs_conv_zero = false;
+        s->pending_rb_keep = 0;
+    } else if (s->pending_rb_keep > 0) {
+        ConvRbParams pr{nv, (uint32_t)s->pending_rb_keep, (uint32_t)s->pending_rb_L,
+                        (uint32_t)CONV_VISIT_FLOATS, (uint32_t)HIST_VISIT_FLOATS, 0};
+        E.use(@"conv_rollback");
+        E.b(s->conv_buf, 0); E.b(s->hist_buf, 1); E.p(pr, 2);
+        E.tgs(nv, 256);
+        s->pending_rb_keep = 0;
+    }
+}
+
 int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
     ink_model *m = s->m;
     if (token < 0 || token >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", token); return -1; }
     if (s->pos >= s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
@@ -1026,19 +1069,39 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
         double gpu_total = 0.0;
+        std::vector<id<MTLCommandBuffer>> inflight_cbs;
+        int visits_in_cb = 0;
+        bool kicked_run = false;
+        const int split_k = cb_split_visits();
+        auto kick_cb = [&]() {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            inflight_cbs.push_back(cb);
+            cb = new_cb(m);
+            E.cb = cb;
+            if (!E.prof) E.e = [cb computeCommandEncoder];
+            visits_in_cb = 0;
+            kicked_run = true;
+        };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
-                return false;
+            inflight_cbs.push_back(cb);
+            for (id<MTLCommandBuffer> c : inflight_cbs) {
+                if (c.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
+                    return false;
+                }
+                gpu_total += c.GPUEndTime - c.GPUStartTime;
             }
-            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
-            gpu_total += s->gpu_seconds;
+            s->gpu_seconds = gpu_total;
+            inflight_cbs.clear();
+            visits_in_cb = 0;
+            kicked_run = false;
             if (E.prof) { record_profile(s, prof); prof.names.clear(); }
             if (wait_val != UINT64_MAX) {
-                cb = [m->queue commandBuffer];
+                cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                 E.cb = cb;
                 if (!E.prof) E.e = [cb computeCommandEncoder];
@@ -1047,6 +1110,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         };
         const uint32_t dummy_slot = 0;
 
+        flush_pending_conv(E, s);
         E.use(k_embed(m->embd.t->type, false));
         uint32_t tok = (uint32_t)token;
         E.w(m->embd, 0); E.b(s->hb[cur], 1); E.p(tok, 2); E.w(m->embd_norm, 3);
@@ -1059,8 +1123,9 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
             const Layer &l = m->L[i];
             const bool global = is_global(i), bank = pass > 0;
-            id<MTLBuffer> cs = s->conv_state[vi];
-            const size_t s_a = 6 * KV_DIM, s_f = 6 * KV_DIM + 3 * H;
+            id<MTLBuffer> cs = s->conv_buf;
+            const size_t cs_base = vi * CONV_VISIT_FLOATS;
+            const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
 
             if (i == LOOP_START && prelude < 0) {
                 prelude = cur;
@@ -1110,7 +1175,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(k_kv(@"qkv_post", s->kv_fmt));
             [E.e setBuffer:m->weights offset:0 atIndex:0];
-            E.b(s->proj, 1); E.b(cs, 2); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->qn, 5); E.b(s->rel, 6); E.p(qp, 7);
+            E.b(s->proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->qn, 5); E.b(s->rel, 6); E.p(qp, 7);
             E.tgs(136, 32);
 
             // attention (coalesced GQA split-K over key-aligned chunks, then combine with sink + gate)
@@ -1164,7 +1229,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 E.tgs(1, 128);
                 if (!flush_cb(UINT64_MAX)) return -1;
                 uint64_t wait_val = ensure_experts(m, i, (const uint32_t *)s->b_ids.contents, 8, slot_map);
-                cb = [m->queue commandBuffer];
+                cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                 E.cb = cb;
                 if (!E.prof) E.e = [cb computeCommandEncoder];
@@ -1193,6 +1258,10 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 uint32_t n = H;
                 E.b(s->hb[cur], 0); E.b(s->debug, 1, vi * H); E.p(n, 2); E.grid1(H);
             }
+            visits_in_cb++;
+            if (!E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
+                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+                kick_cb();
         }
 
         // output: mix + norm, lm_head + softcap (or greedy-only argmax)
@@ -1226,7 +1295,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
@@ -1285,7 +1354,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         };
         // segmented matmul over the batch; inputs (buffer, float offset, token stride)
         struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
-        auto mvsb = [&](const std::vector<std::pair<const T *, std::pair<uint32_t, uint32_t>>> &segs, const In (&x)[3],
+        auto mvsb = [&](std::initializer_list<std::pair<const T *, std::pair<uint32_t, uint32_t>>> segs, const In (&x)[3],
                         id<MTLBuffer> y, uint32_t yts, uint32_t ep, const T *conv = nullptr, float scale = 0,
                         id<MTLBuffer> state = nil, size_t soff = 0, id<MTLBuffer> resid = nil, id<MTLBuffer> yout = nil,
                         id<MTLBuffer> hist = nil, size_t hoff = 0) {
@@ -1313,19 +1382,39 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
         double gpu_total = 0.0;
+        std::vector<id<MTLCommandBuffer>> inflight_cbs;
+        int visits_in_cb = 0;
+        bool kicked_run = false;
+        const int split_k = cb_split_visits();
+        auto kick_cb = [&]() {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            inflight_cbs.push_back(cb);
+            cb = new_cb(m);
+            E.cb = cb;
+            if (!E.prof) E.e = [cb computeCommandEncoder];
+            visits_in_cb = 0;
+            kicked_run = true;
+        };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
-                return false;
+            inflight_cbs.push_back(cb);
+            for (id<MTLCommandBuffer> c : inflight_cbs) {
+                if (c.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
+                    return false;
+                }
+                gpu_total += c.GPUEndTime - c.GPUStartTime;
             }
-            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
-            gpu_total += s->gpu_seconds;
+            s->gpu_seconds = gpu_total;
+            inflight_cbs.clear();
+            visits_in_cb = 0;
+            kicked_run = false;
             if (E.prof) { record_profile(s, prof); prof.names.clear(); }
             if (wait_val != UINT64_MAX) {
-                cb = [m->queue commandBuffer];
+                cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                 E.cb = cb;
                 if (!E.prof) E.e = [cb computeCommandEncoder];
@@ -1334,6 +1423,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         };
         const uint32_t dummy_slot = 0;
 
+        flush_pending_conv(E, s);
         E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
         E.tgs(L, 192);
@@ -1344,9 +1434,10 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
             const Layer &l = m->L[i];
             const bool global = is_global(i), bank = pass > 0;
-            id<MTLBuffer> cs = s->conv_state[vi], hs = s->hist[vi];
-            const size_t s_a = 6 * KV_DIM, s_f = 6 * KV_DIM + 3 * H;
-            const size_t h_a = 2 * (3 + L) * KV_DIM, h_f = h_a + (3 + L) * H;
+            id<MTLBuffer> cs = s->conv_buf, hs = s->hist_buf;
+            const size_t cs_base = vi * CONV_VISIT_FLOATS, hs_base = vi * HIST_VISIT_FLOATS;
+            const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
+            const size_t h_a = hs_base + 2 * (3 + L) * KV_DIM, h_f = h_a + (3 + L) * H;
 
             if (i == LOOP_START && prelude < 0) { prelude = cur; prelude_blocks = blocks; }
             else if (i == LOOP_START) {
@@ -1385,8 +1476,8 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
                           l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(k_kv(@"qkv_post_b", s->kv_fmt));
-            W0(0); E.b(s->b_proj, 1); E.b(cs, 2); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->b_qn, 5); E.b(s->b_rel, 6);
-            E.p(qp, 7); E.b(hs, 8);
+            W0(0); E.b(s->b_proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->b_qn, 5); E.b(s->b_rel, 6);
+            E.p(qp, 7); E.b(hs, 8, hs_base);
             E.tgs(136, 32);
 
             {
@@ -1434,7 +1525,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                 if (!flush_cb(UINT64_MAX)) return -1;
                 const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
                 uint64_t wait_val = ensure_experts(m, i, act_ptr, (int)act_ptr[128], slot_map);
-                cb = [m->queue commandBuffer];
+                cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                 E.cb = cb;
                 if (!E.prof) E.e = [cb computeCommandEncoder];
@@ -1460,6 +1551,10 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.grid1(H);
             cur = nh;
             if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->b_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L);
+            visits_in_cb++;
+            if (!E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
+                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+                kick_cb();
         }
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
@@ -1497,21 +1592,13 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
 
 const float *ink_batch_logits(const ink_session *s) { return (const float *)s->b_logits.contents; }
 
-// Keeps the first `keep` tokens of the last ink_forward batch: rewinds the position and restores
-// every conv state from the recorded history. KV entries past the position are simply ignored.
+// Keeps the first `keep` tokens of the last ink_forward batch: rewinds the position and defers
+// GPU-side conv-state restoration into the next pass's command buffer (zero CPU copy or sync).
 int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
     if (keep < 1 || keep > s->last_L) { snprintf(err, errlen, "rollback keep %d of %d", keep, s->last_L); return -1; }
     if (keep == s->last_L) return 0;
-    const size_t L = (size_t)s->last_L;
-    for (size_t vi = 0; vi < s->conv_state.size(); vi++) {
-        float *cs = (float *)s->conv_state[vi].contents;
-        const float *hs = (const float *)s->hist[vi].contents;
-        const size_t h_v = (3 + L) * KV_DIM, h_a = 2 * (3 + L) * KV_DIM, h_f = h_a + (3 + L) * H;
-        memcpy(cs, hs + (size_t)keep * KV_DIM, 3 * KV_DIM * 4);
-        memcpy(cs + 3 * KV_DIM, hs + h_v + (size_t)keep * KV_DIM, 3 * KV_DIM * 4);
-        memcpy(cs + 6 * KV_DIM, hs + h_a + (size_t)keep * H, 3 * H * 4);
-        memcpy(cs + 6 * KV_DIM + 3 * H, hs + h_f + (size_t)keep * H, 3 * H * 4);
-    }
+    s->pending_rb_keep = keep;
+    s->pending_rb_L = s->last_L;
     s->pos = s->last_pos + keep;
     s->last_L = 0;
     return 0;
@@ -1526,7 +1613,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = (uint32_t)s->p_cap, S4 = 4 * H;
         memcpy(s->p_tokens.contents, tokens, n * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
@@ -1651,19 +1738,39 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
 
         double gpu_total = 0.0;
+        std::vector<id<MTLCommandBuffer>> inflight_cbs;
+        int visits_in_cb = 0;
+        bool kicked_run = false;
+        const int split_k = cb_split_visits();
+        auto kick_cb = [&]() {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            inflight_cbs.push_back(cb);
+            cb = new_cb(m);
+            E.cb = cb;
+            if (!E.prof) E.e = [cb computeCommandEncoder];
+            visits_in_cb = 0;
+            kicked_run = true;
+        };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
-                return false;
+            inflight_cbs.push_back(cb);
+            for (id<MTLCommandBuffer> c : inflight_cbs) {
+                if (c.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
+                    return false;
+                }
+                gpu_total += c.GPUEndTime - c.GPUStartTime;
             }
-            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
-            gpu_total += s->gpu_seconds;
+            s->gpu_seconds = gpu_total;
+            inflight_cbs.clear();
+            visits_in_cb = 0;
+            kicked_run = false;
             if (E.prof) { record_profile(s, prof); prof.names.clear(); }
             if (wait_val != UINT64_MAX) {
-                cb = [m->queue commandBuffer];
+                cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                 E.cb = cb;
                 if (!E.prof) E.e = [cb computeCommandEncoder];
@@ -1672,6 +1779,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         };
         const uint32_t dummy_slot = 0;
 
+        flush_pending_conv(E, s);
         E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->p_hb[cur], 1); E.b(s->p_tokens, 2); E.w(m->embd_norm, 3);
         E.tgs(L, 192);
@@ -1682,8 +1790,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
             const Layer &l = m->L[i];
             const bool global = is_global(i), bank = pass > 0;
-            id<MTLBuffer> cs = s->conv_state[vi];
-            const size_t s_a = 6 * KV_DIM, s_f = 6 * KV_DIM + 3 * H;
+            id<MTLBuffer> cs = s->conv_buf;
+            const size_t cs_base = vi * CONV_VISIT_FLOATS;
+            const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
 
             if (i == LOOP_START && prelude < 0) { prelude = cur; prelude_blocks = blocks; }
             else if (i == LOOP_START) {
@@ -1722,10 +1831,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             QkvpParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
                           l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(k_kv(@"pf_qkv_post", s->kv_fmt));
-            W0(0); E.b(s->p_proj, 1); E.b(cs, 2); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->p_qn, 5); E.b(s->p_rel, 6); E.p(qp, 7);
+            W0(0); E.b(s->p_proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->p_qn, 5); E.b(s->p_rel, 6); E.p(qp, 7);
             grid2(136, L, 32);
-            conv_save(s->p_proj, P_K, P_END, KV_DIM, cs, 0);
-            conv_save(s->p_proj, P_V, P_END, KV_DIM, cs, 3 * KV_DIM);
+            conv_save(s->p_proj, P_K, P_END, KV_DIM, cs, cs_base);
+            conv_save(s->p_proj, P_V, P_END, KV_DIM, cs, cs_base + 3 * KV_DIM);
 
             AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, 0};
             static const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr ||
@@ -1774,7 +1883,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     uint32_t active_ids[128]; int nact = 0;
                     for (uint32_t e = 0; e < 128; e++) if (cnts[e] > 0) active_ids[nact++] = e;
                     uint64_t wait_val = ensure_experts(m, i, active_ids, nact, slot_map);
-                    cb = [m->queue commandBuffer];
+                    cb = new_cb(m);
                     if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                     E.cb = cb;
                     if (!E.prof) E.e = [cb computeCommandEncoder];
@@ -1800,6 +1909,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             conv_save(s->p_m, 0, H, H, cs, s_f);
             cur = nh;
             if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L);
+            visits_in_cb++;
+            if (!E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
+                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+                kick_cb();
         }
 
         mixb(blocks, s->p_hb[cur], &m->out_res_query, 1, s->p_y, false, -1, {&m->out_norm}, RI_OUT);
@@ -2062,7 +2175,7 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         const uint32_t pos = (uint32_t)s->pos;
         ((int32_t *)s->d_tok.contents)[0] = anchor;
         memset(s->d_st.contents, 0, 256 * 4);
-        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         Profiler prof;
         Enc E{m, nil, cb, nullptr};

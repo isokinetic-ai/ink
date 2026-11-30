@@ -519,5 +519,31 @@ Exploits Inkling 2 Mini's 3-pass core loop asymmetry (`blk.6..17` = 36/48 visits
 - Streamed (`INK_RAM_MB=6144`) `--spec 7 --dspark` vs resident plain greedy: **identical 64/64 and 128/128 output tokens**.
 - `swift test` passed.
 
-### Remaining next steps (Phase 7: pipelining & rollback)
-- **Command-buffer pipelining + GPU-side conv rollback** to overlap CPU dispatch encoding with GPU execution and remove the CPU copy on speculative-decoding rejection.
+### Phase 7: Command-buffer pipelining & deferred GPU-side conv rollback
+
+Eliminated CPU↔GPU submission bubbles and speculative-decoding rollback stalls across decode, batched verify, prefill, and DSpark:
+- **Contiguous `Private` conv buffers + deferred GPU-side `conv_rollback` / `conv_zero`:** replaced the 48 separate `Shared` `conv_state` buffers (3.83 MB) and 48 separate `Shared` `hist` buffers (24.3 MB) with two single 256-byte-aligned `MTLResourceStorageModePrivate` buffers (`conv_buf`, `hist_buf`). `ink_rollback(s, keep)` no longer performs 192 CPU `memcpy`s — it simply rewinds `s->pos` and records `pending_rb_keep`, which the next pass flushes in **17.5 µs** on GPU via a single 48-TG `float4` `conv_rollback` dispatch (and `conv_zero` on new/reset sessions in **20 µs**) inside its existing compute encoder.
+- **Unretained command buffers (`commandBufferWithUnretainedReferences`, `INK_RETAINED_CB=1` to toggle):** avoids ~3,000 ObjC retain/release pairs per token across `ink_decode`, `ink_forward`, `prefill_pass`, and `ink_draft` (all model/session/drafter buffers remain strongly owned for the full synchronous call).
+- **Early-kickoff CB pipelining (`INK_CB_SPLIT=<K>`, default `4`, `0` disables):** commits the first `K = 4` visits of each un-flushed pinned run asynchronously (`[cb commit]` without waiting), overlapping CPU encoding of the remaining 44 visits (or 32 pinned core-loop visits in streamed mode) behind GPU execution of the first 4 visits; only waits on the final CB and sums GPU timestamps across all in-flight CBs.
+- **Zero-allocation dispatch encoding:** replaced per-dispatch `NSString` `stringByAppendingString:` in `k_kv` (96 ObjC allocs/tok) with static string literals, and `std::vector` parameters in `mvs` / `mvsb` (96 heap allocs/tok) with `std::initializer_list`.
+
+**Measured on M5 Max (`Inkling-2-Mini-AD-IQ2_M.gguf`, `INK_KV=q8`):**
+
+| workload | before Phase 7 (wall / GPU / gap) | after Phase 7 (wall / GPU / gap) | gap reduction |
+|---|---|---|---|
+| decode 0-ctx (`bench n=64`) | 10.63 / 10.20 ms (0.43 ms gap, 94.0 tok/s) | **10.39–10.43 / 10.16–10.19 ms (0.23 ms gap, 95.9–96.3 tok/s)** | **−44%** |
+| decode 4K-ctx (`bench n=64`) | 11.99 / 11.56 ms (0.43 ms gap, 83.4 tok/s) | **11.87 / 11.64 ms (0.23 ms gap, 84.3 tok/s)** | **−47%** |
+| batched-8 (`bench n=64`) | 4.72 / 4.65 ms/tok (0.56 ms/pass gap) | **4.68 / 4.64 ms/tok (0.32 ms/pass gap, 213.6 tok/s)** | **−43%** |
+| Fib 128 greedy (resident) | 1.58s wall (107 ms gap) | **1.54s wall (72 ms gap)** | **−33%** |
+| Fib 128 DSpark (resident) | 2.24 ms/pass gap | **1.71 ms/pass gap** (`conv_rollback` 17.5 µs GPU) | **−24%** |
+| `INK_RAM_MB=8192` decode 0-ctx | 13.02 ms wall (76.8 tok/s) | **12.84 ms wall (77.9 tok/s, 8.07 GiB)** | −0.18 ms/tok |
+| `INK_RAM_MB=6144` decode 0-ctx | 16.81 ms wall (59.5 tok/s) | **16.66 ms wall (60.0 tok/s, 6.07 GiB)** | −0.15 ms/tok |
+
+- **Ablation (`bench n=64` 0-ctx):** `RETAINED+SPLIT0` `11.04 ms` → `UNRET+SPLIT0` `10.65 ms` → `UNRET+SPLIT2` `10.46 ms` → **`UNRET+SPLIT4` `10.39 ms`** (`SPLIT8` `10.40 ms`).
+- **Verification:**
+  - `ink eval` decode == `--batch 8` == streamed (`INK_RAM_MB=6144`) == streamed `--prefill`: **bitwise identical** (`cmp` 0 bytes diff).
+  - GPU `conv_rollback` exactness on 128-token generation: plain greedy == `--spec 6` prompt-lookup == `--spec 7 --dspark` resident == `--spec 7 --dspark` streamed (`INK_RAM_MB=6144`) across both Fibonacci and Colors (**128/128 exact tokens**).
+  - `INK_PROFILE=1` verified (`conv_rollback` 17.5 µs, `conv_zero` 20 µs); `swift test` passed.
+
+### Roadmap status
+All 7 planned optimization phases are complete end-to-end (from resident M5 Max at **96–128 tok/s wall** down to **60–91 tok/s wall on 6.1–8.5 GiB `phys_footprint` RAM**). Ready for real-world workload profiling and cross-chipset testing (e.g., M4 Mac Mini).
