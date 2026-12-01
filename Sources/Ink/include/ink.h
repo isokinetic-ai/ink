@@ -29,6 +29,8 @@ int ink_session_pos(const ink_session *s);
 int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen);
 // Logits (INK_VOCAB floats, softcapped, padded ids at -inf) for the last decoded token.
 const float *ink_logits(const ink_session *s);
+// GPU-computed argmax token ID for the last decoded/prefilled/restored token.
+int32_t ink_argmax(const ink_session *s);
 // Seconds spent in the last ink_decode on the GPU.
 double ink_last_gpu_seconds(const ink_session *s);
 // With INK_PROFILE=1 in the environment: per-kernel GPU time summed over decoded tokens.
@@ -43,6 +45,10 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
 const float *ink_batch_logits(const ink_session *s);
 // Keep only the first `keep` tokens of the last ink_forward batch (speculative verify).
 int ink_rollback(ink_session *s, int keep, char *err, size_t errlen);
+// Multi-session batched decode: advances n independent sessions (1 <= n <= 16) by 1 token each in
+// a single shared GPU pass (amortizing weight reads across all sessions). Each session's logits are
+// left in ink_logits(sessions[i]). Bitwise identical to individual ink_decode calls.
+int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char *err, size_t errlen);
 
 // Prefill: runs tokens through the model in passes of up to 512 tokens with MMA-tiled matmuls (not
 // bitwise identical to decode). The last token's logits are left in ink_logits. With all_logits

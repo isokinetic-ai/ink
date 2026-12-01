@@ -2297,6 +2297,21 @@ kernel void moe_down_iq4_nl_b(device const char *W [[buffer(0)]], device const f
 }
 
 // Weighted expert sum, FFN post conv (sequential over tokens, history recorded), residual.
+// Single-session post-conv + optional residual add (used by ink_decode_batch for per-session conv_buf).
+struct CP1 { ulong conv_off; float scale; uint add_resid; uint pad; };
+kernel void conv_post_1(device const float *a [[buffer(0)]], device float *state [[buffer(1)]],
+                        device const float *resid [[buffer(2)]], device float *yout [[buffer(3)]],
+                        device const char *Wall [[buffer(4)]], constant CP1 &p [[buffer(5)]],
+                        uint c [[thread_position_in_grid]]) {
+    if (c >= H) return;
+    device const float *cw = (device const float *)(Wall + p.conv_off) + c * 4;
+    float s0 = state[c], s1 = state[H + c], s2 = state[2 * H + c], v = a[c];
+    float cv = cw[0] * s0 + cw[1] * s1 + cw[2] * s2 + cw[3] * v;
+    state[c] = s1; state[H + c] = s2; state[2 * H + c] = v;
+    float out = (cv + v) * p.scale;
+    yout[c] = p.add_resid ? resid[c] + out : out;
+}
+
 kernel void moe_combine_b(device const float *z [[buffer(0)]], device const float *wts [[buffer(1)]],
                           device float *hout [[buffer(2)]], constant MOE &p [[buffer(3)]],
                           device float *state [[buffer(4)]], device const float *resid [[buffer(5)]],

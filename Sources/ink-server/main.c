@@ -3,7 +3,7 @@
 //                         [--reasoning-effort high] [--name inkling-2-mini]
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 //            POST /tokenize, POST /detokenize, POST /apply-template.
-// One model and one session: requests are served one at a time, in arrival order.
+// One model, N session slots (--slots, default 4): concurrent requests are batched on the GPU.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
@@ -31,16 +31,14 @@
 
 static ink_model *g_model;
 static ink_drafter *g_drafter;
-static ink_session *g_sess;
 static ink_tokenizer *g_tok;
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_ctx = 32768, g_vocab, g_spec = 0;
+static int g_ctx = 32768, g_vocab, g_spec = 0, g_slots = 4;
 static const char *g_name = "inkling-2-mini", *g_effort = NULL;
 static int g_verbose;
 
 static kvcache *g_kv;
-static float *g_work;      // sampling scratch, g_vocab floats
-static int32_t *g_counts;  // per-token counts of generated tokens, for penalties
+static float *g_work;      // sampling scratch (scheduler thread only), g_vocab floats
+static int32_t *g_counts;  // per-token counts scratch (scheduler thread only), g_vocab ints
 
 typedef struct {
     int have_dec_ms;
@@ -506,27 +504,39 @@ static double rand01(uint64_t *rng) {
 // accepts draft_tok with probability p(draft_tok), otherwise samples from p(v) / (1 - p(draft_tok))
 // over v != draft_tok. The resulting token distribution is mathematically identical to plain sample().
 static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen, int n_gen,
-                            int32_t draft_tok, int *accepted) {
+                            int32_t draft_tok, int *accepted, int32_t gpu_argmax) {
     if (accepted) *accepted = 0;
-    float *w = g_work;
-    memcpy(w, logits, (size_t)g_vocab * sizeof *w);
-    if (sp->logit_bias && sp->logit_bias->t == J_OBJ)
-        for (size_t i = 0; i < sp->logit_bias->n; i++) {
-            long id = strtol(sp->logit_bias->keys[i], NULL, 10);
-            if (id >= 0 && id < g_vocab) w[id] += (float)json_num(sp->logit_bias->items[i], 0);
+    const int has_bias = sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0;
+    const int has_pen = sp->presence != 0 || sp->frequency != 0;
+    const int greedy = sp->temperature <= 0 || sp->top_k == 1;
+    if (greedy && !has_bias && !has_pen && gpu_argmax >= 0) {
+        if (accepted && draft_tok >= 0 && gpu_argmax == draft_tok) *accepted = 1;
+        return gpu_argmax;
+    }
+    const float *w = logits;
+    if (has_bias || has_pen) {
+        float *mw = g_work;
+        memcpy(mw, logits, (size_t)g_vocab * sizeof *mw);
+        if (has_bias)
+            for (size_t i = 0; i < sp->logit_bias->n; i++) {
+                long id = strtol(sp->logit_bias->keys[i], NULL, 10);
+                if (id >= 0 && id < g_vocab) mw[id] += (float)json_num(sp->logit_bias->items[i], 0);
+            }
+        if (has_pen) {
+            for (int i = 0; i < n_gen; i++) g_counts[gen[i]]++;
+            for (int i = 0; i < n_gen; i++) {
+                int32_t t = gen[i];
+                if (g_counts[t] <= 0) continue;
+                mw[t] -= sp->presence + sp->frequency * (float)g_counts[t];
+                g_counts[t] = 0;
+            }
         }
-    if (sp->presence != 0 || sp->frequency != 0)
-        for (int i = 0; i < n_gen; i++) {
-            int32_t t = gen[i];
-            if (g_counts[t] < 0) continue;   // already applied
-            w[t] -= sp->presence + sp->frequency * (float)g_counts[t];
-            g_counts[t] = -g_counts[t];
-        }
-    if (sp->presence != 0 || sp->frequency != 0)
-        for (int i = 0; i < n_gen; i++) if (g_counts[gen[i]] < 0) g_counts[gen[i]] = -g_counts[gen[i]];
-    int best = 0;
-    for (int i = 1; i < g_vocab; i++) if (w[i] > w[best]) best = i;
-    if (sp->temperature <= 0 || sp->top_k == 1) {
+        w = mw;
+    }
+    int best = (!has_bias && !has_pen && gpu_argmax >= 0) ? gpu_argmax : 0;
+    if (best == 0 && (has_bias || has_pen || gpu_argmax < 0))
+        for (int i = 1; i < g_vocab; i++) if (w[i] > w[best]) best = i;
+    if (greedy) {
         if (accepted && draft_tok >= 0 && best == draft_tok) *accepted = 1;
         return best;
     }
@@ -790,156 +800,456 @@ static int on_token(gen_ctx *g, int32_t t) {
     return g->client_gone;
 }
 
-// ------------------------------------------------------------------ generation
+// ------------------------------------------------------------------ continuous-batching scheduler
 
 typedef struct {
     int prompt, cached, completion;
-    int passes, drafted, accepted;
+    int passes, drafted, accepted, batched_steps;
     double prefill_s, decode_s;
     kvcache_stats kv;
 } gen_stats;
 
-static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, int max_new, samp_t *sp, gen_stats *st,
-                    char *err, size_t errlen) {
-    st->prompt = n_prompt;
-    if (kvcache_feed(g_kv, prompt, n_prompt, split, &st->kv, err, errlen)) return -1;
-    st->cached = st->kv.reused;
-    st->prefill_s = st->kv.prefill_s;
-    int32_t *gen = malloc((size_t)(max_new > 0 ? max_new : 1) * sizeof *gen);
-    int n_gen = 0, rc = 0;
-    double t0 = now_s();
-    g->finish = "length";
+typedef struct req_job {
+    const int32_t *prompt;
+    int n_prompt, split, max_new, chat;
+    samp_t sp;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int32_t *out;
+    int out_head, out_tail, out_cap;
+    int cancel, done, rc;
+    char err[512];
+    gen_stats st;
+    struct req_job *next;
+} req_job;
 
-    const int spec_k = g_spec > 0 ? (g_drafter ? (g_spec < 7 ? g_spec : 7) : (g_spec < 15 ? g_spec : 15)) : 0;
-    if (spec_k == 0) {
-        while (n_gen < max_new) {
-            int32_t t = sample_or_accept(ink_logits(g_sess), sp, gen, n_gen, -1, NULL);
-            g_counts[t]++;
-            gen[n_gen++] = t;
-            if (on_token(g, t)) break;
-            if (n_gen >= max_new || ink_session_pos(g_sess) + 1 > g_ctx) { g->finish = "length"; break; }
-            if (ink_decode(g_sess, t, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
-            st->passes++;
+enum { SL_FREE = 0, SL_PREFILL, SL_DECODE };
+
+typedef struct {
+    int state;
+    int kv_slot;
+    ink_session *s;
+    req_job *job;
+    int at;
+    double dec_t0;
+    int32_t *gen;
+    int n_gen;
+    int32_t *hist;
+    int n_hist;
+    int32_t next;
+    int k_now, misses, cooldown, backoff;
+} active_slot;
+
+static pthread_mutex_t g_sched_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sched_cv = PTHREAD_COND_INITIALIZER;
+static req_job *g_q_head, *g_q_tail;
+static int g_q_len;
+static char g_health_kv[384] = "{}";
+
+static void refresh_health_kv(void) {
+    char buf[384];
+    kvcache_describe(g_kv, buf, sizeof buf);
+    pthread_mutex_lock(&g_sched_mu);
+    snprintf(g_health_kv, sizeof g_health_kv, "%s", buf);
+    pthread_mutex_unlock(&g_sched_mu);
+}
+
+static int is_stop_tok(int chat, int32_t t) {
+    if (t == T_EOS || t == T_EOT) return 1;
+    if (chat && (t == T_USER || t == T_SYSTEM || t == T_TOOL)) return 1;
+    return 0;
+}
+
+static void job_push_tok(req_job *j, int32_t tok) {
+    pthread_mutex_lock(&j->mu);
+    if (j->out_head == j->out_tail) j->out_head = j->out_tail = 0;
+    if (j->out_tail == j->out_cap) {
+        if (j->out_head > 0) {
+            int rem = j->out_tail - j->out_head;
+            memmove(j->out, j->out + j->out_head, (size_t)rem * sizeof *j->out);
+            j->out_head = 0;
+            j->out_tail = rem;
+        } else {
+            j->out_cap = j->out_cap ? j->out_cap * 2 : 64;
+            j->out = realloc(j->out, (size_t)j->out_cap * sizeof *j->out);
         }
-    } else {
-        int hist_cap = n_prompt + (max_new > 0 ? max_new : 1);
-        int32_t *hist = malloc((size_t)hist_cap * sizeof *hist);
-        memcpy(hist, prompt, (size_t)n_prompt * sizeof *hist);
-        int n_hist = n_prompt;
-        int k_now = g_drafter ? spec_k : (spec_k < 4 ? spec_k : 4);
-        int misses = 0, cooldown = 0, backoff = 0;
-        int32_t next = max_new > 0 ? sample_or_accept(ink_logits(g_sess), sp, gen, n_gen, -1, NULL) : 0;
-        while (n_gen < max_new) {
-            g_counts[next]++;
-            gen[n_gen++] = next;
-            hist[n_hist++] = next;
-            if (on_token(g, next)) break;
-            int pos = ink_session_pos(g_sess);
-            if (n_gen >= max_new || pos + 1 > g_ctx) { g->finish = "length"; break; }
+    }
+    j->out[j->out_tail++] = tok;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&j->mu);
+}
 
-            int32_t batch[16];
-            batch[0] = next;
-            int nd = 0, from_lookup = 0;
-            int rem_new = max_new - n_gen;
-            int rem_ctx = g_ctx - (pos + 1);
-            int max_draft = rem_new < rem_ctx ? rem_new : rem_ctx;
-            if (max_draft > spec_k) max_draft = spec_k;
+static int job_is_cancelled(req_job *j) {
+    pthread_mutex_lock(&j->mu);
+    int c = j->cancel;
+    pthread_mutex_unlock(&j->mu);
+    return c;
+}
 
-            if (cooldown == 0 && max_draft > 0) {
-                int want = k_now < max_draft ? k_now : max_draft;
-                if (g_drafter) {
-                    int lk = lookup_draft(hist, n_hist, max_draft, batch + 1, 3);
-                    if (lk >= 2) {
-                        nd = lk;
-                        from_lookup = 1;
-                    } else if (pos + 8 <= g_ctx) {
-                        if (backoff > 0 && want > 3) want = 3;
-                        float conf[8];
-                        nd = ink_draft(g_sess, next, want, batch + 1, conf, NULL, err, errlen);
-                        if (nd < 0) { ink_session_reset(g_sess); rc = -1; break; }
-                        float cum = 1.f, gain = 0.f, best_rate = 1.0f;
-                        int keep = 0;
-                        float tpow = sp->temperature > 1.0f ? sp->temperature : 1.0f;
-                        for (int j = 0; j < nd; j++) {
-                            float pj = tpow > 1.0f ? powf(conf[j], tpow) : conf[j];
-                            cum *= pj;
-                            gain += cum;
-                            float rate = (1.0f + gain) / (1.0f + g_cal.extra[1 + j + 1]);
-                            if (rate > best_rate) { best_rate = rate; keep = j + 1; }
-                        }
-                        nd = keep;
-                        if (nd == 0) { cooldown = 1 << (backoff < 4 ? backoff : 4); backoff++; }
-                        else backoff = 0;
-                    }
-                } else {
-                    nd = lookup_draft(hist, n_hist, want, batch + 1, 2);
-                    from_lookup = nd > 0;
+static void slot_retire(active_slot *a, int rc, const char *err) {
+    req_job *j = a->job;
+    if (a->kv_slot >= 0) kvcache_release(g_kv, a->kv_slot, rc != 0);
+    if (a->dec_t0 > 0) j->st.decode_s = now_s() - a->dec_t0;
+    j->st.cached = j->st.kv.reused;
+    j->st.prefill_s = j->st.kv.prefill_s;
+    j->st.completion = a->n_gen;
+    free(a->gen);
+    free(a->hist);
+    memset(a, 0, sizeof *a);
+    a->kv_slot = -1;
+    pthread_mutex_lock(&j->mu);
+    j->rc = rc;
+    if (err && err[0]) snprintf(j->err, sizeof j->err, "%s", err);
+    j->done = 1;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&j->mu);
+    refresh_health_kv();
+}
+
+// Emits one sampled token for `a`. Returns 1 if the slot finished (and was retired).
+static int slot_emit(active_slot *a, int32_t tok) {
+    a->gen[a->n_gen++] = tok;
+    if (a->hist) a->hist[a->n_hist++] = tok;
+    job_push_tok(a->job, tok);
+    if (is_stop_tok(a->job->chat, tok) || a->n_gen >= a->job->max_new || ink_session_pos(a->s) + 1 > g_ctx) {
+        slot_retire(a, 0, NULL);
+        return 1;
+    }
+    return 0;
+}
+
+static void slot_step_single_spec(active_slot *a, int spec_k) {
+    req_job *j = a->job;
+    char err[512] = "";
+    int pos = ink_session_pos(a->s);
+    int32_t batch[16];
+    batch[0] = a->next;
+    int nd = 0, from_lookup = 0;
+    int rem_new = j->max_new - a->n_gen;
+    int rem_ctx = g_ctx - (pos + 1);
+    int max_draft = rem_new < rem_ctx ? rem_new : rem_ctx;
+    if (max_draft > spec_k) max_draft = spec_k;
+
+    if (a->cooldown == 0 && max_draft > 0) {
+        int want = a->k_now < max_draft ? a->k_now : max_draft;
+        if (g_drafter) {
+            int lk = lookup_draft(a->hist, a->n_hist, max_draft, batch + 1, 3);
+            if (lk >= 2) {
+                nd = lk;
+                from_lookup = 1;
+            } else if (pos + 8 <= g_ctx) {
+                if (a->backoff > 0 && want > 3) want = 3;
+                float conf[8];
+                nd = ink_draft(a->s, a->next, want, batch + 1, conf, NULL, err, sizeof err);
+                if (nd < 0) { slot_retire(a, -1, err); return; }
+                float cum = 1.f, gain = 0.f, best_rate = 1.0f;
+                int keep = 0;
+                float tpow = j->sp.temperature > 1.0f ? j->sp.temperature : 1.0f;
+                for (int k = 0; k < nd; k++) {
+                    float pj = tpow > 1.0f ? powf(conf[k], tpow) : conf[k];
+                    cum *= pj;
+                    gain += cum;
+                    float rate = (1.0f + gain) / (1.0f + g_cal.extra[1 + k + 1]);
+                    if (rate > best_rate) { best_rate = rate; keep = k + 1; }
                 }
+                nd = keep;
+                if (nd == 0) { a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4); a->backoff++; }
+                else a->backoff = 0;
             }
-            if (cooldown > 0) cooldown--;
+        } else {
+            nd = lookup_draft(a->hist, a->n_hist, want, batch + 1, 2);
+            from_lookup = nd > 0;
+        }
+    }
+    if (a->cooldown > 0) a->cooldown--;
 
-            if (nd == 0) {
-                double dt0 = now_s();
-                if (ink_decode(g_sess, next, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
-                double dt_ms = (now_s() - dt0) * 1e3;
-                g_cal.dec_ms_ema = g_cal.have_dec_ms ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
-                g_cal.have_dec_ms = 1;
-                st->passes++;
-                next = sample_or_accept(ink_logits(g_sess), sp, gen, n_gen, -1, NULL);
+    if (nd == 0) {
+        double dt0 = now_s();
+        if (ink_decode(a->s, a->next, err, sizeof err)) { slot_retire(a, -1, err); return; }
+        double dt_ms = (now_s() - dt0) * 1e3;
+        g_cal.dec_ms_ema = g_cal.have_dec_ms ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
+        g_cal.have_dec_ms = 1;
+        j->st.passes++;
+        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+        slot_emit(a, a->next);
+        return;
+    }
+
+    double ft0 = now_s();
+    if (ink_forward(a->s, batch, 1 + nd, err, sizeof err)) { slot_retire(a, -1, err); return; }
+    double ft_ms = (now_s() - ft0) * 1e3;
+    if (1 + nd <= 8 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
+        double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
+        if (obs < 0.05) obs = 0.05;
+        if (obs > 4.0) obs = 4.0;
+        g_cal.extra[1 + nd] = 0.75f * g_cal.extra[1 + nd] + 0.25f * (float)obs;
+    }
+    j->st.passes++;
+    j->st.drafted += nd;
+
+    const float *bl = ink_batch_logits(a->s);
+    int acc = 0, stopped = 0;
+    int32_t pred = 0;
+    for (int k = 0; k < nd; k++) {
+        int ok = 0;
+        pred = sample_or_accept(bl + (size_t)k * INK_VOCAB, &j->sp, a->gen, a->n_gen, batch[1 + k], &ok, -1);
+        if (!ok) break;
+        acc++;
+        a->gen[a->n_gen++] = pred;
+        if (a->hist) a->hist[a->n_hist++] = pred;
+        job_push_tok(j, pred);
+        if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
+    }
+    if (!stopped && acc == nd) {
+        pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, -1);
+    }
+    j->st.accepted += acc;
+    if (ink_rollback(a->s, 1 + acc, err, sizeof err)) { slot_retire(a, -1, err); return; }
+    if (stopped) { slot_retire(a, 0, NULL); return; }
+
+    if (g_drafter && !from_lookup) {
+        a->k_now = (acc == nd) ? spec_k : (acc + 2 > 3 ? acc + 2 : 3);
+    } else if (!g_drafter) {
+        if (acc == nd) { a->k_now = a->k_now * 2 < spec_k ? a->k_now * 2 : spec_k; a->misses = 0; }
+        else {
+            a->k_now = acc + 1 > 2 ? acc + 1 : 2;
+            if (acc == 0 && ++a->misses >= 2) a->cooldown = 8 << ((a->misses - 2) < 3 ? (a->misses - 2) : 3);
+            if (acc > 0) a->misses = 0;
+        }
+    }
+    a->next = pred;
+    slot_emit(a, a->next);
+}
+
+static void *sched_thread(void *arg) {
+    (void)arg;
+    // Run on performance cores so Metal command encoding runs at full speed.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    active_slot slots[16];
+    memset(slots, 0, sizeof slots);
+    for (int i = 0; i < 16; i++) slots[i].kv_slot = -1;
+    const int spec_k = g_spec > 0 ? (g_drafter ? (g_spec < 7 ? g_spec : 7) : (g_spec < 15 ? g_spec : 15)) : 0;
+
+    for (;;) {
+        // 1. Retire cancelled slots, then admit queued jobs into free slots.
+        for (int i = 0; i < g_slots; i++) {
+            if (slots[i].state != SL_FREE && job_is_cancelled(slots[i].job))
+                slot_retire(&slots[i], 0, NULL);
+        }
+
+        int n_active = 0;
+        for (int i = 0; i < g_slots; i++) if (slots[i].state != SL_FREE) n_active++;
+
+        pthread_mutex_lock(&g_sched_mu);
+        while (n_active == 0 && !g_q_head)
+            pthread_cond_wait(&g_sched_cv, &g_sched_mu);
+
+        while (g_q_head && n_active < g_slots) {
+            req_job *j = g_q_head;
+            g_q_head = j->next;
+            if (!g_q_head) g_q_tail = NULL;
+            g_q_len--;
+            pthread_mutex_unlock(&g_sched_mu);
+
+            if (job_is_cancelled(j)) {
+                pthread_mutex_lock(&j->mu);
+                j->done = 1;
+                pthread_cond_signal(&j->cv);
+                pthread_mutex_unlock(&j->mu);
+                pthread_mutex_lock(&g_sched_mu);
                 continue;
             }
-
-            double ft0 = now_s();
-            if (ink_forward(g_sess, batch, 1 + nd, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
-            double ft_ms = (now_s() - ft0) * 1e3;
-            if (1 + nd <= 8 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
-                double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
-                if (obs < 0.05) obs = 0.05;
-                if (obs > 4.0) obs = 4.0;
-                g_cal.extra[1 + nd] = 0.75f * g_cal.extra[1 + nd] + 0.25f * (float)obs;
+            int idx = -1;
+            for (int i = 0; i < g_slots; i++) if (slots[i].state == SL_FREE) { idx = i; break; }
+            active_slot *a = &slots[idx];
+            char err[512] = "";
+            int at = 0;
+            int kv_sl = kvcache_acquire(g_kv, j->prompt, j->n_prompt, &at, &j->st.kv, err, sizeof err);
+            if (kv_sl < 0) {
+                pthread_mutex_lock(&j->mu);
+                j->rc = -1;
+                snprintf(j->err, sizeof j->err, "%s", err[0] ? err : "failed to acquire session slot");
+                j->done = 1;
+                pthread_cond_signal(&j->cv);
+                pthread_mutex_unlock(&j->mu);
+                pthread_mutex_lock(&g_sched_mu);
+                continue;
             }
-            st->passes++;
-            st->drafted += nd;
-
-            const float *bl = ink_batch_logits(g_sess);
-            int acc = 0, stopped = 0;
-            int32_t pred = 0;
-            for (int j = 0; j < nd; j++) {
-                int ok = 0;
-                pred = sample_or_accept(bl + (size_t)j * INK_VOCAB, sp, gen, n_gen, batch[1 + j], &ok);
-                if (!ok) break;
-                acc++;
-                g_counts[pred]++;
-                gen[n_gen++] = pred;
-                hist[n_hist++] = pred;
-                if (on_token(g, pred)) { stopped = 1; break; }
-                if (n_gen >= max_new) { g->finish = "length"; stopped = 1; break; }
+            a->state = SL_PREFILL;
+            a->kv_slot = kv_sl;
+            a->s = kvcache_session(g_kv, kv_sl);
+            a->job = j;
+            a->at = at;
+            a->dec_t0 = 0;
+            a->gen = malloc((size_t)(j->max_new > 0 ? j->max_new : 1) * sizeof *a->gen);
+            a->n_gen = 0;
+            if (spec_k > 0) {
+                int hcap = j->n_prompt + (j->max_new > 0 ? j->max_new : 1);
+                a->hist = malloc((size_t)hcap * sizeof *a->hist);
+                memcpy(a->hist, j->prompt, (size_t)j->n_prompt * sizeof *a->hist);
+                a->n_hist = j->n_prompt;
             }
-            if (!stopped && acc == nd) {
-                pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, sp, gen, n_gen, -1, NULL);
-            }
-            st->accepted += acc;
-            if (ink_rollback(g_sess, 1 + acc, err, errlen)) { ink_session_reset(g_sess); rc = -1; break; }
-            if (stopped) break;
+            a->k_now = g_drafter ? spec_k : (spec_k < 4 ? spec_k : 4);
+            a->misses = a->cooldown = a->backoff = 0;
+            n_active++;
+            refresh_health_kv();
+            pthread_mutex_lock(&g_sched_mu);
+        }
+        pthread_mutex_unlock(&g_sched_mu);
 
-            if (g_drafter && !from_lookup) {
-                k_now = (acc == nd) ? spec_k : (acc + 2 > 3 ? acc + 2 : 3);
-            } else if (!g_drafter) {
-                if (acc == nd) { k_now = k_now * 2 < spec_k ? k_now * 2 : spec_k; misses = 0; }
-                else {
-                    k_now = acc + 1 > 2 ? acc + 1 : 2;
-                    if (acc == 0 && ++misses >= 2) cooldown = 8 << ((misses - 2) < 3 ? (misses - 2) : 3);
-                    if (acc > 0) misses = 0;
+        // 2. Promote any cache-hit prefill slots (0 tokens left) immediately so they batch on step 1,
+        //    then count remaining prefill vs decoding slots.
+        int pf_idx = -1, n_dec = 0;
+        active_slot *dec[16];
+        for (int i = 0; i < g_slots; i++) {
+            if (slots[i].state == SL_PREFILL && slots[i].at >= slots[i].job->n_prompt) {
+                active_slot *a = &slots[i];
+                req_job *j = a->job;
+                char err[512] = "";
+                int prc = kvcache_prefill_step(g_kv, a->kv_slot, j->prompt, j->n_prompt, j->split,
+                                               &a->at, 0, &j->st.kv, err, sizeof err);
+                if (prc < 0) {
+                    slot_retire(a, -1, err);
+                } else {
+                    refresh_health_kv();
+                    a->dec_t0 = now_s();
+                    if (j->max_new <= 0) {
+                        slot_retire(a, 0, NULL);
+                    } else {
+                        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                        if (!slot_emit(a, a->next)) a->state = SL_DECODE;
+                    }
                 }
             }
-            next = pred;
+            if (slots[i].state == SL_PREFILL && pf_idx < 0) pf_idx = i;
+            else if (slots[i].state == SL_DECODE) dec[n_dec++] = &slots[i];
         }
-        free(hist);
+
+        // 3. Advance one prefill chunk (512 tokens if other requests are decoding, 2048 if alone).
+        if (pf_idx >= 0) {
+            active_slot *a = &slots[pf_idx];
+            req_job *j = a->job;
+            char err[512] = "";
+            int chunk = n_dec > 0 ? 512 : 2048;
+            int prc = kvcache_prefill_step(g_kv, a->kv_slot, j->prompt, j->n_prompt, j->split,
+                                           &a->at, chunk, &j->st.kv, err, sizeof err);
+            if (prc < 0) {
+                slot_retire(a, -1, err);
+            } else if (prc > 0) {
+                refresh_health_kv();
+                a->dec_t0 = now_s();
+                if (j->max_new <= 0) {
+                    slot_retire(a, 0, NULL);
+                } else {
+                    a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                    if (!slot_emit(a, a->next)) {
+                        a->state = SL_DECODE;
+                        dec[n_dec++] = a;
+                    }
+                }
+            }
+        }
+
+        // 4. Advance all decoding slots: DSpark/lookup when 1 slot is active, ink_decode_batch when >= 2.
+        if (n_dec == 1) {
+            active_slot *a = dec[0];
+            if (spec_k > 0) {
+                slot_step_single_spec(a, spec_k);
+            } else {
+                char err[512] = "";
+                if (ink_decode(a->s, a->next, err, sizeof err)) {
+                    slot_retire(a, -1, err);
+                } else {
+                    a->job->st.passes++;
+                    a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                    slot_emit(a, a->next);
+                }
+            }
+        } else if (n_dec >= 2) {
+            ink_session *ss[16];
+            int32_t toks[16];
+            for (int k = 0; k < n_dec; k++) {
+                ss[k] = dec[k]->s;
+                toks[k] = dec[k]->next;
+            }
+            char err[512] = "";
+            if (ink_decode_batch(ss, toks, n_dec, err, sizeof err)) {
+                for (int k = 0; k < n_dec; k++) slot_retire(dec[k], -1, err);
+            } else {
+                for (int k = 0; k < n_dec; k++) {
+                    active_slot *a = dec[k];
+                    a->job->st.passes++;
+                    a->job->st.batched_steps++;
+                    a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                    slot_emit(a, a->next);
+                }
+            }
+        }
     }
-    for (int i = 0; i < n_gen; i++) g_counts[gen[i]] = 0;
-    free(gen);
-    st->completion = n_gen;
-    st->decode_s = now_s() - t0;
+    return NULL;
+}
+
+static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, int max_new, samp_t *sp, gen_stats *st,
+                    char *err, size_t errlen) {
+    req_job job;
+    memset(&job, 0, sizeof job);
+    job.prompt = prompt;
+    job.n_prompt = n_prompt;
+    job.split = split;
+    job.max_new = max_new;
+    job.chat = g->chat;
+    job.sp = *sp;
+    job.st.prompt = n_prompt;
+    pthread_mutex_init(&job.mu, NULL);
+    pthread_cond_init(&job.cv, NULL);
+
+    pthread_mutex_lock(&g_sched_mu);
+    if (g_q_tail) g_q_tail->next = &job;
+    else g_q_head = &job;
+    g_q_tail = &job;
+    g_q_len++;
+    pthread_cond_signal(&g_sched_cv);
+    pthread_mutex_unlock(&g_sched_mu);
+
+    g->finish = "length";
+    int emitted = 0, local_stop = 0;
+    for (;;) {
+        int32_t tok = 0;
+        int have = 0, done = 0;
+        pthread_mutex_lock(&job.mu);
+        while (job.out_head == job.out_tail && !job.done)
+            pthread_cond_wait(&job.cv, &job.mu);
+        if (job.out_head < job.out_tail) {
+            tok = job.out[job.out_head++];
+            have = 1;
+        } else {
+            done = job.done;
+        }
+        pthread_mutex_unlock(&job.mu);
+
+        if (have && !local_stop) {
+            emitted++;
+            if (on_token(g, tok)) {
+                local_stop = 1;
+                pthread_mutex_lock(&job.mu);
+                job.cancel = 1;
+                pthread_mutex_unlock(&job.mu);
+                pthread_mutex_lock(&g_sched_mu);
+                pthread_cond_signal(&g_sched_cv);
+                pthread_mutex_unlock(&g_sched_mu);
+            }
+        } else if (done) {
+            break;
+        }
+    }
+
+    *st = job.st;
+    st->completion = emitted;
+    int rc = job.rc;
+    if (rc && err && errlen) snprintf(err, errlen, "%s", job.err[0] ? job.err : "generation error");
+    free(job.out);
+    pthread_cond_destroy(&job.cv);
+    pthread_mutex_destroy(&job.mu);
     return rc;
 }
 
@@ -1040,19 +1350,21 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     }
 
     gen_stats st = {0};
-    pthread_mutex_lock(&g_lock);
     int rc = g.client_gone ? 0 : generate(&g, p.toks, p.n, chat ? p.last_msg : -1, max_new, &sp, &st, err, sizeof err);
-    pthread_mutex_unlock(&g_lock);
     if (g.state == ST_TOOL && rc == 0) finish_tool(&g);   // tool call cut off by max_tokens
     if (g.n_tools && !strcmp(g.finish ? g.finish : "", "stop")) g.finish = "tool_calls";
-    char saved[64] = "", spec[80] = "";
+    char saved[64] = "", extra[128] = "";
     if (st.kv.saved) snprintf(saved, sizeof saved, ", %d saved to disk in %.0f ms", st.kv.saved, st.kv.save_s * 1e3);
-    if (st.drafted > 0 && st.passes > 0)
-        snprintf(spec, sizeof spec, ", spec %d/%d acc, %.2f tok/pass", st.accepted, st.drafted, (double)st.completion / st.passes);
+    if (st.drafted > 0 && st.passes > 0 && st.batched_steps > 0)
+        snprintf(extra, sizeof extra, ", spec %d/%d acc, %d batched", st.accepted, st.drafted, st.batched_steps);
+    else if (st.drafted > 0 && st.passes > 0)
+        snprintf(extra, sizeof extra, ", spec %d/%d acc, %.2f tok/pass", st.accepted, st.drafted, (double)st.completion / st.passes);
+    else if (st.batched_steps > 0)
+        snprintf(extra, sizeof extra, ", %d batched", st.batched_steps);
     fprintf(stderr, "%s: prompt %d tokens (%d from %s cache in %.0f ms%s), prefill %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s%s), %s%s\n",
             g.id, st.prompt, st.cached, st.kv.source ? st.kv.source : "no", st.kv.restore_s * 1e3,
             saved, st.prefill_s, st.prefill_s > 0 ? (st.prompt - st.cached) / st.prefill_s : 0,
-            st.completion, st.decode_s, st.decode_s > 0 ? st.completion / st.decode_s : 0, spec, g.finish ? g.finish : "?",
+            st.completion, st.decode_s, st.decode_s > 0 ? st.completion / st.decode_s : 0, extra, g.finish ? g.finish : "?",
             g.client_gone ? " (client disconnected)" : "");
 
     if (g.stream) {
@@ -1175,12 +1487,14 @@ static int route(int fd, http_req *r) {
     if (!strcmp(r->method, "OPTIONS")) return send_response(fd, 204, "text/plain", "", 0, ka);
     if (!strcmp(r->path, "/health")) {
         sbuf b = {0};
-        char kv[256];
-        pthread_mutex_lock(&g_lock);
-        kvcache_describe(g_kv, kv, sizeof kv);
-        pthread_mutex_unlock(&g_lock);
-        sb_printf(&b, "{\"status\":\"ok\",\"speculative\":{\"dspark\":%s,\"spec\":%d},\"cache\":%s}",
-                  g_drafter ? "true" : "false", g_spec, kv);
+        char kv[384];
+        int qlen;
+        pthread_mutex_lock(&g_sched_mu);
+        snprintf(kv, sizeof kv, "%s", g_health_kv);
+        qlen = g_q_len;
+        pthread_mutex_unlock(&g_sched_mu);
+        sb_printf(&b, "{\"status\":\"ok\",\"queued\":%d,\"speculative\":{\"dspark\":%s,\"spec\":%d},\"cache\":%s}",
+                  qlen, g_drafter ? "true" : "false", g_spec, kv);
         send_json(fd, 200, &b, ka);
         sb_free(&b);
         return 0;
@@ -1241,7 +1555,7 @@ static void *conn_thread(void *arg) {
 // ------------------------------------------------------------------ main
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--name NAME]\n"
+    fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
                     "                  [--dspark DSPARK.gguf] [--spec K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
@@ -1252,11 +1566,12 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     const char *path = argv[1], *host = "127.0.0.1", *dspark_path = NULL;
     int port = 8080, spec_set = 0;
-    kvcache_opts kvo = { 4, NULL, 20ull << 30, 512, 0 };
+    kvcache_opts kvo = { 4, 32768, 4, NULL, 20ull << 30, 512, NULL };
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) g_ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--slots") && i + 1 < argc) g_slots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) g_name = argv[++i];
         else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) dspark_path = argv[++i];
         else if (!strcmp(argv[i], "--spec") && i + 1 < argc) { g_spec = atoi(argv[++i]); spec_set = 1; }
@@ -1268,10 +1583,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-v")) g_verbose = 1;
         else return usage();
     }
+    if (g_slots < 1) g_slots = 1;
+    if (g_slots > 16) g_slots = 16;
     if (dspark_path && !spec_set) g_spec = 7;
     if (g_spec < 0) g_spec = 0;
     if (dspark_path && g_spec > 7) g_spec = 7;
     if (!dspark_path && g_spec > 15) g_spec = 15;
+    kvo.max_slots = g_slots;
+    kvo.max_ctx = g_ctx;
     char err[512] = "", efftxt[48];
     if (g_effort && effort_text(NULL, g_effort, efftxt, sizeof efftxt, err, sizeof err)) { fprintf(stderr, "ink-server: %s\n", err); return 2; }
     signal(SIGPIPE, SIG_IGN);
@@ -1292,23 +1611,24 @@ int main(int argc, char **argv) {
         }
     g_model = ink_model_open(path, err, sizeof err);
     if (!g_model) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
-    g_sess = ink_session_new(g_model, g_ctx, err, sizeof err);
-    if (!g_sess) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
     if (dspark_path) {
         g_drafter = ink_drafter_open(g_model, dspark_path, err, sizeof err);
         if (!g_drafter) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
-        if (ink_session_set_drafter(g_sess, g_drafter, err, sizeof err)) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
-        kvo.has_drafter = 1;
+        kvo.drafter = g_drafter;
     }
-    g_kv = kvcache_new(g_model, g_sess, &kvo);
+    g_kv = kvcache_new(g_model, &kvo, err, sizeof err);
+    if (!g_kv) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
     g_work = malloc((size_t)g_vocab * sizeof *g_work);
     g_counts = calloc((size_t)g_vocab, sizeof *g_counts);
-    char kvd[256], specd[64] = "";
-    kvcache_describe(g_kv, kvd, sizeof kvd);
+    refresh_health_kv();
+    pthread_t sched_th;
+    if (pthread_create(&sched_th, NULL, sched_thread, NULL)) { fprintf(stderr, "ink-server: cannot start scheduler thread\n"); return 1; }
+    pthread_detach(sched_th);
+    char specd[64] = "";
     if (g_drafter) snprintf(specd, sizeof specd, ", dspark spec=%d", g_spec);
     else if (g_spec > 0) snprintf(specd, sizeof specd, ", lookup spec=%d", g_spec);
-    fprintf(stderr, "ink-server: loaded %s in %.2fs (context %d%s, cache %s%s%s)\n", path, now_s() - t0, g_ctx, specd, kvd,
-            kvo.dir ? " in " : "", kvo.dir ? kvo.dir : "");
+    fprintf(stderr, "ink-server: loaded %s in %.2fs (context %d, slots %d%s, cache %s%s%s)\n", path, now_s() - t0, g_ctx,
+            g_slots, specd, g_health_kv, kvo.dir ? " in " : "", kvo.dir ? kvo.dir : "");
 
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;

@@ -1009,6 +1009,7 @@ void ink_session_reset(ink_session *s) {
 
 int ink_session_pos(const ink_session *s) { return s->pos; }
 const float *ink_logits(const ink_session *s) { return (const float *)s->logits.contents; }
+int32_t ink_argmax(const ink_session *s) { return ((const int32_t *)s->argmax_tok.contents)[0]; }
 double ink_last_gpu_seconds(const ink_session *s) { return s->gpu_seconds; }
 const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats) {
     id<MTLBuffer> b = nil;
@@ -1055,7 +1056,9 @@ struct Enc {
     id<MTLComputeCommandEncoder> e;
     id<MTLCommandBuffer> cb = nil;
     Profiler *prof = nullptr;
+    bool auto_barrier = false;
 
+    void barrier() { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
     void use(NSString *k) {
         if (prof) {
             if (e) [e endEncoding];
@@ -1071,9 +1074,15 @@ struct Enc {
     }
     void grid1(NSUInteger n, NSUInteger tg = 256) {
         [e dispatchThreadgroups:MTLSizeMake((n + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        if (auto_barrier) barrier();
     }
     void tgs(NSUInteger groups, NSUInteger threads) {
         [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        if (auto_barrier) barrier();
+    }
+    void tgs3(NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger tx) {
+        [e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+        if (auto_barrier) barrier();
     }
     void w(const T &t, int idx) { [e setBuffer:m->weights offset:t.off() atIndex:idx]; }
     void b(id<MTLBuffer> x, int idx, size_t off_floats = 0) { [e setBuffer:x offset:off_floats * 4 atIndex:idx]; }
@@ -1219,7 +1228,7 @@ static void record_profile(ink_session *s, const Profiler &prof) {
     s->prof_total += s->gpu_seconds;
 }
 
-static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L);
+static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off = 0);
 static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos);
 
 static void flush_pending_conv(Enc &E, ink_session *s) {
@@ -1814,6 +1823,376 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
     return 0;
 }
 
+// ------------------------------------------------------------------ multi-session batched decode
+
+struct Cp1Params { uint64_t conv_off; float scale; uint32_t add_resid; uint32_t pad; };
+
+// Advances n independent sessions (1 <= n <= MAXB) by 1 token each in a single shared GPU pass.
+// Heavy weight-reading GEMMs (QKV, out_proj, router, MoE gate/up/down, lm_head) run batched across
+// all n sessions; per-session stateful kernels (qkv_post, attn, post-convs, optional DSpark tap)
+// dispatch onto each session's own KV/conv buffers inside the same compute encoder.
+// Bitwise identical to individual ink_decode calls.
+int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char *err, size_t errlen) {
+    if (n < 1 || n > MAXB) { snprintf(err, errlen, "decode batch of %d sessions (1..%d)", n, MAXB); return -1; }
+    if (n == 1) return ink_decode(sessions[0], tokens[0], err, errlen);
+    ink_session *s = sessions[0];
+    ink_model *m = s->m;
+    for (int t = 0; t < n; t++) {
+        if (!sessions[t] || sessions[t]->m != m) { snprintf(err, errlen, "session %d null or model mismatch", t); return -1; }
+        for (int u = 0; u < t; u++)
+            if (sessions[u] == sessions[t]) { snprintf(err, errlen, "duplicate session in ink_decode_batch"); return -1; }
+        if (sessions[t]->pos >= sessions[t]->max_ctx) { snprintf(err, errlen, "session %d context full (%d)", t, sessions[t]->max_ctx); return -1; }
+        if (tokens[t] < 0 || tokens[t] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[t]); return -1; }
+        if (!ensure_kv_cap(sessions[t], (uint32_t)(sessions[t]->pos + 1), 1u, err, errlen)) return -1;
+    }
+    @autoreleasepool {
+        const uint32_t L = (uint32_t)n, B = MAXB;
+        memcpy(s->b_tokens.contents, tokens, (size_t)n * sizeof(int32_t));
+        id<MTLCommandBuffer> cb = new_cb(m);
+        Enc E{m, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], cb, nullptr, true};
+        E.rinv = s->b_rinv;
+        auto W0 = [&](int idx) { [E.e setBuffer:m->weights offset:0 atIndex:idx]; };
+        const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
+        const uint32_t S4 = 4 * H;
+
+        auto mixb = [&](const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq, id<MTLBuffer> out,
+                        bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rbase) {
+            MixbParams pr{(uint32_t)idx.size(), nq, raw ? 1u : 0u, write_slot, norms.size() ? 1u : 0u, {0}, {0}, rbase, B};
+            for (size_t k = 0; k < idx.size(); k++) pr.idx[k] = (uint32_t)idx[k];
+            int k = 0;
+            for (const T *nw : norms) pr.norm_off[k++] = nw->off();
+            E.use(@"mixk_b");
+            E.b(s->b_slots, 0); E.b(partial, 1);
+            if (query) E.w(*query, 2); else E.b(partial, 2);
+            E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->b_rinv, 6);
+            E.tgs3(nq, L, 1, 192);
+        };
+        auto ctrlb = [&](const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
+                         std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
+                         std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv,
+                         std::initializer_list<const T *> norms) {
+            CtrlbParams pr{};
+            for (int c : which) {
+                pr.down_off[pr.nslot] = l.ctrl_down[c].off(); pr.gain_off[pr.nslot] = l.ctrl_gain[c].off();
+                pr.forget_off[pr.nslot] = l.ctrl_forget[c].off(); pr.nslot++;
+            }
+            int k = 0; for (uint32_t r : xrows) pr.xrow[k++] = r;
+            k = 0; for (uint32_t r : mrows) pr.mrow[k++] = r;
+            k = 0; for (uint32_t r : orows) pr.orow[k++] = r;
+            k = 0; for (uint32_t r : xinv) pr.xinv[k++] = r;
+            k = 0; for (uint32_t r : minv) pr.minv[k++] = r;
+            k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
+            pr.xts = S4; pr.mts = S4; pr.ots = S4;
+            E.use(@"ctrl_down_b");
+            W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
+            E.tgs3(pr.nslot * 64 / 4, L, 1, 128);
+            E.use(@"ctrl_up_b");
+            W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
+            E.tgs3((H + 63) / 64, pr.nslot, L, 64);
+            NormsbParams np{};
+            for (uint32_t j = 0; j < pr.nslot; j++) { np.row[j] = pr.orow[j]; np.norm_off[j] = pr.norm_off[j]; }
+            np.tstride = S4;
+            E.use(@"norm_rows_b");
+            E.b(out, 0); W0(1); E.p(np, 2);
+            E.tgs3(pr.nslot, L, 1, 192);
+        };
+        struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
+        auto mvsb = [&](std::initializer_list<std::pair<const T *, std::pair<uint32_t, uint32_t>>> segs, const In (&x)[3],
+                        id<MTLBuffer> y, uint32_t yts, uint32_t ep, id<MTLBuffer> yout = nil) {
+            MvsbParams pr{};
+            uint32_t row = 0;
+            for (auto &sg : segs) {
+                const T &tt = *sg.first;
+                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, tt.off()};
+                row += ((uint32_t)tt.rows() + 15) / 16 * 16;
+                pr.cols = (uint32_t)tt.cols(); pr.row_bytes = tt.row_bytes();
+            }
+            pr.total_rows = row; pr.ep = ep; pr.L = L;
+            for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
+            pr.yts = yts;
+            const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
+            W0(0);
+            for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
+            E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(yout ? yout : y, 7);
+            E.p(pr, 8); E.b(y, 9);
+            E.tgs(row / tg_rows, 128);
+        };
+
+        int cur = 0, prelude = -1, bankb = -1;
+        auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
+
+        double gpu_total = 0.0;
+        std::vector<id<MTLCommandBuffer>> inflight_cbs;
+        int visits_in_cb = 0;
+        bool kicked_run = false;
+        const int split_k = cb_split_visits();
+        auto kick_cb = [&]() {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            inflight_cbs.push_back(cb);
+            cb = new_cb(m);
+            E.cb = cb;
+            E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            visits_in_cb = 0;
+            kicked_run = true;
+        };
+        auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            [cb waitUntilCompleted];
+            inflight_cbs.push_back(cb);
+            for (id<MTLCommandBuffer> c : inflight_cbs) {
+                if (c.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
+                    return false;
+                }
+                gpu_total += c.GPUEndTime - c.GPUStartTime;
+            }
+            inflight_cbs.clear();
+            for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
+            visits_in_cb = 0;
+            kicked_run = false;
+            if (wait_val != UINT64_MAX) {
+                cb = new_cb(m);
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
+            return true;
+        };
+        const uint32_t dummy_slot = 0;
+        const uint32_t one = 1;
+
+        E.auto_barrier = false;
+        for (int t = 0; t < n; t++) flush_pending_conv(E, sessions[t]);
+        E.auto_barrier = true;
+        E.barrier();
+        E.use(k_embed(m->embd.t->type, true));
+        E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
+        E.tgs(L, 192);
+
+        std::vector<int> blocks, prelude_blocks, bank_blocks;
+        int next_slot = 0;
+        for (size_t vi = 0; vi < m->schedule.size(); vi++) {
+            const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
+            const Layer &l = m->L[i];
+            const bool global = is_global(i), bank = pass > 0;
+            const size_t cs_base = vi * CONV_VISIT_FLOATS, hs_base = vi * HIST_VISIT_FLOATS;
+            const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
+            const size_t h_f = hs_base + 2 * 4 * KV_DIM + 4 * H;
+
+            if (i == LOOP_START && prelude < 0) { prelude = cur; prelude_blocks = blocks; }
+            else if (i == LOOP_START) {
+                bank_blocks.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+                bankb = cur; cur = prelude; blocks = prelude_blocks;
+            }
+            id<MTLBuffer> h = s->b_hb[cur];
+
+            const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
+            const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
+                    *nv = global ? &l.v_inp_norm : &l.attn_norm;
+            if (bank) mixb(blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->b_mixed, i == 0, write_slot, {}, RI_MIXED);
+            else if (global) mixb(blocks, h, &l.attn_res_query, 3, s->b_mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
+            else mixb(blocks, h, i ? &l.attn_res_query : nullptr, 1, s->b_mixed, i == 0, write_slot, {nq}, RI_MIXED);
+            if (write_slot >= 0) blocks.push_back(write_slot);
+
+            In xin[3];
+            if (bank) {
+                mixb(bank_blocks, s->b_hb[bankb], &l.loop_msg_query, 4, s->b_msgs, false, -1, {}, RI_MSGS);
+                const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
+                ctrlb(l, {0, 1, 2}, s->b_mixed, {0, r1, r2}, {0, 1, 2}, s->b_xin, {0, 1, 2},
+                      {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
+                for (int k = 0; k < 3; k++) xin[k] = In{s->b_xin, (size_t)k * H, S4};
+            } else {
+                for (int k = 0; k < 3; k++) xin[k] = In{s->b_mixed, global ? (size_t)k * H : 0, S4};
+            }
+            if (global)
+                mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
+                     xin, s->b_proj, P_END, 0);
+            else
+                mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
+
+            // Per-session qkv_post + split-K attention into shared b_o, dispatched concurrently across sessions
+            {
+                Att2Params aps[MAXB];
+                bool any_combine = false;
+                E.auto_barrier = false;
+                for (int t = 0; t < n; t++) {
+                    ink_session *st = sessions[t];
+                    const uint32_t pos = (uint32_t)st->pos;
+                    const uint32_t kv_stride = global ? st->kv_cap : (uint32_t)RING;
+                    const float tau = global ? 1.f + LOG_ALPHA * logf(fmaxf((pos + 1) / LOG_FLOOR, 1.f)) : 1.f;
+                    QkvParams qp{pos, global ? 1u : 0u, global ? pos : pos % RING, tau, global ? dconv : sconv, kv_stride,
+                                 l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
+                    E.use(k_kv(@"qkv_post", st->kv_fmt));
+                    W0(0); E.b(s->b_proj, 1, (size_t)t * P_END); E.b(st->conv_buf, 2, cs_base);
+                    E.b(st->K[vi], 3); E.b(st->V[vi], 4);
+                    E.b(s->b_qn, 5, (size_t)t * 3072); E.b(s->b_rel, 6, (size_t)t * 24 * 1024); E.p(qp, 7);
+                    E.tgs(136, 32);
+                }
+                E.barrier();
+                for (int t = 0; t < n; t++) {
+                    ink_session *st = sessions[t];
+                    const uint32_t pos = (uint32_t)st->pos;
+                    const uint32_t kv_stride = global ? st->kv_cap : (uint32_t)RING;
+                    const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                    const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                    const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
+                    aps[t] = Att2Params{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
+                    if (nch > 1) any_combine = true;
+                    E.use(k_kv(@"attn_split", st->kv_fmt));
+                    E.b(s->b_qn, 0, (size_t)t * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
+                    E.b(s->b_rel, 3, (size_t)t * 24 * 1024); E.b(st->att_scratch, 4);
+                    E.b(s->b_proj, 5, (size_t)t * P_END); E.b(s->b_o, 6, (size_t)t * 3072); E.p(aps[t], 7);
+                    E.tgs3(8, nch, 1, 96);
+                }
+                E.barrier();
+                if (any_combine) {
+                    E.use(@"attn_combine");
+                    for (int t = 0; t < n; t++) {
+                        if (aps[t].nchunks <= 1) continue;
+                        E.b(sessions[t]->att_scratch, 0); E.b(s->b_proj, 1, (size_t)t * P_END);
+                        E.b(s->b_o, 2, (size_t)t * 3072); E.p(aps[t], 3);
+                        E.tgs(N_HEAD, 128);
+                    }
+                    E.barrier();
+                }
+                E.auto_barrier = true;
+            }
+
+            // Batched out_proj into b_y (stride H), then concurrent per-session attn_post_conv + residual into b_resid
+            {
+                const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
+                mvsb({{&l.out, {0, 0}}}, xo, s->b_y, H, 0);
+                Cp1Params cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, 0};
+                E.auto_barrier = false;
+                E.use(@"conv_post_1");
+                for (int t = 0; t < n; t++) {
+                    E.b(s->b_y, 0, (size_t)t * H); E.b(sessions[t]->conv_buf, 1, s_a);
+                    E.b(h, 2, (size_t)t * H); E.b(s->b_resid, 3, (size_t)t * H); W0(4); E.p(cp, 5);
+                    E.grid1(H);
+                }
+                E.auto_barrier = true;
+                E.barrier();
+            }
+
+            size_t ffn_off = 0;
+            if (bank) {
+                mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {}, RI_FFN);
+                ctrlb(l, {3}, s->b_y, {0}, {3}, s->b_y, {1}, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
+                ffn_off = H;
+            } else {
+                mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {&l.ffn_norm}, RI_FFN);
+            }
+
+            E.use(@"mv_f32_b");
+            uint32_t rp[4] = {128, (uint32_t)H, L, S4};
+            E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); [E.e setBytes:rp length:sizeof rp atIndex:3];
+            E.tgs(32, 128);
+            E.use(@"route_group_b");
+            E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
+            E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(L, 7);
+            E.tgs(1, std::max<uint32_t>(128, 32 * L));
+            uint32_t slot_map[128] = {0};
+            const bool streamed = !l.pinned;
+            if (streamed) {
+                if (!flush_cb(UINT64_MAX)) return -1;
+                const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+                uint64_t wait_val = ensure_experts(m, i, act_ptr, (int)act_ptr[128], slot_map);
+                cb = new_cb(m);
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
+            const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
+            MoeParams gp{FF, H, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, streamed ? 1u : 0u};
+            E.use(k_gate_up_b(l.gate_up.t->type));
+            if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+            E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
+            E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
+            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:8]; else E.p(dummy_slot, 8);
+            E.tgs3(maxact, FF / 8, 1, 128);
+            MoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+            E.use(k_down_b(l.down.t->type));
+            if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+            E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
+            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
+            E.tgs3(maxact, H / 8, 1, 128);
+
+            const int nh = next_h();
+            E.auto_barrier = false;
+            E.use(@"moe_combine_b");
+            for (int t = 0; t < n; t++) {
+                E.b(s->b_z, 0, (size_t)t * 8 * H); E.b(s->b_wts, 1, (size_t)t * 8);
+                E.b(s->b_hb[nh], 2, (size_t)t * H); E.p(dp, 3);
+                E.b(sessions[t]->conv_buf, 4, s_f); E.b(s->b_resid, 5, (size_t)t * H);
+                W0(6); E.b(sessions[t]->hist_buf, 7, h_f); E.p(one, 8);
+                E.grid1(H);
+            }
+            E.auto_barrier = true;
+            E.barrier();
+            cur = nh;
+            if (vi == DTAP0 || vi == DTAP1 || vi == DTAP2) {
+                const uint32_t dslot = vi == DTAP0 ? 0u : vi == DTAP1 ? 1u : 2u;
+                bool any_dr = false;
+                E.auto_barrier = false;
+                for (int t = 0; t < n; t++)
+                    if (sessions[t]->dr) { dspark_tap(E, sessions[t], s->b_hb[cur], H, dslot, 1, (size_t)t * H); any_dr = true; }
+                E.auto_barrier = true;
+                if (any_dr) E.barrier();
+            }
+            visits_in_cb++;
+            if (split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
+                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+                kick_cb();
+        }
+
+        mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
+        {
+            const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
+            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                MvsbParams pr{};
+                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
+                pr.ep = 1u; pr.L = L; pr.xts[0] = S4; pr.yts = INK_VOCAB;
+                E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
+                W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
+                E.tgs(nparts, 128);
+            } else {
+                const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, 1u, s->lm_part);
+            }
+            E.use(@"lm_argmax");
+            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+            E.tgs(L, 1024);
+        }
+        for (int t = 0; t < n; t++) {
+            if (sessions[t]->dr) {
+                dspark_tap(E, sessions[t], s->b_y, S4, 3, 1, (size_t)t * S4);
+                dspark_inject(E, sessions[t], 1, (uint32_t)sessions[t]->pos);
+            }
+        }
+        if (!flush_cb(UINT64_MAX)) return -1;
+        const float *bl = (const float *)s->b_logits.contents;
+        const int32_t *am = (const int32_t *)s->argmax_tok.contents;
+        for (int t = 0; t < n; t++) {
+            ink_session *st = sessions[t];
+            if (t > 0) memcpy(st->logits.contents, bl + (size_t)t * INK_VOCAB, (size_t)INK_VOCAB * sizeof(float));
+            ((int32_t *)st->argmax_tok.contents)[0] = am[t];
+            st->gpu_seconds = gpu_total / (double)n;
+            st->last_L = 0;
+            st->pos++;
+            st->tok_hist.push_back(tokens[t]);
+        }
+    }
+    return 0;
+}
+
 // ------------------------------------------------------------------ prefill
 
 // One prefill pass of up to PB tokens with MMA-tiled GEMMs. With all_logits, also computes the
@@ -2405,11 +2784,11 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
 }
 }  // namespace
 
-static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L) {
+static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off) {
     uint32_t p[2] = {ts, j};
     E.use(@"d_tap");
-    E.b(x, 0); E.b(s->d_feat, 1); [E.e setBytes:p length:sizeof p atIndex:2];
-    [E.e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    E.b(x, 0, x_off); E.b(s->d_feat, 1); [E.e setBytes:p length:sizeof p atIndex:2];
+    E.tgs3((H + 255) / 256, L, 1, 256);
 }
 
 // Context for positions pos..pos+L-1 from the tapped features: f_rnn, and K/V in every draft layer.
@@ -2421,7 +2800,7 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos) {
     mp.pos = pos; mp.ring = DRING;
     E.use(@"d_ctxmix");
     E.b(s->d_feat, 0); E.b(s->d_ctx, 1); E.b(s->d_frnn, 2); [E.e setBuffer:d->w offset:0 atIndex:3]; E.p(mp, 4);
-    [E.e dispatchThreadgroups:MTLSizeMake(4, L, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+    E.tgs3(4, L, 1, 192);
     id<MTLBuffer> x[3] = {s->d_ctx, s->d_ctx, s->d_ctx};
     const size_t xo[3] = {0, (size_t)H, (size_t)2 * H};
     const uint32_t xts[3] = {4 * H, 4 * H, 4 * H};
@@ -2430,7 +2809,7 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos) {
     DkvcParams kp{{d->L[0].k_ctx_norm.off(), d->L[1].k_ctx_norm.off(), d->L[2].k_ctx_norm.off()}, pos, DRING, s->d_slots, 6144};
     E.use(@"d_kctx_post");
     E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); [E.e setBuffer:d->w offset:0 atIndex:3]; E.p(kp, 4);
-    [E.e dispatchThreadgroups:MTLSizeMake(8, 3, L) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    E.tgs3(8, 3, L, 128);
 }
 
 int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, float *logits, char *err, size_t errlen) {
@@ -2697,18 +3076,27 @@ ink_checkpoint *ink_session_checkpoint(ink_session *s, char *err, size_t errlen)
 
 int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, size_t errlen) {
     if (!s || !cp) { snprintf(err, errlen, "null session or checkpoint"); return -1; }
-    if (cp->owner != s || cp->epoch != s->prefix_epoch) {
-        snprintf(err, errlen, "checkpoint does not belong to this active session epoch");
+    ink_session *src = cp->owner;
+    if (!src || src->m != s->m || cp->epoch != src->prefix_epoch) {
+        snprintf(err, errlen, "checkpoint does not belong to an active session epoch");
         return -1;
     }
     if (cp->kv_fmt != s->kv_fmt || cp->has_drafter != (s->dr != nullptr)) {
         snprintf(err, errlen, "checkpoint format/drafter mismatch");
         return -1;
     }
-    if (s->pos < cp->pos || s->tok_hist.size() < cp->tokens.size() ||
-        !std::equal(cp->tokens.begin(), cp->tokens.end(), s->tok_hist.begin())) {
-        snprintf(err, errlen, "checkpoint prefix was overwritten (session pos %d, checkpoint pos %d)", s->pos, cp->pos);
+    if (cp->pos > s->max_ctx) {
+        snprintf(err, errlen, "checkpoint pos %d exceeds session max_ctx %d", cp->pos, s->max_ctx);
         return -1;
+    }
+    if (src->pos < cp->pos || src->tok_hist.size() < cp->tokens.size() ||
+        !std::equal(cp->tokens.begin(), cp->tokens.end(), src->tok_hist.begin())) {
+        snprintf(err, errlen, "checkpoint prefix was overwritten (owner pos %d, checkpoint pos %d)", src->pos, cp->pos);
+        return -1;
+    }
+    const bool cross_session = (s != src);
+    if (cross_session && cp->pos > 0) {
+        if (!ensure_kv_cap(s, (uint32_t)cp->pos, 1u, err, errlen)) return -1;
     }
     @autoreleasepool {
         ink_model *m = s->m;
@@ -2737,6 +3125,18 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
                 }
             }
         }
+        if (cross_session && cp->pos > 0) {
+            const size_t g_copy_bytes = (size_t)cp->pos * hb;
+            const size_t src_g_stride = (size_t)src->kv_cap * hb;
+            const size_t dst_g_stride = (size_t)s->kv_cap * hb;
+            for (size_t v = 0; v < m->schedule.size(); v++) {
+                if (!is_global(m->schedule[v].layer)) continue;
+                for (uint32_t hk = 0; hk < 8; hk++) {
+                    [blit copyFromBuffer:src->K[v] sourceOffset:hk * src_g_stride toBuffer:s->K[v] destinationOffset:hk * dst_g_stride size:g_copy_bytes];
+                    [blit copyFromBuffer:src->V[v] sourceOffset:hk * src_g_stride toBuffer:s->V[v] destinationOffset:hk * dst_g_stride size:g_copy_bytes];
+                }
+            }
+        }
         if (cp->has_drafter && cp->pos > 0) {
             const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
             const size_t copy_bytes = (size_t)cp->d_slide_slots * d_row_bytes;
@@ -2745,6 +3145,12 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
             [blit copyFromBuffer:cp->d_slide_V sourceOffset:0 toBuffer:s->d_V destinationOffset:0 size:copy_bytes];
             [blit copyFromBuffer:cp->d_slide_K sourceOffset:copy_bytes toBuffer:s->d_K destinationOffset:l2_off size:copy_bytes];
             [blit copyFromBuffer:cp->d_slide_V sourceOffset:copy_bytes toBuffer:s->d_V destinationOffset:l2_off size:copy_bytes];
+            if (cross_session) {
+                const size_t l1_off = (size_t)DRING * d_row_bytes;
+                const size_t d_glob_bytes = (size_t)cp->pos * d_row_bytes;
+                [blit copyFromBuffer:src->d_K sourceOffset:l1_off toBuffer:s->d_K destinationOffset:l1_off size:d_glob_bytes];
+                [blit copyFromBuffer:src->d_V sourceOffset:l1_off toBuffer:s->d_V destinationOffset:l1_off size:d_glob_bytes];
+            }
             const size_t frnn_off = (size_t)((cp->pos - 1) % DRING) * H * 4u;
             [blit copyFromBuffer:cp->d_frnn_row sourceOffset:0 toBuffer:s->d_frnn destinationOffset:frnn_off size:(size_t)H * 4u];
         }
@@ -2761,6 +3167,7 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
         s->pending_rb_keep = 0;
         s->pending_rb_L = 0;
         s->needs_conv_zero = (cp->pos == 0);
+        if (cross_session) s->prefix_epoch++;
         ((int32_t *)s->argmax_tok.contents)[0] = cp->last_argmax;
         if (!cp->last_logits.empty()) memcpy(s->logits.contents, cp->last_logits.data(), (size_t)INK_VOCAB * sizeof(float));
     }

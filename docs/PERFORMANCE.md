@@ -69,8 +69,22 @@ Global KV and attention scratch now grow dynamically on demand (opening a 1M-con
 
 ### Prefix / KV cache (IQ2_M, M5 Max)
 
-- **In-memory checkpointing** (`ink_session_checkpoint` / `ink_session_restore`, 2K-token wrapped prefix + DSpark): **5.1 ms save / 0.84 ms restore**, bitwise-identical logits, sharing the session's append-only global KV (~95 MB Q8 / ~50 MB Q4 regardless of context length).
+- **In-memory checkpointing** (`ink_session_checkpoint` / `ink_session_restore`, 2K-token wrapped prefix + DSpark): **5.1 ms save / 0.84 ms restore** same-slot, **4.1–4.8 ms** cross-slot GPU-to-GPU clone, bitwise-identical logits, sharing the session's append-only global KV (~95 MB Q8 / ~50 MB Q4 regardless of context length).
 - **Persistent `.inkkv` cache** (`ink_session_save` / `ink_session_load`): streams directly into GPU `Private` buffers in 32 MiB `MTLIOCommandBuffer` batches (~7–8 GB/s NVMe, ~40–50 MiB transient overhead), restoring a 64K Q4 context (`755 MB`) in **< 0.1 s** instead of 64 s of prefill.
+
+### Concurrent continuous batching (`ink-server --slots`, M5 Max)
+
+Measured end-to-end over HTTP on M5 Max (`128` generated tokens per concurrent request, greedy `temperature=0`, 100% character-for-character identical output to serial decoding). Cold numbers include fresh prompt prefill and lazy slot allocation; warm numbers reflect cached-prefix concurrent decode.
+
+| Concurrent streams (`N`) | `IQ2_M` `ink-server` warm (cold) | `IQ2_M` per-stream (warm) | `Q4_K` `ink-server` warm (cold) | `Q4_K` per-stream (warm) | Raw `ink_decode_batch` (`IQ2_M` / `Q4_K`, short ctx) |
+|---|---|---|---|---|---|
+| `N = 1` (serial) | 89.9 tok/s (cold) | 89.9 tok/s | 68.8 tok/s (cold) | 68.8 tok/s | 101.9 / 88.2 tok/s |
+| `N = 2` | **131.2 tok/s** (126.5 cold) | 65.6 tok/s | **100.9 tok/s** (89.5 cold) | 50.5 tok/s | 147.4 / 121.7 tok/s |
+| `N = 4` | **175.5 tok/s** (159.5 cold) | 43.9 tok/s | **137.4 tok/s** (121.6 cold) | 34.3 tok/s | 201.4 / 168.0 tok/s |
+| `N = 8` | **199.1 tok/s** (179.7 cold) | 24.9 tok/s | **157.4 tok/s** (145.6 cold) | 19.7 tok/s | 233.6 / 198.6 tok/s |
+| `N = 4` (`IQ2_M`, `INK_RAM_MB=6144`) | **104.2 tok/s** (cold) | 26.0 tok/s | — | — | — |
+
+- **Coding-subagent workload (`IQ2_M`, `--slots 4 --dspark`, 4 simultaneous SSE chat streams sharing a ~1K system prompt):** 3/4 streams clone the primed system-prompt checkpoint GPU-to-GPU in ~4 ms (`source=cross`), batch together during concurrent generation, and seamlessly hand the last surviving stream back to DSpark speculative decoding (**118.8 tok/s aggregate**, 100% exact).
 
 ## Apple M4 (10-core GPU), 32 GB, macOS 27.2.1 (ink `983493c`)
 
