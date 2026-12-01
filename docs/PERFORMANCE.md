@@ -17,22 +17,41 @@ To add a machine, run these and send a PR with a new section like the one below:
 
 ## Apple M5 Max (40-core GPU), 128 GB, macOS 26 (ink 2026-11-29)
 
-| | IQ2_M (8.7 GB) | Q4_K (16.5 GB) | atomic-engine, IQ2_M |
-|---|---|---|---|
-| Decode, short context | 100 tok/s (103 GPU) | 87 tok/s | 42 tok/s |
-| Decode at 4K / 16K context | 90 / 81 tok/s | 75 / 70 tok/s | |
-| Batched forward, 8 tokens per pass | 258–262 tok/s (265 GPU) | 218–222 tok/s | |
-| Prefill 1K tokens, exact / fast | 1192 / 2296 tok/s GPU (901 / 1760 warm) | 893 / 1801 tok/s | 737 tok/s |
-| Prefill 16K tokens, exact / fast | 688 / 1796 tok/s | 665 / 1220 tok/s | |
-| 128 new tokens: plain / DSpark (prose / code / JSON) | 97 / 115 / 156 / 199 tok/s GPU | 80 / 86–99 tok/s | |
+| | IQ2_M (8.7 GB) | Q4_K (16.5 GB) | oMLX `oQ4e-mtp` (17–23 GB) | atomic-engine, IQ2_M |
+|---|---|---|---|---|
+| Decode, short context | 100 tok/s (103 GPU) | 85 tok/s (87 GPU) | 45 tok/s (prose, MTP) | 42 tok/s |
+| Decode at 4K / 16K / 32K context | 90 / 81 / 78 tok/s | 77 / 70 / 64 tok/s | 86 tok/s (4K code, MTP) | |
+| Batched forward, 4 / 8 tokens per pass | 217 / 262 tok/s | 177 / 218–222 tok/s | | |
+| Prefill 1K tokens, exact / fast | 1192 / 2296 tok/s GPU (901 / 1760 warm) | 1134 / 2165 tok/s GPU | 1028 tok/s (1.3K) | 737 tok/s |
+| Prefill 4K / 16K tokens, fast | ~1900 / 1796 tok/s | ~1860 / 1590 tok/s | 1698 tok/s (4K) / — | |
+| 128 new tokens (plain): prose / code | 97 / 97 tok/s GPU | 80 / 85 tok/s GPU | — | |
+| 128 new tokens (DSpark / MTP): prose / code / JSON | 115 / 156 / 199 tok/s GPU | 66–75 / 114–133 tok/s GPU | 45 / 101 tok/s (MTP) | |
+
+### SSD streaming & RAM footprints: Q4_K vs oMLX (M5 Max)
+
+Measured on the same M5 Max against live `oMLX 0.8.2` serving `mlx-community/Inkling-2-Mini-oQ4e-mtp` (`17 GB` steady `phys_footprint`, `23 GB` peak). All `ink` `Q4_K` streaming configs use `Inkling-2-Mini-AD-Q4_K.gguf` (16.5 GB) with `INK_KV=q8`.
+
+| Config | Footprint (`phys_footprint`) | Pinned layers | Decode 0-ctx (wall / GPU) | Decode 4K (wall) | Code 128 + DSpark (GPU / wall) | Prose 128 plain / DSpark (wall) |
+|---|---|---|---|---|---|---|
+| **oMLX `oQ4e-mtp` (baseline)** | **17 GB steady / 23 GB peak** | all | — | 85.5 tok/s (4K code, MTP) | **100.8 tok/s** / 1.44 s | — / **45.0 tok/s** (3.03 s, MTP) |
+| `ink` `Q4_K` resident | ~16.5 GB file (0.4 GiB dirty) | 24/24 | **85.3 / 87.3 tok/s** | **76.5 tok/s** | **114–133 tok/s** / **1.40 s** | **1.84 s (~70 tok/s)** / 2.17 s |
+| `ink` `Q4_K` `INK_RAM_MB=14336` | **14.1–14.8 GiB** | 18/24 (+1.81 GB) | 69.7 / 86.9 tok/s | 67.2 tok/s | **133.4 tok/s** / **1.51 s** | — / 2.30 s |
+| `ink` `Q4_K` `INK_RAM_MB=12288` | **12.1–12.8 GiB** | 14/24 (+2.12 GB) | 57.1 / 86.3 tok/s | 55.6 tok/s | 131.8 tok/s / 1.80 s | — / 2.69 s |
+| `ink` `Q4_K` `INK_RAM_MB=10240` | **10.1–10.8 GiB** | 12/24 (+1.21 GB) | **46.5** / 84.6 tok/s | **45.9 tok/s** | 133.5 tok/s / 2.39 s | — / 3.36 s |
+| `ink` `Q4_K` `INK_RAM_MB=8192` | **8.1–8.8 GiB** | 9/24 (+0.91 GB) | 37.7 / 83.6 tok/s | 37.3 tok/s | 133.8 tok/s / 3.03 s | — / 4.35 s |
+| `ink` `Q4_K` `INK_RAM_MB=6144` | **6.1–6.6 GiB** | 5/24 (+1.22 GB) | 31.4 / 80.8 tok/s | 31.3 tok/s | 131.2 tok/s / 3.60 s | — / 5.38 s |
+
+**Takeaways vs oMLX (`17–23 GB`):**
+- **Fully loaded (`Q4_K` resident vs oMLX):** `ink` is **1.6–1.8× faster on prose** (`~70 tok/s` wall / `80 GPU` plain vs `45 tok/s` oMLX MTP), **slightly faster on code with DSpark** (`1.40 s` vs `1.44 s` wall, `114–133` vs `101 tok/s`), and **1.1–2.1× faster on 1K prefill** (`1,134` exact / `2,165` fast vs `1,028 tok/s`).
+- **RAM parity with oMLX's speed:** on general prose/decode, `Q4_K` at **`INK_RAM_MB=10240` (~10.1 GiB — less than half of oMLX's 23 GB peak)** matches oMLX's 45 tok/s prose decode (`46.5 tok/s` wall at 0-ctx, `45.9 tok/s` at 4K). On code with DSpark, `Q4_K` at **`INK_RAM_MB=14336` (~14.7 GiB)** is within 5% of oMLX (`1.51 s` vs `1.44 s` wall) — and **`IQ2_M` at `INK_RAM_MB=6144` (~6.3 GiB)** matches oMLX on code (`1.52 s` wall) and beats it on prose (`62 tok/s` plain / `1.88 s` DSpark) at **3.5× less peak RAM**.
 
 ### SSD streaming (IQ2_M)
 
-| `INK_RAM_MB` | Footprint | Decode (wall) | 8K fast fill + 32 dec | Code prompt with DSpark (GPU / wall) |
+| `INK_RAM_MB` | Footprint | Decode (wall) | 8K fast fill + 32 dec | Code 128 with DSpark (GPU / wall) |
 |---|---|---|---|---|
-| unset (all resident) | ~8.7 GB | 100 tok/s | 5.55 s | 106 tok/s / 1.41 s |
+| unset (all resident) | ~8.7 GB | 100 tok/s | 5.55 s | 156 tok/s / 0.98 s |
 | 8192 | 8.1–8.6 GiB | 81 tok/s | — | 114 tok/s / 1.49 s |
-| 6144 | 6.1–6.6 GiB | 62 tok/s | 5.80 s (vs 6.72 s sync) | 119 tok/s / 1.78 s |
+| 6144 | 6.1–6.6 GiB | 62 tok/s | 5.80 s (vs 6.72 s sync) | 155 tok/s / 1.52 s |
 
 ### Long context (IQ2_M, decode after filling with `INK_PF=fast`)
 
