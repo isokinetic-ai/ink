@@ -622,5 +622,10 @@ Eliminated CPU↔GPU submission bubbles and speculative-decoding rollback stalls
      - `Q4_K`: `N=1` `68.8` (cold) → `N=2` `100.9` → `N=4` `137.4` (`34.3/stream`) → **`N=8` `157.4 tok/s agg`** (`19.7/stream`, raw `ink_decode_batch` `198.6 tok/s`).
      - 4 simultaneous SSE coding subagents sharing a ~1K system prompt with `--dspark`: **3 cross-slot GPU clones**, automatic tail DSpark handoff, **`118.8 tok/s agg`**, 100% exact.
 
+4. **Structured JSON grammars (`response_format` in `Sources/ink-server/grammar.{h,c}`):**
+   - Added a zero-dependency byte-level CFG engine (`g_prog` + TCO pushdown stack set + 256-bit allowed-byte bitmaps + `TF_ASCII_PLAIN_STR` O(1) fast path) and JSON Schema compiler supporting `json_object` and `json_schema` (`properties`, `required`, `additionalProperties`, `items`, `prefixItems`, `minItems`/`maxItems`, `minLength`/`maxLength`, `pattern` regexes, `format`, `enum`, `const`, `anyOf`/`oneOf`, `allOf`, union `type` arrays, and recursive `$defs`/`$ref`).
+   - Reasoning-aware chat gating (`GM_IDLE` → `GM_HEAD` → optional unconstrained `GM_THINK` when `reasoning_effort > 0` → constrained `GM_TEXT` → `GM_DONE`), exact top-1 GPU argmax & lazy candidate filtering in `sample_or_accept` (sub-0.2 ms overhead across the 200K vocab), and cloned-state DSpark draft pruning before `ink_forward`.
+   - Verified 100% greedy exactness vs plain server, **187.1 tok/s** (`77/79` drafts accepted, `5.28 tok/pass`) on nested `json_schema` with DSpark, and 4 simultaneous mixed-schema requests batched cleanly on M5 Max.
+
 ### Roadmap status
 All 11 engine and server optimization phases are complete and verified on Apple M5 Max and Apple M4 (M5 Max up to **100.1 tok/s wall / 102.7 tok/s GPU decode**, **262 tok/s batch-8 verify**, **115–199 tok/s GPU DSpark**, **199 tok/s aggregate 8-way HTTP serving**, **74.1 tok/s wall at 64K Q8**, **1,192–2,296 tok/s GPU prefill**, **54.4 s 64K fast fill**, **6.2–6.7 GiB total `phys_footprint`** under `INK_RAM_MB=6144` SSD streaming, and **<100 ms** persistent `.inkkv` restore).

@@ -81,7 +81,8 @@ ink-server MODEL.gguf --port 8080 --ctx 32768 --slots 4 --dspark DSPARK.gguf
 - **Prefix & cross-slot GPU caching:** prompt prefixes are reused through engine checkpoints — one at the end of each prompt and one at the start of its last message (on a first turn, the end of the system prompt). A follow-up turn, regenerate, or new question on the same system prompt restores in ~1–2 ms on the same slot, or clones GPU-to-GPU in ~4 ms across slots so parallel subagents sharing a system prompt skip redundant prefill even while another slot is actively decoding. `--checkpoints N` keeps N per slot in memory (default 4).
 - With `--cache-dir DIR`, before a request leaves the current conversation, its checkpoints (512+ tokens beyond the shared part, `--cache-min-tokens`) are saved there as `.inkkv` files, and later requests load the longest one that prefixes their prompt (10–50 ms). The directory is indexed at startup, so the cache survives restarts; `--cache-max-gb` (default 20) bounds it, least recently used first. Cached and uncached runs give identical greedy output.
 - **Speculative decoding:** pass `--dspark DSPARK.gguf` (defaults to `--spec 7`) for DSpark + prompt-lookup drafting, or `--spec K` alone for prompt lookup. Uses exact lossless rejection sampling, so greedy output is identical to plain decoding and stochastic sampling (`temperature`, `top_p`, `top_k`, `min_p`, penalties, `logit_bias`) preserves the exact target distribution. Automatically runs speculative drafting whenever 1 request is active, switches seamlessly to `ink_decode_batch` while 2+ requests decode together, and switches back to DSpark as soon as only 1 stream remains. Works alongside both in-memory checkpoints and `--cache-dir` disk caches (`-ds.inkkv`).
-- No images, no `n > 1`, and no `response_format` or other constrained decoding yet.
+- **Structured JSON outputs (`response_format`):** supports `{"type": "json_object"}` and `{"type": "json_schema", "json_schema": {"name": ..., "schema": {...}, "strict": true}}` on both `/v1/chat/completions` and `/v1/completions` (streaming or non-streaming). Compiled to a byte-level CFG supporting nested `object`s (`properties`, `required`, `additionalProperties`), `array`s (`items`, `prefixItems`, `minItems`, `maxItems`), `string`s (`minLength`, `maxLength`, `pattern` regexes, `format` `date`/`time`/`date-time`/`uuid`/`email`/`ipv4`/`uri`), `integer`, `number`, `boolean`, `null`, union `type` arrays, `enum`, `const`, `anyOf`/`oneOf`, `allOf`, and recursive `$defs`/`$ref`. Reasoning-aware for Inkling 2: allows unconstrained `reasoning_content` when `reasoning_effort > 0` before constraining `<|content_text|>` to valid JSON, and skips thinking straight to JSON when `reasoning_effort: "none"`. Works seamlessly alongside DSpark speculative decoding (up to **187 tok/s** schema-constrained JSON on M5 Max) and concurrent `--slots` batching (multiple different schemas in flight at once).
+- No images and no `n > 1` yet.
 
 ## Correctness
 
@@ -100,7 +101,7 @@ python tools/reference/compare_ink.py MODEL.gguf --tokens 1,2,3 --gguf-py PATH/T
 ## Roadmap
 
 - Testing on M1 through M3 (M4 and M5 verified)
-- Constrained decoding and LoRA adapters
+- LoRA adapters
 
 ## Contributing
 

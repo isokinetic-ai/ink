@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "grammar.h"
 #include "ink.h"
 #include "ink_tokenizer.h"
 #include "json.h"
@@ -32,6 +33,7 @@
 static ink_model *g_model;
 static ink_drafter *g_drafter;
 static ink_tokenizer *g_tok;
+static ink_vocab_idx *g_vidx;
 static int g_ctx = 32768, g_vocab, g_spec = 0, g_slots = 4;
 static const char *g_name = "inkling-2-mini", *g_effort = NULL;
 static int g_verbose;
@@ -210,6 +212,7 @@ typedef struct {
     int32_t *toks;
     int n, cap;
     int last_msg;    // token index where the last message starts (a checkpoint boundary)
+    int allow_think; // 1 when reasoning_effort > 0
 } prompt_t;
 
 static void pt_push(prompt_t *p, int32_t t) {
@@ -308,6 +311,7 @@ static int render_chat(const jval *req, prompt_t *p, char *err, size_t errlen) {
     if (!eff || eff->t == J_NULL) eff = json_get(kw, "reasoning_effort");
     char efftxt[48];
     if (effort_text(eff, g_effort, efftxt, sizeof efftxt, err, errlen)) return -1;
+    p->allow_think = strcmp(efftxt, "0") != 0;
 
     const jval *tools = json_get(req, "tools");
     const char *choice = json_str(json_get(req, "tool_choice"), "auto");
@@ -504,12 +508,12 @@ static double rand01(uint64_t *rng) {
 // accepts draft_tok with probability p(draft_tok), otherwise samples from p(v) / (1 - p(draft_tok))
 // over v != draft_tok. The resulting token distribution is mathematically identical to plain sample().
 static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen, int n_gen,
-                            int32_t draft_tok, int *accepted, int32_t gpu_argmax) {
+                            int32_t draft_tok, int *accepted, int32_t gpu_argmax, const ink_grammar *gr) {
     if (accepted) *accepted = 0;
     const int has_bias = sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0;
     const int has_pen = sp->presence != 0 || sp->frequency != 0;
     const int greedy = sp->temperature <= 0 || sp->top_k == 1;
-    if (greedy && !has_bias && !has_pen && gpu_argmax >= 0) {
+    if (greedy && !has_bias && !has_pen && gpu_argmax >= 0 && (!gr || ink_grammar_accepts(gr, gpu_argmax))) {
         if (accepted && draft_tok >= 0 && gpu_argmax == draft_tok) *accepted = 1;
         return gpu_argmax;
     }
@@ -533,9 +537,22 @@ static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen,
         }
         w = mw;
     }
-    int best = (!has_bias && !has_pen && gpu_argmax >= 0) ? gpu_argmax : 0;
-    if (best == 0 && (has_bias || has_pen || gpu_argmax < 0))
+    int best = -1;
+    if (!has_bias && !has_pen && gpu_argmax >= 0 && (!gr || ink_grammar_accepts(gr, gpu_argmax))) {
+        best = gpu_argmax;
+    } else if (!gr) {
+        best = 0;
         for (int i = 1; i < g_vocab; i++) if (w[i] > w[best]) best = i;
+    } else {
+        float best_v = -INFINITY;
+        for (int i = 0; i < g_vocab; i++) {
+            if (w[i] > best_v && ink_grammar_accepts(gr, i)) {
+                best_v = w[i];
+                best = i;
+            }
+        }
+        if (best < 0) best = 0;
+    }
     if (greedy) {
         if (accepted && draft_tok >= 0 && best == draft_tok) *accepted = 1;
         return best;
@@ -552,6 +569,7 @@ static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen,
     for (int i = 0; i < g_vocab; i++) {
         float z = (w[i] - mx) * inv;
         if (!(z > -cut)) continue;
+        if (gr && !ink_grammar_accepts(gr, i)) continue;
         float p = expf(z);
         if (p < sp->min_p) continue;
         c[n].id = i;
@@ -813,6 +831,7 @@ typedef struct req_job {
     const int32_t *prompt;
     int n_prompt, split, max_new, chat;
     samp_t sp;
+    ink_grammar *gram;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int32_t *out;
@@ -910,6 +929,7 @@ static void slot_retire(active_slot *a, int rc, const char *err) {
 static int slot_emit(active_slot *a, int32_t tok) {
     a->gen[a->n_gen++] = tok;
     if (a->hist) a->hist[a->n_hist++] = tok;
+    if (a->job->gram) ink_grammar_advance(a->job->gram, tok);
     job_push_tok(a->job, tok);
     if (is_stop_tok(a->job->chat, tok) || a->n_gen >= a->job->max_new || ink_session_pos(a->s) + 1 > g_ctx) {
         slot_retire(a, 0, NULL);
@@ -963,6 +983,15 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     }
     if (a->cooldown > 0) a->cooldown--;
 
+    // Prune draft tokens at the first grammatically invalid token before wasting verify compute.
+    if (nd > 0 && j->gram) {
+        ink_grammar *tmp = ink_grammar_clone(j->gram);
+        for (int k = 0; k < nd; k++) {
+            if (ink_grammar_advance(tmp, batch[1 + k]) != 0) { nd = k; break; }
+        }
+        ink_grammar_free(tmp);
+    }
+
     if (nd == 0) {
         double dt0 = now_s();
         if (ink_decode(a->s, a->next, err, sizeof err)) { slot_retire(a, -1, err); return; }
@@ -970,7 +999,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         g_cal.dec_ms_ema = g_cal.have_dec_ms ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
         g_cal.have_dec_ms = 1;
         j->st.passes++;
-        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
         slot_emit(a, a->next);
         return;
     }
@@ -992,16 +1021,17 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     int32_t pred = 0;
     for (int k = 0; k < nd; k++) {
         int ok = 0;
-        pred = sample_or_accept(bl + (size_t)k * INK_VOCAB, &j->sp, a->gen, a->n_gen, batch[1 + k], &ok, -1);
+        pred = sample_or_accept(bl + (size_t)k * INK_VOCAB, &j->sp, a->gen, a->n_gen, batch[1 + k], &ok, -1, j->gram);
         if (!ok) break;
         acc++;
         a->gen[a->n_gen++] = pred;
         if (a->hist) a->hist[a->n_hist++] = pred;
+        if (j->gram) ink_grammar_advance(j->gram, pred);
         job_push_tok(j, pred);
         if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
     }
     if (!stopped && acc == nd) {
-        pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, -1);
+        pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, -1, j->gram);
     }
     j->st.accepted += acc;
     if (ink_rollback(a->s, 1 + acc, err, sizeof err)) { slot_retire(a, -1, err); return; }
@@ -1116,7 +1146,7 @@ static void *sched_thread(void *arg) {
                     if (j->max_new <= 0) {
                         slot_retire(a, 0, NULL);
                     } else {
-                        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
                         if (!slot_emit(a, a->next)) a->state = SL_DECODE;
                     }
                 }
@@ -1141,7 +1171,7 @@ static void *sched_thread(void *arg) {
                 if (j->max_new <= 0) {
                     slot_retire(a, 0, NULL);
                 } else {
-                    a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                    a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
                     if (!slot_emit(a, a->next)) {
                         a->state = SL_DECODE;
                         dec[n_dec++] = a;
@@ -1161,7 +1191,7 @@ static void *sched_thread(void *arg) {
                     slot_retire(a, -1, err);
                 } else {
                     a->job->st.passes++;
-                    a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                    a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), a->job->gram);
                     slot_emit(a, a->next);
                 }
             }
@@ -1180,7 +1210,7 @@ static void *sched_thread(void *arg) {
                     active_slot *a = dec[k];
                     a->job->st.passes++;
                     a->job->st.batched_steps++;
-                    a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s));
+                    a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), a->job->gram);
                     slot_emit(a, a->next);
                 }
             }
@@ -1189,8 +1219,8 @@ static void *sched_thread(void *arg) {
     return NULL;
 }
 
-static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, int max_new, samp_t *sp, gen_stats *st,
-                    char *err, size_t errlen) {
+static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, int max_new, samp_t *sp,
+                    ink_grammar *gram, gen_stats *st, char *err, size_t errlen) {
     req_job job;
     memset(&job, 0, sizeof job);
     job.prompt = prompt;
@@ -1199,6 +1229,7 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
     job.max_new = max_new;
     job.chat = g->chat;
     job.sp = *sp;
+    job.gram = gram;
     job.st.prompt = n_prompt;
     pthread_mutex_init(&job.mu, NULL);
     pthread_cond_init(&job.cv, NULL);
@@ -1324,6 +1355,14 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     }
     samp_t sp;
     if (parse_sampling(req, &sp, err, sizeof err)) { send_error(fd, 400, "invalid_request_error", err, keep_alive); pt_free(&p); return; }
+    const jval *tools_v = chat ? json_get(req, "tools") : NULL;
+    ink_grammar_chat_cfg gcfg = {
+        T_MODEL, T_THINK, T_TEXT, T_END, T_EOS, T_EOT, T_TOOLJSON,
+        chat, (tools_v && tools_v->t == J_ARR && tools_v->n > 0) ? 1 : 0, chat ? p.allow_think : 0,
+    };
+    err[0] = '\0';
+    ink_grammar *gram = ink_grammar_from_response_format(json_get(req, "response_format"), g_vidx, &gcfg, err, sizeof err);
+    if (!gram && err[0]) { send_error(fd, 400, "invalid_request_error", err, keep_alive); pt_free(&p); return; }
     const jval *mt = json_get(req, "max_completion_tokens");
     if (!mt || mt->t != J_NUM) mt = json_get(req, "max_tokens");
     int max_new = g_ctx - p.n;
@@ -1350,7 +1389,8 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     }
 
     gen_stats st = {0};
-    int rc = g.client_gone ? 0 : generate(&g, p.toks, p.n, chat ? p.last_msg : -1, max_new, &sp, &st, err, sizeof err);
+    int rc = g.client_gone ? 0 : generate(&g, p.toks, p.n, chat ? p.last_msg : -1, max_new, &sp, gram, &st, err, sizeof err);
+    ink_grammar_free(gram);
     if (g.state == ST_TOOL && rc == 0) finish_tool(&g);   // tool call cut off by max_tokens
     if (g.n_tools && !strcmp(g.finish ? g.finish : "", "stop")) g.finish = "tool_calls";
     char saved[64] = "", extra[128] = "";
@@ -1598,6 +1638,7 @@ int main(int argc, char **argv) {
     double t0 = now_s();
     g_tok = ink_tokenizer_open(path, err, sizeof err);
     if (!g_tok) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
+    g_vidx = ink_vocab_idx_new(g_tok);
     g_vocab = ink_tokenizer_n_vocab(g_tok);
     struct { int32_t *id; const char *s; } specials[] = {
         {&T_USER, "<|message_user|>"}, {&T_MODEL, "<|message_model|>"}, {&T_SYSTEM, "<|message_system|>"},
