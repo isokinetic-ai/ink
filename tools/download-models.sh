@@ -5,11 +5,13 @@ REPO="AtomicChat/Inkling-2-Mini-GGUF"
 BASE_URL="https://huggingface.co/${REPO}/resolve/main"
 DIR="${INK_MODELS_DIR:-./models}"
 VERIFY=0
+PACK=0
+DENSE="q8"
 TARGETS=()
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [TARGETS...] [--dir DIR] [--verify] [--list]
+Usage: $(basename "$0") [TARGETS...] [--dir DIR] [--verify] [--pack] [--dense q8|q6|q4] [--list]
 
 Download Inkling 2 Mini GGUFs from https://huggingface.co/${REPO}.
 Defaults to downloading 'iq2_m' and 'dspark' into ${DIR} (override with --dir or INK_MODELS_DIR).
@@ -21,10 +23,16 @@ Targets:
   all     All three files above
 
 Options:
-  --dir DIR   Destination directory (default: ./models or \$INK_MODELS_DIR)
-  --verify    Verify SHA-256 checksums after download (or on existing files)
-  --list      Print available files, sizes, and URLs and exit
-  -h, --help  Show this help
+  --dir DIR          Destination directory (default: ./models or \$INK_MODELS_DIR)
+  --verify           Verify SHA-256 checksums after download (or on existing files)
+  --pack             Build a kernel-order repacked .inkx sidecar for each downloaded model
+                     (untouched .gguf keeps resume & --verify intact; auto-loaded by ink)
+  --dense q8|q6|q4   Dense attention precision for --pack (implies --pack; default: q8):
+                       q8: lossless Q8_0 repack (+5% decode, exact match)
+                       q6: 6.5 bpw symmetric Q6 (+11.5% decode, near-lossless)
+                       q4: 5.0 bpw asymmetric Q4_1 (+18% decode, fastest plain decode)
+  --list             Print available files, sizes, and URLs and exit
+  -h, --help         Show this help
 
 Downloads resume automatically if interrupted. Set HF_TOKEN if needed.
 EOF
@@ -96,6 +104,18 @@ while [[ $# -gt 0 ]]; do
     --verify)
       VERIFY=1
       shift
+      ;;
+    --pack)
+      PACK=1
+      shift
+      ;;
+    --dense)
+      [[ $# -ge 2 ]] || { echo "error: --dense requires an argument (q8, q6, or q4)" >&2; exit 2; }
+      case "$2" in
+        q8|q6|q4) DENSE="$2"; PACK=1 ;;
+        *) echo "error: --dense must be q8, q6, or q4 (got '$2')" >&2; exit 2 ;;
+      esac
+      shift 2
       ;;
     --list)
       list_models
@@ -170,5 +190,36 @@ for key in "${UNIQUE_TARGETS[@]}"; do
     verify_sha256 "$dest" "$expected_sha"
   fi
 done
+
+if [[ $PACK -eq 1 ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  INK_CLI="${INK_BIN:-}"
+  if [[ -z "$INK_CLI" ]]; then
+    if [[ -x "${REPO_ROOT}/.build/release/ink" ]]; then
+      INK_CLI="${REPO_ROOT}/.build/release/ink"
+    elif command -v ink >/dev/null 2>&1; then
+      INK_CLI="$(command -v ink)"
+    elif [[ -f "${REPO_ROOT}/Package.swift" ]]; then
+      echo "Building ink CLI (release)..."
+      (cd "$REPO_ROOT" && swift build -c release --product ink)
+      INK_CLI="${REPO_ROOT}/.build/release/ink"
+    else
+      echo "error: ink CLI not found (set INK_BIN or build with 'swift build -c release --product ink')" >&2
+      exit 1
+    fi
+  fi
+
+  for key in "${UNIQUE_TARGETS[@]}"; do
+    [[ "$key" == "dspark" ]] && continue
+    IFS='|' read -r name _ _ <<< "$(file_meta "$key")"
+    src="${DIR}/${name}"
+    inkx="${src}.inkx"
+    inkx_part="${inkx}.part"
+    echo "Packing ${name} -> $(basename "$inkx") (dense=${DENSE})..."
+    "$INK_CLI" pack "$src" --out "$inkx_part" --dense "$DENSE"
+    mv "$inkx_part" "$inkx"
+  done
+fi
 
 echo "Done. Models are in ${DIR}."

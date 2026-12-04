@@ -627,5 +627,93 @@ Eliminated CPU↔GPU submission bubbles and speculative-decoding rollback stalls
    - Reasoning-aware chat gating (`GM_IDLE` → `GM_HEAD` → optional unconstrained `GM_THINK` when `reasoning_effort > 0` → constrained `GM_TEXT` → `GM_DONE`), exact top-1 GPU argmax & lazy candidate filtering in `sample_or_accept` (sub-0.2 ms overhead across the 200K vocab), and cloned-state DSpark draft pruning before `ink_forward`.
    - Verified 100% greedy exactness vs plain server, **187.1 tok/s** (`77/79` drafts accepted, `5.28 tok/pass`) on nested `json_schema` with DSpark, and 4 simultaneous mixed-schema requests batched cleanly on M5 Max.
 
+### Phase 12: Kernel-order weight repacking (`INKX0002`), optional dense re-quantization (`--dense q8|q6|q4`), faster DSpark kernels, and Adaptive Tree DSpark
+
+Inspired by [ComfyUI v0.45.0's LLM speedups](https://blog.comfy.org/p/doubling-llm-token-rates-in-comfyui), implemented all four complementary optimizations for Apple Silicon / Inkling 2 Mini:
+
+1. **DSpark drafter kernel optimizations (`ink_kernels_metal.h`, `ink_engine.mm`):**
+   - Upgraded `d_q8_tc` and `d_q6_tc` (`16 × 64` Metal 4 `matmul2d`) from `DK = 32` to `DK = 64` with union-aliased threadgroup staging (10 KB), halving threadgroup barriers (`d_q8_tc` `5.08 → 4.40 ms` across 4 anchors).
+   - Vectorized `d_swiglu` with `float4` (`0.48 → 0.04 ms`, 12× faster).
+   - Split `d_joint` into `d_joint_pre` (runs once *before* `d_q6_tc` over the 90% state/prev-independent columns `512..5119`, 256 TGs × 3 rows with unrolled scalar accumulators, `0.27 ms`) + `d_joint_step` (reads a contiguous `768 × 512` BF16 `d->joint_small` buffer, 0.78 MB, 2 iterations/lane, `0.74 ms`; total `1.48 → 1.01 ms`, −32%).
+   - Quantized `markov_w2` at `ink_drafter_open` from `Q8_0` (54.4 MB) to 16-byte-aligned `Q4_0` (`w2_q4_row`, 144 B/row, 28.8 MB, saving 25 MB RAM; `INK_DSPARK_W2_Q8=1` to fall back) and moved `softcap/exp/base/b2` under `lane == 0` (`2.51 → 1.57–1.72 ms`, −31–37%).
+   - Total 7-token DSpark draft time dropped from **3.72 ms → 3.26 ms GPU**.
+
+2. **Adaptive Tree DSpark (`ink_draft_tree`, `ink_forward_tree`, `ink_rollback_tree`, `INK_NO_TREE=1` to toggle):**
+   - **Single-CB multi-branch tree drafting (`d_joint_step_tree`, `d_w2_q4_tree<1>/<2>`, `d_topk_reduce`, `d_tree_expand`):** expands up to 2 frontier branches per depth (`cum_q >= 0.08`) in one command buffer with zero extra `markov_w2` weight reads, producing up to 18 candidate nodes across depths `1..D`.
+   - **Target tree verification:** extended `MVSB`, `QKVB`, `ATTB`, and `MOEC` (`moe_combine_b`) with `is_tree`, packed 3-ancestor indices `anc[16]` for all 4 causal depthwise short convs, and tree `depth[16]` / `mask[16]` for attention (zero overhead when `is_tree == 0`). Generalized `conv_rollback` to arbitrary 3 history indices `hidx[3]`, added `kv_compact_visit` (compacting accepted non-spine KV slots `pos+path[k] → pos+k`), and deferred `dspark_inject` via `path[16]` indirection in `d_ctxmix` so DSpark's RoPE positions stay exact with zero extra syncs.
+   - **Online-calibrated subtree selector & backoff (`ink_generate` and `ink-server`):** calibrates per-rank hit rate (`rank_hit`/`rank_pred`), selects the globally optimal connected rooted subtree of size `M = 1..8` maximizing `(1 + Σ q_i) / (1 + extra[M])`, and uses EMA `rate_ema` + `draft_ratio`-aware backoff to cut prose drafting from **347–421 ms → 57–82 ms**.
+
+3. **Kernel-order weight repacking (`INKX0002`, `ink pack MODEL.gguf [--out PATH] [--dense q8|q6|q4]`):**
+   - Repacks dense `Q8_0` attention projections (`q, k, v, rel, gate, sink, out, k_conv_proj, v_conv_proj`) and 16 KB-aligned per-expert `(gate_up + down)` blobs into lane-contiguous, 16-byte-aligned layouts (`q8_step4` 1,088 B, `iq2_unit4` 2,384 B, `q2_unit2` 656 B, `iq4nl_unit2` 1,296 B, `q4k_sb4` 576 B, `q5_unit2` 1,584 B — 0% size overhead on dense Q8, IQ4_NL, Q4_K, and Q5_0; +0.3% on IQ2_XXS).
+   - Auto-detected at `MODEL.gguf.inkx` (or `INK_SIDECAR`, disabled with `INK_NO_SIDECAR=1`) via zero-copy `mmap` in resident mode, leaving the upstream `.gguf` untouched so SHA-256 verification and download resume stay intact. Wired into `./tools/download-models.sh --pack [--dense q8|q6|q4]`, exposed in the C library via `ink_pack_sidecar_ex` and `ink_model_open_ex(path, &opts)` (`dense_bits`, `auto_pack`, `sidecar`), and parallelized with `dispatch_apply` + atomic temp rename (**0.84 s** to pack `IQ2_M --dense q6`). Passing `--dense q6` / `--dense q4` (or `INK_DENSE=q6|q4`) without a matching sidecar repacks dense attention weights on the fly in RAM in **0.19–0.33 s** (`107.5` / `111.0 tok/s` wall with zero extra disk space; also supported inside `INK_RAM_MB` streaming).
+   - **Optional dense attention re-quantization (`--dense q6` / `--dense q4`):** because dense `Q8_0` attention weights account for >50% of `IQ2_M` decode traffic (~1.32 GB/tok across 48 visits), `ink pack` optionally re-quantizes dense attention projections with offline iterative L2 scale/min refitting into `q6_step4` (832 B / 4×256 tile, 6.5 bpw symmetric, 1.31× smaller) or `q4_step4` (640 B / 4×256 tile, 5.0 bpw asymmetric Q4_1, 1.70× smaller).
+
+**Measured on M5 Max (`Inkling-2-Mini-AD-IQ2_M.gguf` and `Q4_K`, `INK_KV=q8`):**
+
+| Mode | Pack time / size | Decode 0-ctx (wall / GPU) | Decode 4K-ctx (wall / GPU) | Batch-8 GPU | 143-pos argmax & KL vs Q8 | 200-tok PROSE plain / tree-DSpark (GPU) | 200-tok CODE plain / tree-DSpark (GPU) | 200-tok JSON plain / tree-DSpark (GPU) |
+|---|---|---|---|---|---|---|---|---|
+| `IQ2_M` raw GGUF (baseline chain DSpark) | — | 9.89 / 9.64 ms (**101.1 / 103.8 tok/s**) | 11.10 / 10.85 ms (**90.1 / 92.1 tok/s**) | 28.85 ms (277.3 tok/s) | exact (ref) | 93.6 / 84.9 tok/s (347 ms dr) | 93.5 / 145.7 tok/s | 93.4 / 121.3 tok/s |
+| `IQ2_M` `INKX2 --dense q8` (lossless) | 1.3 s / 7.5 GB | 9.49 / 9.23 ms (**105.4 / 108.4 tok/s**, +5%) | 10.70 / 10.45 ms (**93.4 / 95.7 tok/s**) | 29.22 ms (273.8 tok/s) | 100% lossless | 100.0 / **96.7 tok/s** (61 ms dr, **+14%**) | 100.7 / **145.9 tok/s** | 100.1 / **132.7 tok/s** (**+9%**) |
+| `IQ2_M` `INKX2 --dense q6` (6.5 bpw) | 2.7 s / 7.3 GB | 8.94 / 8.69 ms (**111.8 / 115.1 tok/s**, +11%) | 10.12 / 9.88 ms (**98.8 / 101.3 tok/s**) | 29.04 ms (275.5 tok/s) | **92.3%** (132/143), **0.016 med** / 0.038 mean KL | 106.9 / **103.3 tok/s** (82 ms dr, **+22%**) | 106.7 / **139.9 tok/s** | 106.8 / **148.5 tok/s** (**+22%**) |
+| `IQ2_M` `INKX2 --dense q4` (5.0 bpw) | 4.6 s / 7.2 GB | 8.43 / 8.18 ms (**118.7 / 122.2 tok/s**, +18%) | 9.65 / 9.42 ms (**103.6 / 106.2 tok/s**) | 29.40 ms (272.1 tok/s) | 84.6% (121/143), 0.036 med / 0.090 mean KL | 112.9 / **108.9 tok/s** (57 ms dr, **+28%**) | 112.5 / **136.0 tok/s** | 112.1 / **122.1 tok/s** |
+| `Q4_K` raw GGUF → `INKX2 --dense q8` | 5.0 s / 15.0 GB | 11.35 → **11.09 ms** (**88.1 → 90.1 tok/s** wall, **92.2 GPU**) | — | 33.83 / 34.62 ms | **bitwise identical** | — | — | — |
+
+**Verification:**
+- `decode == batch-4 == batch-8`: **bitwise identical** (`cmp` 0 bytes diff) on `Q4_K` (raw and `q8`), and `IQ2_M` (`q8`, `q6`, `q4`). `Q4_K` raw vs `INKX2 q8` is bitwise identical; `IQ2_M` raw vs `INKX2 q8` differs only by 1-ULP FP32 reassociation (`max |Δlogit| = 0.013`).
+- `ink generate` plain vs `--spec 7 --dspark` (Adaptive Tree DSpark): **9/9 exact 200-token matches** (`cmp` 0 diff) across PROSE, CODE, and JSON on `q8`, `q6`, and `q4`.
+- `INK_RAM_MB=6144` SSD streaming verified clean when an `INKX0002` sidecar is present (`6.06 GiB` `phys_footprint`).
+
+**Dead ends & pitfalls measured:**
+- **Row-interleaved per-lane repacking:** initial `INKX0002` layout interleaved 2–4 rows per lane stride (`q01`/`q23` at 32 B stride, `iq2_unit4` `q[sb][ib32][8]`, `q4k_sb4` `qs[16][2]`), creating 16 B gaps between adjacent lanes and causing a **1.5×–4× regression** (`mvs_q8_rp` `7.1 → 29.1 µs`, `moe_gate_up_iq2_xxs_rp` `38.1 → 57.1 µs`). Making each row's per-lane loads 100% contiguous (`q[r][lane]`, `q[sb][r][ib32]`, `qs[r][idx16]`) flipped every kernel faster than raw.
+- **Un-hoisted batched dequantization:** calling `q6_dot8` / `q4_dot8` inside the `t = 0..7` token loop in `mvs_b_*_rp_t` made `mvs_b_q6_rp_8` 50% slower than raw (`79.25` vs `52.95 ms`); hoisting `float4 wa[R], wb[R]` out of the `t` loop recovered **3.12 ms/pass** (`32.16 → 29.04 ms/pass`), and replacing `q6_dot8` with `q6_unpack8` in `mvs_q6_rp` restored identical FMA contraction (`decode == batch-8` bitwise identical).
+- **Runtime-indexed `float ah[7]` in `d_joint_pre`:** spilled to thread-local memory (`1.34 ms`); unrolling scalar `ah0..ah6` with 256 TGs × 3 rows cut it **5×** to `0.27 ms`.
+
+### Phase 13: macOS 27 / Metal 4.1 native command encoding & zero-spill decode control kernels
+
+Upgraded the runtime and compute kernels to take advantage of macOS 27 (Metal 4.1, `Apple10` M5 Max) while retaining `@available(macOS 26.0, *)` / `@available(macOS 27.0, *)` runtime guards for the macOS 14 SwiftPM deployment target:
+
+1. **MSL 4.1 (`MTLLanguageVersion4_1`) & pipeline descriptor hints (`build_pipelines`):**
+   - Compiles the embedded Metal library with `MTLLanguageVersion4_1` on macOS 27+ (falling back to `MTLLanguageVersion4_0` on macOS 26), and builds every pipeline via `MTLComputePipelineDescriptor` with `threadGroupSizeIsMultipleOfThreadExecutionWidth = YES` (except the 1-thread `d_tree_expand` kernel), eliminating tail-lane predication across all decode, verify, prefill, and DSpark kernels.
+2. **Metal 4 native command encoding (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTLResidencySet`; `INK_NO_MTL4=1` to toggle):**
+   - Eliminates per-dispatch Metal driver hazard tracking across the ~530 dispatches/token in `ink_decode`, `forward_impl` (`ink_forward` / `ink_forward_tree`), `ink_decode_batch` (multi-session `useResidencySets`), `ink_draft`, and `ink_draft_tree`.
+   - Uses two reusable `MTL4CommandAllocator` / `MTL4CommandBuffer` pairs for dual-CB overlapped encoding (`kick_mtl4` at visit 12 with `barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice`), a 2 MiB `Shared` bump buffer (`s->param4`) for zero-copy inline parameter addresses via `setAddress:atIndex:`, and explicit `barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:MTL4VisibilityOptionDevice` barriers.
+   - Omitting blocking `[m_res4 requestResidency]` on the 9 GB mmap weight buffer keeps model open time at **0.04 s** (vs 0.62 s when calling `requestResidency`).
+   - Overlaps independent dispatches barrier-free on `MTL4`: `mixk(attn)` + `mixk(msgs)` on bank visits (24 barriers/tok saved), `kv_compact_visit` across 48 visits (47 barriers saved), `dspark_tap(0..2)` with the next visit, and `embed` + `d_mask_rows` / `d_joint_pre` + `d_q6_tc` in DSpark.
+   - **Isolated Metal 4 A/B (`IQ2_M` `INKX2 dense=q6`, 0-ctx, bitwise identical):** legacy `9.32 ms wall / 9.07 ms GPU` → Metal 4 **`9.11 ms wall / 8.86 ms GPU`** (**−0.21 ms/tok**); after kernel optimizations below, `8.49 ms` legacy → **`8.39 ms`** Metal 4.
+3. **Zero-spill 576-thread `mixk` / `mixk_b` + `norm_rows` / `norm_rows_b`, coalesced `ctrl_up`, and mode-sized prefill TG memory:**
+   - Replaced the 192-thread `mixk` / `mixk_b` (which spilled `float4 sv[10][3]` — 120 floats/thread — to thread-local memory) and `norm_rows` / `norm_rows_b` with **576-thread** (18 SIMDgroups = 1 `float4` per thread across `H = 2304`, reduced via `tg_sum18`) zero-spill kernels: cut `mixk` in `INK_PROFILE` by **−43%** (`125.96 → 71.73 ms`, `16.9% → 9.1%` share) and `norm_rows` `12.13 → 10.41 ms`.
+   - Rewrote `ctrl_up` / `ctrl_up_b` to 128 threads/TG (2 SIMD lanes per row with `q8_dot32` + `simd_shuffle_xor(1)`), halving cache-line stride per SIMDgroup (`ctrl_up` `18.15 → 15.87 ms`), and fixed a pre-existing 64-vs-128 threadgroup dispatch mismatch on short prefill (`L <= 16`).
+   - Sized `threadgroup float sm[tgf_for(MODE)]` in all 7 templated prefill GEMM kernels to the exact per-mode footprint (`8 KB` for `PF_FAST`, `12 KB` for `PF_EXACT`, `13.8 KB` for `PF_F32`).
+
+**Measured on M5 Max (40-core GPU, macOS 27.2, Metal 4.1, 3-run median, `INK_KV=q8`):**
+
+| Configuration | Open | Decode 0-ctx (wall) | Decode 0-ctx (GPU) | Decode 4K-ctx (wall / GPU) | Batch-4 / Batch-8 (GPU) |
+|---|---:|---:|---:|---:|---:|
+| `IQ2_M` raw GGUF (`INK_NO_SIDECAR=1`) | 0.04 s | 9.31 ms (**107.4 tok/s**) | 9.07 ms (**110.3 tok/s**) | 95.2 / 97.4 tok/s | 226.9 / 284.3 tok/s |
+| `IQ2_M` on-the-fly `--dense q8` | 0.08 s | 9.23 ms (**108.4 tok/s**) | 8.95 ms (**111.7 tok/s**) | — | — |
+| `IQ2_M` sidecar `INKX2 --dense q6` | 0.04 s | **8.39 ms (119.2 tok/s)** | **8.14 ms (122.9 tok/s)** | **104.2 / 107.2 tok/s** | **236.3 / 280.6 tok/s** |
+| `IQ2_M` on-the-fly `--dense q4` | 0.36 s | **8.18 ms (122.2 tok/s)** | **7.94 ms (126.0 tok/s)** | — | — |
+| `Q4_K` raw GGUF | 0.07 s | 10.72 ms (**93.2 tok/s**) | 10.48 ms (**95.5 tok/s**) | 80.4 / 81.9 tok/s | 188.4 / 242.5 tok/s |
+
+- **Effective DRAM bandwidth (`IQ2_M` `INKX2 --dense q6`):** `8.14 ms` GPU for ~3.9 GB/token reaches **~479 GB/s effective DRAM bandwidth** (~88% of M5 Max's theoretical ceiling); ~72% of remaining decode GPU time is pure DRAM-bound weight reads (`mvs_q6_rp`, `moe_gate_up_iq2_xxs_rp`, `moe_down_*_rp`, `lm_head_q6_K`).
+- **Verification:**
+  - `ink_decode` Metal 4 == Legacy (`INK_NO_MTL4=1`) == `batch-4` == `batch-8`: **bitwise identical** (`cmp` 0 diff).
+  - `ink_decode_batch` (4-way concurrent `ink-server --slots 4` under Metal 4 vs serial): **100% character-for-character identical**.
+  - Short prefill (`L = 12`, exercising fixed 128-thread `ctrl_up_b`) vs `ink_decode`: **5/5 top-5 exact match** (`mean |Δlogit| = 0.033`).
+  - `ink generate` plain vs `--spec 7 --dspark` (Adaptive Tree DSpark): **bitwise identical** across `IQ2_M` (`sidecar q6`, `raw`, on-the-fly `q8`, on-the-fly `q4`) and `Q4_K` (`raw`).
+  - `INK_RAM_MB=6144` SSD streaming verified clean alongside `INKX0002` sidecar (`6.03 GiB` `phys_footprint`).
+
+**Dead ends & macOS 27 features probed, measured, and reverted:**
+- **Monolithic persistent decode megakernel (`decode_mega`, macOS 27 `optimizeForPersistentKernel = YES`, `coherent(device)` barriers):** regressed `9.04 → 12.49–12.82 ms` (+3.5 ms slower); hardware preemption cliff at 240 TGs (4 TGs/core register-file cap across 11 fused kernels starves DRAM-bound `mvs`/`moe` of the 32+ SIMDgroups/core needed to hide memory latency).
+- **macOS 27 `MTLContentionReliefNone` on standalone compute pipelines:** measured `8.53 ms` vs `8.55 ms` (within 0.02 ms noise; zero gain).
+- **macOS 27 persistent 3-in-1 `ctrl_fused` (`ctrl_down + ctrl_up + norm_rows` with `coherent(device)` barriers, 16 TGs/slot):** regressed `8.55 → 8.61 ms`; cutting `ctrl_up` from 108 → 48 TGs halved DRAM latency hiding for 30 MB/tok of controller weights and paid 96 coherent spin-wait barriers/tok.
+- **macOS 27 multi-TG persistent `mixk_m27` (9 TGs × 64 threads with 2 `coherent(device)` barriers):** regressed `8.58 → 8.71 ms` (+0.13 ms); 242 coherent L2 atomic barriers/tok + persistent-kernel context switches outweighed the 9-core L2 split, whereas plain non-coherent 576-thread `mixk` cut `mixk` by −43% and delivered the real win.
+- **Router `mv_f32` 2 rows/SG (`32 × 64`):** regressed `33.73 → 38.05 ms` in profile (32 TGs left 8 of 40 M5 Max cores idle); kept 1 row/SG (`64 × 64`).
+- **`MTL4ComputeCommandEncoder` on 512-token `prefill_pass`:** regressed 4K prefill by **+5%** (`fast`, `1863 → 1960 ms`) and **+13%** (`exact`, `3669 → 4172 ms`) because global `MTL4VisibilityOptionDevice` barriers flush the entire L2 cache to DRAM on 10–30 MB prefill activations, whereas legacy serial `MTLComputeCommandEncoder` tracks per-buffer hazards without full-device L2 flushes. Kept `MTL4` on decode/verify/batch/DSpark and legacy `MTLCommandQueue` on `prefill_pass`.
+- **Metal 4.1 `pf_attn2_fast_t` using `execution_simdgroup` (`8×64`) + `reduce_rows` + `opPV.get_left_input_cooperative_tensor<half, half, float>`:** both `reduce_rows` and `get_left_input_cooperative_tensor` require single-SIMDgroup scope (`execution_simdgroup`), which regressed 4K `pf_attn2_fast_q8` **1.88×** (`245.9 → 461.2 ms`) vs `execution_simdgroups<8>` `64×64` because narrow `M = 8` per-SG tiles underutilize the 16-row Neural Accelerator and incur register shuffle re-layout overhead.
+- **`gemm_tile_tc<false>` `DK = 64` (`half × half`):** regressed 4K fast prefill `1858.6 → 2058.4 ms` (+10.7%) due to doubled register pressure (`v0[16], v1[16], wr0/1, xr0/1`).
+- **Native `half × int8_t` / `float × int8_t` `matmul2d` on Q8_0 prefill GEMMs:** regressed **1.5×–2.45×** (`1.559 / 1.806 / 2.198 ms` vs `0.635 / 1.214 ms` for `half × half`) because per-32-block `d` scaling requires a separate `cTmp` accumulator (doubling register pressure) and an extra scale-accumulate pass every 32 columns.
+- **`64×64` 8-SG dense prefill GEMM (`pf_q8_fast64`):** won by +6.1% on a standalone `512 × 8640 × 2304` microbench (`0.633` vs `0.672 ms`), but ABBA end-to-end 1K `INK_PF=fast` prefill was a wash (`440.9` vs `441.2 ms`; `116.87` vs `115.29 ms` in profile) because smaller projections (`ctrl_down` 768 rows, `o_proj` 2304 rows) had halved TG counts and wave imbalance on 40 cores. Reverted.
+
 ### Roadmap status
-All 11 engine and server optimization phases are complete and verified on Apple M5 Max and Apple M4 (M5 Max up to **100.1 tok/s wall / 102.7 tok/s GPU decode**, **262 tok/s batch-8 verify**, **115–199 tok/s GPU DSpark**, **199 tok/s aggregate 8-way HTTP serving**, **74.1 tok/s wall at 64K Q8**, **1,192–2,296 tok/s GPU prefill**, **54.4 s 64K fast fill**, **6.2–6.7 GiB total `phys_footprint`** under `INK_RAM_MB=6144` SSD streaming, and **<100 ms** persistent `.inkkv` restore).
+All 13 engine and server optimization phases are complete and verified on Apple M5 Max (macOS 27.2 / Metal 4.1) and Apple M4 (M5 Max up to **107.4 tok/s wall / 110.3 tok/s GPU** from raw `IQ2_M` GGUF, **108.4 / 111.7 tok/s** lossless on-the-fly `--dense q8`, **119.2 / 122.9 tok/s** with near-lossless `INKX2 --dense q6`, **122.2 / 126.0 tok/s** with `--dense q4`, **104.2 tok/s wall at 4K context**, **281–284 tok/s batch-8 verify**, **116–149 tok/s GPU Adaptive Tree DSpark**, **199+ tok/s aggregate 8-way HTTP serving**, **74.1 tok/s wall at 64K Q8**, **1,139–2,296 tok/s GPU prefill**, **54.4 s 64K fast fill**, **6.0–6.7 GiB total `phys_footprint`** under `INK_RAM_MB=6144` SSD streaming, and **<100 ms** persistent `.inkkv` restore).

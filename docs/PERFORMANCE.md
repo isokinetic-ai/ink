@@ -27,6 +27,33 @@ To add a machine, run these and send a PR with a new section like the one below:
 | 128 new tokens (plain): prose / code | 97 / 97 tok/s GPU | 80 / 85 tok/s GPU | — | |
 | 128 new tokens (DSpark / MTP): prose / code / JSON | 115 / 156 / 199 tok/s GPU | 66–75 / 114–133 tok/s GPU | 45 / 101 tok/s (MTP) | |
 
+### macOS 27 / Metal 4.1 native encoding & zero-spill decode (`Phase 13`, M5 Max, 128 GB, macOS 27.2)
+
+With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllocator` + `MTL4ArgumentTable` + `MTLResidencySet`), MSL 4.1 (`MTLLanguageVersion4_1` + `threadGroupSizeIsMultipleOfThreadExecutionWidth`), and zero-spill 576-thread `mixk`/`norm_rows` + coalesced `ctrl_up`:
+
+| Configuration (M5 Max, macOS 27.2) | Open time | Decode 0-ctx (wall / GPU) | Decode 4K-ctx (wall / GPU) | Batched 4 / 8 (GPU) | Prefill 1K exact / fast (GPU) |
+|---|---|---|---|---|---|
+| `IQ2_M` raw GGUF | 0.04 s | **107.4 / 110.3 tok/s** (`9.31 / 9.07 ms`) | 95.2 / 97.4 tok/s | 226.9 / **284.3 tok/s** | 1139 / 2148 tok/s |
+| `IQ2_M` on-the-fly `--dense q8` | 0.08 s | **108.4 / 111.7 tok/s** (`9.23 / 8.95 ms`) | — | — | — |
+| `IQ2_M` `INKX2 --dense q6` (6.5 bpw) | 0.04 s | **119.2 / 122.9 tok/s** (`8.39 / 8.14 ms`) | **104.2 / 107.2 tok/s** | **236.3 / 280.6 tok/s** | 1139 / 2148 tok/s |
+| `IQ2_M` on-the-fly `--dense q4` (5.0 bpw) | 0.36 s | **122.2 / 126.0 tok/s** (`8.18 / 7.94 ms`) | — | — | — |
+| `Q4_K` raw GGUF | 0.07 s | **93.2 / 95.5 tok/s** (`10.72 / 10.48 ms`) | 80.4 / 81.9 tok/s | 188.4 / 242.5 tok/s | 923 / 2087 tok/s |
+
+- `IQ2_M` `INKX2 --dense q6` reaches **~479 GB/s effective DRAM bandwidth** (~88% of M5 Max's theoretical ceiling) and **116 / 118–127 / 145 tok/s GPU** with Adaptive Tree DSpark on prose / code / JSON (100% bitwise identical to plain greedy).
+
+### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
+
+`ink pack MODEL.gguf [--dense q8|q6|q4]` (or `./tools/download-models.sh --pack [--dense q8|q6|q4]`) writes an `INKX0002` sidecar (`MODEL.gguf.inkx`, auto-detected by `ink` and `ink-server` via zero-copy `mmap`, leaving the `.gguf` untouched). Adaptive Tree DSpark runs automatically when `--dspark` is passed (disable with `INK_NO_TREE=1`).
+
+| Config (`IQ2_M`, M5 Max) | Decode 0-ctx (wall / GPU) | Decode 4K-ctx (wall / GPU) | 200-tok PROSE plain / tree-DSpark (GPU) | 200-tok CODE plain / tree-DSpark (GPU) | 200-tok JSON plain / tree-DSpark (GPU) | Quality vs Q8 (143 pos) |
+|---|---|---|---|---|---|---|
+| Raw GGUF (prior chain DSpark) | 101.1 / 103.8 tok/s | 90.1 / 92.1 tok/s | 93.6 / 84.9 tok/s | 93.5 / 145.7 tok/s | 93.4 / 121.3 tok/s | reference |
+| `INKX2 --dense q8` (lossless, default) | **105.4 / 108.4 tok/s** | **93.4 / 95.7 tok/s** | 100.0 / **96.7 tok/s** | 100.7 / **145.9 tok/s** | 100.1 / **132.7 tok/s** | 100% lossless |
+| `INKX2 --dense q6` (6.5 bpw, L2 refit) | **111.8 / 115.1 tok/s** | **98.8 / 101.3 tok/s** | 106.9 / **103.3 tok/s** | 106.7 / **139.9 tok/s** | 106.8 / **148.5 tok/s** | 92.3% argmax, 0.016 med KL |
+| `INKX2 --dense q4` (5.0 bpw Q4_1, L2 refit) | **118.7 / 122.2 tok/s** | **103.6 / 106.2 tok/s** | 112.9 / **108.9 tok/s** | 112.5 / **136.0 tok/s** | 112.1 / **122.1 tok/s** | 84.6% argmax, 0.036 med KL |
+
+On `Q4_K` (16.5 GB), lossless `ink pack` (`--dense q8`) lifts short-context decode from `88.1 → 90.1 tok/s` wall (`90.2 → 92.2 tok/s` GPU) with bitwise-identical logits.
+
 ### SSD streaming & RAM footprints: Q4_K vs oMLX (M5 Max)
 
 Measured on the same M5 Max against live `oMLX 0.8.2` serving `mlx-community/Inkling-2-Mini-oQ4e-mtp` (`17 GB` steady `phys_footprint`, `23 GB` peak). All `ink` `Q4_K` streaming configs use `Inkling-2-Mini-AD-Q4_K.gguf` (16.5 GB) with `INK_KV=q8`.

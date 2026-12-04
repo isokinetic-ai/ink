@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <math.h>
@@ -14,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,7 @@ inline bool is_global(int i) { return i == 5 || i == 11 || i == 17 || i == 23; }
 struct T {                        // a tensor in the mapped file (or packed resident buffer)
     const gguf_tensor *t = nullptr;
     uint64_t res_off = 0;         // byte offset inside m->weights (equals t->offset when mmap-resident)
+    uint64_t rp_off = UINT64_MAX; // byte offset inside m->repack_buf (INKX0002 kernel-order layout)
     uint64_t off() const { return res_off; }
     uint64_t file_off() const { return t->offset; }
     uint64_t rows() const { return t->ne[1]; }
@@ -56,6 +59,7 @@ struct T {                        // a tensor in the mapped file (or packed resi
 
 struct Layer {
     bool pinned = true;           // false when experts stream via MTLIOCommandBuffer
+    uint64_t rp_exp_stride = 0;   // expert stride in m->repack_buf (INKX0002)
     T attn_res_query, attn_norm, q_inp_norm, k_inp_norm, v_inp_norm;
     T q, k, v, rel, gate, sink, k_conv, v_conv, k_conv_proj, v_conv_proj;
     T q_clip, rel_clip, rel_bias, out, attn_post_conv;
@@ -71,6 +75,21 @@ struct InkxHeader {
     uint64_t blob_bytes[N_LAYERS];
     uint64_t layer_off[N_LAYERS];
     uint64_t expert_stride[N_LAYERS];
+};
+// Kernel-order repacked sidecar (.inkx v2): repacked dense Q8_0 + repacked 16 KB-aligned MoE experts.
+struct Inkx2Header {
+    char magic[8];                // "INKX0002"
+    uint64_t gguf_size;
+    uint64_t dn_off;
+    uint64_t blob_bytes[N_LAYERS];
+    uint64_t layer_off[N_LAYERS];
+    uint64_t expert_stride[N_LAYERS];
+    uint64_t gu_bytes[N_LAYERS];
+    uint64_t dn_bytes[N_LAYERS];
+    uint64_t dense_off[N_LAYERS][9];   // q, k, v, rel, gate, sink, out, k_conv_proj, v_conv_proj
+    uint64_t dense_bytes[N_LAYERS][9];
+    uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw)
+    uint32_t pad;
 };
 constexpr uint64_t INKX_ALIGN = 16384;
 inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
@@ -114,21 +133,23 @@ inline size_t kv_head_bytes(int fmt) { return fmt == KV_F32 ? 512u : fmt == KV_F
 inline size_t kv_slot_floats(int fmt) { return kv_head_bytes(fmt) * 8u / 4u; }
 constexpr size_t DKV_SLOT_FLOATS = 272u;   // DSpark Q8 KV: 8 heads * 136 B / 4 = 272 floats (1088 B / slot)
 struct MoeParams { uint32_t ff, cols; uint64_t row_bytes, expert_stride, conv_off; float conv_scale; uint32_t pad; };
-struct ConvRbParams { uint32_t n_visits, keep, L, conv_stride, hist_stride, pad; };
+struct ConvRbParams { uint32_t n_visits, L, conv_stride, hist_stride, hidx[3], pad; };
+struct KvCompParams { uint32_t pos, slot_mod, kv_stride, n_keep, head_u2, pad, path[8]; };
+struct MoecParams { uint32_t L, is_tree, anc[16]; };
 
 struct MixbParams { uint32_t nblk, nq, raw; int32_t write_slot; uint32_t has_norm, idx[11]; uint64_t norm_off[4]; uint32_t rinv_base, B; };
 struct NormsbParams { uint64_t norm_off[4]; uint32_t row[4]; uint32_t tstride, pad; };
 struct CtrlbParams { uint32_t nslot, pad; uint64_t down_off[4], gain_off[4], forget_off[4], norm_off[4]; uint32_t xrow[4], mrow[4], orow[4], xinv[4], minv[4]; uint32_t xts, mts, ots, pad2; };
 struct PfCtrlParams { uint32_t nslot, xts, mts, ots; uint32_t xrow[4], mrow[4], orow[4], xinv[4], minv[4]; uint64_t norm_off[4]; };
-struct MvsbParams { uint32_t nseg, cols, total_rows, ep; uint64_t row_bytes, ep_conv_off; float ep_scale; uint32_t L; uint32_t xts[3]; uint32_t yts; uint32_t pad[2]; Seg seg[8]; };
-struct QkvbParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
-struct AttbParams { uint32_t pos, slot_mod, c0, chunk, nchunks, is_global, L, kv_stride; };
+struct MvsbParams { uint32_t nseg, cols, total_rows, ep; uint64_t row_bytes, ep_conv_off; float ep_scale; uint32_t L; uint32_t xts[3]; uint32_t yts; uint32_t is_tree, pad, anc[16]; Seg seg[8]; };
+struct QkvbParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; uint32_t is_tree, pad, depth[16], anc[16]; };
+struct AttbParams { uint32_t pos, slot_mod, c0, chunk, nchunks, is_global, L, kv_stride, is_tree, pad, depth[16], mask[16]; };
 struct PsegParams { uint32_t ntok, cols; uint64_t row_bytes; uint32_t xts[3], yts, nseg, ep; Seg seg[8]; };
 struct PmoeParams { uint32_t ff, xts; uint64_t row_bytes, expert_stride; uint32_t cap, pad; };
 struct PconvParams { uint32_t L, C, xts, boundary; float scale; uint32_t pad; uint64_t conv_off; };
 struct QkvpParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
 struct AttpParams { uint32_t pos, L, slot_mod, is_global, kv_stride, pad; };
-static_assert(sizeof(MvsbParams) == 64 + 8 * 24, "MvsbParams layout");
+static_assert(sizeof(MvsbParams) == 128 + 8 * 24, "MvsbParams layout");
 
 // proj buffer layout (floats), shared with qkv_post / attn_decode
 constexpr uint32_t P_Q = 0, P_REL = 3072, P_GATE = 3456, P_SINK = 6528, P_K = 6552, P_V = 7576, P_DK = 8600, P_DV = 8632, P_END = 8664;
@@ -149,13 +170,28 @@ struct ink_model {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLBuffer> weights;
+    id<MTLLibrary> lib = nil;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso;
+    // Metal 4 native command encoding (macOS 26+): zero hazard-tracking overhead, reusable allocators, residency sets.
+    bool has_mtl4 = false;
+    id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
+    dispatch_semaphore_t sem4 = nil;
     Layer L[N_LAYERS];
     T embd, embd_norm, out_res_query, out_norm, lm_head;
     std::vector<Visit> schedule;
     // SSD streaming (active when INK_RAM_MB or INK_CACHE_MB triggers selective pinning)
     bool streaming = false;
     bool has_sidecar = false;
+    // Kernel-order repacked weights: dense (from INKX0002 mmap or on-the-fly in RAM) and MoE (from INKX0002 mmap)
+    bool has_repack_dense = false;
+    bool has_repack_moe = false;
+    bool dense_in_ram = false;
+    uint32_t repack_dense_fmt = 0;     // 0 = Q8, 1 = Q6, 2 = Q4_1
+    int repack_fd = -1;
+    void *repack_base = nullptr;
+    size_t repack_size = 0;
+    id<MTLBuffer> repack_buf = nil;
+    id<MTLBuffer> dense_repack_buf = nil;
     id<MTLIOFileHandle> io_file = nil;
     id<MTLIOCommandQueue> io_queue = nil;
     id<MTLBuffer> cache_buf = nil;
@@ -195,16 +231,25 @@ struct ink_session {
     id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh;
     size_t p_cap = 0;
     int last_L = 0, last_pos = 0;
+    bool last_is_tree = false;
     int pending_rb_keep = 0, pending_rb_L = 0; // deferred GPU-side conv rollback
+    uint32_t pending_rb_hidx[3] = {0, 0, 0};
+    bool pending_kv_compact = false;
+    uint32_t pending_kv_pos = 0, pending_kv_keep = 0, pending_kv_path[8] = {0};
+    bool pending_d_inject = false;
+    uint32_t pending_d_pos = 0, pending_d_keep = 0, pending_d_path[8] = {0};
     bool needs_conv_zero = true;               // deferred GPU-side conv_buf zeroing
     // DSpark drafter (when attached): taps and context of the latest pass, draft caches, block buffers
     ink_drafter *dr = nullptr;
     uint32_t d_slots = 0;
     id<MTLBuffer> d_feat, d_ctx, d_kvp, d_K, d_V, d_frnn;
-    id<MTLBuffer> d_h, d_a, d_qkv, d_q, d_o, d_y, d_gu, d_act, d_hid, d_base, d_st, d_lat, d_lg, d_part, d_tok, d_conf;
+    id<MTLBuffer> d_h, d_a, d_qkv, d_q, d_o, d_y, d_gu, d_act, d_hid, d_base, d_jconst, d_st, d_lat, d_lg, d_part, d_tok, d_conf;
+    id<MTLBuffer> d_tpart, d_topk, d_tnodes, d_front;
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
     id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
+    id<MTLBuffer> param4 = nil;                // Metal 4 Shared bump buffer for per-dispatch small params
+    id s_res4 = nil;                           // Metal 4 MTLResidencySet for session buffers
     std::vector<id<MTLBuffer>> K, V;           // per visit
     // profiling (INK_PROFILE=1): GPU seconds and dispatch counts per kernel, summed over tokens
     NSMutableArray<id<MTLCounterSampleBuffer>> *samples;
@@ -216,7 +261,10 @@ struct ink_drafter {
     ink_model *m;
     gguf_file f;
     id<MTLBuffer> w;
-    id<MTLBuffer> w2_q8;    // markov_w2 quantized from BF16 to Q8_0 at open (2x less bandwidth)
+    id<MTLBuffer> w2_q4;       // markov_w2 quantized from BF16 to 16B-aligned Q4_0 at open (28.8 MB)
+    id<MTLBuffer> w2_q8;       // optional Q8_0 fallback (INK_DSPARK_W2_Q8=1)
+    id<MTLBuffer> joint_small; // contiguous 768 x 512 BF16 [state | w1[prev]] slice of joint_proj (0.78 MB)
+    bool use_q8_w2 = false;
     DLayer L[3];
     T tok_norm, mask, out_norm, mix, mix_norm, joint_w, joint_b, w1, w2, w2_b;
 };
@@ -351,21 +399,33 @@ static NSString *k_embed(uint32_t type, bool batched) {
     if (type == GGUF_TYPE_Q4_K) return batched ? @"embed_norm_q4_K_b" : @"embed_norm_q4_K";
     return batched ? @"embed_norm_b" : @"embed_norm";
 }
-static NSString *k_gate_up(uint32_t type) {
+static NSString *k_gate_up(uint32_t type, bool rp = false) {
+    if (rp) return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_rp" : @"moe_gate_up_q4_K_rp";
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs" : @"moe_gate_up_q4_K";
 }
-static NSString *k_gate_up_b(uint32_t type) {
+static NSString *k_gate_up_b(uint32_t type, bool rp = false) {
+    if (rp) return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b_rp" : @"moe_gate_up_q4_K_b_rp";
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
 static NSString *k_gate_up_pf(uint32_t type) {
     return pf_gemm(type == GGUF_TYPE_IQ2_XXS ? @"pf_gate_up_iq2_xxs" : @"pf_gate_up");
 }
-static NSString *k_down(uint32_t type) {
+static NSString *k_down(uint32_t type, bool rp = false) {
+    if (rp) {
+        if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_rp";
+        if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_rp";
+        return @"moe_down_q5_0_rp";
+    }
     if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0";
     if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl";
     return @"moe_down_q5_0";
 }
-static NSString *k_down_b(uint32_t type) {
+static NSString *k_down_b(uint32_t type, bool rp = false) {
+    if (rp) {
+        if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_b_rp";
+        if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b_rp";
+        return @"moe_down_q5_0_b_rp";
+    }
     if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_b";
     if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b";
     return @"moe_down_b";
@@ -380,18 +440,55 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     NSError *e = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.mathMode = MTLMathModeSafe;
-    if (@available(macOS 26.0, *)) opts.languageVersion = MTLLanguageVersion4_0;     // tensor ops (matmul2d) for the prefill GEMMs
+    if (@available(macOS 27.0, *)) opts.languageVersion = MTLLanguageVersion4_1;     // persistent kernels + Metal 4.1 tensor ops
+    else if (@available(macOS 26.0, *)) opts.languageVersion = MTLLanguageVersion4_0;
     else { snprintf(err, errlen, "ink needs macOS 26 (Metal 4 tensor ops)"); return false; }
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
     if (!lib) { snprintf(err, errlen, "Metal compile failed: %s", e.localizedDescription.UTF8String); return false; }
+    m->lib = lib;
     m->pso = [NSMutableDictionary new];
     for (NSString *name in lib.functionNames) {
         id<MTLFunction> fn = [lib newFunctionWithName:name];
-        id<MTLComputePipelineState> p = [m->dev newComputePipelineStateWithFunction:fn error:&e];
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fn;
+        if (![name isEqualToString:@"d_tree_expand"])
+            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        id<MTLComputePipelineState> p = [m->dev newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:&e];
         if (!p) { snprintf(err, errlen, "pipeline %s: %s", name.UTF8String, e.localizedDescription.UTF8String); return false; }
         m->pso[name] = p;
     }
     return true;
+}
+
+static void init_mtl4(ink_model *m) {
+    if (getenv("INK_NO_MTL4")) return;
+    if (@available(macOS 26.0, *)) {
+        NSError *e = nil;
+        MTL4CommandQueueDescriptor *qd = [MTL4CommandQueueDescriptor new];
+        id<MTL4CommandQueue> q4 = [m->dev newMTL4CommandQueueWithDescriptor:qd error:&e];
+        if (!q4) return;
+        id<MTL4CommandAllocator> al0 = [m->dev newCommandAllocator], al1 = [m->dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb0 = [m->dev newCommandBuffer], cb1 = [m->dev newCommandBuffer];
+        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+        atd.maxBufferBindCount = 16;
+        atd.maxTextureBindCount = 0;
+        atd.maxSamplerStateBindCount = 0;
+        id<MTL4ArgumentTable> at4 = [m->dev newArgumentTableWithDescriptor:atd error:&e];
+        MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+        rsd.initialCapacity = 16;
+        id<MTLResidencySet> rset = [m->dev newResidencySetWithDescriptor:rsd error:&e];
+        if (!al0 || !al1 || !cb0 || !cb1 || !at4 || !rset) return;
+        if (m->weights) [rset addAllocation:m->weights];
+        if (m->dense_repack_buf) [rset addAllocation:m->dense_repack_buf];
+        if (m->repack_buf) [rset addAllocation:m->repack_buf];
+        if (m->cache_buf) [rset addAllocation:m->cache_buf];
+        [rset commit];
+        [q4 addResidencySet:rset];
+        m->q4 = q4; m->alloc4[0] = al0; m->alloc4[1] = al1; m->cb4[0] = cb0; m->cb4[1] = cb1;
+        m->at4 = at4; m->m_res4 = rset;
+        m->sem4 = dispatch_semaphore_create(0);
+        m->has_mtl4 = true;
+    }
 }
 
 static bool pread_all(int fd, void *dst, size_t len, uint64_t off) {
@@ -433,10 +530,13 @@ static void collect_dense_tensors(ink_model *m, std::vector<T *> &out) {
     }
 }
 
-static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, char *err, size_t errlen) {
+static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt);
+static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, size_t errlen);
+
+static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, uint64_t extra_dense_ram, char *err, size_t errlen) {
     std::vector<T *> res;
     collect_dense_tensors(m, res);
-    uint64_t dense_bytes = 0;
+    uint64_t dense_bytes = extra_dense_ram;
     for (T *tp : res) dense_bytes = align_up(dense_bytes + tp->t->size, 64);
 
     uint64_t gu_max = 0, dn_max = 0;
@@ -681,8 +781,80 @@ static bool ensure_io_queue(ink_model *m, char *err, size_t errlen) {
     return true;
 }
 
-ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
+static int parse_dense_env(void) {
+    const char *e = getenv("INK_DENSE");
+    if (!e || !e[0]) return 0;
+    if (!strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "raw") || !strcmp(e, "0")) return -1;
+    if (!strcmp(e, "q8") || !strcmp(e, "8")) return 8;
+    if (!strcmp(e, "q6") || !strcmp(e, "6")) return 6;
+    if (!strcmp(e, "q4") || !strcmp(e, "4")) return 4;
+    return 0;
+}
+
+static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t page,
+                               int want_dense_bits, bool *out_hdr_matched) {
+    if (out_hdr_matched) *out_hdr_matched = false;
+    int sfd = open(sc_path.c_str(), O_RDONLY);
+    if (sfd < 0) return false;
+    Inkx2Header hdr{};
+    struct stat st{};
+    bool ok = false;
+    if (fstat(sfd, &st) == 0 && (size_t)st.st_size > sizeof hdr &&
+        pread_all(sfd, &hdr, sizeof hdr, 0) &&
+        memcmp(hdr.magic, "INKX0002", 8) == 0 && hdr.gguf_size == m->f.size) {
+        uint32_t hfmt = hdr.dense_fmt <= 2 ? hdr.dense_fmt : 0;
+        uint32_t wfmt = want_dense_bits == 6 ? 1 : want_dense_bits == 4 ? 2 : 0;
+        if (out_hdr_matched) *out_hdr_matched = (want_dense_bits == 0 || hfmt == wfmt);
+        size_t rlen = ((size_t)st.st_size + page - 1) / page * page;
+        void *base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, sfd, 0);
+        if (base != MAP_FAILED) {
+            id<MTLBuffer> rbuf = [m->dev newBufferWithBytesNoCopy:base length:rlen
+                                                          options:MTLResourceStorageModeShared deallocator:nil];
+            if (rbuf) {
+                m->repack_fd = sfd;
+                m->repack_base = base;
+                m->repack_size = (size_t)st.st_size;
+                m->repack_buf = rbuf;
+                m->has_repack_moe = true;
+                m->has_sidecar = true;
+                for (int i = 0; i < N_LAYERS; i++) {
+                    Layer &l = m->L[i];
+                    l.rp_exp_stride = hdr.expert_stride[i];
+                    l.gate_up.rp_off = hdr.layer_off[i];
+                    l.down.rp_off = hdr.layer_off[i] + hdr.dn_off;
+                }
+                if (want_dense_bits == 0 || hfmt == wfmt) {
+                    m->dense_repack_buf = rbuf;
+                    m->has_repack_dense = true;
+                    m->dense_in_ram = false;
+                    m->repack_dense_fmt = hfmt;
+                    for (int i = 0; i < N_LAYERS; i++) {
+                        Layer &l = m->L[i];
+                        T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+                        for (int d = 0; d < 9; d++)
+                            if (dptrs[d]->t && hdr.dense_bytes[i][d] > 0) dptrs[d]->rp_off = hdr.dense_off[i][d];
+                    }
+                }
+                sfd = -1;
+                ok = true;
+            } else {
+                munmap(base, (size_t)st.st_size);
+            }
+        }
+    }
+    if (sfd >= 0) close(sfd);
+    return ok;
+}
+
+ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char *err, size_t errlen) {
     @autoreleasepool {
+        int dense_bits = (opts && opts->dense_bits != 0) ? opts->dense_bits : parse_dense_env();
+        if (dense_bits != 0 && dense_bits != -1 && dense_bits != 8 && dense_bits != 6 && dense_bits != 4) {
+            snprintf(err, errlen, "unsupported dense_bits=%d (expected 0, -1, 8, 6, or 4)", dense_bits);
+            return nullptr;
+        }
+        const bool auto_pack = (opts && opts->auto_pack) || (getenv("INK_AUTO_PACK") && atoi(getenv("INK_AUTO_PACK")) != 0);
+        const bool no_sidecar = (getenv("INK_NO_SIDECAR") != nullptr) || (dense_bits < 0);
         ink_model *m = new ink_model();
         if (gguf_open(&m->f, path, err, errlen) != 0) { delete m; return nullptr; }
         if (!load_layout(m, err, errlen)) { ink_model_close(m); return nullptr; }
@@ -692,7 +864,16 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
         const int ram_mb = getenv("INK_RAM_MB") ? atoi(getenv("INK_RAM_MB")) : 0;
         const int cache_mb = getenv("INK_CACHE_MB") ? atoi(getenv("INK_CACHE_MB")) : 0;
         if (ram_mb > 0 || cache_mb > 0) {
-            if (!setup_streaming(m, path, ram_mb, cache_mb, err, errlen)) { ink_model_close(m); return nullptr; }
+            uint64_t extra_dense = 0;
+            if (dense_bits > 0) {
+                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+                extra_dense = dense_repack_total_bytes(m, wfmt);
+            }
+            if (!setup_streaming(m, path, ram_mb, cache_mb, extra_dense, err, errlen)) { ink_model_close(m); return nullptr; }
+            if (m->streaming && dense_bits > 0) {
+                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+                if (!repack_dense_in_memory(m, wfmt, err, errlen)) { ink_model_close(m); return nullptr; }
+            }
         }
         if (!m->streaming) {
             size_t page = (size_t)getpagesize();
@@ -701,23 +882,74 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
             m->weights = [m->dev newBufferWithBytesNoCopy:(void *)m->f.base length:len
                                                   options:MTLResourceStorageModeShared deallocator:nil];
             if (!m->weights) { snprintf(err, errlen, "cannot wrap %zu-byte file as a Metal buffer", len); ink_model_close(m); return nullptr; }
+            const char *sc_opt = (opts && opts->sidecar && opts->sidecar[0]) ? opts->sidecar : getenv("INK_SIDECAR");
+            std::string sc_path = (sc_opt && sc_opt[0]) ? std::string(sc_opt) : (std::string(path) + ".inkx");
+            if (!no_sidecar) {
+                bool matched = false;
+                bool mapped = map_repack_sidecar(m, sc_path, page, dense_bits, &matched);
+                if (auto_pack && (!mapped || !matched)) {
+                    // Release old mapping if dense_fmt changed, rebuild sidecar atomically, and remap.
+                    m->dense_repack_buf = nil;
+                    m->repack_buf = nil;
+                    if (m->repack_base) { munmap(m->repack_base, m->repack_size); m->repack_base = nullptr; }
+                    if (m->repack_fd >= 0) { close(m->repack_fd); m->repack_fd = -1; }
+                    m->has_repack_moe = m->has_repack_dense = m->has_sidecar = false;
+                    int pack_bits = dense_bits > 0 ? dense_bits : 8;
+                    if (ink_pack_sidecar_ex(path, sc_path.c_str(), pack_bits, err, errlen) != 0) {
+                        ink_model_close(m); return nullptr;
+                    }
+                    map_repack_sidecar(m, sc_path, page, dense_bits, &matched);
+                }
+            }
+            // If explicit dense repacking was requested and not already satisfied by a matching sidecar,
+            // repack dense on the fly in RAM (~190-330 ms parallelized across CPU cores, zero extra disk space).
+            if (!m->has_repack_dense && dense_bits > 0) {
+                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+                if (!repack_dense_in_memory(m, wfmt, err, errlen)) { ink_model_close(m); return nullptr; }
+            }
         }
         m->queue = [m->dev newCommandQueue];
         if (!build_pipelines(m, err, errlen)) { ink_model_close(m); return nullptr; }
+        init_mtl4(m);
         return m;
     }
 }
 
+ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
+    return ink_model_open_ex(path, nullptr, err, errlen);
+}
+
 void ink_model_close(ink_model *m) {
     if (!m) return;
+    if (@available(macOS 26.0, *)) {
+        if (m->m_res4) {
+            id<MTLResidencySet> rs = m->m_res4;
+            if (m->q4) [(id<MTL4CommandQueue>)m->q4 removeResidencySet:rs];
+        }
+    }
+    m->m_res4 = nil; m->at4 = nil; m->cb4[0] = m->cb4[1] = nil; m->alloc4[0] = m->alloc4[1] = nil; m->q4 = nil;
+    m->sem4 = nil; m->has_mtl4 = false;
+    m->lib = nil;
     m->cache_buf = nil;
     m->gpu_ev = nil;
     m->io_ev = nil;
     m->io_queue = nil;
     m->io_file = nil;
+    m->dense_repack_buf = nil;
+    m->repack_buf = nil;
+    if (m->repack_base) { munmap(m->repack_base, m->repack_size); m->repack_base = nullptr; }
+    if (m->repack_fd >= 0) { close(m->repack_fd); m->repack_fd = -1; }
     m->weights = nil;
     gguf_close(&m->f);
     delete m;
+}
+
+static const char *dense_fmt_name(uint32_t f) { return f == 1 ? "q6" : f == 2 ? "q4" : "q8"; }
+static NSString *k_mvs_rp(uint32_t f) { return f == 1 ? @"mvs_q6_rp" : f == 2 ? @"mvs_q4_rp" : @"mvs_q8_rp"; }
+static NSString *k_mvs_b_rp(uint32_t f, uint32_t L) {
+    if (f == 1) return L <= 4 ? @"mvs_b_q6_rp_4" : L <= 8 ? @"mvs_b_q6_rp_8" : @"mvs_b_q6_rp_16";
+    if (f == 2) return L <= 4 ? @"mvs_b_q4_rp_4" : L <= 8 ? @"mvs_b_q4_rp_8" : @"mvs_b_q4_rp_16";
+    return L <= 4 ? @"mvs_b_rp_4" : L <= 8 ? @"mvs_b_rp_8" : @"mvs_b_rp_16";
 }
 
 size_t ink_model_describe(const ink_model *m, char *out, size_t outlen) {
@@ -726,8 +958,15 @@ size_t ink_model_describe(const ink_model *m, char *out, size_t outlen) {
         const gguf_tensor *t = &m->f.tensors[i];
         if (t->type < 64) by_type[t->type] += t->size;
     }
-    int n = snprintf(out, outlen, "inkling2_loop: %llu tensors, %.2f GB file, %d layer visits, device %s\n",
-                     (unsigned long long)m->f.n_tensors, m->f.size / 1e9, (int)m->schedule.size(), m->dev.name.UTF8String);
+    char rptag[80] = "";
+    if (m->has_repack_moe && m->has_repack_dense && !m->dense_in_ram)
+        snprintf(rptag, sizeof rptag, " (repacked inkx2, dense=%s)", dense_fmt_name(m->repack_dense_fmt));
+    else if (m->has_repack_moe && m->has_repack_dense)
+        snprintf(rptag, sizeof rptag, " (repacked inkx2+in-ram dense=%s)", dense_fmt_name(m->repack_dense_fmt));
+    else if (m->has_repack_dense)
+        snprintf(rptag, sizeof rptag, " (in-ram dense=%s)", dense_fmt_name(m->repack_dense_fmt));
+    int n = snprintf(out, outlen, "inkling2_loop: %llu tensors, %.2f GB file, %d layer visits, device %s%s\n",
+                     (unsigned long long)m->f.n_tensors, m->f.size / 1e9, (int)m->schedule.size(), m->dev.name.UTF8String, rptag);
     for (int t = 0; t < 64 && n > 0 && (size_t)n < outlen; t++)
         if (by_type[t]) n += snprintf(out + n, outlen - n, "  %-8s %6.2f GB\n", gguf_type_name(t), by_type[t] / 1e9);
     if (m->streaming && n > 0 && (size_t)n < outlen) {
@@ -748,66 +987,429 @@ size_t ink_memory_report(const ink_model *m, char *out, size_t outlen) {
     if (m && m->streaming) {
         uint64_t tot = m->stat_hits + m->stat_misses;
         double hr = tot ? 100.0 * (double)m->stat_hits / (double)tot : 0.0;
+        char dtag[32] = "";
+        if (m->has_repack_dense) snprintf(dtag, sizeof dtag, ", dense=%s", dense_fmt_name(m->repack_dense_fmt));
         n = snprintf(out, outlen,
-                     "memory: %.2f GiB phys_footprint (%.2f GB pinned + %.2f GB cache, %u/24 layers pinned, %s); "
+                     "memory: %.2f GiB phys_footprint (%.2f GB pinned + %.2f GB cache, %u/24 layers pinned, %s%s); "
                      "cache hits %llu/%llu (%.1f%%), SSD read %.1f MB\n",
                      phys_gb, m->resident_bytes / 1e9, (m->cache_slots * m->slot_stride) / 1e9, m->n_pinned_layers,
-                     m->has_sidecar ? "inkx" : "gguf",
+                     m->has_sidecar ? "inkx" : "gguf", dtag,
                      (unsigned long long)m->stat_hits, (unsigned long long)tot, hr, m->stat_io_bytes / 1e6);
     } else {
-        n = snprintf(out, outlen, "memory: %.2f GiB phys_footprint (full mmap resident)\n", phys_gb);
+        char rptag[64] = "";
+        if (m && m->has_repack_moe && m->has_repack_dense && !m->dense_in_ram)
+            snprintf(rptag, sizeof rptag, ", inkx2 dense=%s", dense_fmt_name(m->repack_dense_fmt));
+        else if (m && m->has_repack_moe && m->has_repack_dense)
+            snprintf(rptag, sizeof rptag, ", inkx2 + in-ram dense=%s", dense_fmt_name(m->repack_dense_fmt));
+        else if (m && m->has_repack_dense)
+            snprintf(rptag, sizeof rptag, ", in-ram dense=%s", dense_fmt_name(m->repack_dense_fmt));
+        n = snprintf(out, outlen, "memory: %.2f GiB phys_footprint (full mmap resident%s)\n", phys_gb, rptag);
     }
     return n > 0 ? (size_t)n : 0;
 }
 
-int ink_pack_sidecar(const char *gguf_path, const char *out_path, char *err, size_t errlen) {
+// ---- INKX0002 kernel-order repacking helpers ----
+namespace {
+struct q8_step4_h    { _Float16 d[4][8]; uint32_t q[4][32][2]; };
+struct q6_step4_h    { _Float16 d[4][8]; uint32_t qlo[4][32]; uint16_t qhi[4][32]; };
+struct q4_step4_h    { _Float16 d[4][8]; _Float16 m[4][8]; uint32_t q[4][32]; };
+struct iq2_unit4_h   { _Float16 d[9][4]; uint32_t pad[2]; uint32_t q[9][4][8][2]; };
+struct q2_unit2_h    { _Float16 d[9][4]; uint32_t pad[2]; uint32_t q[9][16]; };
+struct iq4nl_unit2_h { _Float16 d[36][2]; uint32_t q[36][4][2]; };
+struct q4k_sb4_h     { uint32_t hd[4][4]; uint32_t qs[4][16][2]; };
+struct q5_unit2_h    { _Float16 d[36][2]; uint32_t qh[36][2]; uint32_t q[36][4][2]; };
+static_assert(sizeof(q8_step4_h) == 1088 && sizeof(q6_step4_h) == 832 && sizeof(q4_step4_h) == 640 &&
+              sizeof(iq2_unit4_h) == 2384 && sizeof(q2_unit2_h) == 656 &&
+              sizeof(iq4nl_unit2_h) == 1296 && sizeof(q4k_sb4_h) == 576 && sizeof(q5_unit2_h) == 1584, "repack layout sizes");
+
+uint64_t dense_tile_bytes(uint32_t dense_fmt) {
+    return dense_fmt == 1 ? sizeof(q6_step4_h) : dense_fmt == 2 ? sizeof(q4_step4_h) : sizeof(q8_step4_h);
+}
+
+uint64_t repacked_expert_bytes(uint32_t qtype, bool down) {
+    if (!down) return qtype == GGUF_TYPE_IQ2_XXS ? (uint64_t)(FF / 2) * sizeof(iq2_unit4_h)
+                                                  : (uint64_t)(FF / 2) * 9ull * sizeof(q4k_sb4_h);
+    if (qtype == GGUF_TYPE_Q2_0) return (uint64_t)(H / 2) * sizeof(q2_unit2_h);
+    if (qtype == GGUF_TYPE_IQ4_NL) return (uint64_t)(H / 2) * sizeof(iq4nl_unit2_h);
+    return (uint64_t)(H / 2) * sizeof(q5_unit2_h);
+}
+
+void repack_q8_0(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols) {
+    const uint64_t rb = (cols / 32) * 34, nst = cols / 256, nr4 = rows / 4;
+    q8_step4_h *out = (q8_step4_h *)dst;
+    for (uint64_t r4 = 0; r4 < nr4; r4++) {
+        for (uint64_t st = 0; st < nst; st++) {
+            q8_step4_h &tl = out[r4 * nst + st];
+            for (uint64_t r = 0; r < 4; r++) {
+                for (uint64_t b = 0; b < 8; b++) {
+                    const uint8_t *bk = src + (r4 * 4 + r) * rb + (st * 8 + b) * 34;
+                    memcpy(&tl.d[r][b], bk, 2);
+                    for (uint64_t part = 0; part < 4; part++)
+                        memcpy(tl.q[r][b * 4 + part], bk + 2 + part * 8, 8);
+                }
+            }
+        }
+    }
+}
+
+void repack_q8_to_q6(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols) {
+    const uint64_t rb = (cols / 32) * 34, nst = cols / 256, nr4 = rows / 4;
+    q6_step4_h *out = (q6_step4_h *)dst;
+    for (uint64_t r4 = 0; r4 < nr4; r4++) {
+        for (uint64_t st = 0; st < nst; st++) {
+            q6_step4_h &tl = out[r4 * nst + st];
+            for (uint64_t r = 0; r < 4; r++) {
+                for (uint64_t b = 0; b < 8; b++) {
+                    const uint8_t *bk = src + (r4 * 4 + r) * rb + (st * 8 + b) * 34;
+                    _Float16 d8h; memcpy(&d8h, bk, 2);
+                    float d8 = (float)d8h, w[32], amax = 0.f;
+                    const int8_t *qs = (const int8_t *)(bk + 2);
+                    for (int i = 0; i < 32; i++) { w[i] = d8 * (float)qs[i]; float a = fabsf(w[i]); if (a > amax) amax = a; }
+                    float d = amax / 31.f;
+                    int q[32];
+                    for (int it = 0; it < 2; it++) {
+                        float inv = d > 0.f ? 1.f / d : 0.f;
+                        float num = 0.f, den = 0.f;
+                        for (int i = 0; i < 32; i++) {
+                            int v = (int)lrintf(w[i] * inv);
+                            if (v < -31) v = -31; else if (v > 31) v = 31;
+                            q[i] = v;
+                            num += (float)v * w[i]; den += (float)(v * v);
+                        }
+                        if (den > 0.f) d = num / den;
+                    }
+                    _Float16 dh = (_Float16)d;
+                    tl.d[r][b] = dh;
+                    float inv = (float)dh > 0.f ? 1.f / (float)dh : 0.f;
+                    for (uint64_t part = 0; part < 4; part++) {
+                        uint32_t ql = 0; uint16_t qh = 0;
+                        for (int k = 0; k < 8; k++) {
+                            int v = (int)lrintf(w[part * 8 + k] * inv);
+                            if (v < -31) v = -31; else if (v > 31) v = 31;
+                            uint32_t u = (uint32_t)(v + 32);
+                            ql |= (u & 0xFu) << (4 * k);
+                            qh |= (uint16_t)(((u >> 4) & 3u) << (2 * k));
+                        }
+                        tl.qlo[r][b * 4 + part] = ql;
+                        tl.qhi[r][b * 4 + part] = qh;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void repack_q8_to_q4(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols) {
+    const uint64_t rb = (cols / 32) * 34, nst = cols / 256, nr4 = rows / 4;
+    q4_step4_h *out = (q4_step4_h *)dst;
+    for (uint64_t r4 = 0; r4 < nr4; r4++) {
+        for (uint64_t st = 0; st < nst; st++) {
+            q4_step4_h &tl = out[r4 * nst + st];
+            for (uint64_t r = 0; r < 4; r++) {
+                for (uint64_t b = 0; b < 8; b++) {
+                    const uint8_t *bk = src + (r4 * 4 + r) * rb + (st * 8 + b) * 34;
+                    _Float16 d8h; memcpy(&d8h, bk, 2);
+                    float d8 = (float)d8h, w[32], wmin = 1e30f, wmax = -1e30f;
+                    const int8_t *qs = (const int8_t *)(bk + 2);
+                    for (int i = 0; i < 32; i++) {
+                        w[i] = d8 * (float)qs[i];
+                        if (w[i] < wmin) wmin = w[i];
+                        if (w[i] > wmax) wmax = w[i];
+                    }
+                    float mn = wmin, d = (wmax - wmin) / 15.f;
+                    for (int it = 0; it < 3; it++) {
+                        float inv = d > 0.f ? 1.f / d : 0.f;
+                        float sq = 0.f, sw = 0.f;
+                        int q[32];
+                        for (int i = 0; i < 32; i++) {
+                            int v = (int)lrintf((w[i] - mn) * inv);
+                            if (v < 0) v = 0; else if (v > 15) v = 15;
+                            q[i] = v; sq += (float)v; sw += w[i];
+                        }
+                        float qm = sq * (1.f / 32.f), wm = sw * (1.f / 32.f);
+                        float num = 0.f, den = 0.f;
+                        for (int i = 0; i < 32; i++) {
+                            float dq = (float)q[i] - qm;
+                            num += dq * (w[i] - wm); den += dq * dq;
+                        }
+                        if (den > 0.f) { d = num / den; mn = wm - d * qm; }
+                    }
+                    _Float16 dh = (_Float16)d, mh = (_Float16)mn;
+                    tl.d[r][b] = dh; tl.m[r][b] = mh;
+                    float sc = (float)dh, m0 = (float)mh, inv = sc > 0.f ? 1.f / sc : 0.f;
+                    for (uint64_t part = 0; part < 4; part++) {
+                        uint32_t qp = 0;
+                        for (int k = 0; k < 8; k++) {
+                            int v = (int)lrintf((w[part * 8 + k] - m0) * inv);
+                            if (v < 0) v = 0; else if (v > 15) v = 15;
+                            qp |= (uint32_t)v << (4 * k);
+                        }
+                        tl.q[r][b * 4 + part] = qp;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void repack_gate_up_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
+    if (qtype == GGUF_TYPE_IQ2_XXS) {
+        const uint64_t rb = 9 * 66;
+        iq2_unit4_h *out = (iq2_unit4_h *)dst;
+        for (uint64_t u = 0; u < FF / 2; u++) {
+            uint64_t j = u * 2;
+            uint64_t rows[4] = {j, j + 1, FF + j, FF + j + 1};
+            iq2_unit4_h &un = out[u];
+            un.pad[0] = un.pad[1] = 0;
+            for (uint64_t sb = 0; sb < 9; sb++) {
+                for (uint64_t r = 0; r < 4; r++) {
+                    const uint8_t *bk = src + rows[r] * rb + sb * 66;
+                    memcpy(&un.d[sb][r], bk, 2);
+                    for (uint64_t ib32 = 0; ib32 < 8; ib32++)
+                        memcpy(un.q[sb][r][ib32], bk + 2 + ib32 * 8, 8);
+                }
+            }
+        }
+    } else {
+        const uint64_t rb = 9 * 144;
+        q4k_sb4_h *out = (q4k_sb4_h *)dst;
+        for (uint64_t u = 0; u < FF / 2; u++) {
+            uint64_t j = u * 2;
+            uint64_t rows[4] = {j, j + 1, FF + j, FF + j + 1};
+            for (uint64_t sb = 0; sb < 9; sb++) {
+                q4k_sb4_h &sbh = out[u * 9 + sb];
+                for (uint64_t r = 0; r < 4; r++) {
+                    const uint8_t *bk = src + rows[r] * rb + sb * 144;
+                    memcpy(sbh.hd[r], bk, 16);
+                    for (uint64_t idx16 = 0; idx16 < 16; idx16++) {
+                        uint64_t g = idx16 >> 2, l0 = (idx16 & 3) * 8;
+                        memcpy(sbh.qs[r][idx16], bk + 16 + g * 32 + l0, 8);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void repack_down_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
+    if (qtype == GGUF_TYPE_Q2_0) {
+        const uint64_t rb = 18 * 18;
+        q2_unit2_h *out = (q2_unit2_h *)dst;
+        for (uint64_t u = 0; u < H / 2; u++) {
+            uint64_t r0 = u * 2;
+            q2_unit2_h &un = out[u];
+            un.pad[0] = un.pad[1] = 0;
+            for (uint64_t pp = 0; pp < 9; pp++) {
+                const uint8_t *b0a = src + r0 * rb + (2 * pp) * 18, *b1a = src + (r0 + 1) * rb + (2 * pp) * 18;
+                const uint8_t *b0b = src + r0 * rb + (2 * pp + 1) * 18, *b1b = src + (r0 + 1) * rb + (2 * pp + 1) * 18;
+                memcpy(&un.d[pp][0], b0a, 2); memcpy(&un.d[pp][1], b1a, 2);
+                memcpy(&un.d[pp][2], b0b, 2); memcpy(&un.d[pp][3], b1b, 2);
+                for (uint64_t b = 0; b < 16; b++)
+                    un.q[pp][b] = (uint32_t)b0a[2 + b] | ((uint32_t)b1a[2 + b] << 8) |
+                                  ((uint32_t)b0b[2 + b] << 16) | ((uint32_t)b1b[2 + b] << 24);
+            }
+        }
+    } else if (qtype == GGUF_TYPE_IQ4_NL) {
+        const uint64_t rb = 36 * 18;
+        iq4nl_unit2_h *out = (iq4nl_unit2_h *)dst;
+        for (uint64_t u = 0; u < H / 2; u++) {
+            uint64_t r0 = u * 2;
+            iq4nl_unit2_h &un = out[u];
+            for (uint64_t ib = 0; ib < 36; ib++) {
+                const uint8_t *b0 = src + r0 * rb + ib * 18, *b1 = src + (r0 + 1) * rb + ib * 18;
+                memcpy(&un.d[ib][0], b0, 2); memcpy(&un.d[ib][1], b1, 2);
+                for (uint64_t part = 0; part < 4; part++) {
+                    memcpy(&un.q[ib][part][0], b0 + 2 + part * 4, 4);
+                    memcpy(&un.q[ib][part][1], b1 + 2 + part * 4, 4);
+                }
+            }
+        }
+    } else {
+        const uint64_t rb = 36 * 22;
+        q5_unit2_h *out = (q5_unit2_h *)dst;
+        for (uint64_t u = 0; u < H / 2; u++) {
+            uint64_t r0 = u * 2;
+            q5_unit2_h &un = out[u];
+            for (uint64_t ib = 0; ib < 36; ib++) {
+                const uint8_t *b0 = src + r0 * rb + ib * 22, *b1 = src + (r0 + 1) * rb + ib * 22;
+                memcpy(&un.d[ib][0], b0, 2); memcpy(&un.d[ib][1], b1, 2);
+                memcpy(&un.qh[ib][0], b0 + 2, 4); memcpy(&un.qh[ib][1], b1 + 2, 4);
+                for (uint64_t part = 0; part < 4; part++) {
+                    memcpy(&un.q[ib][part][0], b0 + 6 + part * 4, 4);
+                    memcpy(&un.q[ib][part][1], b1 + 6 + part * 4, 4);
+                }
+            }
+        }
+    }
+}
+}  // namespace
+
+static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt) {
+    const uint64_t tbytes = dense_tile_bytes(dense_fmt);
+    uint64_t cur = 0;
+    for (int i = 0; i < N_LAYERS; i++) {
+        const Layer &l = m->L[i];
+        const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) {
+            if (!dptrs[d]->t || dptrs[d]->t->type != GGUF_TYPE_Q8_0) continue;
+            cur = align_up(cur, 64);
+            cur += (dptrs[d]->rows() / 4) * (dptrs[d]->cols() / 256) * tbytes;
+        }
+    }
+    return align_up(cur, 4096);
+}
+
+static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, size_t errlen) {
+    const uint64_t tbytes = dense_tile_bytes(dense_fmt);
+    uint64_t cur = 0;
+    for (int i = 0; i < N_LAYERS; i++) {
+        Layer &l = m->L[i];
+        T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) {
+            if (!dptrs[d]->t || dptrs[d]->t->type != GGUF_TYPE_Q8_0) continue;
+            cur = align_up(cur, 64);
+            dptrs[d]->rp_off = cur;
+            cur += (dptrs[d]->rows() / 4) * (dptrs[d]->cols() / 256) * tbytes;
+        }
+    }
+    uint64_t total = align_up(cur, 4096);
+    id<MTLBuffer> dbuf = [m->dev newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
+    if (!dbuf) { snprintf(err, errlen, "cannot allocate %.2f GB repacked dense buffer", total / 1e9); return false; }
+    uint8_t *dst_base = (uint8_t *)dbuf.contents;
+    const uint8_t *src_base = m->streaming ? (const uint8_t *)m->weights.contents : m->f.base;
+    const bool streamed = m->streaming;
+    dispatch_apply(N_LAYERS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const Layer &l = m->L[i];
+        const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) {
+            const T *tp = dptrs[d];
+            if (!tp->t || tp->t->type != GGUF_TYPE_Q8_0) continue;
+            const uint8_t *src = src_base + (streamed ? tp->res_off : tp->file_off());
+            uint8_t *dst = dst_base + tp->rp_off;
+            if (dense_fmt == 1) repack_q8_to_q6(src, dst, tp->rows(), tp->cols());
+            else if (dense_fmt == 2) repack_q8_to_q4(src, dst, tp->rows(), tp->cols());
+            else repack_q8_0(src, dst, tp->rows(), tp->cols());
+        }
+    });
+    m->dense_repack_buf = dbuf;
+    m->has_repack_dense = true;
+    m->dense_in_ram = true;
+    m->repack_dense_fmt = dense_fmt;
+    return true;
+}
+
+int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen) {
+    uint32_t dense_fmt = 0;
+    if (dense_bits == 8) dense_fmt = 0;
+    else if (dense_bits == 6) dense_fmt = 1;
+    else if (dense_bits == 4) dense_fmt = 2;
+    else { snprintf(err, errlen, "unsupported --dense %d (expected 8, 6, or 4)", dense_bits); return -1; }
     ink_model *m = new ink_model();
     if (gguf_open(&m->f, gguf_path, err, errlen) != 0) { delete m; return -1; }
     if (!load_layout(m, err, errlen)) { gguf_close(&m->f); delete m; return -1; }
     std::string dst_path = out_path ? std::string(out_path) : (std::string(gguf_path) + ".inkx");
-    int ofd = open(dst_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (ofd < 0) { snprintf(err, errlen, "cannot create %s", dst_path.c_str()); gguf_close(&m->f); delete m; return -1; }
+    std::string tmp_path = dst_path + ".tmp." + std::to_string((long long)getpid());
+    int ofd = open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (ofd < 0) { snprintf(err, errlen, "cannot create %s", tmp_path.c_str()); gguf_close(&m->f); delete m; return -1; }
     fcntl(ofd, F_NOCACHE, 1);
-    fcntl(m->f.fd, F_NOCACHE, 1);
     uint64_t gu_max = 0;
-    for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, m->L[i].gate_up.row_bytes() * m->L[i].gate_up.rows());
-    InkxHeader hdr{};
-    memcpy(hdr.magic, "INKX0001", 8);
+    for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, repacked_expert_bytes(m->L[i].gate_up.t->type, false));
+    Inkx2Header hdr{};
+    memcpy(hdr.magic, "INKX0002", 8);
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
+    hdr.dense_fmt = dense_fmt;
     uint64_t cur = INKX_ALIGN;
+    const uint64_t tbytes = dense_tile_bytes(dense_fmt);
+    // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4).
     for (int i = 0; i < N_LAYERS; i++) {
-        uint64_t dn_b = m->L[i].down.row_bytes() * m->L[i].down.rows();
-        hdr.blob_bytes[i] = hdr.dn_off + dn_b;
+        Layer &l = m->L[i];
+        T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) {
+            if (!dptrs[d]->t || dptrs[d]->t->type != GGUF_TYPE_Q8_0) continue;
+            uint64_t bytes = (dptrs[d]->rows() / 4) * (dptrs[d]->cols() / 256) * tbytes;
+            cur = align_up(cur, 64);
+            hdr.dense_off[i][d] = cur;
+            hdr.dense_bytes[i][d] = bytes;
+            cur += bytes;
+        }
+    }
+    const uint64_t dense_end = cur;
+    cur = align_up(cur, INKX_ALIGN);
+    // Section 2: 16 KB-aligned repacked (gate_up + down) expert blobs.
+    for (int i = 0; i < N_LAYERS; i++) {
+        hdr.gu_bytes[i] = repacked_expert_bytes(m->L[i].gate_up.t->type, false);
+        hdr.dn_bytes[i] = repacked_expert_bytes(m->L[i].down.t->type, true);
+        hdr.blob_bytes[i] = hdr.dn_off + hdr.dn_bytes[i];
         hdr.expert_stride[i] = align_up(hdr.blob_bytes[i], INKX_ALIGN);
         hdr.layer_off[i] = cur;
         cur += 128ull * hdr.expert_stride[i];
     }
+    auto fail = [&](const char *msg) {
+        snprintf(err, errlen, "%s", msg);
+        close(ofd); unlink(tmp_path.c_str()); gguf_close(&m->f); delete m;
+        return -1;
+    };
     std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
     memcpy(hbuf.data(), &hdr, sizeof hdr);
-    if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) {
-        snprintf(err, errlen, "write failed for %s", dst_path.c_str());
-        close(ofd); gguf_close(&m->f); delete m; return -1;
+    if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) return fail("header write failed");
+
+    // Repack all 24 layers' dense attention tensors in parallel, then write sequentially in one pass.
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    if (dense_end > INKX_ALIGN) {
+        std::vector<uint8_t> dense_buf((size_t)(dense_end - INKX_ALIGN), 0);
+        uint8_t *dbase = dense_buf.data();
+        const uint8_t *fbase = m->f.base;
+        const Inkx2Header *hp = &hdr;
+        dispatch_apply(N_LAYERS, q, ^(size_t i) {
+            const Layer &l = m->L[i];
+            const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+            for (int d = 0; d < 9; d++) {
+                if (!hp->dense_bytes[i][d]) continue;
+                const uint8_t *src = fbase + dptrs[d]->file_off();
+                uint8_t *dst = dbase + (hp->dense_off[i][d] - INKX_ALIGN);
+                if (dense_fmt == 1) repack_q8_to_q6(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
+                else if (dense_fmt == 2) repack_q8_to_q4(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
+                else repack_q8_0(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
+            }
+        });
+        if (!pwrite_all(ofd, dense_buf.data(), dense_buf.size(), INKX_ALIGN)) return fail("dense write failed");
     }
-    std::vector<uint8_t> blob;
+
+    // Repack each layer's 128 experts in parallel into a single layer buffer, then write sequentially.
+    std::vector<uint8_t> layer_buf;
+    const uint8_t *fbase = m->f.base;
     for (int i = 0; i < N_LAYERS; i++) {
         const Layer &l = m->L[i];
-        uint64_t gu_b = l.gate_up.row_bytes() * l.gate_up.rows();
-        uint64_t dn_b = l.down.row_bytes() * l.down.rows();
-        blob.assign((size_t)hdr.expert_stride[i], 0);
-        for (uint64_t e = 0; e < 128; e++) {
-            if (!pread_all(m->f.fd, blob.data(), (size_t)gu_b, l.gate_up.file_off() + e * gu_b) ||
-                !pread_all(m->f.fd, blob.data() + hdr.dn_off, (size_t)dn_b, l.down.file_off() + e * dn_b) ||
-                !pwrite_all(ofd, blob.data(), (size_t)hdr.expert_stride[i], hdr.layer_off[i] + e * hdr.expert_stride[i])) {
-                snprintf(err, errlen, "pack failed at blk.%d expert %llu", i, (unsigned long long)e);
-                close(ofd); gguf_close(&m->f); delete m; return -1;
-            }
-        }
+        const uint64_t gu_b = l.gate_up.row_bytes() * l.gate_up.rows();
+        const uint64_t dn_b = l.down.row_bytes() * l.down.rows();
+        const uint64_t stride = hdr.expert_stride[i];
+        const uint64_t dn_off = hdr.dn_off;
+        const uint32_t gu_type = l.gate_up.t->type, dn_type = l.down.t->type;
+        const uint8_t *gu_base = fbase + l.gate_up.file_off();
+        const uint8_t *dn_base = fbase + l.down.file_off();
+        layer_buf.assign((size_t)(128ull * stride), 0);
+        uint8_t *lbase = layer_buf.data();
+        dispatch_apply(128, q, ^(size_t e) {
+            uint8_t *eb = lbase + (uint64_t)e * stride;
+            repack_gate_up_expert(gu_type, gu_base + (uint64_t)e * gu_b, eb);
+            repack_down_expert(dn_type, dn_base + (uint64_t)e * dn_b, eb + dn_off);
+        });
+        if (!pwrite_all(ofd, layer_buf.data(), layer_buf.size(), hdr.layer_off[i])) return fail("expert write failed");
     }
     close(ofd);
+    if (rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+        unlink(tmp_path.c_str());
+        snprintf(err, errlen, "cannot rename %s -> %s", tmp_path.c_str(), dst_path.c_str());
+        gguf_close(&m->f); delete m; return -1;
+    }
     gguf_close(&m->f);
     delete m;
     return 0;
+}
+
+int ink_pack_sidecar(const char *gguf_path, const char *out_path, char *err, size_t errlen) {
+    return ink_pack_sidecar_ex(gguf_path, out_path, 8, err, errlen);
 }
 
 // ------------------------------------------------------------------ session
@@ -846,6 +1448,45 @@ static void release_prefill_scratch(ink_session *s) {
     s->p_slots = s->p_mixed = s->p_msgs = s->p_xin = s->p_low = s->p_proj = s->p_qn = s->p_rel = nil;
     s->p_o = s->p_a = s->p_resid = s->p_y = s->p_router = s->p_ids = s->p_wts = s->p_counts = nil;
     s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = s->p_qh = nil;
+}
+
+static void refresh_res4(ink_session *s) {
+    if (!s || !s->m->has_mtl4) return;
+    if (@available(macOS 26.0, *)) {
+        if (!s->param4) s->param4 = [s->m->dev newBufferWithLength:(2u << 20) options:MTLResourceStorageModeShared];
+        id<MTLResidencySet> rs = s->s_res4;
+        if (!rs) {
+            MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+            rsd.initialCapacity = 192;
+            NSError *e = nil;
+            rs = [s->m->dev newResidencySetWithDescriptor:rsd error:&e];
+            if (!rs) return;
+            s->s_res4 = rs;
+        } else {
+            [rs removeAllAllocations];
+        }
+        auto add = [&](id<MTLBuffer> b) { if (b) [rs addAllocation:b]; };
+        add(s->param4);
+        add(s->b_tokens);
+        for (int k = 0; k < 4; k++) add(s->b_hb[k]);
+        add(s->b_slots); add(s->b_mixed); add(s->b_msgs); add(s->b_xin); add(s->b_low);
+        add(s->b_proj); add(s->b_qn); add(s->b_rel); add(s->b_o); add(s->b_resid); add(s->b_y);
+        add(s->b_router); add(s->b_ids); add(s->b_wts); add(s->b_counts); add(s->b_lists);
+        add(s->b_active); add(s->b_act); add(s->b_z); add(s->b_logits); add(s->b_rinv); add(s->b_att);
+        add(s->lm_part); add(s->argmax_tok); add(s->conv_buf); add(s->hist_buf); add(s->debug);
+        for (id<MTLBuffer> b : s->K) add(b);
+        for (id<MTLBuffer> b : s->V) add(b);
+        if (s->dr) {
+            add(s->dr->w); add(s->dr->w2_q4); add(s->dr->w2_q8); add(s->dr->joint_small);
+            add(s->d_feat); add(s->d_ctx); add(s->d_kvp); add(s->d_K); add(s->d_V); add(s->d_frnn);
+            add(s->d_h); add(s->d_a); add(s->d_qkv); add(s->d_q); add(s->d_o); add(s->d_y);
+            add(s->d_gu); add(s->d_act); add(s->d_hid); add(s->d_base); add(s->d_jconst);
+            add(s->d_st); add(s->d_lat); add(s->d_lg); add(s->d_part); add(s->d_tok); add(s->d_conf);
+            add(s->d_tpart); add(s->d_topk); add(s->d_tnodes); add(s->d_front);
+        }
+        [rs commit];
+        [rs requestResidency];
+    }
 }
 
 static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, char *err, size_t errlen) {
@@ -950,6 +1591,7 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
             s->b_att_ch = new_ch;
             s->b_att_L = new_L;
         }
+        refresh_res4(s);
     }
     return true;
 }
@@ -992,16 +1634,28 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
         }
     }
     if (!ensure_kv_cap(s, (uint32_t)std::min(max_ctx, 4096), 1u, err, errlen)) { delete s; return nullptr; }
+    refresh_res4(s);
     return s;
 }
 
-void ink_session_free(ink_session *s) { delete s; }
+void ink_session_free(ink_session *s) {
+    if (!s) return;
+    if (@available(macOS 26.0, *)) {
+        if (s->s_res4) [(id<MTLResidencySet>)s->s_res4 endResidency];
+    }
+    s->s_res4 = nil;
+    s->param4 = nil;
+    delete s;
+}
 
 void ink_session_reset(ink_session *s) {
     s->pos = 0;
     s->last_L = 0;
+    s->last_is_tree = false;
     s->pending_rb_keep = 0;
     s->pending_rb_L = 0;
+    s->pending_kv_compact = false;
+    s->pending_d_inject = false;
     s->needs_conv_zero = true;
     s->tok_hist.clear();
     s->prefix_epoch++;
@@ -1057,9 +1711,119 @@ struct Enc {
     id<MTLCommandBuffer> cb = nil;
     Profiler *prof = nullptr;
     bool auto_barrier = false;
+    // Metal 4 native encoding (macOS 26+): active when e4 != nil
+    id e4 = nil;
+    id at4 = nil;
+    uint8_t *p4_ptr = nullptr;
+    uint64_t p4_gpu = 0;
+    size_t p4_off = 0;
+    uint64_t w_gpu = 0;
+    int cb4_idx = 0;
+    double gpu4_kicked = 0.0;
+    bool kicked4 = false;
 
-    void barrier() { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+    id extra_res4[MAXB] = {nil};
+    int n_extra_res4 = 0;
+
+    void begin_mtl4(ink_session *s, const id *more_res = nullptr, int n_more = 0) {
+        if (@available(macOS 26.0, *)) {
+            id<MTL4CommandAllocator> al0 = m->alloc4[0], al1 = m->alloc4[1];
+            id<MTL4CommandBuffer> c4 = m->cb4[0];
+            id<MTL4ArgumentTable> at = m->at4;
+            [al0 reset]; [al1 reset];
+            [c4 beginCommandBufferWithAllocator:al0];
+            n_extra_res4 = 0;
+            if (s->s_res4) [c4 useResidencySet:(id<MTLResidencySet>)s->s_res4];
+            for (int i = 0; i < n_more && i < MAXB; i++) {
+                if (more_res[i]) {
+                    extra_res4[n_extra_res4++] = more_res[i];
+                    [c4 useResidencySet:(id<MTLResidencySet>)more_res[i]];
+                }
+            }
+            id<MTL4ComputeCommandEncoder> enc = [c4 computeCommandEncoder];
+            [enc setArgumentTable:at];
+            e4 = enc; at4 = at;
+            p4_ptr = (uint8_t *)s->param4.contents;
+            p4_gpu = s->param4.gpuAddress;
+            p4_off = 0;
+            w_gpu = m->weights.gpuAddress;
+            cb4_idx = 0; gpu4_kicked = 0.0; kicked4 = false;
+            auto_barrier = true;
+        }
+    }
+    void kick_mtl4(ink_session *s) {
+        if (@available(macOS 26.0, *)) {
+            if (kicked4) return;
+            id<MTL4ComputeCommandEncoder> enc = e4;
+            if (enc) { [enc endEncoding]; e4 = nil; }
+            id<MTL4CommandBuffer> c0 = m->cb4[0];
+            [c0 endCommandBuffer];
+            id<MTL4CommandQueue> q4 = m->q4;
+            double *gptr = &gpu4_kicked;
+            dispatch_semaphore_t sem = m->sem4;
+            MTL4CommitOptions *copts = [MTL4CommitOptions new];
+            [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                *gptr = fb.GPUEndTime - fb.GPUStartTime;
+                dispatch_semaphore_signal(sem);
+            }];
+            [q4 commit:&c0 count:1 options:copts];
+            kicked4 = true;
+            cb4_idx = 1;
+            id<MTL4CommandBuffer> c1 = m->cb4[1];
+            [c1 beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)m->alloc4[1]];
+            if (s->s_res4) [c1 useResidencySet:(id<MTLResidencySet>)s->s_res4];
+            for (int i = 0; i < n_extra_res4; i++) [c1 useResidencySet:(id<MTLResidencySet>)extra_res4[i]];
+            id<MTL4ComputeCommandEncoder> enc1 = [c1 computeCommandEncoder];
+            [enc1 setArgumentTable:(id<MTL4ArgumentTable>)at4];
+            [enc1 barrierAfterQueueStages:MTLStageDispatch
+                             beforeStages:MTLStageDispatch
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+            e4 = enc1;
+        }
+    }
+    bool commit_mtl4(double *gpu_sec, char *err, size_t errlen) {
+        if (@available(macOS 26.0, *)) {
+            id<MTL4ComputeCommandEncoder> enc = e4;
+            if (enc) { [enc endEncoding]; e4 = nil; }
+            id<MTL4CommandBuffer> c4 = m->cb4[cb4_idx];
+            [c4 endCommandBuffer];
+            id<MTL4CommandQueue> q4 = m->q4;
+            __block double gsec = 0.0;
+            __block NSError *ferr = nil;
+            dispatch_semaphore_t sem = m->sem4;
+            MTL4CommitOptions *copts = [MTL4CommitOptions new];
+            [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                gsec = fb.GPUEndTime - fb.GPUStartTime;
+                ferr = fb.error;
+                dispatch_semaphore_signal(sem);
+            }];
+            [q4 commit:&c4 count:1 options:copts];
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            if (kicked4) dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            if (ferr) {
+                if (err && errlen) snprintf(err, errlen, "GPU error: %s", ferr.localizedDescription.UTF8String ?: "unknown");
+                return false;
+            }
+            if (gpu_sec) *gpu_sec = gsec + gpu4_kicked;
+            return true;
+        }
+        return false;
+    }
+    void barrier() {
+        if (e4) {
+            if (@available(macOS 26.0, *))
+                [(id<MTL4ComputeCommandEncoder>)e4 barrierAfterEncoderStages:MTLStageDispatch
+                                                         beforeEncoderStages:MTLStageDispatch
+                                                           visibilityOptions:MTL4VisibilityOptionDevice];
+        } else {
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+    }
     void use(NSString *k) {
+        if (e4) {
+            if (@available(macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e4 setComputePipelineState:m->pso[k]];
+            return;
+        }
         if (prof) {
             if (e) [e endEncoding];
             MTLComputePassDescriptor *d = [MTLComputePassDescriptor computePassDescriptor];
@@ -1072,42 +1836,100 @@ struct Enc {
         }
         [e setComputePipelineState:m->pso[k]];
     }
-    void grid1(NSUInteger n, NSUInteger tg = 256) {
-        [e dispatchThreadgroups:MTLSizeMake((n + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-        if (auto_barrier) barrier();
+    void disp(MTLSize grid, MTLSize tg, bool bar = true) {
+        if (e4) {
+            if (@available(macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e4 dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        } else {
+            [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        }
+        if (bar && auto_barrier) barrier();
     }
-    void tgs(NSUInteger groups, NSUInteger threads) {
-        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-        if (auto_barrier) barrier();
+    void grid1(NSUInteger n, NSUInteger tg = 256, bool bar = true) {
+        disp(MTLSizeMake((n + tg - 1) / tg, 1, 1), MTLSizeMake(tg, 1, 1), bar);
     }
-    void tgs3(NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger tx) {
-        [e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
-        if (auto_barrier) barrier();
+    void tgs(NSUInteger groups, NSUInteger threads, bool bar = true) {
+        disp(MTLSizeMake(groups, 1, 1), MTLSizeMake(threads, 1, 1), bar);
     }
-    void w(const T &t, int idx) { [e setBuffer:m->weights offset:t.off() atIndex:idx]; }
-    void b(id<MTLBuffer> x, int idx, size_t off_floats = 0) { [e setBuffer:x offset:off_floats * 4 atIndex:idx]; }
-    template <class P> void p(const P &v, int idx) { [e setBytes:&v length:sizeof v atIndex:idx]; }
+    void tgs2(NSUInteger gx, NSUInteger gy, NSUInteger tx, bool bar = true) {
+        disp(MTLSizeMake(gx, gy, 1), MTLSizeMake(tx, 1, 1), bar);
+    }
+    void tgs3(NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger tx, bool bar = true) {
+        disp(MTLSizeMake(gx, gy, gz), MTLSizeMake(tx, 1, 1), bar);
+    }
+    void tgs_indirect(id<MTLBuffer> ind, size_t byte_off, NSUInteger tx, bool bar = true) {
+        if (e4) {
+            if (@available(macOS 26.0, *))
+                [(id<MTL4ComputeCommandEncoder>)e4 dispatchThreadgroupsWithIndirectBuffer:ind.gpuAddress + byte_off
+                                                                    threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+        } else {
+            [e dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:byte_off threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+        }
+        if (bar && auto_barrier) barrier();
+    }
+    void buf(id<MTLBuffer> x, size_t byte_off, int idx) {
+        if (e4) {
+            if (@available(macOS 26.0, *)) [(id<MTL4ArgumentTable>)at4 setAddress:x.gpuAddress + byte_off atIndex:idx];
+        } else {
+            [e setBuffer:x offset:byte_off atIndex:idx];
+        }
+    }
+    void w(const T &t, int idx) {
+        if (e4) {
+            if (@available(macOS 26.0, *)) [(id<MTL4ArgumentTable>)at4 setAddress:w_gpu + t.off() atIndex:idx];
+        } else {
+            [e setBuffer:m->weights offset:t.off() atIndex:idx];
+        }
+    }
+    void b(id<MTLBuffer> x, int idx, size_t off_floats = 0) { buf(x, off_floats * 4, idx); }
+    void bytes(const void *src, size_t len, int idx) {
+        if (e4) {
+            if (@available(macOS 26.0, *)) {
+                memcpy(p4_ptr + p4_off, src, len);
+                [(id<MTL4ArgumentTable>)at4 setAddress:p4_gpu + p4_off atIndex:idx];
+                p4_off = (p4_off + len + 15u) & ~size_t(15u);
+            }
+        } else {
+            [e setBytes:src length:len atIndex:idx];
+        }
+    }
+    template <class P> void p(const P &v, int idx) { bytes(&v, sizeof v, idx); }
 
-    // Segmented Q8_0 matvec (see mvs_q8_0). Inputs x[0..2]; epilogue buffers optional.
+    // Segmented Q8_0 matvec (see mvs_q8_0 / mvs_q8_rp). Inputs x[0..2]; epilogue buffers optional.
     void mvs(std::initializer_list<std::pair<const T *, std::pair<uint32_t, uint32_t>>> segs,   // tensor, (input, out_off)
              id<MTLBuffer> const x[3], const size_t xoff[3], id<MTLBuffer> y, size_t yoff, uint32_t ep = 0,
              const T *conv = nullptr, float scale = 0, id<MTLBuffer> state = nil, size_t soff = 0,
              id<MTLBuffer> resid = nil, id<MTLBuffer> yout = nil) {
         MvsParams pr{};
         uint32_t row = 0;
+        bool use_rp = m->has_repack_dense && (ep == 0 || ep == 2 || ep == 3);
         for (auto &sg : segs) {
             const T &t = *sg.first;
-            pr.seg[pr.nseg++] = Seg{row, (uint32_t)t.rows(), sg.second.first, sg.second.second, t.off()};
+            if (t.rp_off == UINT64_MAX || t.rows() % 4 != 0 || t.cols() % 256 != 0) use_rp = false;
+        }
+        for (auto &sg : segs) {
+            const T &t = *sg.first;
+            pr.seg[pr.nseg++] = Seg{row, (uint32_t)t.rows(), sg.second.first, sg.second.second, use_rp ? t.rp_off : t.off()};
             row += (uint32_t)t.rows();
             pr.cols = (uint32_t)t.cols();
             pr.row_bytes = t.row_bytes();
         }
         pr.total_rows = row; pr.ep = ep; pr.ep_scale = scale;
         pr.ep_conv_off = conv ? conv->off() : 0;
+        if (use_rp) {
+            use(k_mvs_rp(m->repack_dense_fmt));
+            buf(m->dense_repack_buf, 0, 0);
+            for (int k = 0; k < 3; k++) b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+            b(y, 4, yoff);
+            b(state ? state : y, 5, soff); b(resid ? resid : y, 6); b(yout ? yout : y, 7);
+            p(pr, 8);
+            buf(m->weights, 0, 9);
+            tgs((row / 4 + 3) / 4, 128);
+            return;
+        }
         bool r4 = true;
         for (uint32_t k = 0; k < pr.nseg; k++) r4 &= pr.seg[k].rows % 4 == 0;
         use(r4 ? @"mvs_q8_0_r4" : @"mvs_q8_0_r1");
-        [e setBuffer:m->weights offset:0 atIndex:0];
+        buf(m->weights, 0, 0);
         for (int k = 0; k < 3; k++) b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         b(y, 4, yoff);
         b(state ? state : y, 5, soff); b(resid ? resid : y, 6); b(yout ? yout : y, 7);
@@ -1126,7 +1948,7 @@ struct Enc {
             pr.ep = ep;
             uint32_t nparts = (pr.total_rows / 4 + 3) / 4;
             use(@"lm_head_q6_K");
-            [e setBuffer:m->weights offset:0 atIndex:0];
+            buf(m->weights, 0, 0);
             b(x, 1, xoff); b(logits, 2); b(part, 3); p(pr, 4);
             tgs(nparts, 128);
             return nparts;
@@ -1138,7 +1960,7 @@ struct Enc {
     }
     id<MTLBuffer> rinv = nil;
     void mixk(id<MTLBuffer> slots, const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq,
-              id<MTLBuffer> out, bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rinv_base = 15) {
+              id<MTLBuffer> out, bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rinv_base = 15, bool bar = true) {
         MixkParams pr{(uint32_t)idx.size(), nq, raw ? 1u : 0u, write_slot, norms.size() ? 1u : 0u, {0}, {0}, rinv_base, 0};
         for (size_t k = 0; k < idx.size(); k++) pr.idx[k] = (uint32_t)idx[k];
         int k = 0;
@@ -1147,17 +1969,17 @@ struct Enc {
         b(slots, 0); b(partial, 1);
         if (query) w(*query, 2); else b(partial, 2);
         b(out, 3); p(pr, 4);
-        [e setBuffer:m->weights offset:0 atIndex:5];
+        buf(m->weights, 0, 5);
         b(rinv, 6);
-        tgs(nq, 192);
+        tgs(nq, 576, bar);
     }
     void norm_rows(id<MTLBuffer> x, std::initializer_list<std::pair<uint32_t, const T *>> rows) {
         NormsParams pr{};
         int k = 0;
         for (auto &r : rows) { pr.row[k] = r.first; pr.norm_off[k] = r.second->off(); k++; }
         use(@"norm_rows");
-        b(x, 0); [e setBuffer:m->weights offset:0 atIndex:1]; p(pr, 2);
-        tgs(k, 192);
+        b(x, 0); buf(m->weights, 0, 1); p(pr, 2);
+        tgs(k, 576);
     }
     void ctrl(const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
               id<MTLBuffer> M, std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
@@ -1177,16 +1999,16 @@ struct Enc {
         k = 0; for (uint32_t r : minv) pr.minv[k++] = r;
         k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
         use(@"ctrl_down");
-        [e setBuffer:m->weights offset:0 atIndex:0]; b(X, 1); b(M, 2); b(low, 3); p(pr, 4); b(rinv, 5);
+        buf(m->weights, 0, 0); b(X, 1); b(M, 2); b(low, 3); p(pr, 4); b(rinv, 5);
         tgs(pr.nslot * 64 / 4, 128);
         use(@"ctrl_up");
-        [e setBuffer:m->weights offset:0 atIndex:0]; b(X, 1); b(M, 2); b(low, 3); b(out, 4); p(pr, 5);
-        [e dispatchThreadgroups:MTLSizeMake((H + 63) / 64, pr.nslot, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        buf(m->weights, 0, 0); b(X, 1); b(M, 2); b(low, 3); b(out, 4); p(pr, 5);
+        tgs2((H + 63) / 64, pr.nslot, 128);
         NormsParams np{};
         for (uint32_t j = 0; j < pr.nslot; j++) { np.row[j] = pr.orow[j]; np.norm_off[j] = pr.norm_off[j]; }
         use(@"norm_rows");
-        b(out, 0); [e setBuffer:m->weights offset:0 atIndex:1]; p(np, 2);
-        tgs(pr.nslot, 192);
+        b(out, 0); buf(m->weights, 0, 1); p(np, 2);
+        tgs(pr.nslot, 576);
     }
 };
 
@@ -1229,7 +2051,15 @@ static void record_profile(ink_session *s, const Profiler &prof) {
 }
 
 static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off = 0);
-static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos);
+static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path = nullptr);
+
+static void flush_pending_dspark(Enc &E, ink_session *s) {
+    if (!s->pending_d_inject) return;
+    if (s->dr && s->pending_d_keep > 0) {
+        dspark_inject(E, s, s->pending_d_keep, s->pending_d_pos, s->pending_d_path);
+    }
+    s->pending_d_inject = false;
+}
 
 static void flush_pending_conv(Enc &E, ink_session *s) {
     const uint32_t nv = (uint32_t)s->m->schedule.size();
@@ -1240,13 +2070,31 @@ static void flush_pending_conv(Enc &E, ink_session *s) {
         E.grid1(total_f4, 256);
         s->needs_conv_zero = false;
         s->pending_rb_keep = 0;
-    } else if (s->pending_rb_keep > 0) {
-        ConvRbParams pr{nv, (uint32_t)s->pending_rb_keep, (uint32_t)s->pending_rb_L,
-                        (uint32_t)CONV_VISIT_FLOATS, (uint32_t)HIST_VISIT_FLOATS, 0};
-        E.use(@"conv_rollback");
-        E.b(s->conv_buf, 0); E.b(s->hist_buf, 1); E.p(pr, 2);
-        E.tgs(nv, 256);
-        s->pending_rb_keep = 0;
+        s->pending_kv_compact = false;
+        s->pending_d_inject = false;
+    } else {
+        if (s->pending_rb_keep > 0) {
+            ConvRbParams pr{nv, (uint32_t)s->pending_rb_L, (uint32_t)CONV_VISIT_FLOATS, (uint32_t)HIST_VISIT_FLOATS,
+                            {s->pending_rb_hidx[0], s->pending_rb_hidx[1], s->pending_rb_hidx[2]}, 0};
+            E.use(@"conv_rollback");
+            E.b(s->conv_buf, 0); E.b(s->hist_buf, 1); E.p(pr, 2);
+            E.tgs(nv, 256);
+            s->pending_rb_keep = 0;
+        }
+        if (s->pending_kv_compact) {
+            uint32_t head_u2 = (uint32_t)(kv_head_bytes(s->kv_fmt) / 8);
+            E.use(@"kv_compact_visit");
+            for (size_t vi = 0; vi < s->m->schedule.size(); vi++) {
+                const bool global = is_global(s->m->schedule[vi].layer);
+                KvCompParams kp{s->pending_kv_pos, global ? 0u : (uint32_t)RING,
+                                global ? s->kv_cap : (uint32_t)RING, s->pending_kv_keep, head_u2, 0u, {0}};
+                for (uint32_t k = 0; k < s->pending_kv_keep; k++) kp.path[k] = s->pending_kv_path[k];
+                E.b(s->K[vi], 0); E.b(s->V[vi], 1); E.p(kp, 2);
+                E.tgs(8, 64, vi + 1 == s->m->schedule.size());
+            }
+            s->pending_kv_compact = false;
+        }
+        flush_pending_dspark(E, s);
     }
 }
 
@@ -1256,11 +2104,14 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
     if (s->pos >= s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     if (!ensure_kv_cap(s, (uint32_t)s->pos + 1u, 1u, err, errlen)) return -1;
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling;
+        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
-        if (profiling) {
+        if (use_mtl4) {
+            E.begin_mtl4(s);
+        } else if (profiling) {
             if (!ensure_profiler(s, err, errlen)) return -1;
             prof.samples = s->samples;
             E.prof = &prof;
@@ -1281,6 +2132,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         bool kicked_run = false;
         const int split_k = cb_split_visits();
         auto kick_cb = [&]() {
+            if (use_mtl4) { E.kick_mtl4(s); visits_in_cb = 0; kicked_run = true; return; }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             inflight_cbs.push_back(cb);
@@ -1291,6 +2143,11 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             kicked_run = true;
         };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (use_mtl4) {
+                if (!E.commit_mtl4(&gpu_total, err, errlen)) return false;
+                s->gpu_seconds = gpu_total;
+                return true;
+            }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
@@ -1350,7 +2207,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
             const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
                     *nv = global ? &l.v_inp_norm : &l.attn_norm;
-            if (bank) E.mixk(s->slots, blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->mixed, i == 0, write_slot, {}, RI_MIXED);
+            if (bank) E.mixk(s->slots, blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->mixed, i == 0, write_slot, {}, RI_MIXED, false);
             else if (global) E.mixk(s->slots, blocks, h, &l.attn_res_query, 3, s->mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
             else E.mixk(s->slots, blocks, h, i ? &l.attn_res_query : nullptr, 1, s->mixed, i == 0, write_slot, {nq}, RI_MIXED);
             if (write_slot >= 0) blocks.push_back(write_slot);
@@ -1382,7 +2239,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             QkvParams qp{pos, global ? 1u : 0u, global ? pos : pos % RING, tau, global ? dconv : sconv, kv_stride,
                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
             E.use(k_kv(@"qkv_post", s->kv_fmt));
-            [E.e setBuffer:m->weights offset:0 atIndex:0];
+            E.buf(m->weights, 0, 0);
             E.b(s->proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->qn, 5); E.b(s->rel, 6); E.p(qp, 7);
             E.tgs(136, 32);
 
@@ -1395,7 +2252,7 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 E.use(k_kv(@"attn_split", s->kv_fmt));
                 E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
                 E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7);
-                [E.e dispatchThreadgroups:MTLSizeMake(8, nch, 1) threadsPerThreadgroup:MTLSizeMake(96, 1, 1)];
+                E.tgs2(8, nch, 96);
                 if (nch > 1) {
                     E.use(@"attn_combine");
                     E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
@@ -1425,8 +2282,8 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             // MoE: router, gate/up (+top-8, SwiGLU), down (+weights, post conv, residual)
             E.use(@"mv_f32");
             uint32_t rc[2] = {128, (uint32_t)H};
-            E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); [E.e setBytes:rc length:sizeof rc atIndex:3];
-            E.tgs(128, 32);
+            E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); E.bytes(rc, sizeof rc, 3);
+            E.tgs(64, 64);
             uint32_t slot_map[128] = {0};
             const bool streamed = !l.pinned;
             if (streamed) {
@@ -1442,20 +2299,29 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 E.cb = cb;
                 if (!E.prof) E.e = [cb computeCommandEncoder];
             }
-            MoeParams gp{FF, H, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, streamed ? 1u : 0u};
-            E.use(k_gate_up(l.gate_up.t->type));
-            if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+            const bool rp_moe = !streamed && m->has_repack_moe;
+            MoeParams gp{FF, H, l.gate_up.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                         0, 0, streamed ? 1u : 0u};
+            E.use(k_gate_up(l.gate_up.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, 0, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            else E.w(l.gate_up, 0);
             E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
-            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:6]; else E.p(dummy_slot, 6);
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 6); else E.p(dummy_slot, 6);
             E.tgs(TOP_K * FF / 8, 128);
             const int nh = next_h();
-            MoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-            E.use(k_down(l.down.t->type));
-            if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+            MoeParams dp{FF, FF, l.down.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                         l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+            E.use(k_down(l.down.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            else E.w(l.down, 0);
             E.b(s->act, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
             E.b(cs, 6, s_f); E.b(s->resid, 7);
-            [E.e setBuffer:m->weights offset:0 atIndex:8];
-            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:9]; else E.p(dummy_slot, 9);
+            E.buf(m->weights, 0, 8);
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 9); else E.p(dummy_slot, 9);
             E.tgs(H / 8, 128);
             cur = nh;
             if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, 1);
@@ -1493,23 +2359,41 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
 // ------------------------------------------------------------------ batched forward
 
 // Runs up to MAXB tokens through the model in one pass, starting at the session position.
-// Logits for every token are in ink_batch_logits. The conv inputs are recorded so that
-// ink_rollback can keep only a prefix of the batch (speculative verify).
-int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t errlen) {
+// When `parent != nullptr`, tokens form a rooted tree (`parent[0] == -1`, `0 <= parent[t] < t`).
+static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *parent, int n, char *err, size_t errlen) {
     ink_model *m = s->m;
     if (n < 1 || n > MAXB) { snprintf(err, errlen, "batch of %d tokens (1..%d)", n, MAXB); return -1; }
     if (s->pos + n > s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     for (int i = 0; i < n; i++)
         if (tokens[i] < 0 || tokens[i] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[i]); return -1; }
+    const bool is_tree = parent != nullptr;
+    uint32_t t_depth[16] = {0}, t_mask[16] = {0}, t_anc[16] = {0};
+    if (is_tree) {
+        if (parent[0] != -1) { snprintf(err, errlen, "tree root parent[0] must be -1"); return -1; }
+        t_depth[0] = 0; t_mask[0] = 1u; t_anc[0] = 0u | (1u << 8) | (2u << 16);
+        for (int t = 1; t < n; t++) {
+            int p = parent[t];
+            if (p < 0 || p >= t) { snprintf(err, errlen, "invalid tree parent[%d]=%d", t, p); return -1; }
+            t_depth[t] = t_depth[p] + 1u;
+            t_mask[t] = t_mask[p] | (1u << (uint32_t)t);
+            uint32_t i1 = 3u + (uint32_t)p;
+            uint32_t i2 = (parent[p] >= 0) ? (3u + (uint32_t)parent[p]) : 2u;
+            uint32_t i3 = (i2 >= 3u) ? ((parent[i2 - 3u] >= 0) ? (3u + (uint32_t)parent[i2 - 3u]) : 2u) : (i2 - 1u);
+            t_anc[t] = i3 | (i2 << 8) | (i1 << 16);
+        }
+    }
     if (!ensure_kv_cap(s, (uint32_t)(s->pos + n), (uint32_t)n, err, errlen)) return -1;
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling;
+        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
-        if (profiling) {
+        if (use_mtl4) {
+            E.begin_mtl4(s);
+        } else if (profiling) {
             if (!ensure_profiler(s, err, errlen)) return -1;
             prof.samples = s->samples;
             E.prof = &prof;
@@ -1517,12 +2401,12 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.e = [cb computeCommandEncoder];
         }
         E.rinv = s->b_rinv;
-        auto W0 = [&](int idx) { [E.e setBuffer:m->weights offset:0 atIndex:idx]; };
+        auto W0 = [&](int idx) { E.buf(m->weights, 0, idx); };
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
         const uint32_t S4 = 4 * H;    // token stride of the [L][4][H] buffers
 
         auto mixb = [&](const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq, id<MTLBuffer> out,
-                        bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rbase) {
+                        bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rbase, bool bar = true) {
             MixbParams pr{(uint32_t)idx.size(), nq, raw ? 1u : 0u, write_slot, norms.size() ? 1u : 0u, {0}, {0}, rbase, B};
             for (size_t k = 0; k < idx.size(); k++) pr.idx[k] = (uint32_t)idx[k];
             int k = 0;
@@ -1531,7 +2415,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.b(s->b_slots, 0); E.b(partial, 1);
             if (query) E.w(*query, 2); else E.b(partial, 2);
             E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->b_rinv, 6);
-            [E.e dispatchThreadgroups:MTLSizeMake(nq, L, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            E.tgs2(nq, L, 576, bar);
         };
         auto ctrlb = [&](const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
                          std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
@@ -1551,16 +2435,16 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             pr.xts = S4; pr.mts = S4; pr.ots = S4;
             E.use(@"ctrl_down_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
-            [E.e dispatchThreadgroups:MTLSizeMake(pr.nslot * 64 / 4, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            E.tgs2(pr.nslot * 64 / 4, L, 128);
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
-            [E.e dispatchThreadgroups:MTLSizeMake((H + 63) / 64, pr.nslot, L) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            E.tgs3((H + 63) / 64, pr.nslot, L, 128);
             NormsbParams np{};
             for (uint32_t j = 0; j < pr.nslot; j++) { np.row[j] = pr.orow[j]; np.norm_off[j] = pr.norm_off[j]; }
             np.tstride = S4;
             E.use(@"norm_rows_b");
             E.b(out, 0); W0(1); E.p(np, 2);
-            [E.e dispatchThreadgroups:MTLSizeMake(pr.nslot, L, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            E.tgs2(pr.nslot, L, 576);
         };
         // segmented matmul over the batch; inputs (buffer, float offset, token stride)
         struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
@@ -1570,16 +2454,32 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                         id<MTLBuffer> hist = nil, size_t hoff = 0) {
             MvsbParams pr{};
             uint32_t row = 0;
+            bool use_rp = m->has_repack_dense && (ep == 0 || ep == 2 || ep == 3);
+            for (auto &sg : segs) {
+                const T &tt = *sg.first;
+                if (tt.rp_off == UINT64_MAX || tt.rows() % 4 != 0 || tt.cols() % 256 != 0) use_rp = false;
+            }
             for (auto &sg : segs) {           // segments start on 16-row boundaries (one input per threadgroup)
                 const T &tt = *sg.first;
-                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, tt.off()};
+                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, use_rp ? tt.rp_off : tt.off()};
                 row += ((uint32_t)tt.rows() + 15) / 16 * 16;
                 pr.cols = (uint32_t)tt.cols(); pr.row_bytes = tt.row_bytes();
             }
             pr.total_rows = row; pr.ep = ep; pr.ep_scale = scale; pr.ep_conv_off = conv ? conv->off() : 0; pr.L = L;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
+            if (is_tree) { pr.is_tree = 1u; memcpy(pr.anc, t_anc, sizeof t_anc); }
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            if (use_rp) {
+                E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
+                E.buf(m->dense_repack_buf, 0, 0);
+                for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
+                E.b(y, 4); E.b(state ? state : y, 5, soff); E.b(resid ? resid : y, 6); E.b(yout ? yout : y, 7);
+                E.p(pr, 8); E.b(hist ? hist : y, 9, hoff);
+                W0(10);
+                E.tgs(row / tg_rows, 128);
+                return;
+            }
             E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
             W0(0);
             for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
@@ -1597,6 +2497,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
         bool kicked_run = false;
         const int split_k = cb_split_visits();
         auto kick_cb = [&]() {
+            if (use_mtl4) { E.kick_mtl4(s); visits_in_cb = 0; kicked_run = true; return; }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             inflight_cbs.push_back(cb);
@@ -1607,6 +2508,11 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             kicked_run = true;
         };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (use_mtl4) {
+                if (!E.commit_mtl4(&gpu_total, err, errlen)) return false;
+                s->gpu_seconds = gpu_total;
+                return true;
+            }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
@@ -1660,7 +2566,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
             const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
                     *nv = global ? &l.v_inp_norm : &l.attn_norm;
-            if (bank) mixb(blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->b_mixed, i == 0, write_slot, {}, RI_MIXED);
+            if (bank) mixb(blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->b_mixed, i == 0, write_slot, {}, RI_MIXED, false);
             else if (global) mixb(blocks, h, &l.attn_res_query, 3, s->b_mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
             else mixb(blocks, h, i ? &l.attn_res_query : nullptr, 1, s->b_mixed, i == 0, write_slot, {nq}, RI_MIXED);
             if (write_slot >= 0) blocks.push_back(write_slot);
@@ -1685,7 +2591,9 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
 
             const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
             QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
-                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
+                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off(),
+                          is_tree ? 1u : 0u, 0u, {0}, {0}};
+            if (is_tree) { memcpy(qp.depth, t_depth, sizeof t_depth); memcpy(qp.anc, t_anc, sizeof t_anc); }
             E.use(k_kv(@"qkv_post_b", s->kv_fmt));
             W0(0); E.b(s->b_proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->b_qn, 5); E.b(s->b_rel, 6);
             E.p(qp, 7); E.b(hs, 8, hs_base);
@@ -1695,16 +2603,18 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                 const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
                 const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
                 const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1u) / ch, nch = c1 - c0 + 1u;
-                AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride};
+                AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride,
+                              is_tree ? 1u : 0u, 0u, {0}, {0}};
+                if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
                 const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
                 E.use(k_kv(@"attn_split_b", s->kv_fmt));
                 E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
                 E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
-                [E.e dispatchThreadgroups:MTLSizeMake(8, nch, qgroups) threadsPerThreadgroup:MTLSizeMake(sgs * 32, 1, 1)];
+                E.tgs3(8, nch, qgroups, sgs * 32);
                 if (nch > 1) {
                     E.use(@"attn_combine_b");
                     E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
-                    [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    E.tgs2(N_HEAD, L, 128);
                 }
             }
             {
@@ -1724,7 +2634,7 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
 
             E.use(@"mv_f32_b");
             uint32_t rp[4] = {128, (uint32_t)H, L, S4};
-            E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); [E.e setBytes:rp length:sizeof rp atIndex:3];
+            E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
             E.tgs(32, 128);
             E.use(@"route_group_b");
             E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
@@ -1742,23 +2652,34 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
                 if (!E.prof) E.e = [cb computeCommandEncoder];
             }
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
-            MoeParams gp{FF, H, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, streamed ? 1u : 0u};
-            E.use(k_gate_up_b(l.gate_up.t->type));
-            if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+            const bool rp_moe = !streamed && m->has_repack_moe;
+            MoeParams gp{FF, H, l.gate_up.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                         0, 0, streamed ? 1u : 0u};
+            E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, 0, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            else E.w(l.gate_up, 0);
             E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
-            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:8]; else E.p(dummy_slot, 8);
-            [E.e dispatchThreadgroups:MTLSizeMake(maxact, FF / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            MoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-            E.use(k_down_b(l.down.t->type));
-            if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
+            E.tgs2(maxact, FF / 8, 128);
+            MoeParams dp{FF, FF, l.down.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                         l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+            E.use(k_down_b(l.down.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
-            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
-            [E.e dispatchThreadgroups:MTLSizeMake(maxact, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
+            E.tgs2(maxact, H / 8, 128);
             const int nh = next_h();
+            MoecParams mc{L, is_tree ? 1u : 0u, {0}};
+            if (is_tree) memcpy(mc.anc, t_anc, sizeof t_anc);
             E.use(@"moe_combine_b");
             E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->b_hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->b_resid, 5);
-            W0(6); E.b(hs, 7, h_f); E.p(L, 8);
+            W0(6); E.b(hs, 7, h_f); E.p(mc, 8);
             E.grid1(H);
             cur = nh;
             if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->b_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L);
@@ -1791,15 +2712,30 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(L, 1024);
         }
-        if (s->dr) { dspark_tap(E, s, s->b_y, S4, 3, L); dspark_inject(E, s, L, pos); }
+        if (s->dr) {
+            dspark_tap(E, s, s->b_y, S4, 3, L);
+            if (!is_tree) dspark_inject(E, s, L, pos);
+        }
         if (!flush_cb(UINT64_MAX)) return -1;
         s->gpu_seconds = gpu_total;
         s->last_pos = s->pos;
         s->last_L = n;
-        s->pos += n;
-        s->tok_hist.insert(s->tok_hist.end(), tokens, tokens + n);
+        s->last_is_tree = is_tree;
+        if (!is_tree) {
+            s->pos += n;
+            s->tok_hist.insert(s->tok_hist.end(), tokens, tokens + n);
+        }
     }
     return 0;
+}
+
+int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t errlen) {
+    return forward_impl(s, tokens, nullptr, n, err, errlen);
+}
+
+int ink_forward_tree(ink_session *s, const int32_t *tokens, const int32_t *parent, int n, char *err, size_t errlen) {
+    if (!parent) { snprintf(err, errlen, "ink_forward_tree requires parent array"); return -1; }
+    return forward_impl(s, tokens, parent, n, err, errlen);
 }
 
 const float *ink_batch_logits(const ink_session *s) { return (const float *)s->b_logits.contents; }
@@ -1817,9 +2753,59 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
     if (keep == s->last_L) return 0;
     s->pending_rb_keep = keep;
     s->pending_rb_L = s->last_L;
+    s->pending_rb_hidx[0] = (uint32_t)keep;
+    s->pending_rb_hidx[1] = (uint32_t)keep + 1u;
+    s->pending_rb_hidx[2] = (uint32_t)keep + 2u;
     s->pos = s->last_pos + keep;
     s->tok_hist.resize((size_t)s->pos);
     s->last_L = 0;
+    return 0;
+}
+
+// Commit an accepted path `path[0..n_keep-1]` from the last ink_forward_tree pass.
+int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err, size_t errlen) {
+    if (!s->last_is_tree || s->last_L < 1) { snprintf(err, errlen, "ink_rollback_tree with no active tree pass"); return -1; }
+    if (n_keep < 1 || n_keep > s->last_L || n_keep > 8 || path[0] != 0) {
+        snprintf(err, errlen, "invalid tree path (n_keep=%d, last_L=%d)", n_keep, s->last_L);
+        return -1;
+    }
+    const int32_t *btoks = (const int32_t *)s->b_tokens.contents;
+    bool need_compact = false;
+    for (int k = 0; k < n_keep; k++) {
+        if (path[k] < 0 || path[k] >= s->last_L || (k > 0 && path[k] <= path[k - 1])) {
+            snprintf(err, errlen, "invalid tree path[%d]=%d", k, path[k]);
+            return -1;
+        }
+        if (path[k] != k) need_compact = true;
+    }
+    int last_idx = path[n_keep - 1];
+    int32_t *am = (int32_t *)s->argmax_tok.contents;
+    am[0] = am[last_idx];
+    if (!s->greedy_only && last_idx > 0)
+        memcpy(s->logits.contents, (const float *)s->b_logits.contents + (size_t)last_idx * INK_VOCAB,
+               (size_t)INK_VOCAB * sizeof(float));
+    // Conv rollback: restore state to the last 3 tokens along the accepted path (always deferred since tree didn't mutate state).
+    s->pending_rb_keep = n_keep;
+    s->pending_rb_L = s->last_L;
+    s->pending_rb_hidx[2] = 3u + (uint32_t)path[n_keep - 1];
+    s->pending_rb_hidx[1] = n_keep >= 2 ? (3u + (uint32_t)path[n_keep - 2]) : 2u;
+    s->pending_rb_hidx[0] = n_keep >= 3 ? (3u + (uint32_t)path[n_keep - 3]) : (n_keep == 2 ? 2u : 1u);
+    if (need_compact) {
+        s->pending_kv_compact = true;
+        s->pending_kv_pos = (uint32_t)s->last_pos;
+        s->pending_kv_keep = (uint32_t)n_keep;
+        for (int k = 0; k < n_keep; k++) s->pending_kv_path[k] = (uint32_t)path[k];
+    }
+    if (s->dr) {
+        s->pending_d_inject = true;
+        s->pending_d_pos = (uint32_t)s->last_pos;
+        s->pending_d_keep = (uint32_t)n_keep;
+        for (int k = 0; k < n_keep; k++) s->pending_d_path[k] = (uint32_t)path[k];
+    }
+    for (int k = 0; k < n_keep; k++) s->tok_hist.push_back(btoks[path[k]]);
+    s->pos = s->last_pos + n_keep;
+    s->last_L = 0;
+    s->last_is_tree = false;
     return 0;
 }
 
@@ -1848,10 +2834,18 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, (size_t)n * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = new_cb(m);
-        Enc E{m, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], cb, nullptr, true};
+        const bool use_mtl4 = m->has_mtl4 && !m->streaming;
+        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
+        Enc E{m, nil, cb, nullptr, true};
+        if (use_mtl4) {
+            id more[MAXB] = {nil};
+            for (int t = 1; t < n; t++) more[t - 1] = sessions[t]->s_res4;
+            E.begin_mtl4(s, more, n - 1);
+        } else {
+            E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        }
         E.rinv = s->b_rinv;
-        auto W0 = [&](int idx) { [E.e setBuffer:m->weights offset:0 atIndex:idx]; };
+        auto W0 = [&](int idx) { E.buf(m->weights, 0, idx); };
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
         const uint32_t S4 = 4 * H;
 
@@ -1865,7 +2859,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.b(s->b_slots, 0); E.b(partial, 1);
             if (query) E.w(*query, 2); else E.b(partial, 2);
             E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->b_rinv, 6);
-            E.tgs3(nq, L, 1, 192);
+            E.tgs3(nq, L, 1, 576);
         };
         auto ctrlb = [&](const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
                          std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
@@ -1888,22 +2882,27 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.tgs3(pr.nslot * 64 / 4, L, 1, 128);
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
-            E.tgs3((H + 63) / 64, pr.nslot, L, 64);
+            E.tgs3((H + 63) / 64, pr.nslot, L, 128);
             NormsbParams np{};
             for (uint32_t j = 0; j < pr.nslot; j++) { np.row[j] = pr.orow[j]; np.norm_off[j] = pr.norm_off[j]; }
             np.tstride = S4;
             E.use(@"norm_rows_b");
             E.b(out, 0); W0(1); E.p(np, 2);
-            E.tgs3(pr.nslot, L, 1, 192);
+            E.tgs3(pr.nslot, L, 1, 576);
         };
         struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
         auto mvsb = [&](std::initializer_list<std::pair<const T *, std::pair<uint32_t, uint32_t>>> segs, const In (&x)[3],
                         id<MTLBuffer> y, uint32_t yts, uint32_t ep, id<MTLBuffer> yout = nil) {
             MvsbParams pr{};
             uint32_t row = 0;
+            bool use_rp = m->has_repack_dense && (ep == 0);
             for (auto &sg : segs) {
                 const T &tt = *sg.first;
-                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, tt.off()};
+                if (tt.rp_off == UINT64_MAX || tt.rows() % 4 != 0 || tt.cols() % 256 != 0) use_rp = false;
+            }
+            for (auto &sg : segs) {
+                const T &tt = *sg.first;
+                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, use_rp ? tt.rp_off : tt.off()};
                 row += ((uint32_t)tt.rows() + 15) / 16 * 16;
                 pr.cols = (uint32_t)tt.cols(); pr.row_bytes = tt.row_bytes();
             }
@@ -1911,6 +2910,15 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            if (use_rp) {
+                E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
+                E.buf(m->dense_repack_buf, 0, 0);
+                for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
+                E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(yout ? yout : y, 7);
+                E.p(pr, 8); E.b(y, 9); W0(10);
+                E.tgs(row / tg_rows, 128);
+                return;
+            }
             E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
             W0(0);
             for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
@@ -1928,6 +2936,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         bool kicked_run = false;
         const int split_k = cb_split_visits();
         auto kick_cb = [&]() {
+            if (use_mtl4) { E.kick_mtl4(s); visits_in_cb = 0; kicked_run = true; return; }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             inflight_cbs.push_back(cb);
@@ -1938,6 +2947,9 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             kicked_run = true;
         };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (use_mtl4) {
+                return E.commit_mtl4(&gpu_total, err, errlen);
+            }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
@@ -2090,7 +3102,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
 
             E.use(@"mv_f32_b");
             uint32_t rp[4] = {128, (uint32_t)H, L, S4};
-            E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); [E.e setBytes:rp length:sizeof rp atIndex:3];
+            E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
             E.tgs(32, 128);
             E.use(@"route_group_b");
             E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
@@ -2108,28 +3120,38 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
-            MoeParams gp{FF, H, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), 0, 0, streamed ? 1u : 0u};
-            E.use(k_gate_up_b(l.gate_up.t->type));
-            if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+            const bool rp_moe = !streamed && m->has_repack_moe;
+            MoeParams gp{FF, H, l.gate_up.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                         0, 0, streamed ? 1u : 0u};
+            E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, 0, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            else E.w(l.gate_up, 0);
             E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
-            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:8]; else E.p(dummy_slot, 8);
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
             E.tgs3(maxact, FF / 8, 1, 128);
-            MoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-            E.use(k_down_b(l.down.t->type));
-            if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+            MoeParams dp{FF, FF, l.down.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                         l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+            E.use(k_down_b(l.down.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
-            if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
             E.tgs3(maxact, H / 8, 1, 128);
 
             const int nh = next_h();
+            MoecParams mc1{1u, 0u, {0}};
             E.auto_barrier = false;
             E.use(@"moe_combine_b");
             for (int t = 0; t < n; t++) {
                 E.b(s->b_z, 0, (size_t)t * 8 * H); E.b(s->b_wts, 1, (size_t)t * 8);
                 E.b(s->b_hb[nh], 2, (size_t)t * H); E.p(dp, 3);
                 E.b(sessions[t]->conv_buf, 4, s_f); E.b(s->b_resid, 5, (size_t)t * H);
-                W0(6); E.b(sessions[t]->hist_buf, 7, h_f); E.p(one, 8);
+                W0(6); E.b(sessions[t]->hist_buf, 7, h_f); E.p(mc1, 8);
                 E.grid1(H);
             }
             E.auto_barrier = true;
@@ -2202,8 +3224,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = (uint32_t)s->p_cap, S4 = 4 * H;
         memcpy(s->p_tokens.contents, tokens, n * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        id<MTLCommandBuffer> cb = new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
         if (profiling) {
@@ -2213,15 +3235,15 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         } else {
             E.e = [cb computeCommandEncoder];
         }
-        auto W0 = [&](int idx) { [E.e setBuffer:m->weights offset:0 atIndex:idx]; };
-        auto grid2 = [&](NSUInteger gx, NSUInteger gy, NSUInteger tx) {
-            [E.e dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+        auto W0 = [&](int idx) { E.buf(m->weights, 0, idx); };
+        auto grid2 = [&](NSUInteger gx, NSUInteger gy, NSUInteger tx, bool bar = true) {
+            E.tgs2(gx, gy, tx, bar);
         };
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
         const uint32_t ttiles = (L + 31) / 32;
 
         auto mixb = [&](const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq, id<MTLBuffer> out,
-                        bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rbase) {
+                        bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rbase, bool bar = true) {
             MixbParams pr{(uint32_t)idx.size(), nq, raw ? 1u : 0u, write_slot, norms.size() ? 1u : 0u, {0}, {0}, rbase, B};
             for (size_t k = 0; k < idx.size(); k++) pr.idx[k] = (uint32_t)idx[k];
             int k = 0;
@@ -2230,7 +3252,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.b(s->p_slots, 0); E.b(partial, 1);
             if (query) E.w(*query, 2); else E.b(partial, 2);
             E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->p_rinv, 6);
-            grid2(nq, L, 192);
+            grid2(nq, L, 576, bar);
         };
         struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
         auto gemm = [&](const std::vector<std::pair<const T *, std::pair<uint32_t, uint32_t>>> &segs, const In (&x)[3],
@@ -2281,13 +3303,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 grid2(cp.nslot * 64 / 4, L, 128);
                 E.use(@"ctrl_up_b");
                 W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.b(out, 4); E.p(cp, 5);
-                [E.e dispatchThreadgroups:MTLSizeMake((H + 63) / 64, cp.nslot, L) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                E.tgs3((H + 63) / 64, cp.nslot, L, 128);
                 NormsbParams np{};
                 for (uint32_t j = 0; j < cp.nslot; j++) { np.row[j] = cp.orow[j]; np.norm_off[j] = cp.norm_off[j]; }
                 np.tstride = S4;
                 E.use(@"norm_rows_b");
                 E.b(out, 0); W0(1); E.p(np, 2);
-                grid2(cp.nslot, L, 192);
+                grid2(cp.nslot, L, 576);
                 return;
             }
             E.use(@"pf_ctrl_cat");
@@ -2314,13 +3336,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             PconvParams pr{L, (uint32_t)H, (uint32_t)H, boundary ? 1u : 0u, sconv, 0, cw.off()};
             E.use(@"pf_conv_post");
             E.b(x, 0); E.b(state, 1, soff); W0(2); E.b(resid, 3); E.b(out, 4); E.p(pr, 5);
-            [E.e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            grid2((H + 255) / 256, L, 256);
         };
-        auto conv_save = [&](id<MTLBuffer> x, size_t xoff, uint32_t xts, uint32_t C, id<MTLBuffer> state, size_t soff) {
+        auto conv_save = [&](id<MTLBuffer> x, size_t xoff, uint32_t xts, uint32_t C, id<MTLBuffer> state, size_t soff, bool bar = true) {
             uint32_t pr[4] = {L, C, xts, 0};
             E.use(@"pf_conv_save");
-            E.b(x, 0, xoff); E.b(state, 1, soff); [E.e setBytes:pr length:sizeof pr atIndex:2];
-            E.grid1(C);
+            E.b(x, 0, xoff); E.b(state, 1, soff); E.bytes(pr, sizeof pr, 2);
+            E.grid1(C, 256, bar);
         };
 
         int cur = 0, prelude = -1, bankb = -1;
@@ -2449,8 +3471,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.use(k_kv(@"pf_qkv_post", s->kv_fmt));
             W0(0); E.b(s->p_proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->p_qn, 5); E.b(s->p_rel, 6); E.p(qp, 7);
             grid2(136, L, 32);
-            conv_save(s->p_proj, P_K, P_END, KV_DIM, cs, cs_base);
-            conv_save(s->p_proj, P_V, P_END, KV_DIM, cs, cs_base + 3 * KV_DIM);
+            conv_save(s->p_proj, P_K, P_END, KV_DIM, cs, cs_base, false);
+            conv_save(s->p_proj, P_V, P_END, KV_DIM, cs, cs_base + 3 * KV_DIM, false);
 
             const uint32_t L_pad = ((L + 63u) / 64u) * 64u;
             AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, L_pad};
@@ -2490,7 +3512,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             {
                 uint32_t rp[2] = {L, S4};
                 E.use(@"pf_router");
-                E.w(l.router, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_router, 2); [E.e setBytes:rp length:sizeof rp atIndex:3];
+                E.w(l.router, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_router, 2); E.bytes(rp, sizeof rp, 3);
                 grid2(2, ttiles, 128);
                 E.use(@"pf_clear"); E.b(s->p_counts, 0); E.grid1(128, 128);
                 uint32_t cap = B;
@@ -2525,16 +3547,16 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 }
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), B, streamed ? 1u : 0u};
                 E.use(k_gate_up_pf(l.gate_up.t->type));
-                if (streamed) [E.e setBuffer:m->cache_buf offset:0 atIndex:0]; else E.w(l.gate_up, 0);
+                if (streamed) E.buf(m->cache_buf, 0, 0); else E.w(l.gate_up, 0);
                 E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
-                if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
-                [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
+                E.tgs_indirect(s->p_args, 0, 128);
                 PmoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), B, streamed ? 1u : 0u};
                 E.use(k_down_pf(l.down.t->type));
-                if (streamed) [E.e setBuffer:m->cache_buf offset:(NSUInteger)m->dn_off atIndex:0]; else E.w(l.down, 0);
+                if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0); else E.w(l.down, 0);
                 E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
-                if (streamed) [E.e setBytes:slot_map length:sizeof slot_map atIndex:7]; else E.p(dummy_slot, 7);
-                [E.e dispatchThreadgroupsWithIndirectBuffer:s->p_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
+                E.tgs_indirect(s->p_args, 12, 128);
                 if (streamed && async_pf) {
                     if (E.e) { [E.e endEncoding]; E.e = nil; }
                     [cb encodeSignalEvent:m->gpu_ev value:async_sig_val];
@@ -2550,7 +3572,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 }
                 E.use(@"pf_moe_sum");
                 E.b(s->p_z, 0); E.b(s->p_wts, 1); E.b(s->p_m, 2); E.p(L, 3);
-                [E.e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                grid2((H + 255) / 256, L, 256);
             }
             const int nh = next_h();
             conv_post(s->p_m, cs, s_f, l.ffn_post_conv, s->p_resid, s->p_hb[nh], false);
@@ -2670,32 +3692,74 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
         size_t len = (d->f.size + page - 1) / page * page;
         d->w = [m->dev newBufferWithBytesNoCopy:(void *)d->f.base length:len options:MTLResourceStorageModeShared deallocator:nil];
         if (!d->w) { snprintf(err, errlen, "cannot wrap the DSpark file as a Metal buffer"); return fail(); }
-        // Quantize markov_w2 (200058 x 256 BF16, 102 MB) -> Q8_0 (54 MB) once at load time.
+        // Pack contiguous 768 x 512 BF16 [state | w1[prev]] slice of joint_proj (0.78 MB) for d_joint_step.
+        {
+            d->joint_small = [m->dev newBufferWithLength:768ull * 512 * 2 options:MTLResourceStorageModeShared];
+            const uint16_t *src = (const uint16_t *)(d->f.base + d->joint_w.off());
+            uint16_t *dst = (uint16_t *)d->joint_small.contents;
+            for (size_t r = 0; r < 768; r++) memcpy(dst + r * 512, src + r * 5120, 512 * sizeof(uint16_t));
+        }
+        // Quantize markov_w2 (200058 x 256 BF16, 102 MB) -> 16B-aligned Q4_0 (28.8 MB) at load time
+        // (or Q8_0 54 MB when INK_DSPARK_W2_Q8=1 for A/B).
+        d->use_q8_w2 = getenv("INK_DSPARK_W2_Q8") != nullptr;
         {
             const size_t nrows = VOCAB_REAL, nblk = 256 / 32;
-            d->w2_q8 = [m->dev newBufferWithLength:nrows * nblk * 34 options:MTLResourceStorageModeShared];
             const uint16_t *src = (const uint16_t *)(d->f.base + d->w2.off());
-            uint8_t *dst = (uint8_t *)d->w2_q8.contents;
-            for (size_t r = 0; r < nrows; r++) {
-                const uint16_t *row = src + r * 256;
-                uint8_t *out = dst + r * (nblk * 34);
-                for (size_t b = 0; b < nblk; b++) {
-                    float vals[32], amax = 0.f;
-                    for (int j = 0; j < 32; j++) {
-                        uint32_t bits = (uint32_t)row[b * 32 + j] << 16;
-                        float fv; memcpy(&fv, &bits, 4);
-                        vals[j] = fv;
-                        float a = fabsf(fv);
-                        if (a > amax) amax = a;
+            if (d->use_q8_w2) {
+                d->w2_q8 = [m->dev newBufferWithLength:nrows * nblk * 34 options:MTLResourceStorageModeShared];
+                uint8_t *dst = (uint8_t *)d->w2_q8.contents;
+                for (size_t r = 0; r < nrows; r++) {
+                    const uint16_t *row = src + r * 256;
+                    uint8_t *out = dst + r * (nblk * 34);
+                    for (size_t b = 0; b < nblk; b++) {
+                        float vals[32], amax = 0.f;
+                        for (int j = 0; j < 32; j++) {
+                            uint32_t bits = (uint32_t)row[b * 32 + j] << 16;
+                            float fv; memcpy(&fv, &bits, 4);
+                            vals[j] = fv;
+                            float a = fabsf(fv);
+                            if (a > amax) amax = a;
+                        }
+                        float scale = amax / 127.f;
+                        float inv = scale > 0.f ? 127.f / amax : 0.f;
+                        _Float16 dh = (_Float16)scale;
+                        memcpy(out + b * 34, &dh, 2);
+                        int8_t *qs = (int8_t *)(out + b * 34 + 2);
+                        for (int j = 0; j < 32; j++) {
+                            int q = (int)lrintf(vals[j] * inv);
+                            qs[j] = (int8_t)(q < -127 ? -127 : q > 127 ? 127 : q);
+                        }
                     }
-                    float scale = amax / 127.f;
-                    float inv = scale > 0.f ? 127.f / amax : 0.f;
-                    _Float16 dh = (_Float16)scale;
-                    memcpy(out + b * 34, &dh, 2);
-                    int8_t *qs = (int8_t *)(out + b * 34 + 2);
-                    for (int j = 0; j < 32; j++) {
-                        int q = (int)lrintf(vals[j] * inv);
-                        qs[j] = (int8_t)(q < -127 ? -127 : q > 127 ? 127 : q);
+                }
+            } else {
+                struct w2_q4_row_h { _Float16 d[8]; uint32_t qs[32]; };
+                static_assert(sizeof(w2_q4_row_h) == 144, "w2_q4_row must be 144 bytes");
+                d->w2_q4 = [m->dev newBufferWithLength:nrows * sizeof(w2_q4_row_h) options:MTLResourceStorageModeShared];
+                w2_q4_row_h *dst = (w2_q4_row_h *)d->w2_q4.contents;
+                for (size_t r = 0; r < nrows; r++) {
+                    const uint16_t *row = src + r * 256;
+                    w2_q4_row_h &orow = dst[r];
+                    for (size_t b = 0; b < nblk; b++) {
+                        float vals[32], amax = 0.f;
+                        for (int j = 0; j < 32; j++) {
+                            uint32_t bits = (uint32_t)row[b * 32 + j] << 16;
+                            float fv; memcpy(&fv, &bits, 4);
+                            vals[j] = fv;
+                            float a = fabsf(fv);
+                            if (a > amax) amax = a;
+                        }
+                        float scale = amax / 7.f;
+                        float inv = scale > 0.f ? 7.f / amax : 0.f;
+                        orow.d[b] = (_Float16)scale;
+                        for (int pt = 0; pt < 4; pt++) {
+                            uint32_t pack = 0;
+                            for (int j = 0; j < 8; j++) {
+                                int q = (int)lrintf(vals[pt * 8 + j] * inv);
+                                q = q < -7 ? -7 : q > 7 ? 7 : q;
+                                pack |= (uint32_t)(q + 8) << (4 * j);
+                            }
+                            orow.qs[b * 4 + pt] = pack;
+                        }
                     }
                 }
             }
@@ -2706,6 +3770,8 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
 
 void ink_drafter_close(ink_drafter *d) {
     if (!d) return;
+    d->joint_small = nil;
+    d->w2_q4 = nil;
     d->w2_q8 = nil;
     d->w = nil;
     gguf_close(&d->f);
@@ -2722,21 +3788,31 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     s->d_frnn = pbuf(m, (size_t)DRING * H);
     s->d_h = pbuf(m, DBLOCK * H); s->d_a = pbuf(m, DBLOCK * H); s->d_qkv = pbuf(m, DBLOCK * 5120); s->d_q = pbuf(m, DBLOCK * 3072);
     s->d_o = pbuf(m, DBLOCK * 3072); s->d_y = pbuf(m, DBLOCK * H); s->d_gu = pbuf(m, DBLOCK * 18432); s->d_act = pbuf(m, DBLOCK * 9216);
-    s->d_hid = pbuf(m, DBLOCK * H); s->d_base = pbuf(m, (size_t)DBLOCK * INK_VOCAB); s->d_st = buf(m, 512); s->d_lat = pbuf(m, 256);
+    s->d_hid = pbuf(m, DBLOCK * H); s->d_base = pbuf(m, (size_t)DBLOCK * INK_VOCAB); s->d_jconst = pbuf(m, DBLOCK * 768);
+    s->d_st = buf(m, 12 * 256); s->d_lat = pbuf(m, 2 * 256);
     s->d_lg = buf(m, (size_t)(DBLOCK - 1) * VOCAB_REAL); s->d_part = pbuf(m, 4 * DPARTS); s->d_tok = buf(m, DBLOCK);
     s->d_conf = buf(m, DBLOCK);
+    s->d_tpart = pbuf(m, 2 * 12 * DPARTS); s->d_topk = pbuf(m, 2 * 8);
+    s->d_tnodes = buf(m, 32 * 8); s->d_front = buf(m, 8);
     if (!ensure_kv_cap(s, std::max<uint32_t>(s->kv_cap, 1u), DBLOCK, err, errlen)) return -1;
+    refresh_res4(s);
     return 0;
 }
 
 namespace {
 struct DSeg { const T *t; uint32_t in, out_off; };
-struct DmixParams { uint64_t mix_off[4], norm_off[4]; uint32_t pos, ring; };
+struct DmixParams { uint64_t mix_off[4], norm_off[4]; uint32_t pos, ring, use_path, pad, path[16]; };
 struct DkvcParams { uint64_t knorm_off[3]; uint32_t pos, ring, slots, kvts; };
 struct DqkpParams { uint64_t qnorm_off, knorm_off; uint32_t n, layer, ring, slots; };
 struct DattParams { uint32_t n, lo, layer, ring, slots, chunk, nchunks, pad; };
-struct DjntParams { uint64_t w_off, b_off, w1_off; uint32_t step, fslot; };
+struct DjpreParams { uint64_t w_off, b_off; uint32_t n, fslot; };
+struct DjntParams { uint64_t w1_off; uint32_t step, pad; };
 struct Dw2Params { uint64_t b_off; uint32_t nrows, write_logits; };
+struct DTreeNodeH { int32_t tok, parent; uint32_t depth, rank, st_slot; float conf, cum_q; uint32_t pad; };
+struct DFrontH { uint32_t n_active, n_nodes, active_idx[4]; };
+struct DjtreeParams { uint64_t w1_off; uint32_t step, out_st_base; };
+struct Dw2tParams { uint64_t b_off; uint32_t nrows, dparts; };
+struct DtexpParams { uint32_t step, out_st_base, keep_k, b_next; };
 
 // Segmented Q8_0 matmul for DSpark over L tokens: mvs_b_4 for L < 4 (bandwidth-bound), small-M
 // tensor-unit d_q8_tc for L = 4..16, and pf_q8_fast beyond (drafter output is verified losslessly).
@@ -2756,27 +3832,27 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
         for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
         memcpy(pr.seg, sg, sizeof sg);
         E.use(@"pf_q8_fast");
-        [E.e setBuffer:W offset:0 atIndex:0];
+        E.buf(W, 0, 0);
         for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         E.b(y, 4); E.p(pr, 5);
-        [E.e dispatchThreadgroups:MTLSizeMake(row / 64, (L + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        E.tgs2(row / 64, (L + 31) / 32, 128);
     } else if (use_tc) {
         PsegParams pr{};
         pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
         for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
         memcpy(pr.seg, sg, sizeof sg);
         E.use(@"d_q8_tc");
-        [E.e setBuffer:W offset:0 atIndex:0];
+        E.buf(W, 0, 0);
         for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         E.b(y, 4); E.p(pr, 5);
-        [E.e dispatchThreadgroups:MTLSizeMake(row / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        E.tgs(row / 64, 128);
     } else {
         MvsbParams pr{};
         pr.nseg = nseg; pr.cols = cols; pr.total_rows = row; pr.ep = 0; pr.row_bytes = rb; pr.L = L; pr.yts = yts;
         for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
         memcpy(pr.seg, sg, sizeof sg);
         E.use(@"mvs_b_4");
-        [E.e setBuffer:W offset:0 atIndex:0];
+        E.buf(W, 0, 0);
         for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(y, 7); E.p(pr, 8); E.b(y, 9);
         E.tgs(row / 16, 128);
@@ -2787,19 +3863,24 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
 static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off) {
     uint32_t p[2] = {ts, j};
     E.use(@"d_tap");
-    E.b(x, 0, x_off); E.b(s->d_feat, 1); [E.e setBytes:p length:sizeof p atIndex:2];
-    E.tgs3((H + 255) / 256, L, 1, 256);
+    E.b(x, 0, x_off); E.b(s->d_feat, 1); E.bytes(p, sizeof p, 2);
+    E.tgs3((H + 255) / 256, L, 1, 256, j == 3);
 }
 
 // Context for positions pos..pos+L-1 from the tapped features: f_rnn, and K/V in every draft layer.
-static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos) {
+// When `path != nullptr`, gathers tapped features from feat[path[0..L-1]] (for accepted tree paths).
+static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path) {
     ink_drafter *d = s->dr;
     DmixParams mp{};
     for (int j = 0; j < 3; j++) { mp.mix_off[j] = d->L[j].ctx_mix.off(); mp.norm_off[j] = d->L[j].ctx_norm.off(); }
     mp.mix_off[3] = d->mix.off(); mp.norm_off[3] = d->mix_norm.off();
     mp.pos = pos; mp.ring = DRING;
+    if (path) {
+        mp.use_path = 1u;
+        for (uint32_t k = 0; k < L; k++) mp.path[k] = path[k];
+    }
     E.use(@"d_ctxmix");
-    E.b(s->d_feat, 0); E.b(s->d_ctx, 1); E.b(s->d_frnn, 2); [E.e setBuffer:d->w offset:0 atIndex:3]; E.p(mp, 4);
+    E.b(s->d_feat, 0); E.b(s->d_ctx, 1); E.b(s->d_frnn, 2); E.buf(d->w, 0, 3); E.p(mp, 4);
     E.tgs3(4, L, 1, 192);
     id<MTLBuffer> x[3] = {s->d_ctx, s->d_ctx, s->d_ctx};
     const size_t xo[3] = {0, (size_t)H, (size_t)2 * H};
@@ -2808,7 +3889,7 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos) {
                   {&d->L[2].k_ctx, 2, 4096}, {&d->L[2].v_ctx, 2, 5120}}, x, xo, xts, s->d_kvp, 6144, L);
     DkvcParams kp{{d->L[0].k_ctx_norm.off(), d->L[1].k_ctx_norm.off(), d->L[2].k_ctx_norm.off()}, pos, DRING, s->d_slots, 6144};
     E.use(@"d_kctx_post");
-    E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); [E.e setBuffer:d->w offset:0 atIndex:3]; E.p(kp, 4);
+    E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp, 4);
     E.tgs3(8, 3, L, 128);
 }
 
@@ -2824,18 +3905,22 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         const uint32_t pos = (uint32_t)s->pos;
         ((int32_t *)s->d_tok.contents)[0] = anchor;
         memset(s->d_st.contents, 0, 256 * 4);
-        id<MTLCommandBuffer> cb = new_cb(m);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        const bool use_mtl4 = m->has_mtl4 && !profiling;
+        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
-        if (profiling) {
+        if (use_mtl4) {
+            E.begin_mtl4(s);
+        } else if (profiling) {
             if (!ensure_profiler(s, err, errlen)) return -1;
             prof.samples = s->samples;
             E.prof = &prof;
         } else {
             E.e = [cb computeCommandEncoder];
         }
-        auto DW = [&](const T &t, int idx) { [E.e setBuffer:d->w offset:t.off() atIndex:idx]; };
+        flush_pending_dspark(E, s);
+        auto DW = [&](const T &t, int idx) { E.buf(d->w, t.off(), idx); };
         auto norm = [&](id<MTLBuffer> x, id<MTLBuffer> o, const T &w) {
             E.use(@"d_norm"); E.b(x, 0); E.b(o, 1); DW(w, 2); E.tgs(DBLOCK, 192);
         };
@@ -2843,13 +3928,13 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         const uint32_t ts1[3] = {H, H, H};
         const size_t z3[3] = {0, 0, 0};
 
-        // block input: normed anchor embedding, then the 7 mask embeddings
+        // block input: normed anchor embedding, then the 7 mask embeddings (disjoint rows -> overlap)
         E.use(k_embed(m->embd.t->type, true));
         E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
-        E.tgs(1, 192);
+        E.tgs(1, 192, false);
         E.use(@"d_mask_rows");
         DW(d->mask, 0); E.b(s->d_h, 1);
-        [E.e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, DBLOCK - 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        E.tgs2((H + 255) / 256, DBLOCK - 1, 256);
 
         for (uint32_t li = 0; li < 3; li++) {
             const DLayer &l = d->L[li];
@@ -2858,8 +3943,8 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             dmm(E, d->w, {{&l.q, 0, 0}, {&l.k, 0, 3072}, {&l.v, 0, 4096}}, xa, z3, ts1, s->d_qkv, 5120, DBLOCK);
             DqkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, li, DRING, s->d_slots};
             E.use(@"d_qk_post");
-            E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_K, 2); E.b(s->d_V, 3); [E.e setBuffer:d->w offset:0 atIndex:4]; E.p(qp, 5);
-            [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD + 8, DBLOCK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_K, 2); E.b(s->d_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
+            E.tgs2(N_HEAD + 8, DBLOCK, 128);
             const uint32_t lo = li == 1 ? 0u : (pos > (uint32_t)WINDOW ? pos - (uint32_t)WINDOW : 0u);
             const uint32_t nkeys = pos + DBLOCK - lo;
             const uint32_t dchunk = std::max<uint32_t>(256u, ((nkeys + 127u) / 128u + 7u) & ~7u);
@@ -2867,11 +3952,11 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             DattParams ap{pos, lo, li, DRING, s->d_slots, dchunk, dnch, 0};
             E.use(@"d_attn_split");
             E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->b_att, 3); E.b(s->d_o, 4); E.p(ap, 5);
-            [E.e dispatchThreadgroups:MTLSizeMake(8, dnch, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            E.tgs2(8, dnch, 256);
             if (dnch > 1) {
                 E.use(@"d_attn_combine");
                 E.b(s->b_att, 0); E.b(s->d_o, 1); E.p(ap, 2);
-                [E.e dispatchThreadgroups:MTLSizeMake(N_HEAD, DBLOCK, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                E.tgs2(N_HEAD, DBLOCK, 32);
             }
             id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
             const uint32_t ts3[3] = {3072, 3072, 3072};
@@ -2881,13 +3966,21 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             dmm(E, d->w, {{&l.gate, 0, 0}, {&l.up, 0, 9216}}, xa, z3, ts1, s->d_gu, 18432, DBLOCK);
             E.use(@"d_swiglu");
             E.b(s->d_gu, 0); E.b(s->d_act, 1);
-            [E.e dispatchThreadgroups:MTLSizeMake(9216 / 256, DBLOCK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            E.tgs2(9216 / 1024, DBLOCK, 256);
             id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
             const uint32_t ts9[3] = {9216, 9216, 9216};
             dmm(E, d->w, {{&l.down, 0, 0}}, xf, z3, ts9, s->d_y, H, DBLOCK);
             add();
         }
         norm(s->d_h, s->d_hid, d->out_norm);
+        // precompute the state/prev-independent 90% of joint_proj (independent of lm_head -> overlap)
+        {
+            DjpreParams jpp{d->joint_w.off(), d->joint_b.off(), (uint32_t)n, (pos - 1) % DRING};
+            E.use(@"d_joint_pre");
+            E.buf(d->w, 0, 0);
+            E.b(s->d_hid, 1); E.b(s->d_frnn, 2); E.b(s->d_jconst, 3); E.p(jpp, 4);
+            E.tgs(256, 32, false);
+        }
         // the target's lm_head on draft rows 1..n (no softcap: the head's correction is added first)
         {
             if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
@@ -2897,9 +3990,9 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
                     pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                     pr.ntok = (uint32_t)n; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
                     E.use(@"d_q6_tc");
-                    [E.e setBuffer:m->weights offset:0 atIndex:0];
+                    E.buf(m->weights, 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
-                    [E.e dispatchThreadgroups:MTLSizeMake(((uint32_t)m->lm_head.rows() + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
                 } else {
                     MvsbParams pr{};
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
@@ -2907,7 +4000,7 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
                     pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
                     pr.ep = 0; pr.L = (uint32_t)n; pr.xts[0] = H; pr.yts = INK_VOCAB;
                     E.use(@"lm_head_q6_K_b_4");
-                    [E.e setBuffer:m->weights offset:0 atIndex:0];
+                    E.buf(m->weights, 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.p(pr, 4);
                     E.tgs(pr.total_rows / 16, 128);
                 }
@@ -2919,38 +4012,223 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
         }
         // recurrent head, one step per draft token
         for (int i = 1; i <= n; i++) {
-            DjntParams jp{d->joint_w.off(), d->joint_b.off(), d->w1.off(), (uint32_t)i, (pos - 1) % DRING};
-            E.use(@"d_joint");
-            [E.e setBuffer:d->w offset:0 atIndex:0];
-            E.b(s->d_st, 1, (size_t)256 * ((i - 1) & 1)); E.b(s->d_st, 2, (size_t)256 * (i & 1)); E.b(s->d_lat, 3);
-            E.b(s->d_hid, 4); E.b(s->d_frnn, 5); E.b(s->d_tok, 6); E.p(jp, 7);
+            DjntParams jp{d->w1.off(), (uint32_t)i, 0u};
+            E.use(@"d_joint_step");
+            E.buf(d->joint_small, 0, 0);
+            E.buf(d->w, 0, 1);
+            E.b(s->d_st, 2, (size_t)256 * ((i - 1) & 1)); E.b(s->d_st, 3, (size_t)256 * (i & 1)); E.b(s->d_lat, 4);
+            E.b(s->d_jconst, 5); E.b(s->d_tok, 6); E.p(jp, 7);
             E.tgs(256, 32);
             Dw2Params wp{d->w2_b.off(), (uint32_t)VOCAB_REAL, logits ? 1u : 0u};
-            E.use(@"d_w2_q8");
-            [E.e setBuffer:d->w2_q8 offset:0 atIndex:0];
-            [E.e setBuffer:d->w offset:0 atIndex:1];
+            E.use(d->use_q8_w2 ? @"d_w2_q8" : @"d_w2_q4");
+            E.buf(d->use_q8_w2 ? d->w2_q8 : d->w2_q4, 0, 0);
+            E.buf(d->w, 0, 1);
             E.b(s->d_lat, 2); E.b(s->d_base, 3, (size_t)(i - 1) * INK_VOCAB); E.b(s->d_lg, 4, (size_t)(i - 1) * VOCAB_REAL);
             E.b(s->d_part, 5); E.p(wp, 6);
             E.tgs(DPARTS, 256);
             uint32_t ap[2] = {DPARTS, (uint32_t)i};
             E.use(@"d_argmax");
-            E.b(s->d_part, 0); E.b(s->d_tok, 1); [E.e setBytes:ap length:sizeof ap atIndex:2]; E.b(s->d_conf, 3);
+            E.b(s->d_part, 0); E.b(s->d_tok, 1); E.bytes(ap, sizeof ap, 2); E.b(s->d_conf, 3);
             E.tgs(1, 1024);
         }
-        [E.e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
-            return -1;
+        if (use_mtl4) {
+            double gsec = 0.0;
+            if (!E.commit_mtl4(&gsec, err, errlen)) return -1;
+            s->gpu_seconds = gsec;
+        } else {
+            [E.e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                return -1;
+            }
+            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+            if (E.prof) record_profile(s, prof);
         }
-        s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
-        if (E.prof) record_profile(s, prof);
         memcpy(out, (const int32_t *)s->d_tok.contents + 1, n * sizeof(int32_t));
         if (conf) memcpy(conf, (const float *)s->d_conf.contents + 1, n * sizeof(float));
         if (logits) memcpy(logits, s->d_lg.contents, (size_t)n * VOCAB_REAL * sizeof(float));
     }
     return n;
+}
+
+int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node *out, int max_out, char *err, size_t errlen) {
+    ink_drafter *d = s->dr;
+    ink_model *m = s->m;
+    if (!d) { snprintf(err, errlen, "no drafter attached"); return -1; }
+    if (d->use_q8_w2) { snprintf(err, errlen, "ink_draft_tree requires Q4 markov_w2"); return -1; }
+    if (s->pos < 1) { snprintf(err, errlen, "drafting needs at least one committed token"); return -1; }
+    if (s->pos + (int)DBLOCK > (int)s->d_slots) { snprintf(err, errlen, "context full"); return -1; }
+    if (anchor < 0 || anchor >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", anchor); return -1; }
+    const int D = std::max(1, std::min(max_depth, (int)DBLOCK - 1));
+    @autoreleasepool {
+        const uint32_t pos = (uint32_t)s->pos;
+        ((int32_t *)s->d_tok.contents)[0] = anchor;
+        memset(s->d_st.contents, 0, 256 * 4);
+        DTreeNodeH *hnodes = (DTreeNodeH *)s->d_tnodes.contents;
+        hnodes[0] = DTreeNodeH{anchor, -1, 0u, 0u, 0u, 1.f, 1.f, 0u};
+        DFrontH *hfront = (DFrontH *)s->d_front.contents;
+        *hfront = DFrontH{1u, 1u, {0u, 0u, 0u, 0u}};
+        static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        const bool use_mtl4 = m->has_mtl4 && !profiling;
+        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
+        Profiler prof;
+        Enc E{m, nil, cb, nullptr};
+        if (use_mtl4) {
+            E.begin_mtl4(s);
+        } else if (profiling) {
+            if (!ensure_profiler(s, err, errlen)) return -1;
+            prof.samples = s->samples;
+            E.prof = &prof;
+        } else {
+            E.e = [cb computeCommandEncoder];
+        }
+        flush_pending_dspark(E, s);
+        auto DW = [&](const T &t, int idx) { E.buf(d->w, t.off(), idx); };
+        auto norm = [&](id<MTLBuffer> x, id<MTLBuffer> o, const T &w) {
+            E.use(@"d_norm"); E.b(x, 0); E.b(o, 1); DW(w, 2); E.tgs(DBLOCK, 192);
+        };
+        auto add = [&]() { E.use(@"d_add"); E.b(s->d_h, 0); E.b(s->d_y, 1); E.grid1(DBLOCK * H); };
+        const uint32_t ts1[3] = {H, H, H};
+        const size_t z3[3] = {0, 0, 0};
+
+        E.use(k_embed(m->embd.t->type, true));
+        E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+        E.tgs(1, 192, false);
+        E.use(@"d_mask_rows");
+        DW(d->mask, 0); E.b(s->d_h, 1);
+        E.tgs2((H + 255) / 256, DBLOCK - 1, 256);
+
+        for (uint32_t li = 0; li < 3; li++) {
+            const DLayer &l = d->L[li];
+            norm(s->d_h, s->d_a, l.attn_norm);
+            id<MTLBuffer> xa[3] = {s->d_a, nil, nil};
+            dmm(E, d->w, {{&l.q, 0, 0}, {&l.k, 0, 3072}, {&l.v, 0, 4096}}, xa, z3, ts1, s->d_qkv, 5120, DBLOCK);
+            DqkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, li, DRING, s->d_slots};
+            E.use(@"d_qk_post");
+            E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_K, 2); E.b(s->d_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
+            E.tgs2(N_HEAD + 8, DBLOCK, 128);
+            const uint32_t lo = li == 1 ? 0u : (pos > (uint32_t)WINDOW ? pos - (uint32_t)WINDOW : 0u);
+            const uint32_t nkeys = pos + DBLOCK - lo;
+            const uint32_t dchunk = std::max<uint32_t>(256u, ((nkeys + 127u) / 128u + 7u) & ~7u);
+            const uint32_t dnch = (nkeys + dchunk - 1) / dchunk;
+            DattParams ap{pos, lo, li, DRING, s->d_slots, dchunk, dnch, 0};
+            E.use(@"d_attn_split");
+            E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->b_att, 3); E.b(s->d_o, 4); E.p(ap, 5);
+            E.tgs2(8, dnch, 256);
+            if (dnch > 1) {
+                E.use(@"d_attn_combine");
+                E.b(s->b_att, 0); E.b(s->d_o, 1); E.p(ap, 2);
+                E.tgs2(N_HEAD, DBLOCK, 32);
+            }
+            id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
+            const uint32_t ts3[3] = {3072, 3072, 3072};
+            dmm(E, d->w, {{&l.out, 0, 0}}, xo, z3, ts3, s->d_y, H, DBLOCK);
+            add();
+            norm(s->d_h, s->d_a, l.ffn_norm);
+            dmm(E, d->w, {{&l.gate, 0, 0}, {&l.up, 0, 9216}}, xa, z3, ts1, s->d_gu, 18432, DBLOCK);
+            E.use(@"d_swiglu");
+            E.b(s->d_gu, 0); E.b(s->d_act, 1);
+            E.tgs2(9216 / 1024, DBLOCK, 256);
+            id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
+            const uint32_t ts9[3] = {9216, 9216, 9216};
+            dmm(E, d->w, {{&l.down, 0, 0}}, xf, z3, ts9, s->d_y, H, DBLOCK);
+            add();
+        }
+        norm(s->d_h, s->d_hid, d->out_norm);
+        {
+            DjpreParams jpp{d->joint_w.off(), d->joint_b.off(), (uint32_t)D, (pos - 1) % DRING};
+            E.use(@"d_joint_pre");
+            E.buf(d->w, 0, 0);
+            E.b(s->d_hid, 1); E.b(s->d_frnn, 2); E.b(s->d_jconst, 3); E.p(jpp, 4);
+            E.tgs(256, 32, false);
+        }
+        // target lm_head only on rows 1..D
+        {
+            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                if (D >= 4) {
+                    PsegParams pr{};
+                    pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                    pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                    pr.ntok = (uint32_t)D; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
+                    E.use(@"d_q6_tc");
+                    E.buf(m->weights, 0, 0);
+                    E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
+                    E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
+                } else {
+                    MvsbParams pr{};
+                    pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                    pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                    pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
+                    pr.ep = 0; pr.L = (uint32_t)D; pr.xts[0] = H; pr.yts = INK_VOCAB;
+                    E.use(@"lm_head_q6_K_b_4");
+                    E.buf(m->weights, 0, 0);
+                    E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.p(pr, 4);
+                    E.tgs(pr.total_rows / 16, 128);
+                }
+            } else {
+                id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
+                const size_t xo[3] = {(size_t)H, 0, 0};
+                dmm(E, m->weights, {{&m->lm_head, 0, 0}}, xh, xo, ts1, s->d_base, INK_VOCAB, (uint32_t)D);
+            }
+        }
+        // Single-CB GPU tree expansion over depths 1..D:
+        // d=1: B=1 -> top-4 (b_next=2); d=2: B=2 -> top-2 each (b_next=2); d=3: B=2 -> top-2 each (b_next=1);
+        // d=4..7: B=1 -> top-2 (d=4) / top-1 (d=5..7) (b_next=1).
+        static const uint32_t st_base[7] = {1u, 2u, 4u, 6u, 7u, 8u, 9u};
+        static const uint32_t b_sched[7] = {1u, 2u, 2u, 1u, 1u, 1u, 1u};
+        static const uint32_t k_sched[7] = {4u, 2u, 2u, 2u, 1u, 1u, 1u};
+        for (int step = 1; step <= D; step++) {
+            const uint32_t B = b_sched[step - 1];
+            const uint32_t ob = st_base[step - 1];
+            const uint32_t b_next = (step < D) ? b_sched[step] : 0u;
+            DjtreeParams jp{d->w1.off(), (uint32_t)step, ob};
+            E.use(@"d_joint_step_tree");
+            E.buf(d->joint_small, 0, 0);
+            E.buf(d->w, 0, 1);
+            E.b(s->d_st, 2); E.b(s->d_lat, 3); E.b(s->d_jconst, 4); E.b(s->d_tnodes, 5); E.b(s->d_front, 6); E.p(jp, 7);
+            E.tgs3(256, B, 1, 32);
+
+            Dw2tParams wp{d->w2_b.off(), (uint32_t)VOCAB_REAL, (uint32_t)DPARTS};
+            E.use(B == 2 ? @"d_w2_q4_tree2" : @"d_w2_q4_tree1");
+            E.buf(d->w2_q4, 0, 0);
+            E.buf(d->w, 0, 1);
+            E.b(s->d_lat, 2); E.b(s->d_base, 3, (size_t)(step - 1) * INK_VOCAB);
+            E.b(s->d_tpart, 4); E.b(s->d_front, 5); E.p(wp, 6);
+            E.tgs(DPARTS, 256);
+
+            uint32_t dp = (uint32_t)DPARTS;
+            E.use(@"d_topk_reduce");
+            E.b(s->d_tpart, 0); E.b(s->d_topk, 1); E.b(s->d_front, 2); E.p(dp, 3);
+            E.tgs(B, 128);
+
+            DtexpParams ep{(uint32_t)step, ob, k_sched[step - 1], b_next};
+            E.use(@"d_tree_expand");
+            E.b(s->d_topk, 0); E.b(s->d_tnodes, 1); E.b(s->d_front, 2); E.p(ep, 3);
+            E.tgs(1, 1);
+        }
+        if (use_mtl4) {
+            double gsec = 0.0;
+            if (!E.commit_mtl4(&gsec, err, errlen)) return -1;
+            s->gpu_seconds = gsec;
+        } else {
+            [E.e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                return -1;
+            }
+            s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+            if (E.prof) record_profile(s, prof);
+        }
+        int nn = std::min((int)hfront->n_nodes, max_out);
+        for (int i = 0; i < nn; i++) {
+            out[i] = ink_tree_node{hnodes[i].tok, hnodes[i].parent, hnodes[i].depth, hnodes[i].rank, hnodes[i].conf, hnodes[i].cum_q};
+        }
+        return nn;
+    }
 }
 
 // ------------------------------------------------------------------ prefix / KV cache
@@ -3584,18 +4862,25 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
     };
+    const bool use_tree = s->dr && !s->dr->use_q8_w2 && getenv("INK_NO_TREE") == nullptr;
     int k_now = std::min(spec_k, s->dr ? spec_k : 4), misses = 0, cooldown = 0, backoff = 0;
     bool have_dec_ms = false;
-    double dec_ms_ema = 0.0;
-    float extra[DBLOCK + 1] = {0, 0.12f, 0.35f, 0.60f, 0.85f, 1.15f, 1.45f, 1.75f, 2.05f};
+    double dec_ms_ema = 0.0, draft_ms_ema = 3.0;
+    float extra[DBLOCK + 1] = {0, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f};
+    float rank_hit[4] = {4.f, 2.f, 1.f, 0.5f}, rank_pred[4] = {4.f, 2.f, 1.f, 0.5f};
+    float depth_ema = 5.0f, rate_ema = 1.15f;
     while (produced < max_new) {
         out[produced++] = next;
         hist.push_back(next);
         if (is_stop(next) || produced >= max_new) break;
         int32_t batch[MAXB];
+        int32_t t_par[MAXB];
+        uint32_t t_rank[MAXB] = {0};
+        float t_conf[MAXB] = {1.f};
         batch[0] = next;
+        t_par[0] = -1;
         int nd = 0;
-        bool from_lookup = false;
+        bool from_lookup = false, is_tree_step = false;
         if (spec_k && cooldown == 0) {
             int want = std::min(k_now, max_new - produced);
             if (s->dr) {
@@ -3604,6 +4889,69 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                 if (lk >= 2) {
                     nd = lk;
                     from_lookup = true;
+                } else if (use_tree) {
+                    int max_rem = max_new - produced;
+                    int want_d = backoff >= 2 ? std::min(4, max_rem)
+                                              : std::max(3, std::min(spec_k, std::min((int)ceilf(depth_ema) + 2, max_rem)));
+                    want_d = std::max(1, std::min(want_d, std::min(spec_k, max_rem)));
+                    ink_tree_node pool[32];
+                    double dt0 = wall_ms();
+                    int nn = ink_draft_tree(s, next, want_d, pool, 32, err, errlen);
+                    if (nn < 0) { restore_greedy(); return -1; }
+                    double dr_dt = wall_ms() - dt0;
+                    draft_ms_ema = 0.7 * draft_ms_ema + 0.3 * dr_dt;
+                    gpu += s->gpu_seconds;
+                    st->draft_gpu_seconds += s->gpu_seconds;
+                    // Calibrated path acceptance probabilities q[i] <= q[parent[i]].
+                    float cal_q[32];
+                    cal_q[0] = 1.f;
+                    for (int i = 1; i < nn; i++) {
+                        uint32_t rk = pool[i].rank < 4u ? pool[i].rank : 3u;
+                        float scale = rank_pred[rk] > 1e-4f ? std::min(1.5f, std::max(0.25f, rank_hit[rk] / rank_pred[rk])) : 1.f;
+                        float pc = std::min(0.99f, std::max(0.f, pool[i].conf * scale));
+                        cal_q[i] = cal_q[pool[i].parent] * pc;
+                    }
+                    // Greedily add highest-q connected nodes to find the globally optimal rooted tree of size M <= 1+spec_k.
+                    int sel_pool[DBLOCK];
+                    int pool_to_sel[32];
+                    for (int i = 0; i < nn; i++) pool_to_sel[i] = -1;
+                    sel_pool[0] = 0; pool_to_sel[0] = 0;
+                    int max_m = std::min((int)DBLOCK, 1 + std::min(spec_k, nn - 1));
+                    float gain = 0.f, best_gain = 0.f, best_rate = 1.0f;
+                    int best_m = 1, cur_m = 1;
+                    for (int k = 1; k < max_m; k++) {
+                        float bq = -1.f; int bi = -1;
+                        for (int i = 1; i < nn; i++) {
+                            if (pool_to_sel[i] >= 0 || pool_to_sel[pool[i].parent] < 0) continue;
+                            if ((int)pool[i].depth > max_rem) continue;
+                            if (cal_q[i] > bq) { bq = cal_q[i]; bi = i; }
+                        }
+                        if (bi < 0) break;
+                        pool_to_sel[bi] = cur_m;
+                        sel_pool[cur_m] = bi;
+                        batch[cur_m] = pool[bi].token;
+                        t_par[cur_m] = pool_to_sel[pool[bi].parent];
+                        t_rank[cur_m] = pool[bi].rank;
+                        t_conf[cur_m] = pool[bi].conf;
+                        cur_m++;
+                        gain += bq;
+                        float rate = (1.0f + gain) / (1.0f + extra[cur_m]);
+                        if (rate > best_rate) { best_rate = rate; best_gain = gain; best_m = cur_m; }
+                    }
+                    nd = best_m - 1;
+                    is_tree_step = nd > 0;
+                    // Account for draft cost when deciding whether to keep drafting or back off.
+                    float dr_ratio = (have_dec_ms && dec_ms_ema > 0.1) ? (float)(draft_ms_ema / dec_ms_ema) : 0.33f;
+                    float full_rate = (1.0f + best_gain) / (1.0f + extra[best_m] + dr_ratio);
+                    rate_ema = 0.65f * rate_ema + 0.35f * full_rate;
+                    if (nd == 0 || rate_ema < 1.03f) {
+                        cooldown = 1 << std::min(backoff, 4);
+                        backoff = std::min(backoff + 1, 5);
+                    } else if (full_rate < 0.92f) {
+                        cooldown = 1;
+                    } else if (full_rate >= 1.06f) {
+                        backoff = 0;
+                    }
                 } else {
                     if (backoff > 0) want = std::min(want, 3);   // a cheaper probe after unprofitable drafts
                     float conf[DBLOCK];
@@ -3641,7 +4989,9 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
             continue;
         }
         double t0 = wall_ms();
-        if (ink_forward(s, batch, 1 + nd, err, errlen)) { restore_greedy(); return -1; }
+        int rc = is_tree_step ? ink_forward_tree(s, batch, t_par, 1 + nd, err, errlen)
+                              : ink_forward(s, batch, 1 + nd, err, errlen);
+        if (rc) { restore_greedy(); return -1; }
         double dt = wall_ms() - t0;
         if (1 + nd <= (int)DBLOCK && have_dec_ms && dec_ms_ema > 0.1) {
             float obs = (float)std::max(0.05, std::min(4.0, dt / dec_ms_ema - 1.0));
@@ -3652,15 +5002,43 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         int acc = 0;
         int pred = gpu_toks[0];
         bool stopped = false;
-        while (acc < nd && pred == batch[1 + acc]) {
-            out[produced++] = pred;
-            hist.push_back(pred);
-            acc++;
-            if (is_stop(pred) || produced >= max_new) { stopped = true; break; }
-            pred = gpu_toks[acc];
+        if (is_tree_step) {
+            int32_t path[DBLOCK];
+            path[0] = 0;
+            int n_keep = 1, cur_node = 0;
+            while (true) {
+                int matched = -1;
+                for (int c = 1; c <= nd; c++) {
+                    if (t_par[c] != cur_node) continue;
+                    uint32_t rk = t_rank[c] < 4u ? t_rank[c] : 3u;
+                    float hit = (batch[c] == pred) ? 1.f : 0.f;
+                    rank_hit[rk] = 0.92f * rank_hit[rk] + hit;
+                    rank_pred[rk] = 0.92f * rank_pred[rk] + t_conf[c];
+                    if (batch[c] == pred) matched = c;
+                }
+                if (matched < 0) break;
+                out[produced++] = pred;
+                hist.push_back(pred);
+                path[n_keep++] = matched;
+                acc++;
+                cur_node = matched;
+                if (is_stop(pred) || produced >= max_new) { stopped = true; break; }
+                pred = gpu_toks[cur_node];
+            }
+            st->accepted += acc;
+            depth_ema = 0.8f * depth_ema + 0.2f * (float)acc;
+            if (ink_rollback_tree(s, path, n_keep, err, errlen)) { restore_greedy(); return -1; }
+        } else {
+            while (acc < nd && pred == batch[1 + acc]) {
+                out[produced++] = pred;
+                hist.push_back(pred);
+                acc++;
+                if (is_stop(pred) || produced >= max_new) { stopped = true; break; }
+                pred = gpu_toks[acc];
+            }
+            st->accepted += acc;
+            if (ink_rollback(s, 1 + acc, err, errlen)) { restore_greedy(); return -1; }
         }
-        st->accepted += acc;
-        if (ink_rollback(s, 1 + acc, err, errlen)) { restore_greedy(); return -1; }
         if (stopped) break;
         if (s->dr && !from_lookup) { k_now = acc == nd ? spec_k : std::max(3, acc + 2); }
         else if (!s->dr) {
@@ -3725,7 +5103,8 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
             if (layers.empty()) return;
             const Layer &L0 = m->L[layers[0]];
             double bytes = 8.0 * (down ? L0.down.row_bytes() * L0.down.rows() : L0.gate_up.row_bytes() * L0.gate_up.rows());
-            NSString *kname = down ? k_down(qtype) : k_gate_up(qtype);
+            const bool rp_moe = m->has_repack_moe;
+            NSString *kname = down ? k_down(qtype, rp_moe) : k_gate_up(qtype, rp_moe);
             char lbl[96]; snprintf(lbl, sizeof lbl, "%s (cold)", kname.UTF8String);
             int rep = 0;
             const uint32_t dummy_slot = 0;
@@ -3733,14 +5112,16 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                 const Layer &L = m->L[layers[rep % layers.size()]];
                 id<MTLBuffer> lr = lgs[rep++];
                 if (!down) {
-                    MoeParams gp{FF, H, L.gate_up.row_bytes(), L.gate_up.row_bytes() * L.gate_up.rows(), 0, 0, 0};
+                    MoeParams gp{FF, H, L.gate_up.row_bytes(), rp_moe ? L.rp_exp_stride : L.gate_up.row_bytes() * L.gate_up.rows(), 0, 0, 0};
                     E.use(kname);
-                    E.w(L.gate_up, 0); E.b(x, 1); E.b(y, 2); E.p(gp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.p(dummy_slot, 6);
+                    if (rp_moe) [E.e setBuffer:m->repack_buf offset:(NSUInteger)L.gate_up.rp_off atIndex:0]; else E.w(L.gate_up, 0);
+                    E.b(x, 1); E.b(y, 2); E.p(gp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.p(dummy_slot, 6);
                     E.tgs(TOP_K * FF / 8, 128);
                 } else {
-                    MoeParams dp{FF, FF, L.down.row_bytes(), L.down.row_bytes() * L.down.rows(), L.ffn_post_conv.off(), 0.4f, 0};
+                    MoeParams dp{FF, FF, L.down.row_bytes(), rp_moe ? L.rp_exp_stride : L.down.row_bytes() * L.down.rows(), L.ffn_post_conv.off(), 0.4f, 0};
                     E.use(kname);
-                    E.w(L.down, 0); E.b(x, 1); E.b(y, 2); E.p(dp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.b(st, 6); E.b(x, 7);
+                    if (rp_moe) [E.e setBuffer:m->repack_buf offset:(NSUInteger)L.down.rp_off atIndex:0]; else E.w(L.down, 0);
+                    E.b(x, 1); E.b(y, 2); E.p(dp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.b(st, 6); E.b(x, 7);
                     [E.e setBuffer:m->weights offset:0 atIndex:8]; E.p(dummy_slot, 9);
                     E.tgs(H / 8, 128);
                 }

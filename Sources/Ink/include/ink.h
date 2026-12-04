@@ -13,8 +13,22 @@ extern "C" {
 typedef struct ink_model ink_model;
 typedef struct ink_session ink_session;
 
+typedef struct {
+    // Dense attention weight repacking:
+    //   0 = auto (mmap .inkx sidecar if present, else read GGUF directly),
+    //   8 / 6 / 4 = force q8 (lossless) / q6 (6.5 bpw) / q4 (5.0 bpw Q4_1); if no matching .inkx
+    //               sidecar exists, repacks dense weights on the fly in RAM (~0.2-0.3s, zero disk),
+    //  -1 = disable repacking and read directly from the GGUF.
+    int dense_bits;
+    // 1 = automatically build & cache MODEL.gguf.inkx (parallelized, atomic rename, ~0.8s) if missing or mismatched.
+    int auto_pack;
+    // Optional explicit .inkx sidecar path (NULL = MODEL.gguf.inkx or $INK_SIDECAR).
+    const char *sidecar;
+} ink_model_opts;
+
 // Opens and validates a GGUF, maps it and builds the Metal pipelines.
 ink_model *ink_model_open(const char *path, char *err, size_t errlen);
+ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char *err, size_t errlen);
 void ink_model_close(ink_model *model);
 // Human-readable summary (tensor types, sizes). Returns the number of bytes written.
 size_t ink_model_describe(const ink_model *model, char *out, size_t outlen);
@@ -45,6 +59,13 @@ int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t 
 const float *ink_batch_logits(const ink_session *s);
 // Keep only the first `keep` tokens of the last ink_forward batch (speculative verify).
 int ink_rollback(ink_session *s, int keep, char *err, size_t errlen);
+// Tree-structured batched forward: up to 16 tokens arranged as a rooted tree (`parent[0] == -1`,
+// `0 <= parent[i] < i` for `i >= 1`). Each node attends to the prefix plus its ancestors and runs
+// short convs along its ancestor chain (bitwise identical to plain decode along every path).
+int ink_forward_tree(ink_session *s, const int32_t *tokens, const int32_t *parent, int n, char *err, size_t errlen);
+// Commit an accepted root-to-node path `path[0..n_keep-1]` (`path[0] == 0`, strictly increasing)
+// from the last ink_forward_tree pass, compacting KV/conv/DSpark state onto pos..pos+n_keep-1.
+int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err, size_t errlen);
 // Multi-session batched decode: advances n independent sessions (1 <= n <= 16) by 1 token each in
 // a single shared GPU pass (amortizing weight reads across all sessions). Each session's logits are
 // left in ink_logits(sessions[i]). Bitwise identical to individual ink_decode calls.
@@ -106,12 +127,23 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
 // the model). Optionally returns each draft token's probability under the drafter (conf, n floats)
 // and each draft row's logits (n * 200058 floats). Returns n.
 int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, float *logits, char *err, size_t errlen);
+// Candidate tree node produced by ink_draft_tree (node 0 is the anchor at depth 0, parent -1).
+typedef struct {
+    int32_t token, parent;
+    uint32_t depth, rank;
+    float conf, cum_q;
+} ink_tree_node;
+// Drafts a multi-branch candidate tree up to max_depth (1..7) following `anchor` in a single GPU
+// pass, returning the number of nodes written into `out` (including node 0 = anchor, <= max_out).
+int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node *out, int max_out, char *err, size_t errlen);
 
 // Debugging: a session buffer by name (mixed, proj, qn, rel, o, resid, y, router, act, slots, hb0..hb3, K0, V0).
 const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats);
 size_t ink_microbench(ink_model *model, char *out, size_t outlen);
-// Repacks expert tensors of gguf_path into a 16 KB-aligned contiguous (gate_up + down) sidecar (.inkx).
+// Repacks weights of gguf_path into a kernel-order, 16 KB-aligned sidecar (.inkx).
+// dense_bits: 8 (lossless Q8_0), 6 (6.5 bpw symmetric Q6), or 4 (5.0 bpw asymmetric Q4_1).
 int ink_pack_sidecar(const char *gguf_path, const char *out_path, char *err, size_t errlen);
+int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen);
 // Reports physical memory footprint and (when streaming is active) expert cache hit rate and SSD I/O bytes.
 size_t ink_memory_report(const ink_model *model, char *out, size_t outlen);
 

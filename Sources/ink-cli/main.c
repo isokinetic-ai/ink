@@ -21,12 +21,12 @@ static double now(void) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink info MODEL.gguf\n"
-                    "       ink pack MODEL.gguf [--out MODEL.gguf.inkx]\n"
-                    "       ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32]\n"
-                    "       ink bench MODEL.gguf [--n 64] [--fill N] [--save-cache P] [--load-cache P]\n"
-                    "       ink kernels MODEL.gguf\n"
-                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf] [--save-cache P] [--load-cache P]\n"
+    fprintf(stderr, "usage: ink info MODEL.gguf [--dense q8|q6|q4|off] [--auto-pack]\n"
+                    "       ink pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4]\n"
+                    "       ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--dense q8|q6|q4|off]\n"
+                    "       ink bench MODEL.gguf [--n 64] [--fill N] [--dense q8|q6|q4|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
+                    "       ink kernels MODEL.gguf [--dense q8|q6|q4|off]\n"
+                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
                     "       ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
     return 2;
 }
@@ -52,11 +52,20 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1], *path = argv[2];
     const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL;
     const char *save_cache = NULL, *load_cache = NULL;
-    int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1;
+    int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i + 1 < argc) tokens_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
+        else if (!strcmp(argv[i], "--dense") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "q8") || !strcmp(v, "8")) dense_bits = 8;
+            else if (!strcmp(v, "q6") || !strcmp(v, "6")) dense_bits = 6;
+            else if (!strcmp(v, "q4") || !strcmp(v, "4")) dense_bits = 4;
+            else if (!strcmp(v, "off") || !strcmp(v, "none") || !strcmp(v, "raw")) dense_bits = -1;
+            else return usage();
+        }
+        else if (!strcmp(argv[i], "--auto-pack")) auto_pack = 1;
         else if (!strcmp(argv[i], "--save-cache") && i + 1 < argc) save_cache = argv[++i];
         else if (!strcmp(argv[i], "--load-cache") && i + 1 < argc) load_cache = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
@@ -75,11 +84,13 @@ int main(int argc, char **argv) {
     char err[512] = {0};
     double t0 = now();
     if (!strcmp(cmd, "pack")) {
-        if (ink_pack_sidecar(path, out_path, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
-        fprintf(stderr, "packed sidecar in %.2fs\n", now() - t0);
+        int pb = dense_bits > 0 ? dense_bits : 8;
+        if (ink_pack_sidecar_ex(path, out_path, pb, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        fprintf(stderr, "packed sidecar (dense=q%d) in %.2fs\n", pb, now() - t0);
         return 0;
     }
-    ink_model *m = ink_model_open(path, err, sizeof err);
+    ink_model_opts mopts = { dense_bits, auto_pack, NULL };
+    ink_model *m = ink_model_open_ex(path, &mopts, err, sizeof err);
     if (!m) { fprintf(stderr, "ink: %s\n", err); return 1; }
     fprintf(stderr, "opened in %.2fs\n", now() - t0);
 

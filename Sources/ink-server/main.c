@@ -45,9 +45,17 @@ static int32_t *g_counts;  // per-token counts scratch (scheduler thread only), 
 typedef struct {
     int have_dec_ms;
     double dec_ms_ema;
+    double draft_ms_ema;
     float extra[9];
+    float rank_hit[4];
+    float rank_pred[4];
 } spec_cal_t;
-static spec_cal_t g_cal = { 0, 0.0, {0, 0.12f, 0.35f, 0.60f, 0.85f, 1.15f, 1.45f, 1.75f, 2.05f} };
+static spec_cal_t g_cal = {
+    0, 0.0, 3.0,
+    {0, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f},
+    {4.f, 2.f, 1.f, 0.5f},
+    {4.f, 2.f, 1.f, 0.5f}
+};
 
 static int32_t T_USER, T_MODEL, T_SYSTEM, T_TOOL, T_TEXT, T_THINK, T_END, T_EOS, T_EOT, T_XML, T_TOOLJSON;
 
@@ -857,6 +865,7 @@ typedef struct {
     int n_hist;
     int32_t next;
     int k_now, misses, cooldown, backoff;
+    float depth_ema, rate_ema;
 } active_slot;
 
 static pthread_mutex_t g_sched_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -942,9 +951,13 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     req_job *j = a->job;
     char err[512] = "";
     int pos = ink_session_pos(a->s);
-    int32_t batch[16];
+    int32_t batch[16], t_par[16];
+    uint32_t t_rank[16] = {0};
+    float t_conf[16] = {1.f};
     batch[0] = a->next;
-    int nd = 0, from_lookup = 0;
+    t_par[0] = -1;
+    int nd = 0, from_lookup = 0, is_tree_step = 0;
+    const int use_tree = g_drafter && j->sp.temperature <= 0.f && !j->gram && !getenv("INK_NO_TREE");
     int rem_new = j->max_new - a->n_gen;
     int rem_ctx = g_ctx - (pos + 1);
     int max_draft = rem_new < rem_ctx ? rem_new : rem_ctx;
@@ -957,12 +970,74 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             if (lk >= 2) {
                 nd = lk;
                 from_lookup = 1;
+            } else if (pos + 8 <= g_ctx && use_tree) {
+                int want_d = a->backoff >= 2 ? 4 : ((int)ceilf(a->depth_ema) + 2);
+                if (want_d < 3) want_d = 3;
+                if (want_d > max_draft) want_d = max_draft;
+                if (want_d < 1) want_d = 1;
+                ink_tree_node pool[32];
+                double dt0 = now_s();
+                int nn = ink_draft_tree(a->s, a->next, want_d, pool, 32, err, sizeof err);
+                if (nn < 0) { slot_retire(a, -1, err); return; }
+                double dr_ms = (now_s() - dt0) * 1e3;
+                g_cal.draft_ms_ema = 0.7 * g_cal.draft_ms_ema + 0.3 * dr_ms;
+                float cal_q[32];
+                cal_q[0] = 1.f;
+                for (int i = 1; i < nn; i++) {
+                    uint32_t rk = pool[i].rank < 4u ? pool[i].rank : 3u;
+                    float sc = g_cal.rank_pred[rk] > 1e-4f ? g_cal.rank_hit[rk] / g_cal.rank_pred[rk] : 1.f;
+                    if (sc < 0.25f) sc = 0.25f; else if (sc > 1.5f) sc = 1.5f;
+                    float pc = pool[i].conf * sc;
+                    if (pc < 0.f) pc = 0.f; else if (pc > 0.99f) pc = 0.99f;
+                    cal_q[i] = cal_q[pool[i].parent] * pc;
+                }
+                int pool_to_sel[32];
+                for (int i = 0; i < nn; i++) pool_to_sel[i] = -1;
+                pool_to_sel[0] = 0;
+                int max_m = 1 + (max_draft < nn - 1 ? max_draft : nn - 1);
+                if (max_m > 8) max_m = 8;
+                float gain = 0.f, best_gain = 0.f, best_rate = 1.0f;
+                int best_m = 1, cur_m = 1;
+                for (int k = 1; k < max_m; k++) {
+                    float bq = -1.f; int bi = -1;
+                    for (int i = 1; i < nn; i++) {
+                        if (pool_to_sel[i] >= 0 || pool_to_sel[pool[i].parent] < 0) continue;
+                        if ((int)pool[i].depth > max_draft) continue;
+                        if (cal_q[i] > bq) { bq = cal_q[i]; bi = i; }
+                    }
+                    if (bi < 0) break;
+                    pool_to_sel[bi] = cur_m;
+                    batch[cur_m] = pool[bi].token;
+                    t_par[cur_m] = pool_to_sel[pool[bi].parent];
+                    t_rank[cur_m] = pool[bi].rank;
+                    t_conf[cur_m] = pool[bi].conf;
+                    cur_m++;
+                    gain += bq;
+                    float rate = (1.0f + gain) / (1.0f + g_cal.extra[cur_m]);
+                    if (rate > best_rate) { best_rate = rate; best_gain = gain; best_m = cur_m; }
+                }
+                nd = best_m - 1;
+                is_tree_step = nd > 0;
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : 0.33f;
+                float full_rate = (1.0f + best_gain) / (1.0f + g_cal.extra[best_m] + dr_ratio);
+                a->rate_ema = 0.65f * a->rate_ema + 0.35f * full_rate;
+                if (nd == 0 || a->rate_ema < 1.03f) {
+                    a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4);
+                    if (a->backoff < 5) a->backoff++;
+                } else if (full_rate < 0.92f) {
+                    a->cooldown = 1;
+                } else if (full_rate >= 1.06f) {
+                    a->backoff = 0;
+                }
             } else if (pos + 8 <= g_ctx) {
-                if (a->backoff > 0 && want > 3) want = 3;
+                if (a->backoff >= 2 && want > 4) want = 4;
                 float conf[8];
+                double dt0 = now_s();
                 nd = ink_draft(a->s, a->next, want, batch + 1, conf, NULL, err, sizeof err);
                 if (nd < 0) { slot_retire(a, -1, err); return; }
-                float cum = 1.f, gain = 0.f, best_rate = 1.0f;
+                double dr_ms = (now_s() - dt0) * 1e3;
+                g_cal.draft_ms_ema = 0.7 * g_cal.draft_ms_ema + 0.3 * dr_ms;
+                float cum = 1.f, gain = 0.f, best_gain = 0.f, best_rate = 1.0f;
                 int keep = 0;
                 float tpow = j->sp.temperature > 1.0f ? j->sp.temperature : 1.0f;
                 for (int k = 0; k < nd; k++) {
@@ -970,11 +1045,20 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                     cum *= pj;
                     gain += cum;
                     float rate = (1.0f + gain) / (1.0f + g_cal.extra[1 + k + 1]);
-                    if (rate > best_rate) { best_rate = rate; keep = k + 1; }
+                    if (rate > best_rate) { best_rate = rate; best_gain = gain; keep = k + 1; }
                 }
                 nd = keep;
-                if (nd == 0) { a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4); a->backoff++; }
-                else a->backoff = 0;
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : 0.33f;
+                float full_rate = (1.0f + best_gain) / (1.0f + g_cal.extra[1 + nd] + dr_ratio);
+                a->rate_ema = 0.65f * a->rate_ema + 0.35f * full_rate;
+                if (nd == 0 || a->rate_ema < 1.03f) {
+                    a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4);
+                    if (a->backoff < 5) a->backoff++;
+                } else if (full_rate < 0.92f) {
+                    a->cooldown = 1;
+                } else if (full_rate >= 1.06f) {
+                    a->backoff = 0;
+                }
             }
         } else {
             nd = lookup_draft(a->hist, a->n_hist, want, batch + 1, 2);
@@ -1005,7 +1089,9 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     }
 
     double ft0 = now_s();
-    if (ink_forward(a->s, batch, 1 + nd, err, sizeof err)) { slot_retire(a, -1, err); return; }
+    int frc = is_tree_step ? ink_forward_tree(a->s, batch, t_par, 1 + nd, err, sizeof err)
+                           : ink_forward(a->s, batch, 1 + nd, err, sizeof err);
+    if (frc) { slot_retire(a, -1, err); return; }
     double ft_ms = (now_s() - ft0) * 1e3;
     if (1 + nd <= 8 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
         double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
@@ -1019,6 +1105,38 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     const float *bl = ink_batch_logits(a->s);
     int acc = 0, stopped = 0;
     int32_t pred = 0;
+    if (is_tree_step) {
+        int32_t path[8];
+        path[0] = 0;
+        int n_keep = 1, cur_node = 0;
+        pred = sample_or_accept(bl, &j->sp, a->gen, a->n_gen, -1, NULL, -1, NULL);
+        for (;;) {
+            int matched = -1;
+            for (int c = 1; c <= nd; c++) {
+                if (t_par[c] != cur_node) continue;
+                uint32_t rk = t_rank[c] < 4u ? t_rank[c] : 3u;
+                g_cal.rank_pred[rk] = 0.92f * g_cal.rank_pred[rk] + t_conf[c];
+                g_cal.rank_hit[rk] = 0.92f * g_cal.rank_hit[rk] + (batch[c] == pred ? 1.f : 0.f);
+                if (batch[c] == pred && matched < 0) matched = c;
+            }
+            if (matched < 0) break;
+            acc++;
+            a->gen[a->n_gen++] = pred;
+            if (a->hist) a->hist[a->n_hist++] = pred;
+            job_push_tok(j, pred);
+            path[n_keep++] = matched;
+            cur_node = matched;
+            if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
+            pred = sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, -1, NULL);
+        }
+        j->st.accepted += acc;
+        a->depth_ema = 0.75f * a->depth_ema + 0.25f * (float)acc;
+        if (ink_rollback_tree(a->s, path, n_keep, err, sizeof err)) { slot_retire(a, -1, err); return; }
+        if (stopped) { slot_retire(a, 0, NULL); return; }
+        a->next = pred;
+        slot_emit(a, a->next);
+        return;
+    }
     for (int k = 0; k < nd; k++) {
         int ok = 0;
         pred = sample_or_accept(bl + (size_t)k * INK_VOCAB, &j->sp, a->gen, a->n_gen, batch[1 + k], &ok, -1, j->gram);
@@ -1121,6 +1239,8 @@ static void *sched_thread(void *arg) {
             }
             a->k_now = g_drafter ? spec_k : (spec_k < 4 ? spec_k : 4);
             a->misses = a->cooldown = a->backoff = 0;
+            a->depth_ema = 5.0f;
+            a->rate_ema = 1.15f;
             n_active++;
             refresh_health_kv();
             pthread_mutex_lock(&g_sched_mu);
@@ -1596,7 +1716,7 @@ static void *conn_thread(void *arg) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
-                    "                  [--dspark DSPARK.gguf] [--spec K]\n"
+                    "                  [--dspark DSPARK.gguf] [--spec K] [--dense q8|q6|q4|off] [--auto-pack]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
     return 2;
@@ -1605,7 +1725,7 @@ static int usage(void) {
 int main(int argc, char **argv) {
     if (argc < 2) return usage();
     const char *path = argv[1], *host = "127.0.0.1", *dspark_path = NULL;
-    int port = 8080, spec_set = 0;
+    int port = 8080, spec_set = 0, dense_bits = 0, auto_pack = 0;
     kvcache_opts kvo = { 4, 32768, 4, NULL, 20ull << 30, 512, NULL };
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
@@ -1615,6 +1735,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) g_name = argv[++i];
         else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) dspark_path = argv[++i];
         else if (!strcmp(argv[i], "--spec") && i + 1 < argc) { g_spec = atoi(argv[++i]); spec_set = 1; }
+        else if (!strcmp(argv[i], "--dense") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "q8") || !strcmp(v, "8")) dense_bits = 8;
+            else if (!strcmp(v, "q6") || !strcmp(v, "6")) dense_bits = 6;
+            else if (!strcmp(v, "q4") || !strcmp(v, "4")) dense_bits = 4;
+            else if (!strcmp(v, "off") || !strcmp(v, "none") || !strcmp(v, "raw")) dense_bits = -1;
+            else return usage();
+        }
+        else if (!strcmp(argv[i], "--auto-pack")) auto_pack = 1;
         else if (!strcmp(argv[i], "--reasoning-effort") && i + 1 < argc) g_effort = argv[++i];
         else if (!strcmp(argv[i], "--checkpoints") && i + 1 < argc) kvo.max_checkpoints = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) kvo.dir = argv[++i];
@@ -1650,7 +1779,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "ink-server: tokenizer has no %s\n", specials[i].s);
             return 1;
         }
-    g_model = ink_model_open(path, err, sizeof err);
+    ink_model_opts mopts = { dense_bits, auto_pack, NULL };
+    g_model = ink_model_open_ex(path, &mopts, err, sizeof err);
     if (!g_model) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
     if (dspark_path) {
         g_drafter = ink_drafter_open(g_model, dspark_path, err, sizeof err);

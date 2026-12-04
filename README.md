@@ -6,22 +6,24 @@ This started as part of a different personal project where I had been looking at
 
 One thing led to another and I ended up adopting a ds4-style approach with the goal of getting 50t/s on realistic context windows with a footprint of around 8GB. This would actually make it feasible to have around on, say, a Mac Mini and still do other things with the machine. Out of the gate atomic-engine wasn't too far off (around 35t/s at a 7GB footprint) so I figured I had a decent chance. And if it didn't work I'd at least have a very fast 20GB server I could use in place of oMLX. Many thanks to the Atomic Chat folks for releasing their version and for creating the models I'm still using in this version!
 
-On an M5 Max it decodes at about 100 tokens/s from the 8.7 GB IQ2_M GGUF and we can get down to about a 6GB footprint using the atomic-engine style of SSD streaming. See the full results from various tests in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+On an M5 Max (macOS 27, Metal 4.1) it decodes at **~107 tok/s** wall (**110 GPU**) straight from the 8.7 GB IQ2_M GGUF, **119 tok/s** wall (**123 GPU**) with a near-lossless `INKX2 --dense q6` sidecar (or **122 / 126 tok/s** with `--dense q4`), and down to a ~6 GB RAM footprint using atomic-engine-style SSD streaming. See the full results from various tests in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 There's still a ton to do. I've only been testing things on my M5 Max MBP, but I've got an M4 Mac Mini which is currently on CNC duty that I can use for testing there. There's a CLI and a little server to use.
 
 ## Requirements
 
-- macOS 26 (Metal 4) on Apple Silicon
-- Xcode 26 or the matching Swift toolchain
+- macOS 26+ (Metal 4) on Apple Silicon; macOS 27 (Metal 4.1) recommended for native `MTL4` command encoding and MSL 4.1 kernels
+- Xcode 26+ / 27 or the matching Swift toolchain
 - One of the Inkling 2 Mini GGUFs from [AtomicChat/Inkling-2-Mini-GGUF](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF) (Apache-2.0, like the base model; Thinking Machines also publishes a [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/)):
   - `Inkling-2-Mini-AD-IQ2_M.gguf` (8.7 GB)
   - `Inkling-2-Mini-AD-Q4_K.gguf` (16.5 GB)
   - optionally `dspark-Inkling-2-Mini-Q8_0.gguf`, the DSpark speculative drafter (0.5 GB)
 
 ```bash
-./tools/download-models.sh                   # downloads IQ2_M + DSpark into ./models
-./tools/download-models.sh all --verify      # also Q4_K, with SHA-256 verification
+./tools/download-models.sh                        # downloads IQ2_M + DSpark into ./models
+./tools/download-models.sh --pack                 # also build lossless kernel-order .inkx sidecar (+5% decode)
+./tools/download-models.sh --pack --dense q6      # 6.5 bpw dense attention (+11.5% decode, near-lossless)
+./tools/download-models.sh all --verify --pack    # also Q4_K, with SHA-256 verification + repacking
 ```
 
 ## Build
@@ -55,9 +57,14 @@ Environment variables:
 | `INK_PF=exact\|fast\|f32` | Prefill precision. `fast` is about 2× faster with slightly lower accuracy |
 | `INK_RAM_MB=N` | Keep ink within about N MiB: pin the hottest layers and stream the other experts from the SSD |
 | `INK_CACHE_MB=N` | Set the expert cache size directly |
+| `INK_DENSE=q8\|q6\|q4\|off` | Force dense attention precision (repacks on the fly in RAM in ~0.2–0.3 s if no matching `.inkx` exists) |
+| `INK_AUTO_PACK=1` | Automatically build & cache `MODEL.gguf.inkx` (~0.8 s) on first open if missing or mismatched |
+| `INK_NO_SIDECAR=1` | Ignore any adjacent `.inkx` repacked sidecar and read directly from the `.gguf` |
+| `INK_NO_MTL4=1` | Disable Metal 4 native command encoding (`MTL4CommandQueue`) and fall back to legacy `MTLCommandBuffer` |
+| `INK_NO_TREE=1` | Disable Adaptive Tree DSpark and use linear chain drafting |
 | `INK_PROFILE=1` | Per-kernel timing |
 
-`ink pack MODEL.gguf` writes an optional 16 KB-aligned `.inkx` sidecar for streaming. Streaming straight from the GGUF is nearly as fast.
+`ink pack MODEL.gguf [--dense q8|q6|q4]` (or `ink_pack_sidecar_ex` / `--auto-pack` / `ink_model_open_ex` in the C library) writes a kernel-order repacked `.inkx` sidecar (`MODEL.gguf.inkx`, ~0.8 s parallelized, auto-loaded via zero-copy `mmap`) without modifying the `.gguf`. You can also pass `--dense q6` or `--dense q4` directly to `ink` or `ink-server` without creating a sidecar file — dense attention weights are repacked on the fly in RAM in ~0.2–0.3 s.
 
 ## Server
 
