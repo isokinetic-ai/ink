@@ -137,6 +137,24 @@ typedef struct {
 // pass, returning the number of nodes written into `out` (including node 0 = anchor, <= max_out).
 int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node *out, int max_out, char *err, size_t errlen);
 
+// Hash-indexed variable-length Suffix Tree speculative drafter (vLLM 0.34 / SuffixDecoding style):
+// Zero model weights, ~10-30 us/step, supports per-request + rolling cross-request token corpus,
+// frequency-weighted continuation voting, and probability-calibrated tree expansion for ink_forward_tree.
+typedef struct ink_suffix_cache ink_suffix_cache;
+ink_suffix_cache *ink_suffix_new(int capacity);
+void ink_suffix_free(ink_suffix_cache *sc);
+void ink_suffix_reset(ink_suffix_cache *sc);
+// Appends tokens to the ring corpus; set new_seq=1 to start a new sequence boundary.
+void ink_suffix_add(ink_suffix_cache *sc, const int32_t *tokens, int n, int new_seq);
+// Proposes a frequency-weighted, probability-calibrated candidate tree into out[0..max_out-1]
+// (node 0 = anchor hist[n_hist-1], depth 0, parent -1, conf 1.0) matching hist against `local`
+// (current request corpus, may be NULL) and `global` (cross-request corpus, may be NULL).
+// Returns total nodes written (>= 1; 1 means no match meeting min_match).
+int ink_suffix_draft_tree(const ink_suffix_cache *local, const ink_suffix_cache *global,
+                          const int32_t *hist, int n_hist,
+                          int max_depth, int max_out, int min_match,
+                          ink_tree_node *out);
+
 // Debugging: a session buffer by name (mixed, proj, qn, rel, o, resid, y, router, act, slots, hb0..hb3, K0, V0).
 const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats);
 size_t ink_microbench(ink_model *model, char *out, size_t outlen);

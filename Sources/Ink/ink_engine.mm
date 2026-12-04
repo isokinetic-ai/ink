@@ -134,7 +134,7 @@ inline size_t kv_slot_floats(int fmt) { return kv_head_bytes(fmt) * 8u / 4u; }
 constexpr size_t DKV_SLOT_FLOATS = 272u;   // DSpark Q8 KV: 8 heads * 136 B / 4 = 272 floats (1088 B / slot)
 struct MoeParams { uint32_t ff, cols; uint64_t row_bytes, expert_stride, conv_off; float conv_scale; uint32_t pad; };
 struct ConvRbParams { uint32_t n_visits, L, conv_stride, hist_stride, hidx[3], pad; };
-struct KvCompParams { uint32_t pos, slot_mod, kv_stride, n_keep, head_u2, pad, path[8]; };
+struct KvCompParams { uint32_t pos, slot_mod, kv_stride, n_keep, head_u2, pad, path[16]; };
 struct MoecParams { uint32_t L, is_tree, anc[16]; };
 
 struct MixbParams { uint32_t nblk, nq, raw; int32_t write_slot; uint32_t has_norm, idx[11]; uint64_t norm_off[4]; uint32_t rinv_base, B; };
@@ -192,6 +192,7 @@ struct ink_model {
     size_t repack_size = 0;
     id<MTLBuffer> repack_buf = nil;
     id<MTLBuffer> dense_repack_buf = nil;
+    id<MTLBuffer> lm_q2_buf = nil;      // optional 2-bit/blk32 lm_head shortlist screen (138 MiB, lazy-built for greedy)
     id<MTLIOFileHandle> io_file = nil;
     id<MTLIOCommandQueue> io_queue = nil;
     id<MTLBuffer> cache_buf = nil;
@@ -235,9 +236,9 @@ struct ink_session {
     int pending_rb_keep = 0, pending_rb_L = 0; // deferred GPU-side conv rollback
     uint32_t pending_rb_hidx[3] = {0, 0, 0};
     bool pending_kv_compact = false;
-    uint32_t pending_kv_pos = 0, pending_kv_keep = 0, pending_kv_path[8] = {0};
+    uint32_t pending_kv_pos = 0, pending_kv_keep = 0, pending_kv_path[16] = {0};
     bool pending_d_inject = false;
-    uint32_t pending_d_pos = 0, pending_d_keep = 0, pending_d_path[8] = {0};
+    uint32_t pending_d_pos = 0, pending_d_keep = 0, pending_d_path[16] = {0};
     bool needs_conv_zero = true;               // deferred GPU-side conv_buf zeroing
     // DSpark drafter (when attached): taps and context of the latest pass, draft caches, block buffers
     ink_drafter *dr = nullptr;
@@ -481,6 +482,7 @@ static void init_mtl4(ink_model *m) {
         if (m->weights) [rset addAllocation:m->weights];
         if (m->dense_repack_buf) [rset addAllocation:m->dense_repack_buf];
         if (m->repack_buf) [rset addAllocation:m->repack_buf];
+        if (m->lm_q2_buf) [rset addAllocation:m->lm_q2_buf];
         if (m->cache_buf) [rset addAllocation:m->cache_buf];
         [rset commit];
         [q4 addResidencySet:rset];
@@ -937,6 +939,7 @@ void ink_model_close(ink_model *m) {
     m->io_file = nil;
     m->dense_repack_buf = nil;
     m->repack_buf = nil;
+    m->lm_q2_buf = nil;
     if (m->repack_base) { munmap(m->repack_base, m->repack_size); m->repack_base = nullptr; }
     if (m->repack_fd >= 0) { close(m->repack_fd); m->repack_fd = -1; }
     m->weights = nil;
@@ -1958,6 +1961,98 @@ struct Enc {
         mvs({{&m->lm_head, {0, 0}}}, xo, xz, logits, 0, ep, nullptr, 0, nil, 0, nil, part);
         return ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
     }
+    // Two-stage 2-bit shortlist lm_head (138 MiB screen + exact Q6_K/Q8_0 on candidates -> out_tok[0]).
+    void lm_head_shortlist_decode(id<MTLBuffer> x, size_t xoff, id<MTLBuffer> scores, id<MTLBuffer> part,
+                                  id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok) {
+        constexpr size_t META_OFF = 0u;
+        constexpr size_t CAND_OFF = 64u;
+        constexpr size_t CPART_OFF = 16384u;
+        const uint32_t rows = (uint32_t)m->lm_head.rows();
+        const uint32_t cols = (uint32_t)m->lm_head.cols();
+        const uint32_t nparts = (rows / 4 + 3) / 4;
+        uint32_t sp[2] = {rows, cols};
+        use(@"lm_head_q2_screen");
+        buf(m->lm_q2_buf, 0, 0); b(x, 1, xoff); b(scores, 2); buf(part, 0, 3); bytes(sp, sizeof sp, 4);
+        tgs(nparts, 128);
+        use(@"lm_q2_max");
+        buf(part, 0, 0); buf(scratch, META_OFF, 1); p(nparts, 2);
+        tgs(1, 1024);
+        float margin = 12.5f;
+        use(@"lm_q2_filter");
+        b(scores, 0); buf(scratch, META_OFF, 1); buf(scratch, CAND_OFF, 2); p(margin, 3);
+        tgs(256, 256);
+        use(@"lm_q2_plan");
+        buf(scratch, META_OFF, 0); buf(scratch, CAND_OFF, 1);
+        tgs(1, 32);
+        MvsParams pr{};
+        pr.nseg = 1;
+        pr.seg[0] = Seg{0, rows, 0, 0, m->lm_head.off()};
+        pr.cols = cols; pr.total_rows = rows; pr.row_bytes = m->lm_head.row_bytes(); pr.ep = 4u;
+        use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"lm_head_q6_K_cand" : @"lm_head_q8_0_cand");
+        buf(m->weights, 0, 0); b(x, 1, xoff); buf(scratch, META_OFF, 2); buf(scratch, CAND_OFF, 3);
+        buf(scratch, CPART_OFF, 4); p(pr, 5);
+        tgs_indirect(scratch, META_OFF + 12u, 128);
+        use(@"lm_argmax_cand");
+        buf(scratch, CPART_OFF, 0); buf(scratch, META_OFF, 1); b(argmax_tok, 2);
+        tgs(1, 1024);
+    }
+    // Batched two-stage 2-bit shortlist lm_head for L <= 16 greedy verify tokens (reads 138 MiB once).
+    void lm_head_shortlist_batch(id<MTLBuffer> x, uint32_t xts, uint32_t L, id<MTLBuffer> scores, id<MTLBuffer> part,
+                                 id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok) {
+        const uint32_t rows = (uint32_t)m->lm_head.rows();
+        const uint32_t cols = (uint32_t)m->lm_head.cols();
+        const uint32_t tg_rows = L <= 4 ? 16u : 8u;
+        const uint32_t nparts = ((rows + 15u) / 16u * 16u) / tg_rows;
+        uint32_t sp[4] = {rows, cols, L, xts};
+        use(L <= 4 ? @"lm_head_q2_screen_b_4" : @"lm_head_q2_screen_b_8");
+        buf(m->lm_q2_buf, 0, 0); b(x, 1); b(scores, 2); buf(part, 0, 3); bytes(sp, sizeof sp, 4);
+        tgs(nparts, 128);
+        // Run per-token max/filter/plan/exact-cand/argmax across L tokens concurrently per stage on MTL4.
+        const bool old_bar = auto_barrier;
+        auto_barrier = false;
+        for (uint32_t t = 0; t < L; t++) {
+            size_t soff = (size_t)t * 32768u;
+            use(@"lm_q2_max");
+            buf(part, (size_t)t * nparts * 8u, 0); buf(scratch, soff, 1); p(nparts, 2);
+            tgs(1, 1024, false);
+        }
+        if (old_bar) barrier();
+        float margin = 12.5f;
+        for (uint32_t t = 0; t < L; t++) {
+            size_t soff = (size_t)t * 32768u;
+            use(@"lm_q2_filter");
+            b(scores, 0, (size_t)t * INK_VOCAB); buf(scratch, soff, 1); buf(scratch, soff + 64u, 2); p(margin, 3);
+            tgs(256, 256, false);
+        }
+        if (old_bar) barrier();
+        for (uint32_t t = 0; t < L; t++) {
+            size_t soff = (size_t)t * 32768u;
+            use(@"lm_q2_plan");
+            buf(scratch, soff, 0); buf(scratch, soff + 64u, 1);
+            tgs(1, 32, false);
+        }
+        if (old_bar) barrier();
+        MvsParams pr{};
+        pr.nseg = 1; pr.seg[0] = Seg{0, rows, 0, 0, m->lm_head.off()};
+        pr.cols = cols; pr.total_rows = rows; pr.row_bytes = m->lm_head.row_bytes(); pr.ep = 4u;
+        NSString *ck = m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"lm_head_q6_K_cand" : @"lm_head_q8_0_cand";
+        for (uint32_t t = 0; t < L; t++) {
+            size_t soff = (size_t)t * 32768u;
+            use(ck);
+            buf(m->weights, 0, 0); b(x, 1, (size_t)t * xts); buf(scratch, soff, 2); buf(scratch, soff + 64u, 3);
+            buf(scratch, soff + 16384u, 4); p(pr, 5);
+            tgs_indirect(scratch, soff + 12u, 128, false);
+        }
+        if (old_bar) barrier();
+        for (uint32_t t = 0; t < L; t++) {
+            size_t soff = (size_t)t * 32768u;
+            use(@"lm_argmax_cand");
+            buf(scratch, soff + 16384u, 0); buf(scratch, soff, 1); b(argmax_tok, 2, t);
+            tgs(1, 1024, false);
+        }
+        auto_barrier = old_bar;
+        if (old_bar) barrier();
+    }
     id<MTLBuffer> rinv = nil;
     void mixk(id<MTLBuffer> slots, const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq,
               id<MTLBuffer> out, bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rinv_base = 15, bool bar = true) {
@@ -2000,7 +2095,7 @@ struct Enc {
         k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
         use(@"ctrl_down");
         buf(m->weights, 0, 0); b(X, 1); b(M, 2); b(low, 3); p(pr, 4); b(rinv, 5);
-        tgs(pr.nslot * 64 / 4, 128);
+        tgs(pr.nslot * 64, 32);
         use(@"ctrl_up");
         buf(m->weights, 0, 0); b(X, 1); b(M, 2); b(low, 3); b(out, 4); p(pr, 5);
         tgs2((H + 63) / 64, pr.nslot, 128);
@@ -2098,11 +2193,110 @@ static void flush_pending_conv(Enc &E, ink_session *s) {
     }
 }
 
+// Lazy-build compact 2-bit/blk32 lm_head shortlist screen (138 MiB vs 380 MiB Q6_K, ~80 ms parallel).
+struct Q2LmStep4Host { __fp16 d[4][8]; uint16_t q[4][32]; };
+static_assert(sizeof(Q2LmStep4Host) == 320, "Q2LmStep4Host size");
+struct Q6KBlockHost { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; __fp16 d; };
+static_assert(sizeof(Q6KBlockHost) == 210, "Q6KBlockHost size");
+
+static void ensure_lm_q2(ink_model *m) {
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const bool is_q8 = m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    if (m->lm_q2_buf || m->streaming || (!is_q6 && !is_q8)) return;
+    if (getenv("INK_NO_LM_SHORTLIST")) return;
+    const size_t rows = (size_t)m->lm_head.rows(), cols = (size_t)m->lm_head.cols();
+    if (rows % 4 != 0 || cols % 256 != 0) return;
+    const size_t ng4 = rows / 4, nsb = cols / 256;
+    const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
+    id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (!b) return;
+    Q2LmStep4Host *dst = (Q2LmStep4Host *)b.contents;
+    const uint8_t *wbase = (const uint8_t *)m->weights.contents + m->lm_head.off();
+    const size_t rb = m->lm_head.row_bytes();
+    dispatch_apply(ng4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t g4) {
+        Q2LmStep4Host *out = dst + g4 * nsb;
+        for (size_t sb = 0; sb < nsb; sb++) {
+            Q2LmStep4Host &tile = out[sb];
+            for (int r = 0; r < 4; r++) {
+                size_t row = g4 * 4 + (size_t)r;
+                if (row >= (size_t)VOCAB_REAL) {
+                    for (int ib = 0; ib < 8; ib++) tile.d[r][ib] = (__fp16)0.f;
+                    for (int l = 0; l < 32; l++) tile.q[r][l] = 0;
+                    continue;
+                }
+                float w[256];
+                if (is_q6) {
+                    const Q6KBlockHost &bk = ((const Q6KBlockHost *)(wbase + row * rb))[sb];
+                    float d6 = (float)bk.d;
+                    for (int n = 0; n < 2; n++) {
+                        const uint8_t *qln = bk.ql + 64 * n, *qhn = bk.qh + 32 * n;
+                        const int8_t *scn = bk.scales + 8 * n;
+                        float *yn = w + 128 * n;
+                        for (int l = 0; l < 32; l++) {
+                            int is = l >> 4;
+                            int q1 = (int)((qln[l +  0] & 0xF) | (((qhn[l] >> 0) & 3) << 4)) - 32;
+                            int q2 = (int)((qln[l + 32] & 0xF) | (((qhn[l] >> 2) & 3) << 4)) - 32;
+                            int q3 = (int)((qln[l +  0] >>  4) | (((qhn[l] >> 4) & 3) << 4)) - 32;
+                            int q4 = (int)((qln[l + 32] >>  4) | (((qhn[l] >> 6) & 3) << 4)) - 32;
+                            yn[l +  0] = d6 * scn[is + 0] * q1;
+                            yn[l + 32] = d6 * scn[is + 2] * q2;
+                            yn[l + 64] = d6 * scn[is + 4] * q3;
+                            yn[l + 96] = d6 * scn[is + 6] * q4;
+                        }
+                    }
+                } else {
+                    const uint8_t *rp = wbase + row * rb + sb * 8 * 34;
+                    for (int ib = 0; ib < 8; ib++) {
+                        __fp16 dh; memcpy(&dh, rp + ib * 34, 2);
+                        float d8 = (float)dh;
+                        const int8_t *qs = (const int8_t *)(rp + ib * 34 + 2);
+                        for (int j = 0; j < 32; j++) w[ib * 32 + j] = d8 * (float)qs[j];
+                    }
+                }
+                for (int ib = 0; ib < 8; ib++) {
+                    const float *wb = w + ib * 32;
+                    float am = 0.f;
+                    for (int j = 0; j < 32; j++) { float a = fabsf(wb[j]); if (a > am) am = a; }
+                    float d2 = am / 3.f, id2 = d2 > 0.f ? 1.f / d2 : 0.f;
+                    uint8_t codes[32];
+                    float num = 0.f, den = 0.f;
+                    for (int j = 0; j < 32; j++) {
+                        float q = wb[j] * id2;
+                        uint8_t c = q < -2.f ? 0u : q < 0.f ? 1u : q < 2.f ? 2u : 3u;
+                        codes[j] = c;
+                        float lv = (float)((int)c * 2 - 3);
+                        num += wb[j] * lv;
+                        den += lv * lv;
+                    }
+                    tile.d[r][ib] = (__fp16)(den > 0.f ? num / den : 0.f);
+                    for (int p = 0; p < 4; p++) {
+                        uint16_t pk = 0;
+                        for (int k = 0; k < 8; k++) pk |= (uint16_t)(codes[p * 8 + k] << (2 * k));
+                        tile.q[r][ib * 4 + p] = pk;
+                    }
+                }
+            }
+        }
+    });
+    m->lm_q2_buf = b;
+    if (@available(macOS 26.0, *)) {
+        if (m->m_res4) {
+            id<MTLResidencySet> rs = m->m_res4;
+            [rs addAllocation:b];
+            [rs commit];
+        }
+    }
+}
+
 int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
     ink_model *m = s->m;
     if (token < 0 || token >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", token); return -1; }
     if (s->pos >= s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     if (!ensure_kv_cap(s, (uint32_t)s->pos + 1u, 1u, err, errlen)) return -1;
+    static const bool force_shortlist = getenv("INK_LM_SHORTLIST") != nullptr;
+    const bool ok_lm = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    const bool use_shortlist = (s->greedy_only || force_shortlist) && !m->streaming && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
+    if (use_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling;
@@ -2338,9 +2532,11 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 kick_cb();
         }
 
-        // output: mix + norm, lm_head + softcap (or greedy-only argmax)
+        // output: mix + norm, lm_head + softcap (or greedy-only argmax / 2-bit shortlist)
         E.mixk(s->slots, blocks, s->hb[cur], &m->out_res_query, 1, s->y, false, -1, {&m->out_norm});
-        {
+        if (use_shortlist && m->lm_q2_buf) {
+            E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->b_z, s->argmax_tok);
+        } else {
             uint32_t nparts = E.lm_head_decode(s->y, 0, s->logits, s->lm_part, s->greedy_only ? 4u : 1u);
             E.use(@"lm_argmax");
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
@@ -2383,6 +2579,10 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         }
     }
     if (!ensure_kv_cap(s, (uint32_t)(s->pos + n), (uint32_t)n, err, errlen)) return -1;
+    static const bool force_shortlist_b = getenv("INK_LM_SHORTLIST") != nullptr;
+    const bool ok_lm_b = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    const bool use_shortlist_b = n <= 8 && (s->greedy_only || force_shortlist_b) && !m->streaming && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
+    if (use_shortlist_b && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
@@ -2435,7 +2635,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             pr.xts = S4; pr.mts = S4; pr.ots = S4;
             E.use(@"ctrl_down_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
-            E.tgs2(pr.nslot * 64 / 4, L, 128);
+            E.tgs2(pr.nslot * 64, L, 32);
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
             E.tgs3((H + 63) / 64, pr.nslot, L, 128);
@@ -2690,7 +2890,9 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         }
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-        {
+        if (use_shortlist_b && m->lm_q2_buf) {
+            E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
+        } else {
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
             if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
@@ -2765,7 +2967,7 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
 // Commit an accepted path `path[0..n_keep-1]` from the last ink_forward_tree pass.
 int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err, size_t errlen) {
     if (!s->last_is_tree || s->last_L < 1) { snprintf(err, errlen, "ink_rollback_tree with no active tree pass"); return -1; }
-    if (n_keep < 1 || n_keep > s->last_L || n_keep > 8 || path[0] != 0) {
+    if (n_keep < 1 || n_keep > s->last_L || n_keep > MAXB || path[0] != 0) {
         snprintf(err, errlen, "invalid tree path (n_keep=%d, last_L=%d)", n_keep, s->last_L);
         return -1;
     }
@@ -2879,7 +3081,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             pr.xts = S4; pr.mts = S4; pr.ots = S4;
             E.use(@"ctrl_down_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
-            E.tgs3(pr.nslot * 64 / 4, L, 1, 128);
+            E.tgs3(pr.nslot * 64, L, 1, 32);
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
             E.tgs3((H + 63) / 64, pr.nslot, L, 128);
@@ -3300,7 +3502,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 cp.nslot = pr.nslot; cp.xts = S4; cp.mts = S4; cp.ots = S4;
                 E.use(@"ctrl_down_b");
                 W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.p(cp, 4); E.b(s->p_rinv, 5);
-                grid2(cp.nslot * 64 / 4, L, 128);
+                grid2(cp.nslot * 64, L, 32);
                 E.use(@"ctrl_up_b");
                 W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.b(out, 4); E.p(cp, 5);
                 E.tgs3((H + 63) / 64, cp.nslot, L, 128);
@@ -4842,9 +5044,15 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
     }
     spec_k = std::max(0, std::min(spec_k, s->dr ? (int)DBLOCK - 1 : MAXB - 1));
     std::vector<int32_t> hist(prompt, prompt + n_prompt);
+    const bool use_suffix = spec_k > 0 && getenv("INK_NO_SUFFIX") == nullptr;
+    ink_suffix_cache *local_sc = use_suffix ? ink_suffix_new(std::max(16384, n_prompt + max_new + 256)) : nullptr;
+    if (local_sc) ink_suffix_add(local_sc, prompt, n_prompt, 1);
     double gpu = 0;
     s->greedy_only = true;
-    auto restore_greedy = [&]() { s->greedy_only = false; };
+    auto restore_greedy = [&]() {
+        s->greedy_only = false;
+        if (local_sc) { ink_suffix_free(local_sc); local_sc = nullptr; }
+    };
     const int32_t *gpu_toks = (const int32_t *)s->argmax_tok.contents;
     // Prefill only the uncached suffix (0 tokens if session already holds the full prompt).
     if (n_prompt > s->pos) {
@@ -4866,12 +5074,49 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
     int k_now = std::min(spec_k, s->dr ? spec_k : 4), misses = 0, cooldown = 0, backoff = 0;
     bool have_dec_ms = false;
     double dec_ms_ema = 0.0, draft_ms_ema = 3.0;
-    float extra[DBLOCK + 1] = {0, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f};
+    float extra[MAXB + 1] = {
+        0.f, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f,
+        2.25f, 2.65f, 3.05f, 3.45f, 3.85f, 4.25f, 4.65f, 5.05f
+    };
     float rank_hit[4] = {4.f, 2.f, 1.f, 0.5f}, rank_pred[4] = {4.f, 2.f, 1.f, 0.5f};
     float depth_ema = 5.0f, rate_ema = 1.15f;
+    auto pick_suffix_tree = [&](int max_d, int max_m_lim, int min_m, float min_rate,
+                                int32_t *out_batch, int32_t *out_par, uint32_t *out_rk, float *out_cf) -> int {
+        if (!local_sc || max_d < 1 || max_m_lim < 2) return 0;
+        ink_tree_node pool[32];
+        int nn = ink_suffix_draft_tree(local_sc, nullptr, hist.data(), (int)hist.size(),
+                                       max_d, std::min(32, max_m_lim + 8), min_m, pool);
+        if (nn <= 1) return 0;
+        int pool_to_sel[32];
+        for (int i = 0; i < nn; i++) pool_to_sel[i] = -1;
+        pool_to_sel[0] = 0;
+        int max_m = std::min(max_m_lim, nn);
+        float gain = 0.f, best_rate = min_rate;
+        int best_m = 1, cur_m = 1;
+        for (int k = 1; k < max_m; k++) {
+            float bq = -1.f; int bi = -1;
+            for (int i = 1; i < nn; i++) {
+                if (pool_to_sel[i] >= 0 || pool_to_sel[pool[i].parent] < 0) continue;
+                if ((int)pool[i].depth > max_d) continue;
+                if (pool[i].cum_q > bq) { bq = pool[i].cum_q; bi = i; }
+            }
+            if (bi < 0) break;
+            pool_to_sel[bi] = cur_m;
+            out_batch[cur_m] = pool[bi].token;
+            out_par[cur_m] = pool_to_sel[pool[bi].parent];
+            out_rk[cur_m] = pool[bi].rank;
+            out_cf[cur_m] = pool[bi].conf;
+            cur_m++;
+            gain += bq;
+            float rate = (1.0f + gain) / (1.0f + extra[cur_m]);
+            if (rate > best_rate) { best_rate = rate; best_m = cur_m; }
+        }
+        return best_m - 1;
+    };
     while (produced < max_new) {
         out[produced++] = next;
         hist.push_back(next);
+        if (local_sc) ink_suffix_add(local_sc, &next, 1, 0);
         if (is_stop(next) || produced >= max_new) break;
         int32_t batch[MAXB];
         int32_t t_par[MAXB];
@@ -4881,16 +5126,26 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         t_par[0] = -1;
         int nd = 0;
         bool from_lookup = false, is_tree_step = false;
-        if (spec_k && cooldown == 0) {
-            int want = std::min(k_now, max_new - produced);
+        if (spec_k) {
+            int max_rem = max_new - produced;
+            int want = std::min(k_now, max_rem);
             if (s->dr) {
-                // Try free 3-4-gram prompt lookup first; fall back to DSpark if no strong match.
-                int lk = lookup_draft(hist, std::min(spec_k, max_new - produced), batch + 1, 3);
-                if (lk >= 2) {
-                    nd = lk;
+                // Suffix Tree first (~15 us, 0 GPU draft cost); fall back to DSpark if no strong match.
+                int sf_nd = 0;
+                if (use_suffix) {
+                    int sf_d = std::min(MAXB - 1, std::min(std::max(spec_k, 12), max_rem));
+                    sf_nd = pick_suffix_tree(sf_d, std::min((int)MAXB, 1 + sf_d), 4, 1.25f,
+                                             batch, t_par, t_rank, t_conf);
+                    if (sf_nd < 3) sf_nd = 0;   // let DSpark handle short matches
+                } else if (cooldown == 0) {
+                    int lk = lookup_draft(hist, std::min(spec_k, max_rem), batch + 1, 3);
+                    if (lk >= 2) sf_nd = lk;
+                }
+                if (sf_nd > 0) {
+                    nd = sf_nd;
                     from_lookup = true;
-                } else if (use_tree) {
-                    int max_rem = max_new - produced;
+                    is_tree_step = use_suffix;
+                } else if (cooldown == 0 && use_tree) {
                     int want_d = backoff >= 2 ? std::min(4, max_rem)
                                               : std::max(3, std::min(spec_k, std::min((int)ceilf(depth_ema) + 2, max_rem)));
                     want_d = std::max(1, std::min(want_d, std::min(spec_k, max_rem)));
@@ -4952,7 +5207,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                     } else if (full_rate >= 1.06f) {
                         backoff = 0;
                     }
-                } else {
+                } else if (cooldown == 0) {
                     if (backoff > 0) want = std::min(want, 3);   // a cheaper probe after unprofitable drafts
                     float conf[DBLOCK];
                     nd = ink_draft(s, next, want, batch + 1, conf, nullptr, err, errlen);
@@ -4971,7 +5226,13 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                     if (nd == 0) { cooldown = 1 << std::min(backoff, 4); backoff++; }
                     else backoff = 0;
                 }
-            } else {
+            } else if (use_suffix) {
+                int sf_d = std::min(spec_k, max_rem);
+                nd = pick_suffix_tree(sf_d, std::min((int)MAXB, 1 + sf_d), 2, 1.03f,
+                                      batch, t_par, t_rank, t_conf);
+                from_lookup = nd > 0;
+                is_tree_step = nd > 0;
+            } else if (cooldown == 0) {
                 nd = lookup_draft(hist, want, batch + 1);
                 from_lookup = nd > 0;
             }
@@ -4993,8 +5254,8 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                               : ink_forward(s, batch, 1 + nd, err, errlen);
         if (rc) { restore_greedy(); return -1; }
         double dt = wall_ms() - t0;
-        if (1 + nd <= (int)DBLOCK && have_dec_ms && dec_ms_ema > 0.1) {
-            float obs = (float)std::max(0.05, std::min(4.0, dt / dec_ms_ema - 1.0));
+        if (1 + nd <= (int)MAXB && have_dec_ms && dec_ms_ema > 0.1) {
+            float obs = (float)std::max(0.05, std::min(6.0, dt / dec_ms_ema - 1.0));
             extra[1 + nd] = 0.75f * extra[1 + nd] + 0.25f * obs;
         }
         st->passes++; st->drafted += nd;
@@ -5003,22 +5264,25 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         int pred = gpu_toks[0];
         bool stopped = false;
         if (is_tree_step) {
-            int32_t path[DBLOCK];
+            int32_t path[MAXB];
             path[0] = 0;
             int n_keep = 1, cur_node = 0;
             while (true) {
                 int matched = -1;
                 for (int c = 1; c <= nd; c++) {
                     if (t_par[c] != cur_node) continue;
-                    uint32_t rk = t_rank[c] < 4u ? t_rank[c] : 3u;
-                    float hit = (batch[c] == pred) ? 1.f : 0.f;
-                    rank_hit[rk] = 0.92f * rank_hit[rk] + hit;
-                    rank_pred[rk] = 0.92f * rank_pred[rk] + t_conf[c];
-                    if (batch[c] == pred) matched = c;
+                    if (!from_lookup) {
+                        uint32_t rk = t_rank[c] < 4u ? t_rank[c] : 3u;
+                        float hit = (batch[c] == pred) ? 1.f : 0.f;
+                        rank_hit[rk] = 0.92f * rank_hit[rk] + hit;
+                        rank_pred[rk] = 0.92f * rank_pred[rk] + t_conf[c];
+                    }
+                    if (batch[c] == pred && matched < 0) matched = c;
                 }
                 if (matched < 0) break;
                 out[produced++] = pred;
                 hist.push_back(pred);
+                if (local_sc) ink_suffix_add(local_sc, &pred, 1, 0);
                 path[n_keep++] = matched;
                 acc++;
                 cur_node = matched;
@@ -5026,12 +5290,13 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                 pred = gpu_toks[cur_node];
             }
             st->accepted += acc;
-            depth_ema = 0.8f * depth_ema + 0.2f * (float)acc;
+            if (!from_lookup) depth_ema = 0.8f * depth_ema + 0.2f * (float)acc;
             if (ink_rollback_tree(s, path, n_keep, err, errlen)) { restore_greedy(); return -1; }
         } else {
             while (acc < nd && pred == batch[1 + acc]) {
                 out[produced++] = pred;
                 hist.push_back(pred);
+                if (local_sc) ink_suffix_add(local_sc, &pred, 1, 0);
                 acc++;
                 if (is_stop(pred) || produced >= max_new) { stopped = true; break; }
                 pred = gpu_toks[acc];
@@ -5041,7 +5306,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         }
         if (stopped) break;
         if (s->dr && !from_lookup) { k_now = acc == nd ? spec_k : std::max(3, acc + 2); }
-        else if (!s->dr) {
+        else if (!s->dr && !use_suffix) {
             if (acc == nd) { k_now = std::min(spec_k, k_now * 2); misses = 0; }
             else {
                 k_now = std::max(2, acc + 1);

@@ -27,19 +27,22 @@ To add a machine, run these and send a PR with a new section like the one below:
 | 128 new tokens (plain): prose / code | 97 / 97 tok/s GPU | 80 / 85 tok/s GPU | — | |
 | 128 new tokens (DSpark / MTP): prose / code / JSON | 115 / 156 / 199 tok/s GPU | 66–75 / 114–133 tok/s GPU | 45 / 101 tok/s (MTP) | |
 
-### macOS 27 / Metal 4.1 native encoding & zero-spill decode (`Phase 13`, M5 Max, 128 GB, macOS 27.2)
+### macOS 27 / Metal 4.1, 2-bit shortlist `lm_head`, & Suffix Tree Speculation (`Phases 13–14`, M5 Max, 128 GB, macOS 27.2)
 
-With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllocator` + `MTL4ArgumentTable` + `MTLResidencySet`), MSL 4.1 (`MTLLanguageVersion4_1` + `threadGroupSizeIsMultipleOfThreadExecutionWidth`), and zero-spill 576-thread `mixk`/`norm_rows` + coalesced `ctrl_up`:
+With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllocator` + `MTL4ArgumentTable` + `MTLResidencySet`), MSL 4.1, zero-spill 576-thread `mixk`/`norm_rows`, 1-SG/TG `ctrl_down`, lazy 2-bit shortlist `lm_head` (`138 MiB` screen + exact `Q6_K`/`Q8_0` candidate verify, 100% exact greedy argmax), and vLLM-style hash-indexed Suffix Tree speculation (`--suffix`):
 
-| Configuration (M5 Max, macOS 27.2) | Open time | Decode 0-ctx (wall / GPU) | Decode 4K-ctx (wall / GPU) | Batched 4 / 8 (GPU) | Prefill 1K exact / fast (GPU) |
+| Configuration (M5 Max, macOS 27.2) | Open time | Decode 0-ctx (wall / GPU) | Greedy + shortlist `lm_head` (wall / GPU) | Decode 4K-ctx (wall / GPU) | Batched 4 / 8 (GPU) |
 |---|---|---|---|---|---|
-| `IQ2_M` raw GGUF | 0.04 s | **107.4 / 110.3 tok/s** (`9.31 / 9.07 ms`) | 95.2 / 97.4 tok/s | 226.9 / **284.3 tok/s** | 1139 / 2148 tok/s |
+| `IQ2_M` raw GGUF | 0.04 s | **107.4 / 110.3 tok/s** (`9.31 / 9.07 ms`) | — | 95.2 / 97.4 tok/s | 226.9 / **284.3 tok/s** |
 | `IQ2_M` on-the-fly `--dense q8` | 0.08 s | **108.4 / 111.7 tok/s** (`9.23 / 8.95 ms`) | — | — | — |
-| `IQ2_M` `INKX2 --dense q6` (6.5 bpw) | 0.04 s | **119.2 / 122.9 tok/s** (`8.39 / 8.14 ms`) | **104.2 / 107.2 tok/s** | **236.3 / 280.6 tok/s** | 1139 / 2148 tok/s |
+| `IQ2_M` `INKX2 --dense q6` (6.5 bpw) | 0.04 s | **119.2 / 122.9 tok/s** (`8.39 / 8.14 ms`) | **124.1 / 127.9 tok/s** (`8.06 / 7.82 ms`) | **104.2 / 107.2 tok/s** | **236.1 / 278.7 tok/s** |
 | `IQ2_M` on-the-fly `--dense q4` (5.0 bpw) | 0.36 s | **122.2 / 126.0 tok/s** (`8.18 / 7.94 ms`) | — | — | — |
-| `Q4_K` raw GGUF | 0.07 s | **93.2 / 95.5 tok/s** (`10.72 / 10.48 ms`) | 80.4 / 81.9 tok/s | 188.4 / 242.5 tok/s | 923 / 2087 tok/s |
+| `Q4_K` raw GGUF | 0.07 s | **93.2 / 95.5 tok/s** (`10.72 / 10.48 ms`) | **97.5 / 99.9 tok/s** (`10.26 / 10.01 ms`) | 80.4 / 81.9 tok/s | 188.4 / 242.5 tok/s |
 
-- `IQ2_M` `INKX2 --dense q6` reaches **~479 GB/s effective DRAM bandwidth** (~88% of M5 Max's theoretical ceiling) and **116 / 118–127 / 145 tok/s GPU** with Adaptive Tree DSpark on prose / code / JSON (100% bitwise identical to plain greedy).
+- **Draft-model-free Suffix Tree (`ink-server --suffix`, 0 MB drafter weights, rolling 256K cross-request corpus) vs Hybrid (`--dspark`) on `IQ2_M` `INKX2 --dense q6`** (200-token follow-up code refactor, 100% character-for-character identical):
+  - Plain: `107.5 tok/s` decode (`99.9 tok/s` HTTP wall)
+  - **`--suffix` (0 MB drafter):** **`144.5 tok/s` decode (`131.1 tok/s` HTTP wall, +34%, 85% acceptance, 1.92 tok/pass)**
+  - **`--dspark` (Hybrid Suffix + DSpark):** **`167.1 tok/s` decode (`149.4 tok/s` HTTP wall, +55%, 78% acceptance, 4.76 tok/pass)**
 
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 

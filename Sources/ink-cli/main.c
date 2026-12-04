@@ -26,7 +26,7 @@ static int usage(void) {
                     "       ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--dense q8|q6|q4|off]\n"
                     "       ink bench MODEL.gguf [--n 64] [--fill N] [--dense q8|q6|q4|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
                     "       ink kernels MODEL.gguf [--dense q8|q6|q4|off]\n"
-                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
+                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark D.gguf] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
                     "       ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
     return 2;
 }
@@ -73,6 +73,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--fill") && i + 1 < argc) fill = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--suffix")) { if (spec == 0) spec = 12; }
         else if (!strcmp(argv[i], "--prefill")) prefill = 1;
         else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) dspark = argv[++i];
         else if (!strcmp(argv[i], "--start") && i + 1 < argc) start = atoi(argv[++i]);

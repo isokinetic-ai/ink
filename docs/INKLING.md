@@ -715,5 +715,39 @@ Upgraded the runtime and compute kernels to take advantage of macOS 27 (Metal 4.
 - **Native `half × int8_t` / `float × int8_t` `matmul2d` on Q8_0 prefill GEMMs:** regressed **1.5×–2.45×** (`1.559 / 1.806 / 2.198 ms` vs `0.635 / 1.214 ms` for `half × half`) because per-32-block `d` scaling requires a separate `cTmp` accumulator (doubling register pressure) and an extra scale-accumulate pass every 32 columns.
 - **`64×64` 8-SG dense prefill GEMM (`pf_q8_fast64`):** won by +6.1% on a standalone `512 × 8640 × 2304` microbench (`0.633` vs `0.672 ms`), but ABBA end-to-end 1K `INK_PF=fast` prefill was a wash (`440.9` vs `441.2 ms`; `116.87` vs `115.29 ms` in profile) because smaller projections (`ctrl_down` 768 rows, `o_proj` 2304 rows) had halved TG counts and wave imbalance on 40 cores. Reverted.
 
+### Phase 14: Two-stage 2-bit shortlist `lm_head`, 1-SG/TG `ctrl_down`, and vLLM-style Suffix Tree Speculative Decoding
+
+At ~88% of M5 Max theoretical DRAM bandwidth (`~479 GB/s` effective), further speedups require **moving fewer bytes per token** or **amortizing weight reads across more tokens**:
+
+1. **Two-stage 2-bit shortlist `lm_head` (`lm_head_q2_screen`, `lm_q2_max/filter/plan`, `lm_head_q6_K_cand`/`lm_head_q8_0_cand`, `lm_argmax_cand`; `INK_NO_LM_SHORTLIST=1` to disable, `INK_LM_SHORTLIST=1` to force on `bench`):**
+   - Inkling's 200,058-token `lm_head` moves **380 MB/tok** (`Q6_K`, `IQ2_M`) or **492 MB/tok** (`Q8_0`, `Q4_K`) — ~10% of the entire per-token DRAM read, already saturating M5 Max at `~560 GB/s` (`0.68 ms/tok`).
+   - Lazily builds a 16-byte-aligned symmetric 2-bit per-32-block screen (`q2_lm_step4`, **138.0 MiB** — **2.64×–3.56× smaller**, 1-pass L2 scale refit, ~80 ms parallel CPU build on first greedy call; zero overhead on `ink info`/`eval`).
+   - Uses a **3-tier priority bucket filter** (`[gmax-4.0]`, `[gmax-8.0]`, `[gmax-12.5]`, capped at 1,536 total candidates so flat/uncertain distributions can never evict top candidates), then evaluates **exact `Q6_K` / `Q8_0`** via GPU indirect dispatch on only the ~87–300 passing candidates (<0.5 MB) to produce exact argmax. Also runs batched (`lm_head_q2_screen_b_4`/`_8`) for `L <= 8` greedy verify passes.
+   - **Measured on M5 Max (ABBA, 100% exact greedy match across 600/600 `IQ2_M` + 200/200 `Q4_K` + 768/768 real-workload tokens):**
+     - `IQ2_M` `INKX2 --dense q6` 0-ctx decode: **`8.47 → 8.06 ms` wall (`118.1 → 124.1 tok/s`), `8.23 → 7.82 ms` GPU (`121.6 → 127.9 tok/s`, −0.41 ms/tok!)**.
+     - `Q4_K` raw 0-ctx decode: **`10.88 → 10.26 ms` wall (`91.9 → 97.5 tok/s`), `10.62 → 10.01 ms` GPU (`94.1 → 99.9 tok/s`, −0.62 ms/tok!)**.
+     - `IQ2_M` batched verify: `batch-4` `17.22 → 16.94 ms/pass` (`236.1 tok/s`), `batch-8` `29.17 → 28.70 ms/pass` (`278.7 tok/s`).
+2. **1-SG/TG branchless `ctrl_down` / `ctrl_down_b`:**
+   - Switched `ctrl_down` from 4 SGs/TG (`16` TGs on FFN, leaving 24/40 cores idle) to 1 SG/TG (`64` TGs on FFN, `192` on Attn) and split the `first` branch into two branchless `H / 32` loops (`ctrl_down` `31.46 → 24.16 ms` in `INK_PROFILE`, **−23%**, 100% bitwise identical).
+3. **vLLM 0.34-style Hash-Indexed Suffix Tree Speculative Decoding (`Sources/Ink/ink_suffix.cpp`, `--suffix` / `--spec K`):**
+   - Replaces the old brute-force 4-gram `lookup_draft` with an O(1) ring-buffer token corpus (`ink_suffix_cache`) using dual 2-gram / 4-gram recency-ordered hash chains, backward extension to true longest suffix matches (up to 32 tokens), and frequency-weighted priority-first tree construction (`ink_suffix_draft_tree`) feeding directly into `ink_forward_tree` + `ink_rollback_tree` (widened to `MAXB = 16` nodes, including `kv_compact_visit` and `extra[1..16]` online verify-cost calibration).
+   - **Zero model weights, ~10–25 µs/step**, works standalone (`--suffix` / `--spec 12`, 0 MB drafter RAM) and in hybrid mode (`--dspark`, where strong `min_match >= 4` / `nd >= 3` suffix matches skip the 3.3 ms DSpark GPU pass while novel text falls back to Adaptive Tree DSpark).
+   - **`ink-server` rolling 256K-token cross-request corpus (`g_suffix`):** indexes completed prompts and generations across requests alongside each active slot's incremental `local_sc` (extracting the top-1 linear spine for stochastic or JSON-schema-constrained requests so sampling distribution and grammar validity stay 100% exact).
+   - **Measured on M5 Max (`IQ2_M` `INKX2 dense=q6`, 100% character-for-character / bitwise identical to plain greedy):**
+     - CLI 256-token `code_edit`: plain `111.1` → old lookup `114.2` → **`--suffix` `116.2 tok/s GPU`** (0 MB drafter) → hybrid `suffix+dspark` **`123.6 tok/s GPU`**.
+     - CLI 256-token `json`: plain `115.1` → **`--suffix` `118.9 tok/s GPU`** → `dspark` **`132.6 tok/s GPU`**.
+     - CLI 256-token novel `prose`: plain `115.7` → **`--suffix` `114.1–115.1 tok/s`** (zero slowdown when no suffix matches).
+     - `ink-server` cross-request refactor (Req 1 dataclass → Req 2 extended dataclass, 200 toks each):
+       - Plain: Req 2 `107.5 tok/s` decode (`99.9 tok/s` HTTP wall).
+       - **`--suffix` (0 MB drafter):** Req 2 **`144.5 tok/s` decode (`131.1 tok/s` HTTP wall, +34%, 95/112 = 85% acceptance, 1.92 tok/pass)**.
+       - **`--dspark` (Hybrid Suffix + DSpark):** Req 2 **`167.1 tok/s` decode (`149.4 tok/s` HTTP wall, +55%, 158/202 = 78% acceptance, 4.76 tok/pass)**.
+       - Verified `json_schema` + `temperature=0.7` under `--suffix` produces valid schema-constrained JSON.
+
+**Dead ends & probes measured and rejected in Phase 14:**
+- **FP16 router (`mv_f16` / `mv_f16_b`, 14.15 MB):** saved only `0.06 ms/tok` (`8.84 → 8.78 ms`) while flipping an expert route at token 41 (`max |Δlogit| = 0.504`). Reverted; router stays exact FP32.
+- **Low-rank SVD shortlist `lm_head` (`K = 64..256`):** `output.weight` (`200,058 × 2,304`) is nearly full-rank (`rank 256` captures only 28.6% of spectral energy and 69% top-1 recall at 2K shortlist, vs 100% recall for full-rank 2-bit per-32-block). Rejected in favor of full-rank 2-bit shortlist.
+- **Batched `lm_head_q2_screen_b_16` (`L = 9..16`):** `acc[2][16]` spilled registers and regressed `batch-16` `56.07 → 57.35 ms/pass`. Capped batched shortlist to `L <= 8` where it cleanly wins.
+- **Confidence-gated MoE expert pruning:** probing Inkling's sigmoid router across 32 real tokens showed a flat top-8 normalized weight distribution (`mean [1.79, 1.49, 1.21, 0.96, 0.81, 0.68, 0.57, 0.49]`, `0.0% < 0.2`, `1.2% < 0.3`), meaning even the 8th expert carries ~6% of FFN mass — skipping experts would trade quality for negligible RAM savings. Not added.
+
 ### Roadmap status
-All 13 engine and server optimization phases are complete and verified on Apple M5 Max (macOS 27.2 / Metal 4.1) and Apple M4 (M5 Max up to **107.4 tok/s wall / 110.3 tok/s GPU** from raw `IQ2_M` GGUF, **108.4 / 111.7 tok/s** lossless on-the-fly `--dense q8`, **119.2 / 122.9 tok/s** with near-lossless `INKX2 --dense q6`, **122.2 / 126.0 tok/s** with `--dense q4`, **104.2 tok/s wall at 4K context**, **281–284 tok/s batch-8 verify**, **116–149 tok/s GPU Adaptive Tree DSpark**, **199+ tok/s aggregate 8-way HTTP serving**, **74.1 tok/s wall at 64K Q8**, **1,139–2,296 tok/s GPU prefill**, **54.4 s 64K fast fill**, **6.0–6.7 GiB total `phys_footprint`** under `INK_RAM_MB=6144` SSD streaming, and **<100 ms** persistent `.inkkv` restore).
+All 14 engine and server optimization phases are complete and verified on Apple M5 Max (macOS 27.2 / Metal 4.1) and Apple M4 (M5 Max up to **124.1 tok/s wall / 127.9 tok/s GPU** greedy decode on `IQ2_M` `INKX2 --dense q6` with 2-bit shortlist `lm_head`, **97.5 / 99.9 tok/s** on `Q4_K`, **144.5 tok/s** draft-model-free `--suffix` cross-request server decode and **167.1 tok/s** hybrid `--dspark` on follow-up code refactors, **104.2 tok/s wall at 4K context**, **279–284 tok/s batch-8 verify**, **199+ tok/s aggregate 8-way HTTP serving**, **74.1 tok/s wall at 64K Q8**, **1,139–2,296 tok/s GPU prefill**, **54.4 s 64K fast fill**, **6.0–6.7 GiB total `phys_footprint`** under `INK_RAM_MB=6144` SSD streaming, and **<100 ms** persistent `.inkkv` restore).
