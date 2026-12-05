@@ -15,8 +15,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 static constexpr uint32_t HASH_BITS = 16;
@@ -114,6 +117,70 @@ void ink_suffix_add(ink_suffix_cache *sc, const int32_t *tokens, int n, int new_
             }
         }
     }
+}
+
+struct InksHeader {
+    char magic[8];     // "INKS0001"
+    uint32_t count;
+    uint32_t pad;
+    uint64_t reserved;
+};
+
+int ink_suffix_save(const ink_suffix_cache *sc, const char *path) {
+    if (!sc || !path || !path[0]) return -1;
+    uint64_t n64 = sc->total < sc->cap ? sc->total : sc->cap;
+    uint32_t count = (uint32_t)n64;
+    uint64_t start = sc->total - n64;
+    std::vector<int32_t> toks(count);
+    std::vector<uint32_t> seqs(count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t slot = (start + i) & sc->mask;
+        toks[i] = sc->tok[slot];
+        seqs[i] = sc->seq[slot];
+    }
+    std::string tmp = std::string(path) + ".tmp." + std::to_string((long long)getpid());
+    FILE *fp = fopen(tmp.c_str(), "wb");
+    if (!fp) return -1;
+    InksHeader hdr{};
+    memcpy(hdr.magic, "INKS0001", 8);
+    hdr.count = count;
+    bool ok = fwrite(&hdr, sizeof hdr, 1, fp) == 1 &&
+              (count == 0 || (fwrite(toks.data(), sizeof(int32_t), count, fp) == count &&
+                              fwrite(seqs.data(), sizeof(uint32_t), count, fp) == count));
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || rename(tmp.c_str(), path) != 0) {
+        unlink(tmp.c_str());
+        return -1;
+    }
+    return 0;
+}
+
+int ink_suffix_load(ink_suffix_cache *sc, const char *path) {
+    if (!sc || !path || !path[0]) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    InksHeader hdr{};
+    if (fread(&hdr, sizeof hdr, 1, fp) != 1 || memcmp(hdr.magic, "INKS0001", 8) != 0 ||
+        hdr.count > (1u << 22)) {
+        fclose(fp);
+        return -1;
+    }
+    uint32_t count = hdr.count;
+    std::vector<int32_t> toks(count);
+    std::vector<uint32_t> seqs(count);
+    bool ok = count == 0 || (fread(toks.data(), sizeof(int32_t), count, fp) == count &&
+                             fread(seqs.data(), sizeof(uint32_t), count, fp) == count);
+    fclose(fp);
+    if (!ok) return -1;
+    ink_suffix_reset(sc);
+    uint32_t i = 0;
+    while (i < count) {
+        uint32_t j = i + 1;
+        while (j < count && seqs[j] == seqs[i]) j++;
+        ink_suffix_add(sc, toks.data() + i, (int)(j - i), 1);
+        i = j;
+    }
+    return (int)count;
 }
 
 namespace {

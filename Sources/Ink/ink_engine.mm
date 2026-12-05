@@ -127,7 +127,9 @@ struct CtrlParams { uint32_t nslot, pad; uint64_t down_off[4], gain_off[4], forg
 constexpr uint32_t RI_MIXED = 0, RI_MSGS = 4, RI_FFN = 8, RI_OUT = 9;
 struct QkvParams { uint32_t pos, is_global, slot; float tau, conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
 struct Att2Params { uint32_t pos, slot_mod, lo, c0, chunk, nchunks, kv_stride, pad; };
-constexpr uint32_t ATT_CHUNK = 64, ATT_CHUNK_GLOBAL = 256;
+struct KvBboxParams { uint32_t blk0, nblks, kv_stride, blk_stride; };
+struct BboxSelParams { uint32_t recent_lo, last_blk, top_k, blk_stride, max_sel, q_stride, proj_stride, pad; };
+constexpr uint32_t ATT_CHUNK = 64, ATT_CHUNK_GLOBAL = 256, ATT_BBOX_MAX_SEL = 256;
 enum { KV_F32 = 0, KV_F16 = 1, KV_Q8 = 2, KV_Q4 = 3 };
 inline size_t kv_head_bytes(int fmt) { return fmt == KV_F32 ? 512u : fmt == KV_F16 ? 256u : fmt == KV_Q8 ? 136u : 80u; }
 inline size_t kv_slot_floats(int fmt) { return kv_head_bytes(fmt) * 8u / 4u; }
@@ -252,6 +254,10 @@ struct ink_session {
     id<MTLBuffer> param4 = nil;                // Metal 4 Shared bump buffer for per-dispatch small params
     id s_res4 = nil;                           // Metal 4 MTLResidencySet for session buffers
     std::vector<id<MTLBuffer>> K, V;           // per visit
+    std::vector<id<MTLBuffer>> K_bbox;         // global-visit per-64-key half4 [min,max] bboxes (when kv_sparse_k > 0)
+    std::vector<uint32_t> kv_bbox_valid;       // watermark of valid 64-key bboxes per visit
+    id<MTLBuffer> att_sel = nil;               // selected block IDs [MAXB][8][ATT_BBOX_MAX_SEL]
+    uint32_t kv_sparse_k = 0;                  // top-K interior 64-key global KV blocks (0 = exact dense)
     // profiling (INK_PROFILE=1): GPU seconds and dispatch counts per kernel, summed over tokens
     NSMutableArray<id<MTLCounterSampleBuffer>> *samples;
     NSMutableDictionary<NSString *, NSNumber *> *prof_time, *prof_count;
@@ -379,8 +385,11 @@ static NSString *k_kv(NSString *base, int fmt) {
     if (fmt == KV_F32) return base;
     if ([base isEqualToString:@"qkv_post"]) return fmt == KV_F16 ? @"qkv_post_f16" : fmt == KV_Q8 ? @"qkv_post_q8" : @"qkv_post_q4";
     if ([base isEqualToString:@"attn_split"]) return fmt == KV_F16 ? @"attn_split_f16" : fmt == KV_Q8 ? @"attn_split_q8" : @"attn_split_q4";
+    if ([base isEqualToString:@"attn_split_sparse"]) return fmt == KV_F16 ? @"attn_split_sparse_f16" : fmt == KV_Q8 ? @"attn_split_sparse_q8" : @"attn_split_sparse_q4";
+    if ([base isEqualToString:@"kv_bbox_build"]) return fmt == KV_F16 ? @"kv_bbox_build_f16" : fmt == KV_Q8 ? @"kv_bbox_build_q8" : @"kv_bbox_build_q4";
     if ([base isEqualToString:@"qkv_post_b"]) return fmt == KV_F16 ? @"qkv_post_b_f16" : fmt == KV_Q8 ? @"qkv_post_b_q8" : @"qkv_post_b_q4";
     if ([base isEqualToString:@"attn_split_b"]) return fmt == KV_F16 ? @"attn_split_b_f16" : fmt == KV_Q8 ? @"attn_split_b_q8" : @"attn_split_b_q4";
+    if ([base isEqualToString:@"attn_split_b_sparse"]) return fmt == KV_F16 ? @"attn_split_b_sparse_f16" : fmt == KV_Q8 ? @"attn_split_b_sparse_q8" : @"attn_split_b_sparse_q4";
     if ([base isEqualToString:@"pf_qkv_post"]) return fmt == KV_F16 ? @"pf_qkv_post_f16" : fmt == KV_Q8 ? @"pf_qkv_post_q8" : @"pf_qkv_post_q4";
     if ([base isEqualToString:@"pf_attn"]) return fmt == KV_F16 ? @"pf_attn_f16" : fmt == KV_Q8 ? @"pf_attn_q8" : @"pf_attn_q4";
     if ([base isEqualToString:@"pf_attn2"]) return fmt == KV_F16 ? @"pf_attn2_f16" : fmt == KV_Q8 ? @"pf_attn2_q8" : @"pf_attn2_q4";
@@ -408,7 +417,17 @@ static NSString *k_gate_up_b(uint32_t type, bool rp = false) {
     if (rp) return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b_rp" : @"moe_gate_up_q4_K_b_rp";
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
-static NSString *k_gate_up_pf(uint32_t type) {
+static NSString *k_gate_up_pf(uint32_t type, bool rp = false) {
+    if (rp && type == GGUF_TYPE_IQ2_XXS) {
+        static const int mode = [] {
+            const char *v = getenv("INK_PF");
+            if (v && !strcmp(v, "fast")) return 2;
+            if (v && !strcmp(v, "f32")) return 0;
+            return 1;
+        }();
+        if (mode == 2) return @"pf_gate_up_iq2_xxs_rp_fast";
+        if (mode == 1) return @"pf_gate_up_iq2_xxs_rp";
+    }
     return pf_gemm(type == GGUF_TYPE_IQ2_XXS ? @"pf_gate_up_iq2_xxs" : @"pf_gate_up");
 }
 static NSString *k_down(uint32_t type, bool rp = false) {
@@ -1479,6 +1498,8 @@ static void refresh_res4(ink_session *s) {
         add(s->lm_part); add(s->argmax_tok); add(s->conv_buf); add(s->hist_buf); add(s->debug);
         for (id<MTLBuffer> b : s->K) add(b);
         for (id<MTLBuffer> b : s->V) add(b);
+        for (id<MTLBuffer> b : s->K_bbox) add(b);
+        add(s->att_sel);
         if (s->dr) {
             add(s->dr->w); add(s->dr->w2_q4); add(s->dr->w2_q8); add(s->dr->joint_small);
             add(s->d_feat); add(s->d_ctx); add(s->d_kvp); add(s->d_K); add(s->d_V); add(s->d_frnn);
@@ -1547,7 +1568,14 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
             }
             if (blit) { [blit endEncoding]; [blit_cb commit]; [blit_cb waitUntilCompleted]; blit = nil; blit_cb = nil; }
             for (size_t v = 0; v < m->schedule.size(); v++) {
-                if (is_global(m->schedule[v].layer)) { s->K[v] = newK[v]; s->V[v] = newV[v]; }
+                if (is_global(m->schedule[v].layer)) {
+                    s->K[v] = newK[v]; s->V[v] = newV[v];
+                    if (s->kv_sparse_k > 0) {
+                        uint32_t nb = (new_cap + 63u) / 64u;
+                        s->K_bbox[v] = pbuf(m, (size_t)nb * 8u * 128u);
+                        s->kv_bbox_valid[v] = 0;
+                    }
+                }
             }
             s->kv_cap = new_cap;
         }
@@ -1605,6 +1633,10 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->m = m;
     s->max_ctx = max_ctx;
     s->kv_fmt = select_kv_fmt();
+    if (const char *sp = getenv("INK_KV_SPARSE")) {
+        int k = atoi(sp);
+        if (k > 0) s->kv_sparse_k = (uint32_t)std::min(k, 200);
+    }
     const size_t B = MAXB;
     s->b_tokens = buf(m, B);
     for (int k = 0; k < 4; k++) s->b_hb[k] = pbuf(m, B * H);
@@ -1630,6 +1662,9 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     const size_t kv_sf = kv_slot_floats(s->kv_fmt);
     s->K.resize(m->schedule.size(), nil);
     s->V.resize(m->schedule.size(), nil);
+    s->K_bbox.resize(m->schedule.size(), nil);
+    s->kv_bbox_valid.assign(m->schedule.size(), 0u);
+    if (s->kv_sparse_k > 0) s->att_sel = pbuf(m, (size_t)MAXB * 8u * ATT_BBOX_MAX_SEL);
     for (size_t v = 0; v < m->schedule.size(); v++) {
         if (!is_global(m->schedule[v].layer)) {
             s->K[v] = pbuf(m, (size_t)RING * kv_sf);
@@ -1660,6 +1695,7 @@ void ink_session_reset(ink_session *s) {
     s->pending_kv_compact = false;
     s->pending_d_inject = false;
     s->needs_conv_zero = true;
+    std::fill(s->kv_bbox_valid.begin(), s->kv_bbox_valid.end(), 0u);
     s->tok_hist.clear();
     s->prefix_epoch++;
 }
@@ -1667,6 +1703,8 @@ void ink_session_reset(ink_session *s) {
 int ink_session_pos(const ink_session *s) { return s->pos; }
 const float *ink_logits(const ink_session *s) { return (const float *)s->logits.contents; }
 int32_t ink_argmax(const ink_session *s) { return ((const int32_t *)s->argmax_tok.contents)[0]; }
+const int32_t *ink_batch_argmax(const ink_session *s) { return (const int32_t *)s->argmax_tok.contents; }
+void ink_session_set_greedy(ink_session *s, int greedy_only) { if (s) s->greedy_only = greedy_only != 0; }
 double ink_last_gpu_seconds(const ink_session *s) { return s->gpu_seconds; }
 const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats) {
     id<MTLBuffer> b = nil;
@@ -2439,18 +2477,49 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
 
             // attention (coalesced GQA split-K over key-aligned chunks, then combine with sink + gate)
             {
-                const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
-                const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
-                Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
-                E.use(k_kv(@"attn_split", s->kv_fmt));
-                E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
-                E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7);
-                E.tgs2(8, nch, 96);
-                if (nch > 1) {
+                const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
+                const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
+                const bool use_sparse = global && s->kv_sparse_k > 0 && s->K_bbox[vi] && n_int > s->kv_sparse_k && n_int <= 2048u;
+                if (use_sparse) {
+                    const uint32_t blk_stride = (s->kv_cap + 63u) / 64u;
+                    const uint32_t want_blks = recent_lo;
+                    if (s->kv_bbox_valid[vi] < want_blks) {
+                        KvBboxParams bp{s->kv_bbox_valid[vi], want_blks - s->kv_bbox_valid[vi], kv_stride, blk_stride};
+                        E.use(k_kv(@"kv_bbox_build", s->kv_fmt));
+                        E.b(s->K[vi], 0); E.b(s->K_bbox[vi], 1); E.p(bp, 2);
+                        E.tgs2(8, bp.nblks, 32);
+                        s->kv_bbox_valid[vi] = want_blks;
+                    }
+                    const uint32_t last_blk = pos / 64u;
+                    const uint32_t K_sel = std::min<uint32_t>(s->kv_sparse_k, 200u);
+                    const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
+                    const uint32_t nch = (n_sel + 3u) / 4u;
+                    BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
+                    E.use(@"attn_bbox_select");
+                    E.b(s->qn, 0); E.b(s->K_bbox[vi], 1); E.b(s->proj, 2); E.b(s->att_sel, 3); E.p(sp, 4);
+                    E.tgs2(8, 1, 384);
+                    Att2Params ap{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, ATT_CHUNK_GLOBAL, nch, kv_stride, 0u};
+                    E.use(k_kv(@"attn_split_sparse", s->kv_fmt));
+                    E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
+                    E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7); E.b(s->att_sel, 8);
+                    E.tgs2(8, nch, 96);
                     E.use(@"attn_combine");
                     E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
                     E.tgs(N_HEAD, 128);
+                } else {
+                    const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                    const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                    const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
+                    Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
+                    E.use(k_kv(@"attn_split", s->kv_fmt));
+                    E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
+                    E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7);
+                    E.tgs2(8, nch, 96);
+                    if (nch > 1) {
+                        E.use(@"attn_combine");
+                        E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
+                        E.tgs(N_HEAD, 128);
+                    }
                 }
             }
 
@@ -2800,21 +2869,53 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             E.tgs(136, 32);
 
             {
-                const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
-                const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1u) / ch, nch = c1 - c0 + 1u;
-                AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride,
-                              is_tree ? 1u : 0u, 0u, {0}, {0}};
-                if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
-                const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
-                E.use(k_kv(@"attn_split_b", s->kv_fmt));
-                E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
-                E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
-                E.tgs3(8, nch, qgroups, sgs * 32);
-                if (nch > 1) {
+                const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
+                const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
+                const bool use_sparse = global && s->kv_sparse_k > 0 && s->K_bbox[vi] && n_int > s->kv_sparse_k && n_int <= 2048u;
+                if (use_sparse) {
+                    const uint32_t blk_stride = (s->kv_cap + 63u) / 64u;
+                    if (s->kv_bbox_valid[vi] < recent_lo) {
+                        KvBboxParams bp{s->kv_bbox_valid[vi], recent_lo - s->kv_bbox_valid[vi], kv_stride, blk_stride};
+                        E.use(k_kv(@"kv_bbox_build", s->kv_fmt));
+                        E.b(s->K[vi], 0); E.b(s->K_bbox[vi], 1); E.p(bp, 2);
+                        E.tgs2(8, bp.nblks, 32);
+                        s->kv_bbox_valid[vi] = recent_lo;
+                    }
+                    const uint32_t last_blk = (pos + L - 1u) / 64u;
+                    const uint32_t K_sel = std::min<uint32_t>(s->kv_sparse_k, 200u);
+                    const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
+                    const uint32_t nch = (n_sel + 3u) / 4u;
+                    BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
+                    E.use(@"attn_bbox_select");
+                    E.b(s->b_qn, 0); E.b(s->K_bbox[vi], 1); E.b(s->b_proj, 2); E.b(s->att_sel, 3); E.p(sp, 4);
+                    E.tgs2(8, L, 384);
+                    AttbParams ap{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, nch, 1u, L, kv_stride,
+                                  is_tree ? 1u : 0u, 0u, {0}, {0}};
+                    if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
+                    E.use(k_kv(@"attn_split_b_sparse", s->kv_fmt));
+                    E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
+                    E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7); E.b(s->att_sel, 8);
+                    E.tgs3(8, nch, L, 96);
                     E.use(@"attn_combine_b");
                     E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
                     E.tgs2(N_HEAD, L, 128);
+                } else {
+                    const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                    const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                    const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1u) / ch, nch = c1 - c0 + 1u;
+                    AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride,
+                                  is_tree ? 1u : 0u, 0u, {0}, {0}};
+                    if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
+                    const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
+                    E.use(k_kv(@"attn_split_b", s->kv_fmt));
+                    E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
+                    E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
+                    E.tgs3(8, nch, qgroups, sgs * 32);
+                    if (nch > 1) {
+                        E.use(@"attn_combine_b");
+                        E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
+                        E.tgs2(N_HEAD, L, 128);
+                    }
                 }
             }
             {
@@ -2959,6 +3060,7 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
     s->pending_rb_hidx[1] = (uint32_t)keep + 1u;
     s->pending_rb_hidx[2] = (uint32_t)keep + 2u;
     s->pos = s->last_pos + keep;
+    for (uint32_t &v : s->kv_bbox_valid) v = std::min<uint32_t>(v, (uint32_t)s->pos / 64u);
     s->tok_hist.resize((size_t)s->pos);
     s->last_L = 0;
     return 0;
@@ -3006,6 +3108,7 @@ int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err
     }
     for (int k = 0; k < n_keep; k++) s->tok_hist.push_back(btoks[path[k]]);
     s->pos = s->last_pos + n_keep;
+    for (uint32_t &v : s->kv_bbox_valid) v = std::min<uint32_t>(v, (uint32_t)s->pos / 64u);
     s->last_L = 0;
     s->last_is_tree = false;
     return 0;
@@ -3025,6 +3128,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
     if (n == 1) return ink_decode(sessions[0], tokens[0], err, errlen);
     ink_session *s = sessions[0];
     ink_model *m = s->m;
+    bool all_greedy = true;
     for (int t = 0; t < n; t++) {
         if (!sessions[t] || sessions[t]->m != m) { snprintf(err, errlen, "session %d null or model mismatch", t); return -1; }
         for (int u = 0; u < t; u++)
@@ -3032,7 +3136,12 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         if (sessions[t]->pos >= sessions[t]->max_ctx) { snprintf(err, errlen, "session %d context full (%d)", t, sessions[t]->max_ctx); return -1; }
         if (tokens[t] < 0 || tokens[t] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[t]); return -1; }
         if (!ensure_kv_cap(sessions[t], (uint32_t)(sessions[t]->pos + 1), 1u, err, errlen)) return -1;
+        if (!sessions[t]->greedy_only) all_greedy = false;
     }
+    static const bool force_shortlist_db = getenv("INK_LM_SHORTLIST") != nullptr;
+    const bool ok_lm_db = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    const bool use_shortlist_db = n <= 8 && (all_greedy || force_shortlist_db) && !m->streaming && ok_lm_db && !getenv("INK_NO_LM_SHORTLIST");
+    if (use_shortlist_db && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, (size_t)n * sizeof(int32_t));
@@ -3248,20 +3357,72 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                     E.tgs(136, 32);
                 }
                 E.barrier();
+                bool is_sp[MAXB] = {false};
+                bool any_bbox = false, any_sp = false;
+                for (int t = 0; t < n; t++) {
+                    ink_session *st = sessions[t];
+                    const uint32_t pos = (uint32_t)st->pos;
+                    const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
+                    const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
+                    if (global && st->kv_sparse_k > 0 && st->K_bbox[vi] && n_int > st->kv_sparse_k && n_int <= 2048u) {
+                        is_sp[t] = true; any_sp = true;
+                        const uint32_t blk_stride = (st->kv_cap + 63u) / 64u;
+                        if (st->kv_bbox_valid[vi] < recent_lo) {
+                            KvBboxParams bp{st->kv_bbox_valid[vi], recent_lo - st->kv_bbox_valid[vi], st->kv_cap, blk_stride};
+                            E.use(k_kv(@"kv_bbox_build", st->kv_fmt));
+                            E.b(st->K[vi], 0); E.b(st->K_bbox[vi], 1); E.p(bp, 2);
+                            E.tgs2(8, bp.nblks, 32);
+                            st->kv_bbox_valid[vi] = recent_lo;
+                            any_bbox = true;
+                        }
+                    }
+                }
+                if (any_bbox) E.barrier();
+                if (any_sp) {
+                    E.use(@"attn_bbox_select");
+                    for (int t = 0; t < n; t++) {
+                        if (!is_sp[t]) continue;
+                        ink_session *st = sessions[t];
+                        const uint32_t pos = (uint32_t)st->pos;
+                        const uint32_t recent_lo = (pos + 1u - 1024u) / 64u, last_blk = pos / 64u;
+                        const uint32_t K_sel = std::min<uint32_t>(st->kv_sparse_k, 200u);
+                        const uint32_t blk_stride = (st->kv_cap + 63u) / 64u;
+                        BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
+                        E.b(s->b_qn, 0, (size_t)t * 3072); E.b(st->K_bbox[vi], 1);
+                        E.b(s->b_proj, 2, (size_t)t * P_END); E.b(st->att_sel, 3); E.p(sp, 4);
+                        E.tgs2(8, 1, 384);
+                    }
+                    E.barrier();
+                }
                 for (int t = 0; t < n; t++) {
                     ink_session *st = sessions[t];
                     const uint32_t pos = (uint32_t)st->pos;
                     const uint32_t kv_stride = global ? st->kv_cap : (uint32_t)RING;
-                    const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                    const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
-                    const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
-                    aps[t] = Att2Params{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
-                    if (nch > 1) any_combine = true;
-                    E.use(k_kv(@"attn_split", st->kv_fmt));
-                    E.b(s->b_qn, 0, (size_t)t * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
-                    E.b(s->b_rel, 3, (size_t)t * 24 * 1024); E.b(st->att_scratch, 4);
-                    E.b(s->b_proj, 5, (size_t)t * P_END); E.b(s->b_o, 6, (size_t)t * 3072); E.p(aps[t], 7);
-                    E.tgs3(8, nch, 1, 96);
+                    if (is_sp[t]) {
+                        const uint32_t recent_lo = (pos + 1u - 1024u) / 64u, last_blk = pos / 64u;
+                        const uint32_t K_sel = std::min<uint32_t>(st->kv_sparse_k, 200u);
+                        const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
+                        const uint32_t nch = (n_sel + 3u) / 4u;
+                        aps[t] = Att2Params{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, ATT_CHUNK_GLOBAL, nch, kv_stride, 0u};
+                        any_combine = true;
+                        E.use(k_kv(@"attn_split_sparse", st->kv_fmt));
+                        E.b(s->b_qn, 0, (size_t)t * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
+                        E.b(s->b_rel, 3, (size_t)t * 24 * 1024); E.b(st->att_scratch, 4);
+                        E.b(s->b_proj, 5, (size_t)t * P_END); E.b(s->b_o, 6, (size_t)t * 3072); E.p(aps[t], 7);
+                        E.b(st->att_sel, 8);
+                        E.tgs3(8, nch, 1, 96);
+                    } else {
+                        const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                        const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                        const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
+                        aps[t] = Att2Params{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
+                        if (nch > 1) any_combine = true;
+                        E.use(k_kv(@"attn_split", st->kv_fmt));
+                        E.b(s->b_qn, 0, (size_t)t * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
+                        E.b(s->b_rel, 3, (size_t)t * 24 * 1024); E.b(st->att_scratch, 4);
+                        E.b(s->b_proj, 5, (size_t)t * P_END); E.b(s->b_o, 6, (size_t)t * 3072); E.p(aps[t], 7);
+                        E.tgs3(8, nch, 1, 96);
+                    }
                 }
                 E.barrier();
                 if (any_combine) {
@@ -3375,7 +3536,9 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         }
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-        {
+        if (use_shortlist_db && m->lm_q2_buf) {
+            E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
+        } else {
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
             if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
@@ -3383,13 +3546,13 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                 pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                 pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
-                pr.ep = 1u; pr.L = L; pr.xts[0] = S4; pr.yts = INK_VOCAB;
+                pr.ep = all_greedy ? 4u : 1u; pr.L = L; pr.xts[0] = S4; pr.yts = INK_VOCAB;
                 E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
                 W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
                 E.tgs(nparts, 128);
             } else {
                 const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
-                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, 1u, s->lm_part);
+                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, all_greedy ? 4u : 1u, s->lm_part);
             }
             E.use(@"lm_argmax");
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
@@ -3406,7 +3569,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         const int32_t *am = (const int32_t *)s->argmax_tok.contents;
         for (int t = 0; t < n; t++) {
             ink_session *st = sessions[t];
-            if (t > 0) memcpy(st->logits.contents, bl + (size_t)t * INK_VOCAB, (size_t)INK_VOCAB * sizeof(float));
+            if (t > 0 && !all_greedy) memcpy(st->logits.contents, bl + (size_t)t * INK_VOCAB, (size_t)INK_VOCAB * sizeof(float));
             ((int32_t *)st->argmax_tok.contents)[0] = am[t];
             st->gpu_seconds = gpu_total / (double)n;
             st->last_L = 0;
@@ -3747,9 +3910,16 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     E.cb = cb;
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                 }
-                PmoeParams gp{FF, S4, l.gate_up.row_bytes(), streamed ? m->slot_stride : l.gate_up.row_bytes() * l.gate_up.rows(), B, streamed ? 1u : 0u};
-                E.use(k_gate_up_pf(l.gate_up.t->type));
-                if (streamed) E.buf(m->cache_buf, 0, 0); else E.w(l.gate_up, 0);
+                static const bool no_pf_rp = getenv("INK_NO_PF_RP") != nullptr;
+                static const bool pf_is_f32 = getenv("INK_PF") && !strcmp(getenv("INK_PF"), "f32");
+                const bool rp_gu_pf = !streamed && m->has_repack_moe && !no_pf_rp && !pf_is_f32 && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
+                PmoeParams gp{FF, S4, l.gate_up.row_bytes(),
+                              streamed ? m->slot_stride : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                              B, streamed ? 1u : 0u};
+                E.use(k_gate_up_pf(l.gate_up.t->type, rp_gu_pf));
+                if (streamed) E.buf(m->cache_buf, 0, 0);
+                else if (rp_gu_pf) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+                else E.w(l.gate_up, 0);
                 E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                 E.tgs_indirect(s->p_args, 0, 128);
@@ -4611,6 +4781,7 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
             const size_t dst_g_stride = (size_t)s->kv_cap * hb;
             for (size_t v = 0; v < m->schedule.size(); v++) {
                 if (!is_global(m->schedule[v].layer)) continue;
+                s->kv_bbox_valid[v] = 0;
                 for (uint32_t hk = 0; hk < 8; hk++) {
                     [blit copyFromBuffer:src->K[v] sourceOffset:hk * src_g_stride toBuffer:s->K[v] destinationOffset:hk * dst_g_stride size:g_copy_bytes];
                     [blit copyFromBuffer:src->V[v] sourceOffset:hk * src_g_stride toBuffer:s->V[v] destinationOffset:hk * dst_g_stride size:g_copy_bytes];
@@ -4962,6 +5133,7 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
         const uint64_t g_head_bytes = (uint64_t)hdr.pos * hb;
         for (size_t v = 0; v < m->schedule.size(); v++) {
             if (!is_global(m->schedule[v].layer)) continue;
+            s->kv_bbox_valid[v] = 0;
             for (int is_v = 0; is_v < 2; is_v++) {
                 id<MTLBuffer> b = is_v ? s->V[v] : s->K[v];
                 for (uint32_t hk = 0; hk < 8; hk++) {

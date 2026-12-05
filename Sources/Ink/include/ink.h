@@ -45,6 +45,11 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen);
 const float *ink_logits(const ink_session *s);
 // GPU-computed argmax token ID for the last decoded/prefilled/restored token.
 int32_t ink_argmax(const ink_session *s);
+// GPU-computed argmax token IDs for all tokens of the last ink_forward / ink_forward_tree pass.
+const int32_t *ink_batch_argmax(const ink_session *s);
+// Hint that only GPU argmax (not full 200K logits) will be read for subsequent decode/forward calls,
+// enabling the 2-bit shortlist lm_head screen (exact greedy argmax, ~2.6x-3.5x less lm_head DRAM).
+void ink_session_set_greedy(ink_session *s, int greedy_only);
 // Seconds spent in the last ink_decode on the GPU.
 double ink_last_gpu_seconds(const ink_session *s);
 // With INK_PROFILE=1 in the environment: per-kernel GPU time summed over decoded tokens.
@@ -146,6 +151,9 @@ void ink_suffix_free(ink_suffix_cache *sc);
 void ink_suffix_reset(ink_suffix_cache *sc);
 // Appends tokens to the ring corpus; set new_seq=1 to start a new sequence boundary.
 void ink_suffix_add(ink_suffix_cache *sc, const int32_t *tokens, int n, int new_seq);
+// Persist/restore the suffix corpus to/from disk (atomic temp+rename on save; returns >=0 tokens loaded on load, -1 on error).
+int ink_suffix_save(const ink_suffix_cache *sc, const char *path);
+int ink_suffix_load(ink_suffix_cache *sc, const char *path);
 // Proposes a frequency-weighted, probability-calibrated candidate tree into out[0..max_out-1]
 // (node 0 = anchor hist[n_hist-1], depth 0, parent -1, conf 1.0) matching hist against `local`
 // (current request corpus, may be NULL) and `global` (cross-request corpus, may be NULL).

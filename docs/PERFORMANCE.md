@@ -27,9 +27,9 @@ To add a machine, run these and send a PR with a new section like the one below:
 | 128 new tokens (plain): prose / code | 97 / 97 tok/s GPU | 80 / 85 tok/s GPU | — | |
 | 128 new tokens (DSpark / MTP): prose / code / JSON | 115 / 156 / 199 tok/s GPU | 66–75 / 114–133 tok/s GPU | 45 / 101 tok/s (MTP) | |
 
-### macOS 27 / Metal 4.1, 2-bit shortlist `lm_head`, & Suffix Tree Speculation (`Phases 13–14`, M5 Max, 128 GB, macOS 27.2)
+### macOS 27 / Metal 4.1, 2-bit shortlist `lm_head`, Suffix Tree Speculation, & Block-Sparse Global KV (`Phases 13–15`, M5 Max, 128 GB, macOS 27.2)
 
-With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllocator` + `MTL4ArgumentTable` + `MTLResidencySet`), MSL 4.1, zero-spill 576-thread `mixk`/`norm_rows`, 1-SG/TG `ctrl_down`, lazy 2-bit shortlist `lm_head` (`138 MiB` screen + exact `Q6_K`/`Q8_0` candidate verify, 100% exact greedy argmax), and vLLM-style hash-indexed Suffix Tree speculation (`--suffix`):
+With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllocator` + `MTL4ArgumentTable` + `MTLResidencySet`), MSL 4.1, zero-spill 576-thread `mixk`/`norm_rows`, 1-SG/TG `ctrl_down`, lazy 2-bit shortlist `lm_head` (`138 MiB` screen + exact `Q6_K`/`Q8_0` candidate verify, 100% exact greedy argmax, now wired into `ink-server` and `ink_decode_batch`), vLLM-style hash-indexed Suffix Tree speculation (`--suffix`, persisted in `--cache-dir`), repacked `IQ2_XXS` prefill, and Quest-style block-sparse global KV skipping (`--kv-sparse K` / `INK_KV_SPARSE=K`):
 
 | Configuration (M5 Max, macOS 27.2) | Open time | Decode 0-ctx (wall / GPU) | Greedy + shortlist `lm_head` (wall / GPU) | Decode 4K-ctx (wall / GPU) | Batched 4 / 8 (GPU) |
 |---|---|---|---|---|---|
@@ -39,10 +39,13 @@ With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllo
 | `IQ2_M` on-the-fly `--dense q4` (5.0 bpw) | 0.36 s | **122.2 / 126.0 tok/s** (`8.18 / 7.94 ms`) | — | — | — |
 | `Q4_K` raw GGUF | 0.07 s | **93.2 / 95.5 tok/s** (`10.72 / 10.48 ms`) | **97.5 / 99.9 tok/s** (`10.26 / 10.01 ms`) | 80.4 / 81.9 tok/s | 188.4 / 242.5 tok/s |
 
-- **Draft-model-free Suffix Tree (`ink-server --suffix`, 0 MB drafter weights, rolling 256K cross-request corpus) vs Hybrid (`--dspark`) on `IQ2_M` `INKX2 --dense q6`** (200-token follow-up code refactor, 100% character-for-character identical):
-  - Plain: `107.5 tok/s` decode (`99.9 tok/s` HTTP wall)
-  - **`--suffix` (0 MB drafter):** **`144.5 tok/s` decode (`131.1 tok/s` HTTP wall, +34%, 85% acceptance, 1.92 tok/pass)**
-  - **`--dspark` (Hybrid Suffix + DSpark):** **`167.1 tok/s` decode (`149.4 tok/s` HTTP wall, +55%, 78% acceptance, 4.76 tok/pass)**
+- **Long-context Quest Block-Sparse Global KV (`IQ2_M` `INKX2 --dense q6`, `INK_LM_SHORTLIST=1`, `INK_KV=q8`):**
+  - **16K context:** dense `104.0 tok/s` wall (`9.62 ms`) → `--kv-sparse 32` **`105.4 tok/s`** (`9.49 ms`), `--kv-sparse 16` **`105.9 tok/s`** (`9.44 ms`).
+  - **32K context:** dense `97.3 tok/s` wall (`10.28 ms`) → `--kv-sparse 64` **`102.6 tok/s`** (`9.75 ms`, −0.53 ms/tok, 100% exact on 14.4K needle-in-a-haystack), `--kv-sparse 32` **`104.2 tok/s`** (`9.60 ms`, −0.68 ms/tok, +6.9 tok/s, 100% needle recall & `plain == --suffix` exact), `--kv-sparse 16` **`104.4 tok/s`** (`9.57 ms`).
+- **Repacked `IQ2_XXS` Prefill (`IQ2_M` `INKX2`, 4K tokens, warmed ABBA, bitwise identical):** `INK_PF=fast` `1,717 → 1,771 tok/s` GPU (`2385 → 2313 ms`, up to `1,876 tok/s` cold); `INK_PF=exact` `935 → 951 tok/s` GPU (`4380 → 4306 ms`).
+- **`ink-server` greedy shortlist `lm_head` + Suffix Tree (`IQ2_M` `INKX2 --dense q6`, 100% exact):**
+  - Plain 256-tok HTTP (incl. prefill): `101.4 → 105.5 tok/s` (`+4.1 tok/s`); 4-way concurrent `--slots 4`: `170.9 → 174.0 agg tok/s`.
+  - Cross-request follow-up code refactor (200 toks): plain `107.5 tok/s` decode (`99.9` HTTP) → **`--suffix` (0 MB drafter): `144.5 tok/s` decode (`131.1` HTTP, +34%, 85% acc)** → **`--dspark` (Hybrid): `167.1 tok/s` decode (`149.4` HTTP, +55%, 78% acc)**. With `--cache-dir`, the 256K suffix corpus persists in `suffix.inks` and restores automatically across restarts.
 
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 

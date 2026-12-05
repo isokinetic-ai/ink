@@ -40,6 +40,7 @@ static int g_verbose;
 
 static kvcache *g_kv;
 static ink_suffix_cache *g_suffix;   // rolling 256K cross-request token corpus for Suffix Tree speculation
+static char g_suffix_path[1024];     // optional <cache-dir>/suffix.inks persistence file
 static float *g_work;      // sampling scratch (scheduler thread only), g_vocab floats
 static int32_t *g_counts;  // per-token counts scratch (scheduler thread only), g_vocab ints
 
@@ -917,15 +918,27 @@ static int job_is_cancelled(req_job *j) {
     return c;
 }
 
+static int is_fast_greedy(const req_job *j) {
+    const samp_t *sp = &j->sp;
+    int has_bias = sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0;
+    int has_pen = sp->presence != 0 || sp->frequency != 0;
+    int greedy = sp->temperature <= 0 || sp->top_k == 1;
+    return greedy && !has_bias && !has_pen && !j->gram;
+}
+
 static void slot_retire(active_slot *a, int rc, const char *err) {
     req_job *j = a->job;
+    if (a->s) ink_session_set_greedy(a->s, 0);
     if (a->kv_slot >= 0) kvcache_release(g_kv, a->kv_slot, rc != 0);
     if (a->dec_t0 > 0) j->st.decode_s = now_s() - a->dec_t0;
     j->st.cached = j->st.kv.reused;
     j->st.prefill_s = j->st.kv.prefill_s;
     j->st.completion = a->n_gen;
-    if (g_suffix && rc == 0 && a->hist && a->n_hist > 4)
+    int suffix_dirty = 0;
+    if (g_suffix && rc == 0 && a->hist && a->n_hist > 4) {
         ink_suffix_add(g_suffix, a->hist, a->n_hist, 1);
+        suffix_dirty = 1;
+    }
     if (a->local_sc) ink_suffix_free(a->local_sc);
     free(a->gen);
     free(a->hist);
@@ -937,6 +950,8 @@ static void slot_retire(active_slot *a, int rc, const char *err) {
     j->done = 1;
     pthread_cond_signal(&j->cv);
     pthread_mutex_unlock(&j->mu);
+    if (suffix_dirty && g_suffix_path[0])
+        ink_suffix_save(g_suffix, g_suffix_path);
     refresh_health_kv();
 }
 
@@ -1193,13 +1208,14 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     j->st.drafted += nd;
 
     const float *bl = ink_batch_logits(a->s);
+    const int32_t *ba = ink_batch_argmax(a->s);
     int acc = 0, stopped = 0;
     int32_t pred = 0;
     if (is_tree_step) {
         int32_t path[16];
         path[0] = 0;
         int n_keep = 1, cur_node = 0;
-        pred = sample_or_accept(bl, &j->sp, a->gen, a->n_gen, -1, NULL, -1, NULL);
+        pred = sample_or_accept(bl, &j->sp, a->gen, a->n_gen, -1, NULL, ba[0], NULL);
         for (;;) {
             int matched = -1;
             for (int c = 1; c <= nd; c++) {
@@ -1220,7 +1236,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             path[n_keep++] = matched;
             cur_node = matched;
             if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
-            pred = sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, -1, NULL);
+            pred = sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[cur_node], NULL);
         }
         j->st.accepted += acc;
         if (!from_lookup) a->depth_ema = 0.75f * a->depth_ema + 0.25f * (float)acc;
@@ -1232,7 +1248,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     }
     for (int k = 0; k < nd; k++) {
         int ok = 0;
-        pred = sample_or_accept(bl + (size_t)k * INK_VOCAB, &j->sp, a->gen, a->n_gen, batch[1 + k], &ok, -1, j->gram);
+        pred = sample_or_accept(bl + (size_t)k * INK_VOCAB, &j->sp, a->gen, a->n_gen, batch[1 + k], &ok, ba[k], j->gram);
         if (!ok) break;
         acc++;
         a->gen[a->n_gen++] = pred;
@@ -1243,7 +1259,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
     }
     if (!stopped && acc == nd) {
-        pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, -1, j->gram);
+        pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[nd], j->gram);
     }
     j->st.accepted += acc;
     if (ink_rollback(a->s, 1 + acc, err, sizeof err)) { slot_retire(a, -1, err); return; }
@@ -1320,6 +1336,7 @@ static void *sched_thread(void *arg) {
             a->state = SL_PREFILL;
             a->kv_slot = kv_sl;
             a->s = kvcache_session(g_kv, kv_sl);
+            ink_session_set_greedy(a->s, is_fast_greedy(j));
             a->job = j;
             a->at = at;
             a->dec_t0 = 0;
@@ -1814,8 +1831,8 @@ static void *conn_thread(void *arg) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
-                    "                  [--dspark DSPARK.gguf] [--spec K] [--dense q8|q6|q4|off] [--auto-pack]\n"
-                    "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
+                    "                  [--dspark DSPARK.gguf] [--suffix] [--spec K] [--dense q8|q6|q4|off] [--auto-pack]\n"
+                    "                  [--kv-sparse K] [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
     return 2;
 }
@@ -1843,6 +1860,7 @@ int main(int argc, char **argv) {
             else return usage();
         }
         else if (!strcmp(argv[i], "--auto-pack")) auto_pack = 1;
+        else if (!strcmp(argv[i], "--kv-sparse") && i + 1 < argc) setenv("INK_KV_SPARSE", argv[++i], 1);
         else if (!strcmp(argv[i], "--reasoning-effort") && i + 1 < argc) g_effort = argv[++i];
         else if (!strcmp(argv[i], "--checkpoints") && i + 1 < argc) kvo.max_checkpoints = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) kvo.dir = argv[++i];
@@ -1888,18 +1906,30 @@ int main(int argc, char **argv) {
     }
     g_kv = kvcache_new(g_model, &kvo, err, sizeof err);
     if (!g_kv) { fprintf(stderr, "ink-server: %s\n", err); return 1; }
-    if (g_spec > 0 && !getenv("INK_NO_SUFFIX")) g_suffix = ink_suffix_new(262144);
+    int suffix_loaded = 0;
+    if (g_spec > 0 && !getenv("INK_NO_SUFFIX")) {
+        g_suffix = ink_suffix_new(262144);
+        if (kvo.dir && kvo.dir[0]) {
+            snprintf(g_suffix_path, sizeof g_suffix_path, "%s/suffix.inks", kvo.dir);
+            int nl = ink_suffix_load(g_suffix, g_suffix_path);
+            if (nl > 0) suffix_loaded = nl;
+        }
+    }
     g_work = malloc((size_t)g_vocab * sizeof *g_work);
     g_counts = calloc((size_t)g_vocab, sizeof *g_counts);
     refresh_health_kv();
     pthread_t sched_th;
     if (pthread_create(&sched_th, NULL, sched_thread, NULL)) { fprintf(stderr, "ink-server: cannot start scheduler thread\n"); return 1; }
     pthread_detach(sched_th);
-    char specd[96] = "";
+    char specd[128] = "";
     if (g_drafter && g_suffix) snprintf(specd, sizeof specd, ", suffix+dspark spec=%d", g_spec);
     else if (g_drafter) snprintf(specd, sizeof specd, ", dspark spec=%d", g_spec);
     else if (g_spec > 0 && g_suffix) snprintf(specd, sizeof specd, ", suffix spec=%d", g_spec);
     else if (g_spec > 0) snprintf(specd, sizeof specd, ", lookup spec=%d", g_spec);
+    if (suffix_loaded > 0) {
+        size_t sl = strlen(specd);
+        snprintf(specd + sl, sizeof specd - sl, " (restored %d suffix tok)", suffix_loaded);
+    }
     fprintf(stderr, "ink-server: loaded %s in %.2fs (context %d, slots %d%s, cache %s%s%s)\n", path, now_s() - t0, g_ctx,
             g_slots, specd, g_health_kv, kvo.dir ? " in " : "", kvo.dir ? kvo.dir : "");
 
