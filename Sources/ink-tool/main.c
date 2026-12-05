@@ -13,6 +13,7 @@
 #include <time.h>
 
 #include "ink.h"
+#include "ink_tokenizer.h"
 
 static double now(void) {
     struct timespec ts;
@@ -21,13 +22,14 @@ static double now(void) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink info MODEL.gguf [--dense q8|q6|q4|off] [--auto-pack]\n"
-                    "       ink pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4]\n"
-                    "       ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--dense q8|q6|q4|off]\n"
-                    "       ink bench MODEL.gguf [--n 64] [--fill N] [--dense q8|q6|q4|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
-                    "       ink kernels MODEL.gguf [--dense q8|q6|q4|off]\n"
-                    "       ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark D.gguf] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
-                    "       ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
+    fprintf(stderr, "usage: ink-tool info MODEL.gguf [--dense q8|q6|q4|off] [--auto-pack]\n"
+                    "       ink-tool pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4]\n"
+                    "       ink-tool index MODEL.gguf DIR [--out suffix.inks] [--cap 262144] [--max-files 2000]\n"
+                    "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off]\n"
+                    "       ink-tool bench MODEL.gguf [--n 64] [--fill N] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|off]\n"
+                    "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
     return 2;
 }
 
@@ -50,13 +52,19 @@ static void top5(const float *logits, int *ids, float *lp) {
 int main(int argc, char **argv) {
     if (argc < 3) return usage();
     const char *cmd = argv[1], *path = argv[2];
-    const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL;
+    const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL, *lora_path = NULL, *index_dir = NULL;
     const char *save_cache = NULL, *load_cache = NULL;
+    float lora_scale = 1.0f;
     int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0;
-    for (int i = 3; i < argc; i++) {
+    int idx_cap = 262144, idx_max_files = 2000;
+    int arg0 = 3;
+    if (!strcmp(cmd, "index") && argc >= 4 && argv[3][0] != '-') { index_dir = argv[3]; arg0 = 4; }
+    for (int i = arg0; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i + 1 < argc) tokens_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
+        else if (!strcmp(argv[i], "--cap") && i + 1 < argc) idx_cap = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-files") && i + 1 < argc) idx_max_files = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dense") && i + 1 < argc) {
             const char *v = argv[++i];
             if (!strcmp(v, "q8") || !strcmp(v, "8")) dense_bits = 8;
@@ -76,6 +84,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--suffix")) { if (spec == 0) spec = 12; }
         else if (!strcmp(argv[i], "--prefill")) prefill = 1;
         else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) dspark = argv[++i];
+        else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora_path = argv[++i];
+        else if (!strcmp(argv[i], "--lora-scale") && i + 1 < argc) lora_scale = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--start") && i + 1 < argc) start = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--every") && i + 1 < argc) every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--n") && i + 1 < argc) gen_n = atoi(argv[++i]);
@@ -90,10 +100,40 @@ int main(int argc, char **argv) {
         fprintf(stderr, "packed sidecar (dense=q%d) in %.2fs\n", pb, now() - t0);
         return 0;
     }
+    if (!strcmp(cmd, "index")) {
+        if (!index_dir) return usage();
+        const char *dst = out_path ? out_path : "suffix.inks";
+        ink_tokenizer *tok = ink_tokenizer_open(path, err, sizeof err);
+        if (!tok) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        ink_suffix_cache *sc = ink_suffix_new(idx_cap);
+        ink_suffix_stats st = {0};
+        if (ink_suffix_seed_dir(sc, tok, index_dir, idx_max_files, 512 * 1024, &st) < 0) {
+            fprintf(stderr, "ink: failed to index %s\n", index_dir);
+            ink_suffix_free(sc); ink_tokenizer_free(tok); return 1;
+        }
+        if (ink_suffix_save(sc, dst) != 0) {
+            fprintf(stderr, "ink: failed to save %s\n", dst);
+            ink_suffix_free(sc); ink_tokenizer_free(tok); return 1;
+        }
+        fprintf(stderr, "indexed %d files (%d skipped), %d tokens (%d retained / %d cap) -> %s in %.2fs\n",
+                st.files_indexed, st.files_skipped, st.tokens_added, st.total_tokens, st.capacity, dst, now() - t0);
+        ink_suffix_free(sc);
+        ink_tokenizer_free(tok);
+        return 0;
+    }
     ink_model_opts mopts = { dense_bits, auto_pack, NULL };
     ink_model *m = ink_model_open_ex(path, &mopts, err, sizeof err);
     if (!m) { fprintf(stderr, "ink: %s\n", err); return 1; }
     fprintf(stderr, "opened in %.2fs\n", now() - t0);
+    ink_lora *lora = NULL;
+    if (lora_path) {
+        double lt0 = now();
+        lora = ink_lora_open(m, lora_path, err, sizeof err);
+        if (!lora) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        char ldesc[256];
+        ink_lora_describe(lora, ldesc, sizeof ldesc);
+        fprintf(stderr, "loaded lora %s in %.2fs (scale=%.2f)\n", ldesc, now() - lt0, lora_scale);
+    }
 
     if (!strcmp(cmd, "info")) {
         char out[4096], mem[512];
@@ -119,6 +159,7 @@ int main(int argc, char **argv) {
         if (cached_pos + fill + bench_n + 1 > ctx) ctx = cached_pos + fill + bench_n + 1;
         ink_session *s = ink_session_new(m, ctx, err, sizeof err);
         if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        if (lora && ink_session_set_lora(s, lora, lora_scale, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
         if (load_cache) {
             double lt0 = now();
             if (ink_session_load(s, load_cache, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
@@ -232,6 +273,7 @@ int main(int argc, char **argv) {
         if (cached_pos + gen_n + 32 > ctx) ctx = cached_pos + gen_n + 32;
         ink_session *s = ink_session_new(m, ctx, err, sizeof err);
         if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        if (lora && ink_session_set_lora(s, lora, lora_scale, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
         if (dr && ink_session_set_drafter(s, dr, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
         if (load_cache) {
             double lt0 = now();
@@ -284,6 +326,7 @@ int main(int argc, char **argv) {
     }
     ink_session *s = ink_session_new(m, ctx, err, sizeof err);
     if (!s) { fprintf(stderr, "ink: %s\n", err); return 1; }
+    if (lora && ink_session_set_lora(s, lora, lora_scale, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
     FILE *df = dump ? fopen(dump, "wb") : NULL;
     double gpu = 0, wall = now();
     float *pf_all = NULL;

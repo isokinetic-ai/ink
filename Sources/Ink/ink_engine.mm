@@ -147,11 +147,46 @@ struct MvsbParams { uint32_t nseg, cols, total_rows, ep; uint64_t row_bytes, ep_
 struct QkvbParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; uint32_t is_tree, pad, depth[16], anc[16]; };
 struct AttbParams { uint32_t pos, slot_mod, c0, chunk, nchunks, is_global, L, kv_stride, is_tree, pad, depth[16], mask[16]; };
 struct PsegParams { uint32_t ntok, cols; uint64_t row_bytes; uint32_t xts[3], yts, nseg, ep; Seg seg[8]; };
-struct PmoeParams { uint32_t ff, xts; uint64_t row_bytes, expert_stride; uint32_t cap, pad; };
+struct PmoeParams { uint32_t ff, xts; uint64_t row_bytes, expert_stride; uint32_t cap, use_map; };
 struct PconvParams { uint32_t L, C, xts, boundary; float scale; uint32_t pad; uint64_t conv_off; };
 struct QkvpParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
 struct AttpParams { uint32_t pos, L, slot_mod, is_global, kv_stride, pad; };
+struct Cp1Params { uint64_t conv_off; float scale; uint32_t add_resid, pad; };
+struct CpbParams { uint64_t conv_off; float scale; uint32_t add_resid, L, is_tree, xts, pad, anc[16]; };
+struct LoraASeg { uint32_t r_off, r_pad4, in_idx, mid_off; uint64_t a_off; };
+struct LoraAParams { uint32_t nseg, cols, nst, total_r, L, xts[3], mts, pad; LoraASeg seg[8]; };
+struct LoraBSeg { uint32_t t32_0, n_t32, rows, r_off, r_blks, out_off; uint64_t b_off; };
+struct LoraBParams { uint32_t nseg, total_t32, L, mts, yts; float scale; uint32_t add_mode, pad; LoraBSeg seg[8]; };
+struct LoraMoeParams {
+    uint32_t cols, nst, r_g, r_u, r_g_blks, r_u_blks, rows, L, xts, use_ids;
+    float scale; uint32_t pad;
+    uint64_t a_g_stride, a_u_stride, b_g_stride, b_u_stride;
+    uint64_t a_g_off, a_u_off, b_g_off, b_u_off;
+    uint64_t conv_off; float conv_scale; uint32_t pad2;
+};
 static_assert(sizeof(MvsbParams) == 128 + 8 * 24, "MvsbParams layout");
+static_assert(sizeof(CpbParams) == 96, "CpbParams layout");
+static_assert(sizeof(LoraAParams) == 40 + 8 * 24, "LoraAParams layout");
+static_assert(sizeof(LoraBParams) == 32 + 8 * 32, "LoraBParams layout");
+static_assert(sizeof(LoraMoeParams) == 128, "LoraMoeParams layout");
+
+enum LoraProj {
+    LP_Q = 0, LP_K = 1, LP_V = 2, LP_REL = 3, LP_GATE = 4, LP_SINK = 5,
+    LP_K_CONV = 6, LP_V_CONV = 7, LP_OUT = 8, LP_COUNT = 9
+};
+struct LoraDenseEntry {
+    uint32_t rank = 0, r_pad4 = 0, r_blks = 0, rows = 0, cols = 0;
+    uint64_t a_off = 0, b_off = 0;
+};
+struct LoraMoeEntry {
+    uint32_t rank = 0, r_pad4 = 0, r_blks = 0;
+    uint64_t a_off = 0, b_off = 0, a_stride = 0, b_stride = 0;
+};
+struct LoraLayer {
+    LoraDenseEntry d[LP_COUNT];
+    bool has_attn_in = false;
+    LoraMoeEntry gate, up, down;
+};
 
 // proj buffer layout (floats), shared with qkv_post / attn_decode
 constexpr uint32_t P_Q = 0, P_REL = 3072, P_GATE = 3456, P_SINK = 6528, P_K = 6552, P_V = 7576, P_DK = 8600, P_DV = 8632, P_END = 8664;
@@ -258,6 +293,13 @@ struct ink_session {
     std::vector<uint32_t> kv_bbox_valid;       // watermark of valid 64-key bboxes per visit
     id<MTLBuffer> att_sel = nil;               // selected block IDs [MAXB][8][ATT_BBOX_MAX_SEL]
     uint32_t kv_sparse_k = 0;                  // top-K interior 64-key global KV blocks (0 = exact dense)
+    // Dynamic Q8 t32 LoRA adapter (optional, hot-swappable per session)
+    const ink_lora *lora = nullptr;
+    float lora_scale = 1.f;
+    id<MTLBuffer> lora_mid = nil;              // [MAXB][8][128] float scratch (lazy)
+    id<MTLBuffer> lora_gu = nil;               // [MAXB][8][2*FF] float scratch (lazy, MoE only)
+    id<MTLBuffer> p_lora_mid = nil;            // transient prefill LoRA scratch
+    id<MTLBuffer> p_lora_gu = nil;
     // profiling (INK_PROFILE=1): GPU seconds and dispatch counts per kernel, summed over tokens
     NSMutableArray<id<MTLCounterSampleBuffer>> *samples;
     NSMutableDictionary<NSString *, NSNumber *> *prof_time, *prof_count;
@@ -274,6 +316,15 @@ struct ink_drafter {
     bool use_q8_w2 = false;
     DLayer L[3];
     T tok_norm, mask, out_norm, mix, mix_norm, joint_w, joint_b, w1, w2, w2_b;
+};
+
+struct ink_lora {
+    ink_model *m = nullptr;
+    id<MTLBuffer> buf = nil;
+    size_t total_bytes = 0;
+    uint32_t max_rank = 0, n_dense = 0, n_moe = 0;
+    bool has_moe_gu = false, has_moe_dn = false;
+    LoraLayer L[N_LAYERS];
 };
 
 // ------------------------------------------------------------------ model open
@@ -1460,6 +1511,10 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_lists = pbuf(m, 128 * P); s->p_tiles = pbuf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
     s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
     s->p_qh = pbuf(m, align_up(P, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
+    if (s->lora) {
+        s->p_lora_mid = buf(m, P * 8 * 128);
+        if (s->lora->has_moe_gu) s->p_lora_gu = pbuf(m, P * 8 * 2 * FF);
+    }
 }
 
 static void release_prefill_scratch(ink_session *s) {
@@ -1470,6 +1525,7 @@ static void release_prefill_scratch(ink_session *s) {
     s->p_slots = s->p_mixed = s->p_msgs = s->p_xin = s->p_low = s->p_proj = s->p_qn = s->p_rel = nil;
     s->p_o = s->p_a = s->p_resid = s->p_y = s->p_router = s->p_ids = s->p_wts = s->p_counts = nil;
     s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = s->p_qh = nil;
+    s->p_lora_mid = s->p_lora_gu = nil;
 }
 
 static void refresh_res4(ink_session *s) {
@@ -1500,6 +1556,8 @@ static void refresh_res4(ink_session *s) {
         for (id<MTLBuffer> b : s->V) add(b);
         for (id<MTLBuffer> b : s->K_bbox) add(b);
         add(s->att_sel);
+        add(s->lora_mid); add(s->lora_gu);
+        if (s->lora) add(s->lora->buf);
         if (s->dr) {
             add(s->dr->w); add(s->dr->w2_q4); add(s->dr->w2_q8); add(s->dr->joint_small);
             add(s->d_feat); add(s->d_ctx); add(s->d_kvp); add(s->d_K); add(s->d_V); add(s->d_frnn);
@@ -2042,7 +2100,7 @@ struct Enc {
         const uint32_t tg_rows = L <= 4 ? 16u : 8u;
         const uint32_t nparts = ((rows + 15u) / 16u * 16u) / tg_rows;
         uint32_t sp[4] = {rows, cols, L, xts};
-        use(L <= 4 ? @"lm_head_q2_screen_b_4" : @"lm_head_q2_screen_b_8");
+        use(L <= 4 ? @"lm_head_q2_screen_b_4" : L <= 8 ? @"lm_head_q2_screen_b_8" : @"lm_head_q2_screen_b_16");
         buf(m->lm_q2_buf, 0, 0); b(x, 1); b(scores, 2); buf(part, 0, 3); bytes(sp, sizeof sp, 4);
         tgs(nparts, 128);
         // Run per-token max/filter/plan/exact-cand/argmax across L tokens concurrently per stage on MTL4.
@@ -2142,6 +2200,138 @@ struct Enc {
         use(@"norm_rows");
         b(out, 0); buf(m->weights, 0, 1); p(np, 2);
         tgs(pr.nslot, 576);
+    }
+    void lora_attn_in(const ink_lora *lo, float scale, int layer, bool global,
+                      id<MTLBuffer> const x[3], const size_t xoff[3], const uint32_t xts[3],
+                      id<MTLBuffer> y, size_t yoff, uint32_t yts, id<MTLBuffer> mid, uint32_t L) {
+        if (!lo || scale == 0.f) return;
+        const LoraLayer &ll = lo->L[layer];
+        if (!ll.has_attn_in) return;
+        static const uint32_t kIn[8]  = {0, 1, 2, 0, 0, 0, 1, 2};
+        static const uint32_t kOut[8] = {P_Q, P_K, P_V, P_REL, P_GATE, P_SINK, P_DK, P_DV};
+        const int ncand = global ? 8 : 6;
+        LoraAParams ap{}; LoraBParams bp{};
+        ap.cols = H; ap.nst = (H + 255u) / 256u; ap.L = L; ap.mts = 512u;
+        for (int k = 0; k < 3; k++) ap.xts[k] = xts[k];
+        bp.L = L; bp.mts = 512u; bp.yts = yts; bp.scale = scale; bp.add_mode = 1u;
+        uint32_t r_disp = 0, mid_cur = 0, t32_cur = 0;
+        for (int p = 0; p < ncand; p++) {
+            const LoraDenseEntry &de = ll.d[p];
+            if (!de.rank) continue;
+            ap.seg[ap.nseg++] = LoraASeg{r_disp, de.r_pad4, kIn[p], mid_cur, de.a_off};
+            const uint32_t nt = (de.rows + 31u) / 32u;
+            bp.seg[bp.nseg++] = LoraBSeg{t32_cur, nt, de.rows, mid_cur, de.r_blks, kOut[p], de.b_off};
+            r_disp += de.r_pad4;
+            mid_cur += de.r_blks * 32u;
+            t32_cur += nt;
+        }
+        if (!ap.nseg) return;
+        ap.total_r = r_disp; bp.total_t32 = t32_cur;
+        use(@"lora_a_q8_seg");
+        buf(lo->buf, 0, 0);
+        for (int k = 0; k < 3; k++) b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+        b(mid, 4); p(ap, 5);
+        tgs2((ap.total_r + 15u) / 16u, (L + 3u) / 4u, 128);
+        use(@"lora_b_q8_seg");
+        buf(lo->buf, 0, 0); b(mid, 1); b(y, 2, yoff); p(bp, 3);
+        tgs2((bp.total_t32 + 3u) / 4u, (L + 7u) / 8u, 128);
+    }
+    void lora_out(const ink_lora *lo, float scale, int layer,
+                  id<MTLBuffer> x, size_t xoff, uint32_t xts,
+                  id<MTLBuffer> y, size_t yoff, uint32_t yts, id<MTLBuffer> mid, uint32_t L) {
+        if (!lo || scale == 0.f) return;
+        const LoraDenseEntry &de = lo->L[layer].d[LP_OUT];
+        if (!de.rank) return;
+        LoraAParams ap{}; LoraBParams bp{};
+        ap.nseg = 1; ap.cols = de.cols; ap.nst = (de.cols + 255u) / 256u;
+        ap.total_r = de.r_pad4; ap.L = L; ap.xts[0] = xts; ap.mts = 512u;
+        ap.seg[0] = LoraASeg{0, de.r_pad4, 0, 0, de.a_off};
+        const uint32_t nt = (de.rows + 31u) / 32u;
+        bp.nseg = 1; bp.total_t32 = nt; bp.L = L; bp.mts = 512u; bp.yts = yts; bp.scale = scale; bp.add_mode = 1u;
+        bp.seg[0] = LoraBSeg{0, nt, de.rows, 0, de.r_blks, 0, de.b_off};
+        use(@"lora_a_q8_seg");
+        buf(lo->buf, 0, 0); b(x, 1, xoff); b(x, 2, xoff); b(x, 3, xoff); b(mid, 4); p(ap, 5);
+        tgs2((ap.total_r + 15u) / 16u, (L + 3u) / 4u, 128);
+        use(@"lora_b_q8_seg");
+        buf(lo->buf, 0, 0); b(mid, 1); b(y, 2, yoff); p(bp, 3);
+        tgs2((bp.total_t32 + 3u) / 4u, (L + 7u) / 8u, 128);
+    }
+    void lora_moe_gu(const ink_lora *lo, float scale, int layer,
+                     id<MTLBuffer> x, size_t xoff, uint32_t xts,
+                     id<MTLBuffer> mid, id<MTLBuffer> lora_gu, size_t gu_off,
+                     id<MTLBuffer> logits, const T &bias, id<MTLBuffer> ids, size_t ids_off,
+                     bool use_ids, uint32_t L, bool zero_if_none = false) {
+        const bool active = lo && scale != 0.f && (lo->L[layer].gate.rank || lo->L[layer].up.rank);
+        if (!active && !zero_if_none) return;
+        LoraMoeParams mp{};
+        mp.cols = H; mp.nst = (H + 255u) / 256u; mp.rows = FF; mp.L = L; mp.xts = xts;
+        mp.use_ids = use_ids ? 1u : 0u; mp.scale = scale;
+        id<MTLBuffer> wbuf = active ? lo->buf : lora_gu;
+        if (active) {
+            const LoraLayer &ll = lo->L[layer];
+            mp.r_g = ll.gate.r_pad4; mp.r_u = ll.up.r_pad4;
+            mp.r_g_blks = ll.gate.r_blks; mp.r_u_blks = ll.up.r_blks;
+            mp.a_g_stride = ll.gate.a_stride; mp.a_u_stride = ll.up.a_stride;
+            mp.b_g_stride = ll.gate.b_stride; mp.b_u_stride = ll.up.b_stride;
+            mp.a_g_off = ll.gate.a_off; mp.a_u_off = ll.up.a_off;
+            mp.b_g_off = ll.gate.b_off; mp.b_u_off = ll.up.b_off;
+            uint32_t tgs_a = (mp.r_g + mp.r_u + 15u) / 16u;
+            use(@"lora_moe_gu_a_q8");
+            buf(wbuf, 0, 0); b(x, 1, xoff); b(mid, 2);
+            b(logits ? logits : mid, 3); w(bias, 4); b(ids ? ids : mid, 5, ids_off); p(mp, 6);
+            tgs2(8u * tgs_a, L, 128);
+        }
+        uint32_t n_t32_one = (FF + 31u) / 32u;
+        uint32_t tgs_b = (2u * n_t32_one + 3u) / 4u;
+        use(@"lora_moe_gu_b_q8");
+        buf(wbuf, 0, 0); b(mid, 1); b(lora_gu, 2, gu_off);
+        b(logits ? logits : mid, 3); w(bias, 4); b(ids ? ids : mid, 5, ids_off); p(mp, 6);
+        tgs2(8u * tgs_b, L, 128);
+    }
+    void lora_moe_dn_dec(const ink_lora *lo, float scale, int layer,
+                         id<MTLBuffer> act, id<MTLBuffer> mid, id<MTLBuffer> hout,
+                         id<MTLBuffer> state, size_t soff, id<MTLBuffer> logits, const T &bias,
+                         uint64_t conv_off, float conv_scale) {
+        if (!lo || scale == 0.f) return;
+        const LoraMoeEntry &dn = lo->L[layer].down;
+        if (!dn.rank) return;
+        LoraMoeParams mp{};
+        mp.cols = FF; mp.nst = (FF + 255u) / 256u; mp.r_g = dn.r_pad4; mp.r_g_blks = dn.r_blks;
+        mp.rows = H; mp.L = 1; mp.scale = scale;
+        mp.a_g_stride = dn.a_stride; mp.b_g_stride = dn.b_stride;
+        mp.a_g_off = dn.a_off; mp.b_g_off = dn.b_off;
+        mp.conv_off = conv_off; mp.conv_scale = conv_scale;
+        uint32_t tgs_a = (mp.r_g + 15u) / 16u;
+        use(@"lora_moe_dn_a_q8");
+        buf(lo->buf, 0, 0); b(act, 1); b(mid, 2); b(logits, 3); w(bias, 4); b(mid, 5); p(mp, 6);
+        tgs2(8u * tgs_a, 1u, 128);
+        uint32_t n_t32 = (H + 31u) / 32u;
+        use(@"lora_moe_dn_b_dec_q8");
+        buf(lo->buf, 0, 0); b(mid, 1); b(hout, 2); b(state, 3, soff); b(logits, 4); w(bias, 5);
+        buf(m->weights, 0, 6); p(mp, 7);
+        tgs((n_t32 + 3u) / 4u, 128);
+    }
+    void lora_moe_dn_b(const ink_lora *lo, float scale, int layer,
+                       id<MTLBuffer> act, size_t act_off, id<MTLBuffer> mid,
+                       id<MTLBuffer> z, size_t z_off, id<MTLBuffer> ids, size_t ids_off,
+                       const T &bias, uint32_t L) {
+        if (!lo || scale == 0.f) return;
+        const LoraMoeEntry &dn = lo->L[layer].down;
+        if (!dn.rank) return;
+        LoraMoeParams mp{};
+        mp.cols = FF; mp.nst = (FF + 255u) / 256u; mp.r_g = dn.r_pad4; mp.r_g_blks = dn.r_blks;
+        mp.rows = H; mp.L = L; mp.use_ids = 1u; mp.scale = scale;
+        mp.a_g_stride = dn.a_stride; mp.b_g_stride = dn.b_stride;
+        mp.a_g_off = dn.a_off; mp.b_g_off = dn.b_off;
+        uint32_t tgs_a = (mp.r_g + 15u) / 16u;
+        use(@"lora_moe_dn_a_q8");
+        buf(lo->buf, 0, 0); b(act, 1, act_off); b(mid, 2); b(mid, 3); w(bias, 4); b(ids, 5, ids_off); p(mp, 6);
+        tgs2(8u * tgs_a, L, 128);
+        uint32_t n_t32 = (H + 31u) / 32u;
+        uint32_t tgs_b = (n_t32 + 3u) / 4u;
+        use(@"lora_moe_dn_b_q8");
+        buf(lo->buf, 0, 0); b(mid, 1); b(z, 2, z_off); b(ids, 3, ids_off); p(mp, 4);
+        tgs2(8u * tgs_b, L, 128);
     }
 };
 
@@ -2326,6 +2516,13 @@ static void ensure_lm_q2(ink_model *m) {
     }
 }
 
+static void ensure_lora_scratch(ink_session *s, bool need_gu) {
+    bool changed = false;
+    if (!s->lora_mid) { s->lora_mid = buf(s->m, (size_t)MAXB * 8u * 128u); changed = true; }
+    if (need_gu && !s->lora_gu) { s->lora_gu = pbuf(s->m, (size_t)MAXB * 8u * 2u * FF); changed = true; }
+    if (changed) refresh_res4(s);
+}
+
 int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
     ink_model *m = s->m;
     if (token < 0 || token >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", token); return -1; }
@@ -2464,6 +2661,10 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             else
                 E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                        {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, xoff, s->proj, 0);
+            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
+                const uint32_t xts0[3] = {0, 0, 0};
+                E.lora_attn_in(s->lora, s->lora_scale, i, global, xin, xoff, xts0, s->proj, 0, P_END, s->lora_mid, 1);
+            }
 
             // per-head norms, k/v convs, KV store, relative-bias table
             const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
@@ -2527,8 +2728,17 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             {
                 id<MTLBuffer> xo[3] = {s->o, nil, nil};
                 size_t xz[3] = {0, 0, 0};
-                E.mvs({{&l.out, {0, 0}}}, xo, xz, s->resid, 0, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
-                      cs, s_a, h, s->resid);
+                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
+                    E.mvs({{&l.out, {0, 0}}}, xo, xz, s->y, 0, 0);
+                    E.lora_out(s->lora, s->lora_scale, i, s->o, 0, 3072, s->y, 0, H, s->lora_mid, 1);
+                    Cp1Params cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, 0};
+                    E.use(@"conv_post_1");
+                    E.b(s->y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->resid, 3); E.buf(m->weights, 0, 4); E.p(cp, 5);
+                    E.grid1(H);
+                } else {
+                    E.mvs({{&l.out, {0, 0}}}, xo, xz, s->resid, 0, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
+                          cs, s_a, h, s->resid);
+                }
             }
 
             // FFN input: mix (+ norm), or mix + loop controller + norm
@@ -2563,15 +2773,19 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
                 if (!E.prof) E.e = [cb computeCommandEncoder];
             }
             const bool rp_moe = !streamed && m->has_repack_moe;
+            const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
+            if (has_gu_lora)
+                E.lora_moe_gu(s->lora, s->lora_scale, i, ffn_in, ffn_off, 0, s->lora_mid, s->lora_gu, 0, s->router, l.router_bias, nil, 0, false, 1);
             MoeParams gp{FF, H, l.gate_up.row_bytes(),
                          streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
-                         0, 0, streamed ? 1u : 0u};
+                         0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
             E.use(k_gate_up(l.gate_up.t->type, rp_moe));
             if (streamed) E.buf(m->cache_buf, 0, 0);
             else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
             else E.w(l.gate_up, 0);
             E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 6); else E.p(dummy_slot, 6);
+            E.b(has_gu_lora ? s->lora_gu : s->act, 7);
             E.tgs(TOP_K * FF / 8, 128);
             const int nh = next_h();
             MoeParams dp{FF, FF, l.down.row_bytes(),
@@ -2586,6 +2800,8 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
             E.buf(m->weights, 0, 8);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 9); else E.p(dummy_slot, 9);
             E.tgs(H / 8, 128);
+            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
+                E.lora_moe_dn_dec(s->lora, s->lora_scale, i, s->act, s->lora_mid, s->hb[nh], cs, s_f, s->router, l.router_bias, l.ffn_post_conv.off(), sconv);
             cur = nh;
             if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, 1);
             static const int stop_after = getenv("INK_DEBUG_STOP") ? atoi(getenv("INK_DEBUG_STOP")) : -1;
@@ -2650,7 +2866,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     if (!ensure_kv_cap(s, (uint32_t)(s->pos + n), (uint32_t)n, err, errlen)) return -1;
     static const bool force_shortlist_b = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_b = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist_b = n <= 8 && (s->greedy_only || force_shortlist_b) && !m->streaming && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist_b = n <= MAXB && (s->greedy_only || force_shortlist_b) && !m->streaming && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist_b && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
@@ -2857,6 +3073,12 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             else
                 mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
+            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
+                id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
+                size_t loff[3] = {xin[0].off, xin[1].off, xin[2].off};
+                uint32_t lts[3] = {xin[0].ts, xin[1].ts, xin[2].ts};
+                E.lora_attn_in(s->lora, s->lora_scale, i, global, lx, loff, lts, s->b_proj, 0, P_END, s->lora_mid, L);
+            }
 
             const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
             QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
@@ -2920,8 +3142,18 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             }
             {
                 const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
-                mvsb({{&l.out, {0, 0}}}, xo, s->b_resid, H, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
-                     cs, s_a, h, s->b_resid, hs, h_a);
+                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
+                    mvsb({{&l.out, {0, 0}}}, xo, s->b_y, H, 0);
+                    E.lora_out(s->lora, s->lora_scale, i, s->b_o, 0, 3072, s->b_y, 0, H, s->lora_mid, L);
+                    CpbParams cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
+                    if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
+                    E.use(@"conv_post_b");
+                    E.b(s->b_y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->b_resid, 3); W0(4); E.b(hs, 5, h_a); E.p(cp, 6);
+                    E.grid1(H);
+                } else {
+                    mvsb({{&l.out, {0, 0}}}, xo, s->b_resid, H, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
+                         cs, s_a, h, s->b_resid, hs, h_a);
+                }
             }
 
             size_t ffn_off = 0;
@@ -2954,9 +3186,12 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             }
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
             const bool rp_moe = !streamed && m->has_repack_moe;
+            const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
+            if (has_gu_lora)
+                E.lora_moe_gu(s->lora, s->lora_scale, i, s->b_y, ffn_off, S4, s->lora_mid, s->lora_gu, 0, nil, l.router_bias, s->b_ids, 0, true, L);
             MoeParams gp{FF, H, l.gate_up.row_bytes(),
                          streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
-                         0, 0, streamed ? 1u : 0u};
+                         0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
             E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
             if (streamed) E.buf(m->cache_buf, 0, 0);
             else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
@@ -2964,6 +3199,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
+            E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
             E.tgs2(maxact, FF / 8, 128);
             MoeParams dp{FF, FF, l.down.row_bytes(),
                          streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
@@ -2975,6 +3211,8 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
             E.tgs2(maxact, H / 8, 128);
+            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
+                E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
             const int nh = next_h();
             MoecParams mc{L, is_tree ? 1u : 0u, {0}};
             if (is_tree) memcpy(mc.anc, t_anc, sizeof t_anc);
@@ -3116,8 +3354,6 @@ int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err
 
 // ------------------------------------------------------------------ multi-session batched decode
 
-struct Cp1Params { uint64_t conv_off; float scale; uint32_t add_resid; uint32_t pad; };
-
 // Advances n independent sessions (1 <= n <= MAXB) by 1 token each in a single shared GPU pass.
 // Heavy weight-reading GEMMs (QKV, out_proj, router, MoE gate/up/down, lm_head) run batched across
 // all n sessions; per-session stateful kernels (qkv_post, attn, post-convs, optional DSpark tap)
@@ -3128,7 +3364,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
     if (n == 1) return ink_decode(sessions[0], tokens[0], err, errlen);
     ink_session *s = sessions[0];
     ink_model *m = s->m;
-    bool all_greedy = true;
+    bool all_greedy = true, any_lora = false, any_lora_gu = false;
     for (int t = 0; t < n; t++) {
         if (!sessions[t] || sessions[t]->m != m) { snprintf(err, errlen, "session %d null or model mismatch", t); return -1; }
         for (int u = 0; u < t; u++)
@@ -3137,10 +3373,15 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         if (tokens[t] < 0 || tokens[t] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[t]); return -1; }
         if (!ensure_kv_cap(sessions[t], (uint32_t)(sessions[t]->pos + 1), 1u, err, errlen)) return -1;
         if (!sessions[t]->greedy_only) all_greedy = false;
+        if (sessions[t]->lora && sessions[t]->lora_scale != 0.f) {
+            any_lora = true;
+            if (sessions[t]->lora->has_moe_gu) any_lora_gu = true;
+        }
     }
+    if (any_lora) ensure_lora_scratch(s, any_lora_gu);
     static const bool force_shortlist_db = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_db = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist_db = n <= 8 && (all_greedy || force_shortlist_db) && !m->streaming && ok_lm_db && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist_db = n <= MAXB && (all_greedy || force_shortlist_db) && !m->streaming && ok_lm_db && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist_db && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, B = MAXB;
@@ -3337,6 +3578,20 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             else
                 mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
+            if (any_lora) {
+                for (int t0 = 0; t0 < n; ) {
+                    const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                    int t1 = t0 + 1;
+                    while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                    if (lo && sc != 0.f && lo->L[i].has_attn_in) {
+                        id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
+                        size_t loff[3] = {xin[0].off + (size_t)t0 * S4, xin[1].off + (size_t)t0 * S4, xin[2].off + (size_t)t0 * S4};
+                        uint32_t lts[3] = {S4, S4, S4};
+                        E.lora_attn_in(lo, sc, i, global, lx, loff, lts, s->b_proj, (size_t)t0 * P_END, P_END, s->lora_mid, (uint32_t)(t1 - t0));
+                    }
+                    t0 = t1;
+                }
+            }
 
             // Per-session qkv_post + split-K attention into shared b_o, dispatched concurrently across sessions
             {
@@ -3442,6 +3697,16 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             {
                 const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
                 mvsb({{&l.out, {0, 0}}}, xo, s->b_y, H, 0);
+                if (any_lora) {
+                    for (int t0 = 0; t0 < n; ) {
+                        const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                        int t1 = t0 + 1;
+                        while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                        if (lo && sc != 0.f && lo->L[i].d[LP_OUT].rank)
+                            E.lora_out(lo, sc, i, s->b_o, (size_t)t0 * 3072, 3072, s->b_y, (size_t)t0 * H, H, s->lora_mid, (uint32_t)(t1 - t0));
+                        t0 = t1;
+                    }
+                }
                 Cp1Params cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, 0};
                 E.auto_barrier = false;
                 E.use(@"conv_post_1");
@@ -3484,9 +3749,26 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             }
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
             const bool rp_moe = !streamed && m->has_repack_moe;
+            bool has_gu_lora = false;
+            if (any_lora_gu) {
+                for (int t = 0; t < n; t++) {
+                    const ink_lora *lo = sessions[t]->lora;
+                    if (lo && sessions[t]->lora_scale != 0.f && (lo->L[i].gate.rank || lo->L[i].up.rank)) { has_gu_lora = true; break; }
+                }
+                if (has_gu_lora) {
+                    for (int t0 = 0; t0 < n; ) {
+                        const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                        int t1 = t0 + 1;
+                        while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                        E.lora_moe_gu(lo, sc, i, s->b_y, ffn_off + (size_t)t0 * S4, S4, s->lora_mid, s->lora_gu,
+                                      (size_t)t0 * 8 * 2 * FF, nil, l.router_bias, s->b_ids, (size_t)t0 * 8, true, (uint32_t)(t1 - t0), true);
+                        t0 = t1;
+                    }
+                }
+            }
             MoeParams gp{FF, H, l.gate_up.row_bytes(),
                          streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
-                         0, 0, streamed ? 1u : 0u};
+                         0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
             E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
             if (streamed) E.buf(m->cache_buf, 0, 0);
             else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
@@ -3494,6 +3776,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
+            E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
             E.tgs3(maxact, FF / 8, 1, 128);
             MoeParams dp{FF, FF, l.down.row_bytes(),
                          streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
@@ -3505,6 +3788,17 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
             E.tgs3(maxact, H / 8, 1, 128);
+            if (any_lora) {
+                for (int t0 = 0; t0 < n; ) {
+                    const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                    int t1 = t0 + 1;
+                    while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                    if (lo && sc != 0.f && lo->L[i].down.rank)
+                        E.lora_moe_dn_b(lo, sc, i, s->b_act, (size_t)t0 * 8 * FF, s->lora_mid, s->b_z, (size_t)t0 * 8 * H,
+                                        s->b_ids, (size_t)t0 * 8, l.router_bias, (uint32_t)(t1 - t0));
+                    t0 = t1;
+                }
+            }
 
             const int nh = next_h();
             MoecParams mc1{1u, 0u, {0}};
@@ -3575,6 +3869,554 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             st->last_L = 0;
             st->pos++;
             st->tok_hist.push_back(tokens[t]);
+        }
+    }
+    return 0;
+}
+
+// Multi-session variable-length speculative forward: feeds lens[t] >= 1 tokens to session t
+// (total sum(lens) <= MAXB) in a single shared GPU pass, recording per-session conv history so
+// each session can independently call ink_rollback afterward.
+int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *lens, int n,
+                      char *err, size_t errlen) {
+    if (n < 1 || n > MAXB) { snprintf(err, errlen, "forward batch of %d sessions (1..%d)", n, MAXB); return -1; }
+    if (n == 1) return forward_impl(sessions[0], tokens, nullptr, lens[0], err, errlen);
+    ink_session *s = sessions[0];
+    ink_model *m = s->m;
+    int offs[MAXB] = {0}, total_L = 0;
+    bool all_greedy = true, any_lora = false, any_lora_gu = false;
+    for (int t = 0; t < n; t++) {
+        if (!sessions[t] || sessions[t]->m != m) { snprintf(err, errlen, "session %d null or model mismatch", t); return -1; }
+        for (int u = 0; u < t; u++)
+            if (sessions[u] == sessions[t]) { snprintf(err, errlen, "duplicate session in ink_forward_batch"); return -1; }
+        if (lens[t] < 1) { snprintf(err, errlen, "session %d invalid len %d", t, lens[t]); return -1; }
+        offs[t] = total_L;
+        total_L += lens[t];
+        if (total_L > MAXB) { snprintf(err, errlen, "forward batch total tokens %d > %d", total_L, MAXB); return -1; }
+        if (sessions[t]->pos + lens[t] > sessions[t]->max_ctx) {
+            snprintf(err, errlen, "session %d context full (%d)", t, sessions[t]->max_ctx); return -1;
+        }
+        for (int k = 0; k < lens[t]; k++) {
+            int32_t tk = tokens[offs[t] + k];
+            if (tk < 0 || tk >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tk); return -1; }
+        }
+        if (!ensure_kv_cap(sessions[t], (uint32_t)(sessions[t]->pos + lens[t]), (uint32_t)lens[t], err, errlen)) return -1;
+        if (!sessions[t]->greedy_only) all_greedy = false;
+        if (sessions[t]->lora && sessions[t]->lora_scale != 0.f) {
+            any_lora = true;
+            if (sessions[t]->lora->has_moe_gu) any_lora_gu = true;
+        }
+    }
+    if (any_lora) ensure_lora_scratch(s, any_lora_gu);
+    static const bool force_shortlist_fb = getenv("INK_LM_SHORTLIST") != nullptr;
+    const bool ok_lm_fb = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    const bool use_shortlist_fb = total_L <= MAXB && (all_greedy || force_shortlist_fb) && !m->streaming && ok_lm_fb && !getenv("INK_NO_LM_SHORTLIST");
+    if (use_shortlist_fb && !m->lm_q2_buf) ensure_lm_q2(m);
+    @autoreleasepool {
+        const uint32_t L = (uint32_t)total_L, B = MAXB;
+        memcpy(s->b_tokens.contents, tokens, (size_t)total_L * sizeof(int32_t));
+        const bool use_mtl4 = m->has_mtl4 && !m->streaming;
+        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
+        Enc E{m, nil, cb, nullptr, true};
+        if (use_mtl4) {
+            id more[MAXB] = {nil};
+            for (int t = 1; t < n; t++) more[t - 1] = sessions[t]->s_res4;
+            E.begin_mtl4(s, more, n - 1);
+        } else {
+            E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        }
+        E.rinv = s->b_rinv;
+        auto W0 = [&](int idx) { E.buf(m->weights, 0, idx); };
+        const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
+        const uint32_t S4 = 4 * H;
+
+        auto mixb = [&](const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq, id<MTLBuffer> out,
+                        bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rbase) {
+            MixbParams pr{(uint32_t)idx.size(), nq, raw ? 1u : 0u, write_slot, norms.size() ? 1u : 0u, {0}, {0}, rbase, B};
+            for (size_t k = 0; k < idx.size(); k++) pr.idx[k] = (uint32_t)idx[k];
+            int k = 0;
+            for (const T *nw : norms) pr.norm_off[k++] = nw->off();
+            E.use(@"mixk_b");
+            E.b(s->b_slots, 0); E.b(partial, 1);
+            if (query) E.w(*query, 2); else E.b(partial, 2);
+            E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->b_rinv, 6);
+            E.tgs3(nq, L, 1, 576);
+        };
+        auto ctrlb = [&](const Layer &l, std::initializer_list<int> which, id<MTLBuffer> X, std::initializer_list<uint32_t> xrows,
+                         std::initializer_list<uint32_t> mrows, id<MTLBuffer> out, std::initializer_list<uint32_t> orows,
+                         std::initializer_list<uint32_t> xinv, std::initializer_list<uint32_t> minv,
+                         std::initializer_list<const T *> norms) {
+            CtrlbParams pr{};
+            for (int c : which) {
+                pr.down_off[pr.nslot] = l.ctrl_down[c].off(); pr.gain_off[pr.nslot] = l.ctrl_gain[c].off();
+                pr.forget_off[pr.nslot] = l.ctrl_forget[c].off(); pr.nslot++;
+            }
+            int k = 0; for (uint32_t r : xrows) pr.xrow[k++] = r;
+            k = 0; for (uint32_t r : mrows) pr.mrow[k++] = r;
+            k = 0; for (uint32_t r : orows) pr.orow[k++] = r;
+            k = 0; for (uint32_t r : xinv) pr.xinv[k++] = r;
+            k = 0; for (uint32_t r : minv) pr.minv[k++] = r;
+            k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
+            pr.xts = S4; pr.mts = S4; pr.ots = S4;
+            E.use(@"ctrl_down_b");
+            W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
+            E.tgs3(pr.nslot * 64, L, 1, 32);
+            E.use(@"ctrl_up_b");
+            W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
+            E.tgs3((H + 63) / 64, pr.nslot, L, 128);
+            NormsbParams np{};
+            for (uint32_t j = 0; j < pr.nslot; j++) { np.row[j] = pr.orow[j]; np.norm_off[j] = pr.norm_off[j]; }
+            np.tstride = S4;
+            E.use(@"norm_rows_b");
+            E.b(out, 0); W0(1); E.p(np, 2);
+            E.tgs3(pr.nslot, L, 1, 576);
+        };
+        struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
+        auto mvsb = [&](std::initializer_list<std::pair<const T *, std::pair<uint32_t, uint32_t>>> segs, const In (&x)[3],
+                        id<MTLBuffer> y, uint32_t yts, uint32_t ep, id<MTLBuffer> yout = nil) {
+            MvsbParams pr{};
+            uint32_t row = 0;
+            bool use_rp = m->has_repack_dense && (ep == 0);
+            for (auto &sg : segs) {
+                const T &tt = *sg.first;
+                if (tt.rp_off == UINT64_MAX || tt.rows() % 4 != 0 || tt.cols() % 256 != 0) use_rp = false;
+            }
+            for (auto &sg : segs) {
+                const T &tt = *sg.first;
+                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, use_rp ? tt.rp_off : tt.off()};
+                row += ((uint32_t)tt.rows() + 15) / 16 * 16;
+                pr.cols = (uint32_t)tt.cols(); pr.row_bytes = tt.row_bytes();
+            }
+            pr.total_rows = row; pr.ep = ep; pr.L = L;
+            for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
+            pr.yts = yts;
+            const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            if (use_rp) {
+                E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
+                E.buf(m->dense_repack_buf, 0, 0);
+                for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
+                E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(yout ? yout : y, 7);
+                E.p(pr, 8); E.b(y, 9); W0(10);
+                E.tgs(row / tg_rows, 128);
+                return;
+            }
+            E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
+            W0(0);
+            for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
+            E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(yout ? yout : y, 7);
+            E.p(pr, 8); E.b(y, 9);
+            E.tgs(row / tg_rows, 128);
+        };
+
+        int cur = 0, prelude = -1, bankb = -1;
+        auto next_h = [&]() { for (int k = 0; k < 4; k++) if (k != cur && k != prelude && k != bankb) return k; return -1; };
+
+        double gpu_total = 0.0;
+        std::vector<id<MTLCommandBuffer>> inflight_cbs;
+        int visits_in_cb = 0;
+        bool kicked_run = false;
+        const int split_k = cb_split_visits();
+        auto kick_cb = [&]() {
+            if (use_mtl4) { E.kick_mtl4(s); visits_in_cb = 0; kicked_run = true; return; }
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            inflight_cbs.push_back(cb);
+            cb = new_cb(m);
+            E.cb = cb;
+            E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            visits_in_cb = 0;
+            kicked_run = true;
+        };
+        auto flush_cb = [&](uint64_t wait_val) -> bool {
+            if (use_mtl4) return E.commit_mtl4(&gpu_total, err, errlen);
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            [cb commit];
+            [cb waitUntilCompleted];
+            inflight_cbs.push_back(cb);
+            for (id<MTLCommandBuffer> c : inflight_cbs) {
+                if (c.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
+                    return false;
+                }
+                gpu_total += c.GPUEndTime - c.GPUStartTime;
+            }
+            inflight_cbs.clear();
+            for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
+            visits_in_cb = 0;
+            kicked_run = false;
+            if (wait_val != UINT64_MAX) {
+                cb = new_cb(m);
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
+            return true;
+        };
+        const uint32_t dummy_slot = 0;
+
+        E.auto_barrier = false;
+        for (int t = 0; t < n; t++) flush_pending_conv(E, sessions[t]);
+        E.auto_barrier = true;
+        E.barrier();
+        E.use(k_embed(m->embd.t->type, true));
+        E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
+        E.tgs(L, 192);
+
+        std::vector<int> blocks, prelude_blocks, bank_blocks;
+        int next_slot = 0;
+        for (size_t vi = 0; vi < m->schedule.size(); vi++) {
+            const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
+            const Layer &l = m->L[i];
+            const bool global = is_global(i), bank = pass > 0;
+            const size_t cs_base = vi * CONV_VISIT_FLOATS, hs_base = vi * HIST_VISIT_FLOATS;
+            const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
+
+            if (i == LOOP_START && prelude < 0) { prelude = cur; prelude_blocks = blocks; }
+            else if (i == LOOP_START) {
+                bank_blocks.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+                bankb = cur; cur = prelude; blocks = prelude_blocks;
+            }
+            id<MTLBuffer> h = s->b_hb[cur];
+
+            const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
+            const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
+                    *nv = global ? &l.v_inp_norm : &l.attn_norm;
+            if (bank) mixb(blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->b_mixed, i == 0, write_slot, {}, RI_MIXED);
+            else if (global) mixb(blocks, h, &l.attn_res_query, 3, s->b_mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
+            else mixb(blocks, h, i ? &l.attn_res_query : nullptr, 1, s->b_mixed, i == 0, write_slot, {nq}, RI_MIXED);
+            if (write_slot >= 0) blocks.push_back(write_slot);
+
+            In xin[3];
+            if (bank) {
+                mixb(bank_blocks, s->b_hb[bankb], &l.loop_msg_query, 4, s->b_msgs, false, -1, {}, RI_MSGS);
+                const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
+                ctrlb(l, {0, 1, 2}, s->b_mixed, {0, r1, r2}, {0, 1, 2}, s->b_xin, {0, 1, 2},
+                      {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
+                for (int k = 0; k < 3; k++) xin[k] = In{s->b_xin, (size_t)k * H, S4};
+            } else {
+                for (int k = 0; k < 3; k++) xin[k] = In{s->b_mixed, global ? (size_t)k * H : 0, S4};
+            }
+            if (global)
+                mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
+                     xin, s->b_proj, P_END, 0);
+            else
+                mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
+            if (any_lora) {
+                for (int t0 = 0; t0 < n; ) {
+                    const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                    int t1 = t0 + 1;
+                    while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                    if (lo && sc != 0.f && lo->L[i].has_attn_in) {
+                        uint32_t tok0 = (uint32_t)offs[t0];
+                        uint32_t cnt_t = (uint32_t)(offs[t1 - 1] + lens[t1 - 1] - offs[t0]);
+                        id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
+                        size_t loff[3] = {xin[0].off + (size_t)tok0 * S4, xin[1].off + (size_t)tok0 * S4, xin[2].off + (size_t)tok0 * S4};
+                        uint32_t lts[3] = {S4, S4, S4};
+                        E.lora_attn_in(lo, sc, i, global, lx, loff, lts, s->b_proj, (size_t)tok0 * P_END, P_END, s->lora_mid, cnt_t);
+                    }
+                    t0 = t1;
+                }
+            }
+
+            // Per-session qkv_post_b + split-K batched attention concurrently across sessions
+            {
+                AttbParams aps[MAXB];
+                bool any_combine = false;
+                E.auto_barrier = false;
+                for (int t = 0; t < n; t++) {
+                    ink_session *st = sessions[t];
+                    const uint32_t pos = (uint32_t)st->pos, lt = (uint32_t)lens[t], o = (uint32_t)offs[t];
+                    const uint32_t kv_stride = global ? st->kv_cap : (uint32_t)RING;
+                    QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, lt, global ? dconv : sconv, kv_stride,
+                                  l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off(),
+                                  0u, 0u, {0}, {0}};
+                    E.use(k_kv(@"qkv_post_b", st->kv_fmt));
+                    W0(0); E.b(s->b_proj, 1, (size_t)o * P_END); E.b(st->conv_buf, 2, cs_base);
+                    E.b(st->K[vi], 3); E.b(st->V[vi], 4);
+                    E.b(s->b_qn, 5, (size_t)o * 3072); E.b(s->b_rel, 6, (size_t)o * 24 * 1024);
+                    E.p(qp, 7); E.b(st->hist_buf, 8, hs_base);
+                    E.tgs(136, 32);
+                }
+                E.barrier();
+                bool is_sp[MAXB] = {false};
+                bool any_bbox = false, any_sp = false;
+                for (int t = 0; t < n; t++) {
+                    ink_session *st = sessions[t];
+                    const uint32_t pos = (uint32_t)st->pos;
+                    const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
+                    const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
+                    if (global && st->kv_sparse_k > 0 && st->K_bbox[vi] && n_int > st->kv_sparse_k && n_int <= 2048u) {
+                        is_sp[t] = true; any_sp = true;
+                        const uint32_t blk_stride = (st->kv_cap + 63u) / 64u;
+                        if (st->kv_bbox_valid[vi] < recent_lo) {
+                            KvBboxParams bp{st->kv_bbox_valid[vi], recent_lo - st->kv_bbox_valid[vi], st->kv_cap, blk_stride};
+                            E.use(k_kv(@"kv_bbox_build", st->kv_fmt));
+                            E.b(st->K[vi], 0); E.b(st->K_bbox[vi], 1); E.p(bp, 2);
+                            E.tgs2(8, bp.nblks, 32);
+                            st->kv_bbox_valid[vi] = recent_lo;
+                            any_bbox = true;
+                        }
+                    }
+                }
+                if (any_bbox) E.barrier();
+                if (any_sp) {
+                    E.use(@"attn_bbox_select");
+                    for (int t = 0; t < n; t++) {
+                        if (!is_sp[t]) continue;
+                        ink_session *st = sessions[t];
+                        const uint32_t pos = (uint32_t)st->pos, lt = (uint32_t)lens[t], o = (uint32_t)offs[t];
+                        const uint32_t recent_lo = (pos + 1u - 1024u) / 64u, last_blk = (pos + lt - 1u) / 64u;
+                        const uint32_t K_sel = std::min<uint32_t>(st->kv_sparse_k, 200u);
+                        const uint32_t blk_stride = (st->kv_cap + 63u) / 64u;
+                        BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
+                        E.b(s->b_qn, 0, (size_t)o * 3072); E.b(st->K_bbox[vi], 1);
+                        E.b(s->b_proj, 2, (size_t)o * P_END); E.b(st->att_sel, 3); E.p(sp, 4);
+                        E.tgs2(8, lt, 384);
+                    }
+                    E.barrier();
+                }
+                for (int t = 0; t < n; t++) {
+                    ink_session *st = sessions[t];
+                    const uint32_t pos = (uint32_t)st->pos, lt = (uint32_t)lens[t], o = (uint32_t)offs[t];
+                    const uint32_t kv_stride = global ? st->kv_cap : (uint32_t)RING;
+                    if (is_sp[t]) {
+                        const uint32_t recent_lo = (pos + 1u - 1024u) / 64u, last_blk = (pos + lt - 1u) / 64u;
+                        const uint32_t K_sel = std::min<uint32_t>(st->kv_sparse_k, 200u);
+                        const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
+                        const uint32_t nch = (n_sel + 3u) / 4u;
+                        aps[t] = AttbParams{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, nch, 1u, lt, kv_stride, 0u, 0u, {0}, {0}};
+                        any_combine = true;
+                        E.use(k_kv(@"attn_split_b_sparse", st->kv_fmt));
+                        E.b(s->b_qn, 0, (size_t)o * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
+                        E.b(s->b_rel, 3, (size_t)o * 24 * 1024); E.b(st->b_att, 4);
+                        E.b(s->b_proj, 5, (size_t)o * P_END); E.b(s->b_o, 6, (size_t)o * 3072); E.p(aps[t], 7);
+                        E.b(st->att_sel, 8);
+                        E.tgs3(8, nch, lt, 96);
+                    } else {
+                        const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                        const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                        const uint32_t c0 = min_lo / ch, c1 = (pos + lt - 1u) / ch, nch = c1 - c0 + 1u;
+                        aps[t] = AttbParams{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, lt, kv_stride, 0u, 0u, {0}, {0}};
+                        if (nch > 1) any_combine = true;
+                        const uint32_t qgroups = (lt + 7) / 8, sgs = std::min<uint32_t>(lt, 8u);
+                        E.use(k_kv(@"attn_split_b", st->kv_fmt));
+                        E.b(s->b_qn, 0, (size_t)o * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
+                        E.b(s->b_rel, 3, (size_t)o * 24 * 1024); E.b(st->b_att, 4);
+                        E.b(s->b_proj, 5, (size_t)o * P_END); E.b(s->b_o, 6, (size_t)o * 3072); E.p(aps[t], 7);
+                        E.tgs3(8, nch, qgroups, sgs * 32);
+                    }
+                }
+                E.barrier();
+                if (any_combine) {
+                    E.use(@"attn_combine_b");
+                    for (int t = 0; t < n; t++) {
+                        if (aps[t].nchunks <= 1) continue;
+                        const uint32_t o = (uint32_t)offs[t], lt = (uint32_t)lens[t];
+                        E.b(sessions[t]->b_att, 0); E.b(s->b_proj, 1, (size_t)o * P_END);
+                        E.b(s->b_o, 2, (size_t)o * 3072); E.p(aps[t], 3);
+                        E.tgs2(N_HEAD, lt, 128);
+                    }
+                    E.barrier();
+                }
+                E.auto_barrier = true;
+            }
+
+            // Batched out_proj into b_y (stride H), optional LoRA, then concurrent per-session conv_post_b + residual
+            {
+                const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
+                mvsb({{&l.out, {0, 0}}}, xo, s->b_y, H, 0);
+                if (any_lora) {
+                    for (int t0 = 0; t0 < n; ) {
+                        const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                        int t1 = t0 + 1;
+                        while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                        if (lo && sc != 0.f && lo->L[i].d[LP_OUT].rank) {
+                            uint32_t tok0 = (uint32_t)offs[t0];
+                            uint32_t cnt_t = (uint32_t)(offs[t1 - 1] + lens[t1 - 1] - offs[t0]);
+                            E.lora_out(lo, sc, i, s->b_o, (size_t)tok0 * 3072, 3072, s->b_y, (size_t)tok0 * H, H, s->lora_mid, cnt_t);
+                        }
+                        t0 = t1;
+                    }
+                }
+                E.auto_barrier = false;
+                E.use(@"conv_post_b");
+                for (int t = 0; t < n; t++) {
+                    const uint32_t lt = (uint32_t)lens[t], o = (uint32_t)offs[t];
+                    const size_t h_a = hs_base + 2 * (3 + lt) * KV_DIM;
+                    CpbParams cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, lt, 0u, H, 0u, {0}};
+                    E.b(s->b_y, 0, (size_t)o * H); E.b(sessions[t]->conv_buf, 1, s_a);
+                    E.b(h, 2, (size_t)o * H); E.b(s->b_resid, 3, (size_t)o * H);
+                    W0(4); E.b(sessions[t]->hist_buf, 5, h_a); E.p(cp, 6);
+                    E.grid1(H);
+                }
+                E.auto_barrier = true;
+                E.barrier();
+            }
+
+            size_t ffn_off = 0;
+            if (bank) {
+                mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {}, RI_FFN);
+                ctrlb(l, {3}, s->b_y, {0}, {3}, s->b_y, {1}, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
+                ffn_off = H;
+            } else {
+                mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {&l.ffn_norm}, RI_FFN);
+            }
+
+            E.use(@"mv_f32_b");
+            uint32_t rp[4] = {128, (uint32_t)H, L, S4};
+            E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
+            E.tgs(32, 128);
+            E.use(@"route_group_b");
+            E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
+            E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(L, 7);
+            E.tgs(1, std::max<uint32_t>(128, 32 * L));
+            uint32_t slot_map[128] = {0};
+            const bool streamed = !l.pinned;
+            if (streamed) {
+                if (!flush_cb(UINT64_MAX)) return -1;
+                const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+                uint64_t wait_val = ensure_experts(m, i, act_ptr, (int)act_ptr[128], slot_map);
+                cb = new_cb(m);
+                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                E.cb = cb;
+                E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
+            const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
+            const bool rp_moe = !streamed && m->has_repack_moe;
+            bool has_gu_lora = false;
+            if (any_lora_gu) {
+                for (int t = 0; t < n; t++) {
+                    const ink_lora *lo = sessions[t]->lora;
+                    if (lo && sessions[t]->lora_scale != 0.f && (lo->L[i].gate.rank || lo->L[i].up.rank)) { has_gu_lora = true; break; }
+                }
+                if (has_gu_lora) {
+                    for (int t0 = 0; t0 < n; ) {
+                        const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                        int t1 = t0 + 1;
+                        while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                        uint32_t tok0 = (uint32_t)offs[t0];
+                        uint32_t cnt_t = (uint32_t)(offs[t1 - 1] + lens[t1 - 1] - offs[t0]);
+                        E.lora_moe_gu(lo, sc, i, s->b_y, ffn_off + (size_t)tok0 * S4, S4, s->lora_mid, s->lora_gu,
+                                      (size_t)tok0 * 8 * 2 * FF, nil, l.router_bias, s->b_ids, (size_t)tok0 * 8, true, cnt_t, true);
+                        t0 = t1;
+                    }
+                }
+            }
+            MoeParams gp{FF, H, l.gate_up.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                         0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
+            E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, 0, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            else E.w(l.gate_up, 0);
+            E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
+            E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
+            E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
+            E.tgs3(maxact, FF / 8, 1, 128);
+            MoeParams dp{FF, FF, l.down.row_bytes(),
+                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                         l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+            E.use(k_down_b(l.down.t->type, rp_moe));
+            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
+            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            else E.w(l.down, 0);
+            E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
+            if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
+            E.tgs3(maxact, H / 8, 1, 128);
+            if (any_lora) {
+                for (int t0 = 0; t0 < n; ) {
+                    const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
+                    int t1 = t0 + 1;
+                    while (t1 < n && sessions[t1]->lora == lo && sessions[t1]->lora_scale == sc) t1++;
+                    if (lo && sc != 0.f && lo->L[i].down.rank) {
+                        uint32_t tok0 = (uint32_t)offs[t0];
+                        uint32_t cnt_t = (uint32_t)(offs[t1 - 1] + lens[t1 - 1] - offs[t0]);
+                        E.lora_moe_dn_b(lo, sc, i, s->b_act, (size_t)tok0 * 8 * FF, s->lora_mid, s->b_z, (size_t)tok0 * 8 * H,
+                                        s->b_ids, (size_t)tok0 * 8, l.router_bias, cnt_t);
+                    }
+                    t0 = t1;
+                }
+            }
+
+            const int nh = next_h();
+            E.auto_barrier = false;
+            E.use(@"moe_combine_b");
+            for (int t = 0; t < n; t++) {
+                const uint32_t lt = (uint32_t)lens[t], o = (uint32_t)offs[t];
+                const size_t h_f = hs_base + 2 * (3 + lt) * KV_DIM + (3 + lt) * H;
+                MoecParams mc{lt, 0u, {0}};
+                E.b(s->b_z, 0, (size_t)o * 8 * H); E.b(s->b_wts, 1, (size_t)o * 8);
+                E.b(s->b_hb[nh], 2, (size_t)o * H); E.p(dp, 3);
+                E.b(sessions[t]->conv_buf, 4, s_f); E.b(s->b_resid, 5, (size_t)o * H);
+                W0(6); E.b(sessions[t]->hist_buf, 7, h_f); E.p(mc, 8);
+                E.grid1(H);
+            }
+            E.auto_barrier = true;
+            E.barrier();
+            cur = nh;
+            if (vi == DTAP0 || vi == DTAP1 || vi == DTAP2) {
+                const uint32_t dslot = vi == DTAP0 ? 0u : vi == DTAP1 ? 1u : 2u;
+                bool any_dr = false;
+                E.auto_barrier = false;
+                for (int t = 0; t < n; t++)
+                    if (sessions[t]->dr) { dspark_tap(E, sessions[t], s->b_hb[cur], H, dslot, (uint32_t)lens[t], (size_t)offs[t] * H); any_dr = true; }
+                E.auto_barrier = true;
+                if (any_dr) E.barrier();
+            }
+            visits_in_cb++;
+            if (split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
+                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+                kick_cb();
+        }
+
+        mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
+        if (use_shortlist_fb && m->lm_q2_buf) {
+            E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
+        } else {
+            const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
+            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                MvsbParams pr{};
+                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
+                pr.ep = all_greedy ? 4u : 1u; pr.L = L; pr.xts[0] = S4; pr.yts = INK_VOCAB;
+                E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
+                W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
+                E.tgs(nparts, 128);
+            } else {
+                const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, all_greedy ? 4u : 1u, s->lm_part);
+            }
+            E.use(@"lm_argmax");
+            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+            E.tgs(L, 1024);
+        }
+        for (int t = 0; t < n; t++) {
+            if (sessions[t]->dr) {
+                dspark_tap(E, sessions[t], s->b_y, S4, 3, (uint32_t)lens[t], (size_t)offs[t] * S4);
+                dspark_inject(E, sessions[t], (uint32_t)lens[t], (uint32_t)sessions[t]->pos);
+            }
+        }
+        if (!flush_cb(UINT64_MAX)) return -1;
+        const float *bl = (const float *)s->b_logits.contents;
+        const int32_t *am = (const int32_t *)s->argmax_tok.contents;
+        for (int t = 0; t < n; t++) {
+            ink_session *st = sessions[t];
+            const int lt = lens[t], o = offs[t];
+            if (t > 0 && !all_greedy)
+                memcpy(st->b_logits.contents, bl + (size_t)o * INK_VOCAB, (size_t)lt * INK_VOCAB * sizeof(float));
+            if (t > 0)
+                memcpy(st->argmax_tok.contents, am + o, (size_t)lt * sizeof(int32_t));
+            st->gpu_seconds = gpu_total * ((double)lt / (double)total_L);
+            st->last_pos = st->pos;
+            st->last_L = lt;
+            st->last_is_tree = false;
+            st->pos += lt;
+            st->tok_hist.insert(st->tok_hist.end(), tokens + o, tokens + o + lt);
         }
     }
     return 0;
@@ -3829,6 +4671,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             else
                 gemm({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->p_proj, P_END, 0);
+            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
+                id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
+                size_t loff[3] = {xin[0].off, xin[1].off, xin[2].off};
+                uint32_t lts[3] = {xin[0].ts, xin[1].ts, xin[2].ts};
+                E.lora_attn_in(s->lora, s->lora_scale, i, global, lx, loff, lts, s->p_proj, 0, P_END, s->p_lora_mid, L);
+            }
 
             const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
             QkvpParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
@@ -3860,6 +4708,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             {
                 const In xo[3] = {{s->p_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
                 gemm({{&l.out, {0, 0}}}, xo, s->p_a, H, 0);
+                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank)
+                    E.lora_out(s->lora, s->lora_scale, i, s->p_o, 0, 3072, s->p_a, 0, H, s->p_lora_mid, L);
             }
             conv_post(s->p_a, cs, s_a, l.attn_post_conv, h, s->p_resid, write_slot >= 0);
             conv_save(s->p_a, 0, H, H, cs, s_a);
@@ -3913,15 +4763,19 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 static const bool no_pf_rp = getenv("INK_NO_PF_RP") != nullptr;
                 static const bool pf_is_f32 = getenv("INK_PF") && !strcmp(getenv("INK_PF"), "f32");
                 const bool rp_gu_pf = !streamed && m->has_repack_moe && !no_pf_rp && !pf_is_f32 && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
+                const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
+                if (has_gu_lora)
+                    E.lora_moe_gu(s->lora, s->lora_scale, i, s->p_y, ffn_off, S4, s->p_lora_mid, s->p_lora_gu, 0, nil, l.router_bias, s->p_ids, 0, true, L);
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(),
                               streamed ? m->slot_stride : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
-                              B, streamed ? 1u : 0u};
+                              B, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
                 E.use(k_gate_up_pf(l.gate_up.t->type, rp_gu_pf));
                 if (streamed) E.buf(m->cache_buf, 0, 0);
                 else if (rp_gu_pf) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
                 else E.w(l.gate_up, 0);
                 E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
+                E.b(has_gu_lora ? s->p_lora_gu : s->p_act, 8);
                 E.tgs_indirect(s->p_args, 0, 128);
                 PmoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), B, streamed ? 1u : 0u};
                 E.use(k_down_pf(l.down.t->type));
@@ -3929,6 +4783,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                 E.tgs_indirect(s->p_args, 12, 128);
+                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
+                    E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->p_act, 0, s->p_lora_mid, s->p_z, 0, s->p_ids, 0, l.router_bias, L);
                 if (streamed && async_pf) {
                     if (E.e) { [E.e endEncoding]; E.e = nil; }
                     [cb encodeSignalEvent:m->gpu_ev value:async_sig_val];
@@ -5552,7 +6408,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                     MoeParams gp{FF, H, L.gate_up.row_bytes(), rp_moe ? L.rp_exp_stride : L.gate_up.row_bytes() * L.gate_up.rows(), 0, 0, 0};
                     E.use(kname);
                     if (rp_moe) [E.e setBuffer:m->repack_buf offset:(NSUInteger)L.gate_up.rp_off atIndex:0]; else E.w(L.gate_up, 0);
-                    E.b(x, 1); E.b(y, 2); E.p(gp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.p(dummy_slot, 6);
+                    E.b(x, 1); E.b(y, 2); E.p(gp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.p(dummy_slot, 6); E.b(y, 7);
                     E.tgs(TOP_K * FF / 8, 128);
                 } else {
                     MoeParams dp{FF, FF, L.down.row_bytes(), rp_moe ? L.rp_exp_stride : L.down.row_bytes() * L.down.rows(), L.ffn_post_conv.off(), 0.4f, 0};
@@ -5618,4 +6474,382 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         run("mixk 5 blocks + norm (latency)", 7.0 * H * 4, 500, [&](Enc &E) { E.mixk(slots, five, x, &l.ffn_res_query, 1, y, false, -1, {&l.ffn_norm}); });
         return n > 0 ? (size_t)n : 0;
     }
+}
+
+// ------------------------------------------------------------------ Dynamic Q8 t32 LoRA adapters
+
+namespace {
+
+struct Q8Step4Host { __fp16 d[4][8]; uint32_t q[4][32][2]; };
+struct Q8B32Host   { __fp16 d[32]; int8_t q[8][32][4]; };
+static_assert(sizeof(Q8Step4Host) == 1088, "Q8Step4Host size");
+static_assert(sizeof(Q8B32Host) == 1088, "Q8B32Host size");
+
+static inline float lora_read_elem(uint32_t type, const uint8_t *row_ptr, uint32_t col) {
+    if (type == GGUF_TYPE_F32) {
+        float v; memcpy(&v, row_ptr + (size_t)col * 4u, 4u); return v;
+    } else if (type == GGUF_TYPE_F16) {
+        __fp16 h; memcpy(&h, row_ptr + (size_t)col * 2u, 2u); return (float)h;
+    } else if (type == GGUF_TYPE_BF16) {
+        uint16_t b; memcpy(&b, row_ptr + (size_t)col * 2u, 2u);
+        uint32_t u = (uint32_t)b << 16; float v; memcpy(&v, &u, 4u); return v;
+    } else if (type == GGUF_TYPE_Q8_0) {
+        const uint8_t *blk = row_ptr + (size_t)(col >> 5) * 34u;
+        __fp16 d; memcpy(&d, blk, 2u);
+        int8_t q = (int8_t)blk[2u + (col & 31u)];
+        return (float)d * (float)q;
+    }
+    return 0.f;
+}
+
+static void lora_dequant_matrix(const gguf_file &f, const gguf_tensor *t, uint32_t exp_idx,
+                                uint32_t rows, uint32_t cols, bool transposed, float *out) {
+    const uint64_t rb = gguf_row_bytes(t->type, t->ne[0]);
+    const uint64_t exp_bytes = rb * t->ne[1];
+    const uint8_t *base = f.base + t->offset + (uint64_t)exp_idx * exp_bytes;
+    if (!transposed) {
+        for (uint32_t r = 0; r < rows; r++) {
+            const uint8_t *rp = base + (uint64_t)r * rb;
+            for (uint32_t c = 0; c < cols; c++) out[(size_t)r * cols + c] = lora_read_elem(t->type, rp, c);
+        }
+    } else {
+        for (uint32_t c = 0; c < cols; c++) {
+            const uint8_t *rp = base + (uint64_t)c * rb;
+            for (uint32_t r = 0; r < rows; r++) out[(size_t)r * cols + c] = lora_read_elem(t->type, rp, r);
+        }
+    }
+}
+
+static void lora_pack_a(const float *A, uint32_t rank, uint32_t cols, uint8_t *dst) {
+    const uint32_t n4 = (rank + 3u) / 4u;
+    const uint32_t nst = (cols + 255u) / 256u;
+    auto *tiles = (Q8Step4Host *)dst;
+    for (uint32_t g4 = 0; g4 < n4; g4++) {
+        for (uint32_t st = 0; st < nst; st++) {
+            Q8Step4Host &tl = tiles[(size_t)g4 * nst + st];
+            memset(&tl, 0, sizeof tl);
+            for (uint32_t rr = 0; rr < 4; rr++) {
+                uint32_t r = g4 * 4u + rr;
+                if (r >= rank) continue;
+                const float *row = A + (size_t)r * cols;
+                for (uint32_t bl = 0; bl < 8; bl++) {
+                    uint32_t c0 = st * 256u + bl * 32u;
+                    float vals[32];
+                    float amax = 0.f;
+                    for (uint32_t k = 0; k < 32; k++) {
+                        float v = (c0 + k < cols) ? row[c0 + k] : 0.f;
+                        vals[k] = v;
+                        float av = fabsf(v);
+                        if (av > amax) amax = av;
+                    }
+                    float d = amax / 127.f;
+                    float inv = amax > 0.f ? (127.f / amax) : 0.f;
+                    tl.d[rr][bl] = (__fp16)d;
+                    for (uint32_t s4 = 0; s4 < 4; s4++) {
+                        uint32_t lane = bl * 4u + s4;
+                        int8_t qb[8];
+                        for (uint32_t k = 0; k < 8; k++) {
+                            int q = (int)lrintf(vals[s4 * 8u + k] * inv);
+                            if (q > 127) q = 127; else if (q < -127) q = -127;
+                            qb[k] = (int8_t)q;
+                        }
+                        uint32_t lo, hi;
+                        memcpy(&lo, qb, 4); memcpy(&hi, qb + 4, 4);
+                        tl.q[rr][lane][0] = lo; tl.q[rr][lane][1] = hi;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void lora_pack_b(const float *B, uint32_t rows, uint32_t rank, float alpha_over_r, uint8_t *dst) {
+    const uint32_t n_t32 = (rows + 31u) / 32u;
+    const uint32_t r_blks = (rank + 31u) / 32u;
+    auto *tiles = (Q8B32Host *)dst;
+    for (uint32_t t32 = 0; t32 < n_t32; t32++) {
+        for (uint32_t rb = 0; rb < r_blks; rb++) {
+            Q8B32Host &tl = tiles[(size_t)t32 * r_blks + rb];
+            memset(&tl, 0, sizeof tl);
+            for (uint32_t lane = 0; lane < 32; lane++) {
+                uint32_t row = t32 * 32u + lane;
+                if (row >= rows) continue;
+                const float *brow = B + (size_t)row * rank;
+                float vals[32];
+                float amax = 0.f;
+                for (uint32_t k = 0; k < 32; k++) {
+                    uint32_t rk = rb * 32u + k;
+                    float v = (rk < rank) ? (brow[rk] * alpha_over_r) : 0.f;
+                    vals[k] = v;
+                    float av = fabsf(v);
+                    if (av > amax) amax = av;
+                }
+                float d = amax / 127.f;
+                float inv = amax > 0.f ? (127.f / amax) : 0.f;
+                tl.d[lane] = (__fp16)d;
+                for (uint32_t j = 0; j < 8; j++) {
+                    for (uint32_t k = 0; k < 4; k++) {
+                        int q = (int)lrintf(vals[j * 4u + k] * inv);
+                        if (q > 127) q = 127; else if (q < -127) q = -127;
+                        tl.q[j][lane][k] = (int8_t)q;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static bool lora_supported_type(uint32_t type) {
+    return type == GGUF_TYPE_F32 || type == GGUF_TYPE_F16 || type == GGUF_TYPE_BF16 || type == GGUF_TYPE_Q8_0;
+}
+
+static float lora_find_alpha(const gguf_file &f, const char *base_name, float global_alpha, uint32_t rank) {
+    char key[128];
+    const char *sufs[2] = {".alpha", ".lora_alpha"};
+    for (int s = 0; s < 2; s++) {
+        snprintf(key, sizeof key, "%s%s", base_name, sufs[s]);
+        const gguf_kv *kv = gguf_find_kv(&f, key);
+        if (kv) {
+            if (kv->type == 6 || kv->type == 12) return (float)kv->v.f;
+            if (kv->type == 4 || kv->type == 5 || kv->type == 10 || kv->type == 11) return (float)kv->v.u;
+        }
+    }
+    return global_alpha > 0.f ? global_alpha : (float)rank;
+}
+
+static bool lora_find_pair(const gguf_file &f, const char *base_w, const char *base_nw,
+                           const gguf_tensor **ta, const gguf_tensor **tb, std::string &matched_base) {
+    const char *bases[2] = {base_w, base_nw};
+    for (int bi = 0; bi < 2; bi++) {
+        char na[128], nb[128];
+        snprintf(na, sizeof na, "%s.lora_a", bases[bi]);
+        snprintf(nb, sizeof nb, "%s.lora_b", bases[bi]);
+        const gguf_tensor *a = gguf_find(&f, na);
+        const gguf_tensor *b = gguf_find(&f, nb);
+        if (a && b) { *ta = a; *tb = b; matched_base = bases[bi]; return true; }
+    }
+    return false;
+}
+
+}  // namespace
+
+ink_lora *ink_lora_open(ink_model *m, const char *gguf_path, char *err, size_t errlen) {
+    if (!m || !gguf_path) { snprintf(err, errlen, "invalid arguments to ink_lora_open"); return nullptr; }
+    gguf_file f{};
+    if (gguf_open(&f, gguf_path, err, errlen) != 0) return nullptr;
+
+    float global_alpha = 0.f;
+    if (const gguf_kv *akv = gguf_find_kv(&f, "adapter.lora.alpha")) {
+        if (akv->type == 6 || akv->type == 12) global_alpha = (float)akv->v.f;
+        else global_alpha = (float)akv->v.u;
+    }
+
+    struct DenseJob {
+        int layer, proj;
+        uint32_t rank, rows, cols;
+        bool b_transposed;
+        float alpha_over_r;
+        const gguf_tensor *ta, *tb;
+        uint64_t a_off, b_off;
+    };
+    struct MoeJob {
+        int layer, kind; // 0=gate, 1=up, 2=down, 3=fused_gu
+        uint32_t rank, rows, cols;
+        bool b_transposed;
+        float alpha_over_r;
+        const gguf_tensor *ta, *tb;
+        uint64_t a_off, b_off, b2_off, a_stride, b_stride;
+    };
+
+    static const char *kDenseName[LP_COUNT] = {
+        "attn_q", "attn_k", "attn_v", "attn_rel", "attn_gate",
+        "attn_sink", "attn_k_conv_proj", "attn_v_conv_proj", "attn_output"
+    };
+    static const uint32_t kDenseCols[LP_COUNT] = {H, H, H, H, H, H, H, H, 3072};
+    static const uint32_t kDenseRows[LP_COUNT] = {3072, 1024, 1024, 384, 3072, 24, 32, 32, H};
+
+    ink_lora *lo = new ink_lora();
+    lo->m = m;
+    std::vector<DenseJob> djobs;
+    std::vector<MoeJob> mjobs;
+    uint64_t cursor = 0;
+
+    auto fail = [&](const char *msg) -> ink_lora * {
+        snprintf(err, errlen, "%s", msg);
+        gguf_close(&f);
+        delete lo;
+        return nullptr;
+    };
+
+    for (int i = 0; i < N_LAYERS; i++) {
+        // Dense attention projections
+        for (int p = 0; p < LP_COUNT; p++) {
+            char bw[96], bnw[96];
+            snprintf(bw, sizeof bw, "blk.%d.%s.weight", i, kDenseName[p]);
+            snprintf(bnw, sizeof bnw, "blk.%d.%s", i, kDenseName[p]);
+            const gguf_tensor *ta = nullptr, *tb = nullptr;
+            std::string mbase;
+            if (!lora_find_pair(f, bw, bnw, &ta, &tb, mbase)) continue;
+            if (!lora_supported_type(ta->type) || !lora_supported_type(tb->type))
+                return fail("unsupported LoRA tensor dtype (expected F32/F16/BF16/Q8_0)");
+            uint32_t cols = kDenseCols[p], rows = kDenseRows[p];
+            if (ta->n_dims != 2 || ta->ne[0] != cols || ta->ne[1] == 0 || ta->ne[1] > 64) {
+                snprintf(err, errlen, "%s: invalid shape [%llu, %llu] (expected [%u, 1..64])",
+                         ta->name, (unsigned long long)ta->ne[0], (unsigned long long)ta->ne[1], cols);
+                gguf_close(&f); delete lo; return nullptr;
+            }
+            uint32_t rank = (uint32_t)ta->ne[1];
+            bool b_tr = false;
+            if (tb->n_dims == 2 && tb->ne[0] == rank && tb->ne[1] == rows) b_tr = false;
+            else if (tb->n_dims == 2 && tb->ne[0] == rows && tb->ne[1] == rank) b_tr = true;
+            else {
+                snprintf(err, errlen, "%s: invalid shape [%llu, %llu] (expected [%u, %u])",
+                         tb->name, (unsigned long long)tb->ne[0], (unsigned long long)tb->ne[1], rank, rows);
+                gguf_close(&f); delete lo; return nullptr;
+            }
+            uint32_t n4 = (rank + 3u) / 4u, nst = (cols + 255u) / 256u;
+            uint32_t n_t32 = (rows + 31u) / 32u, r_blks = (rank + 31u) / 32u;
+            uint64_t a_bytes = (uint64_t)n4 * nst * sizeof(Q8Step4Host);
+            uint64_t b_bytes = (uint64_t)n_t32 * r_blks * sizeof(Q8B32Host);
+            uint64_t a_off = align_up(cursor, 64); cursor = a_off + a_bytes;
+            uint64_t b_off = align_up(cursor, 64); cursor = b_off + b_bytes;
+            float alpha = lora_find_alpha(f, mbase.c_str(), global_alpha, rank);
+            LoraDenseEntry &de = lo->L[i].d[p];
+            de.rank = rank; de.r_pad4 = n4 * 4u; de.r_blks = r_blks;
+            de.rows = rows; de.cols = cols; de.a_off = a_off; de.b_off = b_off;
+            if (p < LP_OUT) lo->L[i].has_attn_in = true;
+            lo->n_dense++;
+            if (rank > lo->max_rank) lo->max_rank = rank;
+            djobs.push_back(DenseJob{i, p, rank, rows, cols, b_tr, alpha / (float)rank, ta, tb, a_off, b_off});
+        }
+
+        // MoE projections: separate ffn_gate_exps / ffn_up_exps, or fused ffn_gate_up_exps, plus ffn_down_exps
+        auto add_moe = [&](const char *name, int kind, uint32_t cols, uint32_t rows) -> bool {
+            char bw[96], bnw[96];
+            snprintf(bw, sizeof bw, "blk.%d.%s.weight", i, name);
+            snprintf(bnw, sizeof bnw, "blk.%d.%s", i, name);
+            const gguf_tensor *ta = nullptr, *tb = nullptr;
+            std::string mbase;
+            if (!lora_find_pair(f, bw, bnw, &ta, &tb, mbase)) return true;
+            if (!lora_supported_type(ta->type) || !lora_supported_type(tb->type)) {
+                snprintf(err, errlen, "%s: unsupported LoRA dtype", ta->name); return false;
+            }
+            if (ta->n_dims != 3 || ta->ne[0] != cols || ta->ne[1] == 0 || ta->ne[1] > 64 || ta->ne[2] != 128) {
+                snprintf(err, errlen, "%s: invalid MoE shape [%llu, %llu, %llu]",
+                         ta->name, (unsigned long long)ta->ne[0], (unsigned long long)ta->ne[1], (unsigned long long)ta->ne[2]);
+                return false;
+            }
+            uint32_t rank = (uint32_t)ta->ne[1];
+            bool b_tr = false;
+            if (tb->n_dims == 3 && tb->ne[0] == rank && tb->ne[1] == rows && tb->ne[2] == 128) b_tr = false;
+            else if (tb->n_dims == 3 && tb->ne[0] == rows && tb->ne[1] == rank && tb->ne[2] == 128) b_tr = true;
+            else {
+                snprintf(err, errlen, "%s: invalid MoE B shape [%llu, %llu, %llu]",
+                         tb->name, (unsigned long long)tb->ne[0], (unsigned long long)tb->ne[1], (unsigned long long)tb->ne[2]);
+                return false;
+            }
+            uint32_t n4 = (rank + 3u) / 4u, nst = (cols + 255u) / 256u;
+            uint32_t r_blks = (rank + 31u) / 32u;
+            uint32_t out_rows = (kind == 3) ? FF : rows;
+            uint32_t n_t32 = (out_rows + 31u) / 32u;
+            uint64_t a_stride = align_up((uint64_t)n4 * nst * sizeof(Q8Step4Host), 64);
+            uint64_t b_stride = align_up((uint64_t)n_t32 * r_blks * sizeof(Q8B32Host), 64);
+            uint64_t a_off = align_up(cursor, 64); cursor = a_off + 128ull * a_stride;
+            uint64_t b_off = align_up(cursor, 64); cursor = b_off + 128ull * b_stride;
+            uint64_t b2_off = 0;
+            if (kind == 3) { b2_off = align_up(cursor, 64); cursor = b2_off + 128ull * b_stride; }
+            float alpha = lora_find_alpha(f, mbase.c_str(), global_alpha, rank);
+            if (kind == 0) {
+                lo->L[i].gate = LoraMoeEntry{rank, n4 * 4u, r_blks, a_off, b_off, a_stride, b_stride};
+                lo->has_moe_gu = true; lo->n_moe++;
+            } else if (kind == 1) {
+                lo->L[i].up = LoraMoeEntry{rank, n4 * 4u, r_blks, a_off, b_off, a_stride, b_stride};
+                lo->has_moe_gu = true; lo->n_moe++;
+            } else if (kind == 3) {
+                lo->L[i].gate = LoraMoeEntry{rank, n4 * 4u, r_blks, a_off, b_off, a_stride, b_stride};
+                lo->L[i].up   = LoraMoeEntry{rank, n4 * 4u, r_blks, a_off, b2_off, a_stride, b_stride};
+                lo->has_moe_gu = true; lo->n_moe += 2;
+            } else {
+                lo->L[i].down = LoraMoeEntry{rank, n4 * 4u, r_blks, a_off, b_off, a_stride, b_stride};
+                lo->has_moe_dn = true; lo->n_moe++;
+            }
+            if (rank > lo->max_rank) lo->max_rank = rank;
+            mjobs.push_back(MoeJob{i, kind, rank, rows, cols, b_tr, alpha / (float)rank, ta, tb, a_off, b_off, b2_off, a_stride, b_stride});
+            return true;
+        };
+        if (!add_moe("ffn_gate_exps", 0, H, FF)) { gguf_close(&f); delete lo; return nullptr; }
+        if (!add_moe("ffn_up_exps", 1, H, FF)) { gguf_close(&f); delete lo; return nullptr; }
+        if (!lo->L[i].gate.rank && !lo->L[i].up.rank) {
+            if (!add_moe("ffn_gate_up_exps", 3, H, 2 * FF)) { gguf_close(&f); delete lo; return nullptr; }
+        }
+        if (!add_moe("ffn_down_exps", 2, FF, H)) { gguf_close(&f); delete lo; return nullptr; }
+    }
+
+    if (djobs.empty() && mjobs.empty())
+        return fail("no Inkling 2 LoRA tensors found in GGUF (expected blk.<L>.<proj>.weight.lora_{a,b})");
+
+    lo->total_bytes = (size_t)align_up(cursor, 4096);
+    lo->buf = [m->dev newBufferWithLength:lo->total_bytes options:MTLResourceStorageModeShared];
+    if (!lo->buf) return fail("cannot allocate Metal buffer for LoRA adapter");
+    uint8_t *dst = (uint8_t *)lo->buf.contents;
+    memset(dst, 0, lo->total_bytes);
+
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    if (!djobs.empty()) {
+        const DenseJob *dj = djobs.data();
+        const gguf_file *fp = &f;
+        dispatch_apply(djobs.size(), q, ^(size_t idx) {
+            const DenseJob &j = dj[idx];
+            std::vector<float> A((size_t)j.rank * j.cols), B((size_t)j.rows * j.rank);
+            lora_dequant_matrix(*fp, j.ta, 0, j.rank, j.cols, false, A.data());
+            lora_dequant_matrix(*fp, j.tb, 0, j.rows, j.rank, j.b_transposed, B.data());
+            lora_pack_a(A.data(), j.rank, j.cols, dst + j.a_off);
+            lora_pack_b(B.data(), j.rows, j.rank, j.alpha_over_r, dst + j.b_off);
+        });
+    }
+    if (!mjobs.empty()) {
+        const gguf_file *fp = &f;
+        for (const MoeJob &j : mjobs) {
+            dispatch_apply(128, q, ^(size_t e) {
+                std::vector<float> A((size_t)j.rank * j.cols), B((size_t)j.rows * j.rank);
+                lora_dequant_matrix(*fp, j.ta, (uint32_t)e, j.rank, j.cols, false, A.data());
+                lora_dequant_matrix(*fp, j.tb, (uint32_t)e, j.rows, j.rank, j.b_transposed, B.data());
+                lora_pack_a(A.data(), j.rank, j.cols, dst + j.a_off + (uint64_t)e * j.a_stride);
+                if (j.kind == 3) {
+                    lora_pack_b(B.data(), FF, j.rank, j.alpha_over_r, dst + j.b_off + (uint64_t)e * j.b_stride);
+                    lora_pack_b(B.data() + (size_t)FF * j.rank, FF, j.rank, j.alpha_over_r, dst + j.b2_off + (uint64_t)e * j.b_stride);
+                } else {
+                    lora_pack_b(B.data(), j.rows, j.rank, j.alpha_over_r, dst + j.b_off + (uint64_t)e * j.b_stride);
+                }
+            });
+        }
+    }
+
+    gguf_close(&f);
+    return lo;
+}
+
+void ink_lora_close(ink_lora *l) {
+    if (!l) return;
+    l->buf = nil;
+    delete l;
+}
+
+size_t ink_lora_describe(const ink_lora *l, char *buf_out, size_t cap) {
+    if (!l || !buf_out || cap == 0) return 0;
+    int n = snprintf(buf_out, cap, "Q8-t32 r<=%u (%u dense, %u MoE tensors, %.1f MB)",
+                     l->max_rank, l->n_dense, l->n_moe, (double)l->total_bytes / (1024.0 * 1024.0));
+    return n > 0 ? (size_t)n : 0;
+}
+
+int ink_session_set_lora(ink_session *s, const ink_lora *l, float scale, char *err, size_t errlen) {
+    if (!s) { if (err && errlen) snprintf(err, errlen, "null session"); return -1; }
+    if (l && l->m != s->m) { if (err && errlen) snprintf(err, errlen, "LoRA model mismatch"); return -1; }
+    s->lora = l;
+    s->lora_scale = l ? scale : 1.f;
+    if (l) {
+        ensure_lora_scratch(s, l->has_moe_gu);
+        refresh_res4(s);
+    }
+    return 0;
 }

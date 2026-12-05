@@ -29,25 +29,52 @@ There's still a ton to do. I've only been testing things on my M5 Max MBP, but I
 ## Build
 
 ```bash
-make            # or: swift build -c release --product ink (and --product ink-server)
+make            # builds .build/release/ink, ink-server, and ink-tool
 ```
 
-The binaries are `.build/release/ink` and `.build/release/ink-server`. The `Ink` library product can also be used from other SwiftPM packages, through the C API in [`Sources/Ink/include/ink.h`](Sources/Ink/include/ink.h).
+The binaries are:
+- `.build/release/ink` — minimalist FreeHand + JavaScriptCore Code Mode agent harness (interactive REPL or `-p "..."`)
+- `.build/release/ink-server` — OpenAI-compatible HTTP server (continuous batching, multi-slot `--suffix`, dynamic LoRA)
+- `.build/release/ink-tool` — low-level model & engine utility (`info`, `pack`, `index`, `eval`, `bench`, `kernels`, `generate`, `draft`)
 
-## Use
+All three components are also exposed as zero-dependency SwiftPM library products (`Ink`, `InkServer`, `InkHarness`) so macOS applications can embed the inference engine (via [`Sources/Ink/include/ink.h`](Sources/Ink/include/ink.h)), the OpenAI HTTP server (`InkServer`), or the JavaScriptCore Code Mode agent harness (`InkHarness`).
+
+## Harness (`ink` & `InkHarness`)
+
+A minimalist agent harness inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand) and Code Mode (Pi / Claude / Cloudflare), built in Swift on macOS `JavaScriptCore`:
 
 ```bash
-ink info MODEL.gguf
-ink eval MODEL.gguf --tokens 371,150396,152354              # top-5 log-probs per position
-ink generate MODEL.gguf --tokens 1,2,3 --n 200              # greedy generation
-ink generate MODEL.gguf --tokens 1,2,3 --n 200 --suffix                       # draft-model-free Suffix Tree speculation
-ink generate MODEL.gguf --tokens 1,2,3 --n 200 --spec 7 --dspark DSPARK.gguf   # hybrid Suffix + DSpark, same output
-ink generate MODEL.gguf --tokens 1,2,3 --n 0 --save-cache prefix.inkkv      # save persistent KV/prefix cache
-ink generate MODEL.gguf --tokens 1,2,3,4,5 --n 200 --load-cache prefix.inkkv # resume from cached prefix
-ink bench MODEL.gguf --n 64 --fill 4000                     # decode speed at a given context
-ink bench MODEL.gguf --batch 8 --n 64                       # batched verify pass
-ink kernels MODEL.gguf                                      # per-kernel bandwidth
-INK_PROFILE=1 ink bench MODEL.gguf --n 16                   # per-kernel GPU time
+# Connect 1..16 `ink` harnesses in parallel to a shared ink-server:
+ink --server http://127.0.0.1:8080 --dir /path/to/repo --lora harness -p "Find all LoRA entry points"
+
+# Or run single-process with an embedded InkServer on an ephemeral port:
+ink --model MODEL.gguf --dir /path/to/repo -p "Summarize Package.swift"
+
+# Interactive REPL in the current directory:
+ink --server http://127.0.0.1:8080
+```
+
+- **Minimalist ~200-word prompt + single `eval_js` tool:** executes JavaScript in a persistent, locked-down `JavaScriptCore` VM with zero ambient host access.
+- **Capability-injected globals:** workspace-jailed `fs` (`read`, `write`, `edit`, `list`, `stat`, `remove`), `search` (`glob`, `grep`), self-managed `transcript` (`list`, `get`, `replace`, `prune`), live `suffix` (`seed`, `stats`), optional opt-in `sh` (`--allow-exec`), and host-app custom capabilities via `InkCapability`.
+- **Per-turn resource meter:** reports context usage (`ctx`), KV cache reuse, turn count, and live decode `tok/s` after every tool result so the model can prune its transcript or call `suffix.seed(...)` autonomously.
+- **Embeddable in Swift:** import `InkServer` and `InkHarness` directly from SwiftPM to embed both the server and custom-capability Code Mode agents in macOS apps.
+
+## Engine Utility (`ink-tool`)
+
+```bash
+ink-tool info MODEL.gguf
+ink-tool eval MODEL.gguf --tokens 371,150396,152354              # top-5 log-probs per position
+ink-tool generate MODEL.gguf --tokens 1,2,3 --n 200              # greedy generation
+ink-tool generate MODEL.gguf --tokens 1,2,3 --n 200 --suffix                       # draft-model-free Suffix Tree speculation
+ink-tool generate MODEL.gguf --tokens 1,2,3 --n 200 --spec 7 --dspark DSPARK.gguf  # hybrid Suffix + DSpark, same output
+ink-tool generate MODEL.gguf --tokens 1,2,3 --n 200 --lora ADAPTER.gguf            # dynamic Q8-t32 LoRA adapter
+ink-tool index MODEL.gguf /path/to/workspace --out suffix.inks                     # pre-seed Suffix Tree from a codebase
+ink-tool generate MODEL.gguf --tokens 1,2,3 --n 0 --save-cache prefix.inkkv        # save persistent KV/prefix cache
+ink-tool generate MODEL.gguf --tokens 1,2,3,4,5 --n 200 --load-cache prefix.inkkv  # resume from cached prefix
+ink-tool bench MODEL.gguf --n 64 --fill 4000                     # decode speed at a given context
+ink-tool bench MODEL.gguf --batch 8 --n 64                       # batched verify pass
+ink-tool kernels MODEL.gguf                                      # per-kernel bandwidth
+INK_PROFILE=1 ink-tool bench MODEL.gguf --n 16                   # per-kernel GPU time
 ```
 
 Environment variables:
@@ -69,25 +96,30 @@ Environment variables:
 | `INK_NO_TREE=1` | Disable Adaptive Tree DSpark and use linear chain drafting |
 | `INK_PROFILE=1` | Per-kernel timing |
 
-`ink pack MODEL.gguf [--dense q8|q6|q4]` (or `ink_pack_sidecar_ex` / `--auto-pack` / `ink_model_open_ex` in the C library) writes a kernel-order repacked `.inkx` sidecar (`MODEL.gguf.inkx`, ~0.8 s parallelized, auto-loaded via zero-copy `mmap`) without modifying the `.gguf`. You can also pass `--dense q6` or `--dense q4` directly to `ink` or `ink-server` without creating a sidecar file — dense attention weights are repacked on the fly in RAM in ~0.2–0.3 s.
+`ink-tool pack MODEL.gguf [--dense q8|q6|q4]` (or `ink_pack_sidecar_ex` / `--auto-pack` / `ink_model_open_ex` in the C library) writes a kernel-order repacked `.inkx` sidecar (`MODEL.gguf.inkx`, ~0.8 s parallelized, auto-loaded via zero-copy `mmap`) without modifying the `.gguf`. You can also pass `--dense q6` or `--dense q4` directly to `ink-tool` or `ink-server` without creating a sidecar file — dense attention weights are repacked on the fly in RAM in ~0.2–0.3 s.
 
 ## Server
 
 ```bash
-ink-server MODEL.gguf --port 8080 --ctx 32768 --slots 4 --dspark DSPARK.gguf
+ink-server MODEL.gguf --port 8080 --ctx 32768 --slots 8 --suffix --seed-dir . \
+           --lora harness=ADAPTER.gguf
 ```
 
 `ink-server` serves an OpenAI-compatible API on `127.0.0.1` (`--host` to change it). It has no authentication or TLS and is meant for local use; clients that insist on an API key can send any value:
 
 | Endpoint | |
 |---|---|
-| `POST /v1/chat/completions` | Chat, streaming or not. Thinking comes back as `reasoning_content`; tool calls as `tool_calls` |
+| `POST /v1/chat/completions` | Chat, streaming or not. Thinking comes back as `reasoning_content`; tool calls as `tool_calls`. Supports per-request `"lora"` and `"lora_scale"` |
 | `POST /v1/completions` | Raw completion of a string (control tokens like `<\|end_message\|>` are parsed) or a token-ID array |
-| `GET /v1/models`, `GET /health` | |
+| `GET /v1/models`, `GET /health` | Lists base model, loaded LoRA adapters, speculative status, and KV cache stats |
+| `POST /v1/suffix/seed`, `GET /v1/suffix/stats` | Seed the live Suffix Tree from workspace files/directories or raw text and inspect corpus occupancy |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | Debugging, in llama-server's request format |
 
+- **Dynamic `Q8 t32` LoRA adapters (`--lora [NAME=]LORA.gguf`):** supports dense attention (`q, k, v, rel, gate, sink, k_conv_proj, v_conv_proj, output`) and MoE experts (`gate, up, gate_up, down`), repacked on load to `q8_step4` (`A`) + 32-row SIMD-transposed `q8_b32` (`B`) — **3.0× faster than FP16 on dense** (`104.0 tok/s` GPU for `r=32`, 19.8 MB, 0.00s load) and **6.8× faster on MoE** (`87.8 tok/s` GPU for full dense+MoE `r=32` across all 128 experts), with zero overhead when detached. Convert Hugging Face PEFT adapters (`adapter_model.safetensors` + `adapter_config.json`) via `python3 tools/convert_lora.py ADAPTER_DIR -o adapter.gguf`. Multiple adapters can be loaded simultaneously and selected per request (`"lora": "name"` or `"model": "name"`); KV cache slots and cross-slot checkpoints are tagged per `(lora, scale)` so mixed base + multi-LoRA requests batch safely in the same GPU pass.
+- **Multi-slot speculative decoding (`N >= 2`):** when 2–15 slots decode concurrently with `--suffix`, `ink_forward_batch` verifies variable-length suffix drafts across all active slots in a single shared GPU pass (using the 2-bit shortlist `lm_head` up to `L = 16`), reaching **234 tok/s aggregate at 4 slots (+45%)** and **213 tok/s aggregate at 8 slots** with 100% character-for-character exactness.
+
 - The tokenizer (byte-level BPE with the o200k pre-tokenizer, read from the GGUF) matches llama.cpp's on every sample tested. The chat template is Inkling 2's, rendered in C, and matches llama-server's `/apply-template`. Text in messages is never parsed for control tokens.
-- Sampling: `temperature` (0 = greedy, identical to `ink generate`), `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `stop`, `max_tokens`.
+- Sampling: `temperature` (0 = greedy, identical to `ink-tool generate`), `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `stop`, `max_tokens`.
 - `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or 0–0.99; also accepted in `chat_template_kwargs`) sets the template's thinking effort. The default is 0.9, or `--reasoning-effort`.
 - **Concurrent continuous batching (`--slots N`, default 4, max 16):** multiple simultaneous requests (e.g., coding agents spawning parallel subagents) are batched in a single GPU pass via `ink_decode_batch`, amortizing model weight reads across all active streams (up to **199 tok/s aggregate** on M5 Max `IQ2_M` / **157 tok/s** on `Q4_K` at 8 concurrent streams, and **104 tok/s aggregate** at 4 streams inside `INK_RAM_MB=6144`). Extra slots are allocated lazily on demand, so single-user workloads pay zero extra RAM. Prefills interleave in 512-token chunks while other slots decode, and extra requests queue cleanly when all slots are busy.
 - **Prefix & cross-slot GPU caching:** prompt prefixes are reused through engine checkpoints — one at the end of each prompt and one at the start of its last message (on a first turn, the end of the system prompt). A follow-up turn, regenerate, or new question on the same system prompt restores in ~1–2 ms on the same slot, or clones GPU-to-GPU in ~4 ms across slots so parallel subagents sharing a system prompt skip redundant prefill even while another slot is actively decoding. `--checkpoints N` keeps N per slot in memory (default 4).
@@ -113,7 +145,7 @@ python tools/reference/compare_ink.py MODEL.gguf --tokens 1,2,3 --gguf-py PATH/T
 ## Roadmap
 
 - Testing on M1 through M3 (M4 and M5 verified)
-- LoRA adapters
+- Harness adapter training recipes for `InkHarness` Code Mode
 
 ## Contributing
 

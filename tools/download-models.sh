@@ -196,16 +196,16 @@ if [[ $PACK -eq 1 ]]; then
   REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
   INK_CLI="${INK_BIN:-}"
   if [[ -z "$INK_CLI" ]]; then
-    if [[ -x "${REPO_ROOT}/.build/release/ink" ]]; then
-      INK_CLI="${REPO_ROOT}/.build/release/ink"
-    elif command -v ink >/dev/null 2>&1; then
-      INK_CLI="$(command -v ink)"
+    if [[ -x "${REPO_ROOT}/.build/release/ink-tool" ]]; then
+      INK_CLI="${REPO_ROOT}/.build/release/ink-tool"
+    elif command -v ink-tool >/dev/null 2>&1; then
+      INK_CLI="$(command -v ink-tool)"
     elif [[ -f "${REPO_ROOT}/Package.swift" ]]; then
-      echo "Building ink CLI (release)..."
-      (cd "$REPO_ROOT" && swift build -c release --product ink)
-      INK_CLI="${REPO_ROOT}/.build/release/ink"
+      echo "Building ink-tool (release)..."
+      (cd "$REPO_ROOT" && swift build -c release --product ink-tool)
+      INK_CLI="${REPO_ROOT}/.build/release/ink-tool"
     else
-      echo "error: ink CLI not found (set INK_BIN or build with 'swift build -c release --product ink')" >&2
+      echo "error: ink-tool not found (set INK_BIN or build with 'swift build -c release --product ink-tool')" >&2
       exit 1
     fi
   fi

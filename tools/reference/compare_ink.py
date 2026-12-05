@@ -22,7 +22,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("--tokens", required=True)
-    ap.add_argument("--ink", default=".build/release/ink")
+    ap.add_argument("--ink", default=".build/release/ink-tool")
     ap.add_argument("--gguf-py")
     ap.add_argument("--batch", type=int, default=0, help="use ink's batched forward with this many tokens per pass")
     ap.add_argument("--prefill", action="store_true", help="use ink's MMA prefill path")

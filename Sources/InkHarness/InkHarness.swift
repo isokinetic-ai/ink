@@ -1,0 +1,310 @@
+import Foundation
+import InkServer
+
+public enum HarnessEvent: Sendable {
+    case textDelta(String)
+    case reasoningDelta(String)
+    case toolCall(turn: Int, code: String)
+    case toolResult(turn: Int, result: JSEvalResult, meter: String)
+    case turnComplete(turn: Int, metrics: CompletionMetrics)
+    case finished(answer: String, totalTurns: Int, elapsedSeconds: Double)
+}
+
+public struct InkHarnessConfiguration: Sendable {
+    public var workspaceRoot: URL
+    public var allowExec: Bool
+    public var maxTurns: Int
+    public var evalTimeoutSeconds: Double
+    public var maxOutputChars: Int
+    public var extraSystemPrompt: String?
+    public var customCapabilities: [InkCapability]
+
+    public init(
+        workspaceRoot: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+        allowExec: Bool = false,
+        maxTurns: Int = 24,
+        evalTimeoutSeconds: Double = 10.0,
+        maxOutputChars: Int = 16_384,
+        extraSystemPrompt: String? = nil,
+        customCapabilities: [InkCapability] = []
+    ) {
+        self.workspaceRoot = workspaceRoot
+        self.allowExec = allowExec
+        self.maxTurns = maxTurns
+        self.evalTimeoutSeconds = evalTimeoutSeconds
+        self.maxOutputChars = maxOutputChars
+        self.extraSystemPrompt = extraSystemPrompt
+        self.customCapabilities = customCapabilities
+    }
+}
+
+/// Minimalist, embeddable agent harness combining Microsoft FreeHand's four pillars
+/// (minimalist prompt, single code tool, self-managed transcript, per-turn resource meter)
+/// with locked-down macOS JavaScriptCore Code Mode and live Suffix Tree seeding.
+public final class InkHarness: TranscriptBackend, @unchecked Sendable {
+    public let transport: InkHarnessTransport
+    public let configuration: InkHarnessConfiguration
+    public private(set) var messages: [ChatMessage] = []
+    private var sandbox: JSSandbox!
+    private let msgLock = NSLock()
+    private var sessionStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+
+    public init(transport: InkHarnessTransport, configuration: InkHarnessConfiguration = InkHarnessConfiguration()) {
+        self.transport = transport
+        self.configuration = configuration
+        self.sandbox = JSSandbox(
+            workspaceRoot: configuration.workspaceRoot,
+            allowExec: configuration.allowExec,
+            maxOutputChars: configuration.maxOutputChars,
+            defaultTimeoutSeconds: configuration.evalTimeoutSeconds,
+            transcript: self,
+            suffix: transport.makeSuffixBackend(),
+            customCapabilities: configuration.customCapabilities
+        )
+        self.messages = [ChatMessage(role: "system", content: buildSystemPrompt())]
+    }
+
+    public convenience init(
+        serverURL: URL,
+        model: String = "inkling-2-mini",
+        lora: String? = nil,
+        loraScale: Double = 1.0,
+        reasoningEffort: String? = "low",
+        configuration: InkHarnessConfiguration = InkHarnessConfiguration()
+    ) {
+        let transport = OpenAIHTTPTransport(
+            baseURL: serverURL,
+            model: model,
+            lora: lora,
+            loraScale: loraScale,
+            reasoningEffort: reasoningEffort
+        )
+        self.init(transport: transport, configuration: configuration)
+    }
+
+    public convenience init(
+        server: InkServer,
+        model: String = "inkling-2-mini",
+        lora: String? = nil,
+        loraScale: Double = 1.0,
+        reasoningEffort: String? = "low",
+        configuration: InkHarnessConfiguration = InkHarnessConfiguration()
+    ) {
+        let transport = OpenAIHTTPTransport(
+            server: server,
+            model: model,
+            lora: lora,
+            loraScale: loraScale,
+            reasoningEffort: reasoningEffort
+        )
+        self.init(transport: transport, configuration: configuration)
+    }
+
+    /// Resets conversation history (keeping the system prompt and a fresh JS sandbox).
+    public func reset() {
+        msgLock.lock()
+        messages = [ChatMessage(role: "system", content: buildSystemPrompt())]
+        msgLock.unlock()
+        sandbox = JSSandbox(
+            workspaceRoot: configuration.workspaceRoot,
+            allowExec: configuration.allowExec,
+            maxOutputChars: configuration.maxOutputChars,
+            defaultTimeoutSeconds: configuration.evalTimeoutSeconds,
+            transcript: self,
+            suffix: transport.makeSuffixBackend(),
+            customCapabilities: configuration.customCapabilities
+        )
+        sessionStart = CFAbsoluteTimeGetCurrent()
+    }
+
+    /// Runs a user turn to completion, invoking `eval_js` as needed until the model responds without tool calls.
+    @discardableResult
+    public func run(
+        prompt: String,
+        onEvent: (@Sendable (HarnessEvent) -> Void)? = nil
+    ) async throws -> String {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        msgLock.withLock { messages.append(ChatMessage(role: "user", content: prompt)) }
+
+        let tools = [Self.evalJSToolSchema()]
+        var lastAnswer = ""
+
+        for turn in 1...configuration.maxTurns {
+            let snapshot = msgLock.withLock { messages }
+
+            let resp = try await transport.complete(
+                messages: snapshot,
+                tools: tools,
+                onTextDelta: { delta in onEvent?(.textDelta(delta)) },
+                onReasoningDelta: { delta in onEvent?(.reasoningDelta(delta)) }
+            )
+            onEvent?(.turnComplete(turn: turn, metrics: resp.metrics))
+
+            msgLock.withLock {
+                messages.append(ChatMessage(
+                    role: "assistant",
+                    content: resp.content.isEmpty && !resp.toolCalls.isEmpty ? nil : resp.content,
+                    reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
+                    toolCalls: resp.toolCalls.isEmpty ? nil : resp.toolCalls
+                ))
+            }
+
+            if resp.toolCalls.isEmpty {
+                lastAnswer = resp.content
+                onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
+                return lastAnswer
+            }
+
+            for tc in resp.toolCalls {
+                let code = extractCode(from: tc)
+                onEvent?(.toolCall(turn: turn, code: code))
+                let res = sandbox.evaluate(code)
+                let meter = formatMeter(turn: turn, metrics: resp.metrics, elapsed: CFAbsoluteTimeGetCurrent() - t0)
+                onEvent?(.toolResult(turn: turn, result: res, meter: meter))
+
+                let payload = formatToolResult(res, meter: meter)
+                msgLock.withLock {
+                    messages.append(ChatMessage(
+                        role: "tool",
+                        content: payload,
+                        toolCallId: tc.id,
+                        name: tc.name
+                    ))
+                }
+            }
+        }
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+        onEvent?(.finished(answer: lastAnswer, totalTurns: configuration.maxTurns, elapsedSeconds: elapsed))
+        return lastAnswer
+    }
+
+    // MARK: - Minimalist FreeHand + Code Mode Prompt (~200 words)
+
+    private func buildSystemPrompt() -> String {
+        var lines: [String] = [
+            "You are a coding assistant operating in workspace: \(configuration.workspaceRoot.path).",
+            "You have one tool: `eval_js({ code })`, which runs JavaScript inside a persistent, sandboxed JavaScriptCore VM.",
+            "Combine multiple reads, searches, filtering, or edits inside a single `eval_js` call and `return` a concise result.",
+            "",
+            "Injected globals:",
+            "- `fs`: `read(path, startLine?, endLine?)`, `write(path, content)`, `edit(path, oldText, newText, replaceAll?)`, `list(dir?)`, `stat(path)`, `remove(path)` (jailed to workspace).",
+            "- `search`: `glob(pattern)`, `grep(pattern, pathOrGlob?, maxResults?)`.",
+            "- `transcript`: `list()`, `get(i)`, `replace(i, summary)`, `prune(indices)` to compress or drop stale turns when context grows.",
+            "- `suffix`: `seed(pathsOrText)`, `stats()` to index relevant files into the server's Suffix Tree for faster speculative decoding when `tok/s` drops.",
+            "- `console`: `log(...)`, `warn(...)`, `error(...)`."
+        ]
+        if configuration.allowExec {
+            lines.append("- `sh`: `run(command, timeoutSec?)` runs a workspace-scoped shell command.")
+        }
+        for cap in configuration.customCapabilities {
+            lines.append("- `\(cap.name)`: \(cap.summary)")
+        }
+        lines.append("")
+        lines.append("After each tool result, a `[meter: ...]` line reports context usage and decode speed (`tok/s`). Manage context and suffix seeding autonomously.")
+        if let extra = configuration.extraSystemPrompt, !extra.isEmpty {
+            lines.append("")
+            lines.append(extra)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func evalJSToolSchema() -> [String: Any] {
+        [
+            "type": "function",
+            "function": [
+                "name": "eval_js",
+                "description": "Execute JavaScript in the persistent workspace sandbox with fs, search, transcript, and suffix globals. Return a value or use console.log.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "code": [
+                            "type": "string",
+                            "description": "JavaScript code to execute. Top-level `return` is supported."
+                        ]
+                    ],
+                    "required": ["code"]
+                ]
+            ]
+        ]
+    }
+
+    private func extractCode(from tc: ChatToolCall) -> String {
+        if let data = tc.arguments.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let code = obj["code"] as? String {
+            return code
+        }
+        // Fallback if model passed raw JS string directly
+        return tc.arguments
+    }
+
+    private func formatMeter(turn: Int, metrics: CompletionMetrics, elapsed: Double) -> String {
+        let totalCtx = metrics.promptTokens + metrics.completionTokens
+        let lim = max(1, transport.contextLimit)
+        let pct = Int((Double(totalCtx) / Double(lim) * 100.0).rounded())
+        return String(
+            format: "[meter: ctx=%d/%d (%d%%), cached=%d, turn=%d/%d, last=%.1f tok/s (%d tok in %.2fs), elapsed=%.1fs]",
+            totalCtx, lim, pct, metrics.cachedTokens, turn, configuration.maxTurns,
+            metrics.tokensPerSecond, metrics.completionTokens, metrics.elapsedSeconds, elapsed
+        )
+    }
+
+    private func formatToolResult(_ res: JSEvalResult, meter: String) -> String {
+        var parts: [String] = []
+        if let err = res.error {
+            parts.append("ERROR: \(err)")
+        }
+        if !res.stdout.isEmpty {
+            parts.append("stdout:\n\(res.stdout)")
+        }
+        if !res.value.isEmpty {
+            parts.append("return:\n\(res.value)")
+        }
+        if parts.isEmpty {
+            parts.append("(ok, undefined)")
+        }
+        parts.append(meter)
+        return parts.joined(separator: "\n")
+    }
+
+    // MARK: - TranscriptBackend (FreeHand self-managed memory)
+
+    public func listEntries() -> [[String: Any]] {
+        msgLock.lock()
+        defer { msgLock.unlock() }
+        return messages.enumerated().map { idx, m in
+            let txt = m.content ?? (m.toolCalls?.map { "\($0.name)(\($0.arguments.prefix(80)))" }.joined(separator: ", ") ?? "")
+            let preview = String(txt.prefix(120)).replacingOccurrences(of: "\n", with: " ")
+            return ["index": idx, "role": m.role, "chars": txt.count, "preview": preview]
+        }
+    }
+
+    public func getEntry(index: Int) -> [String: Any] {
+        msgLock.lock()
+        defer { msgLock.unlock() }
+        guard index >= 0 && index < messages.count else { return ["error": "index out of range"] }
+        let m = messages[index]
+        return ["index": index, "role": m.role, "content": m.content ?? ""]
+    }
+
+    public func replaceEntry(index: Int, summary: String) -> [String: Any] {
+        msgLock.lock()
+        defer { msgLock.unlock() }
+        guard index > 0 && index < messages.count else {
+            return ["ok": false, "error": "cannot replace system prompt or out-of-range index"]
+        }
+        let oldLen = messages[index].content?.count ?? 0
+        messages[index].content = summary
+        return ["ok": true, "savedChars": oldLen - summary.count]
+    }
+
+    public func pruneEntries(indices: [Int]) -> [String: Any] {
+        msgLock.lock()
+        defer { msgLock.unlock() }
+        let unique = Set(indices.filter { $0 > 0 && $0 < messages.count })
+        if unique.isEmpty { return ["pruned": 0] }
+        messages = messages.enumerated().compactMap { unique.contains($0.offset) ? nil : $0.element }
+        return ["pruned": unique.count, "remaining": messages.count]
+    }
+}

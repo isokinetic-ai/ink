@@ -5,12 +5,12 @@ All numbers are greedy decoding with the default Q8 KV cache unless noted. Wall 
 ## How to measure
 
 ```bash
-ink bench MODEL.gguf --n 64                      # decode, short context
-ink bench MODEL.gguf --n 64 --fill 4000          # decode at 4K context (also 16000, 32768, ...)
-ink bench MODEL.gguf --batch 8 --n 64            # batched verify pass
-ink generate MODEL.gguf --tokens <1024 ids> --n 1           # prefill speed (INK_PF=fast for fast mode)
-ink generate MODEL.gguf --tokens <prompt ids> --n 128 --spec 7 --dspark DSPARK.gguf
-INK_RAM_MB=6144 ink bench MODEL.gguf --n 64      # SSD streaming under a RAM budget
+ink-tool bench MODEL.gguf --n 64                      # decode, short context
+ink-tool bench MODEL.gguf --n 64 --fill 4000          # decode at 4K context (also 16000, 32768, ...)
+ink-tool bench MODEL.gguf --batch 8 --n 64            # batched verify pass
+ink-tool generate MODEL.gguf --tokens <1024 ids> --n 1           # prefill speed (INK_PF=fast for fast mode)
+ink-tool generate MODEL.gguf --tokens <prompt ids> --n 128 --spec 7 --dspark DSPARK.gguf
+INK_RAM_MB=6144 ink-tool bench MODEL.gguf --n 64      # SSD streaming under a RAM budget
 ```
 
 To add a machine, run these and send a PR with a new section like the one below: chip, GPU core count, RAM, macOS version and the ink commit.
@@ -46,6 +46,19 @@ With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllo
 - **`ink-server` greedy shortlist `lm_head` + Suffix Tree (`IQ2_M` `INKX2 --dense q6`, 100% exact):**
   - Plain 256-tok HTTP (incl. prefill): `101.4 → 105.5 tok/s` (`+4.1 tok/s`); 4-way concurrent `--slots 4`: `170.9 → 174.0 agg tok/s`.
   - Cross-request follow-up code refactor (200 toks): plain `107.5 tok/s` decode (`99.9` HTTP) → **`--suffix` (0 MB drafter): `144.5 tok/s` decode (`131.1` HTTP, +34%, 85% acc)** → **`--dspark` (Hybrid): `167.1 tok/s` decode (`149.4` HTTP, +55%, 78% acc)**. With `--cache-dir`, the 256K suffix corpus persists in `suffix.inks` and restores automatically across restarts.
+
+### Phase 16: `Q8 t32` Dynamic LoRA, Multi-Slot Speculative Decoding (`N >= 2`), & Workspace Suffix Seeding (M5 Max, macOS 27.2)
+
+- **Dynamic `Q8 t32` LoRA (`q8_step4` `A` + 32-row SIMD-transposed `q8_b32` `B`, `IQ2_M` `INKX2 --dense q6`, 64-tok decode):**
+  - Empirically chosen over row-major FP16 (`3.0×` faster on dense, `6.8×` faster on batched-8 MoE, half RAM) and `Q4_1` (`16×` lower relative L2 error: `0.64%` of delta vs `10.4%`).
+  - **Base (detached LoRA):** `116.2 tok/s` wall / `119.4 tok/s` GPU (`0.00 ms` overhead, `0.000000` zero-LoRA logit diff).
+  - **Dense `r=32` (6 projs × 24 layers, 19.8 MB, loads in 0.00s):** **`101.3 tok/s` wall / `104.0 tok/s` GPU** (`0.000000` decode vs batch4 diff).
+  - **Full Dense+MoE `r=32` (all 144 dense + 72 × 128 MoE expert matrices, 1,065 MB, loads in 0.16s):** **`85.9 tok/s` wall / `87.8 tok/s` GPU** (`< 1e-5` decode vs batch4 diff).
+- **Multi-slot speculative decoding (`ink_forward_batch` + `lm_head_q2_screen_b_16`, `ink-server --slots 8 --suffix`, 160 toks/slot, 100% character-for-character exact vs serial plain):**
+  - **4 concurrent slots:** plain `162.0 agg tok/s` → warm `--suffix` **`234.4 agg tok/s` (`+45%`, `59.5 tok/s` per stream, `98%` acc, `41` passes)**.
+  - **8 concurrent slots:** plain `192.7 agg tok/s` → warm `--suffix` **`213.1 agg tok/s` (`+11%` incl. prefill, `~270 agg tok/s` decode-only, `99%` acc, `80` passes)**.
+  - **Mixed base + LoRA 4-way concurrent batch:** 2 base + 2 `dense_r32` LoRA slots run simultaneously in `ink_forward_batch` with LoRA-tagged cross-slot KV reuse (`1–2 ms`) and 100% character-for-character exactness.
+- **Workspace suffix seeding & `ink` / `InkHarness` (JSC Code Mode):** `ink-tool index` / `--seed-dir` indexes a 40-file workspace (~560K tokens) in **~0.2 s**, delivering **`121.4 tok/s` (47/74 acc, 1.70 tok/pass) on Turn 1** of an embedded `InkServer` + `InkHarness` `eval_js` tool call (with `0–5 ms` JSC execution time).
 
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 

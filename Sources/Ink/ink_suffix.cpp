@@ -12,13 +12,16 @@
 //    ink_tree_node[0..max_out-1] compatible with ink_forward_tree & online extra[M] selection.
 
 #include "ink.h"
+#include "ink_tokenizer.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -415,4 +418,141 @@ int ink_suffix_draft_tree(const ink_suffix_cache *local, const ink_suffix_cache 
         }
     }
     return n_out;
+}
+
+// ------------------------------------------------------------------ Workspace Suffix Indexing
+
+namespace {
+
+static bool skip_dir_name(const char *name) {
+    if (name[0] == '.') return true; // skips ., .., .git, .build, .swiftpm, .venv, .cache, .next
+    static const char *kSkip[] = {
+        "node_modules", "build", "dist", "target", "__pycache__", "venv", "Pods", "DerivedData", "vendor"
+    };
+    for (const char *s : kSkip) if (!strcmp(name, s)) return true;
+    return false;
+}
+
+static bool skip_file_ext(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    static const char *kBin[] = {
+        ".gguf", ".inkx", ".inks", ".inkkv", ".safetensors", ".pt", ".pth", ".onnx", ".bin", ".dat",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".pdf", ".mp4", ".mov", ".wav", ".mp3",
+        ".zip", ".tar", ".gz", ".xz", ".bz2", ".zst", ".dmg", ".pkg", ".jar", ".wasm",
+        ".o", ".a", ".so", ".dylib", ".dll", ".exe", ".pyc", ".class", ".swiftmodule", ".lock"
+    };
+    for (const char *e : kBin) if (!strcasecmp(dot, e)) return true;
+    return false;
+}
+
+struct FileCand {
+    std::string path;
+    time_t mtime;
+    size_t size;
+};
+
+static void walk_dir(const std::string &dir, size_t max_bytes, int cap_scan,
+                     std::vector<FileCand> &out, int &skipped) {
+    if ((int)out.size() >= cap_scan) return;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != nullptr && (int)out.size() < cap_scan) {
+        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        std::string full = dir + "/" + de->d_name;
+        struct stat st;
+        if (lstat(full.c_str(), &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (!skip_dir_name(de->d_name)) walk_dir(full, max_bytes, cap_scan, out, skipped);
+        } else if (S_ISREG(st.st_mode)) {
+            if (st.st_size <= 0 || (size_t)st.st_size > max_bytes || skip_file_ext(de->d_name)) {
+                skipped++;
+                continue;
+            }
+            out.push_back(FileCand{std::move(full), st.st_mtime, (size_t)st.st_size});
+        }
+    }
+    closedir(d);
+}
+
+static bool looks_binary(const char *buf, size_t len) {
+    size_t n = len < 4096 ? len : 4096;
+    for (size_t i = 0; i < n; i++) if (buf[i] == '\0') return true;
+    return false;
+}
+
+}  // namespace
+
+void ink_suffix_get_stats(const ink_suffix_cache *sc, ink_suffix_stats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!sc) return;
+    out->total_tokens = (int)(sc->total < sc->cap ? sc->total : sc->cap);
+    out->capacity = (int)sc->cap;
+}
+
+int ink_suffix_seed_text(ink_suffix_cache *sc, const struct ink_tokenizer *tok, const char *text, size_t len) {
+    if (!sc || !tok || !text || len == 0) return 0;
+    int need = ink_tokenize(tok, text, len, 0, nullptr, 0);
+    if (need <= 0) return 0;
+    std::vector<int32_t> ids((size_t)need);
+    int got = ink_tokenize(tok, text, len, 0, ids.data(), need);
+    if (got <= 0) return 0;
+    ink_suffix_add(sc, ids.data(), got, 1);
+    return got;
+}
+
+int ink_suffix_seed_file(ink_suffix_cache *sc, const struct ink_tokenizer *tok, const char *path, size_t max_file_bytes) {
+    if (!sc || !tok || !path) return -1;
+    if (max_file_bytes == 0) max_file_bytes = 512 * 1024;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    if (st.st_size <= 0 || (size_t)st.st_size > max_file_bytes) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    std::string buf((size_t)st.st_size, '\0');
+    size_t nr = fread(&buf[0], 1, buf.size(), f);
+    fclose(f);
+    if (nr == 0 || looks_binary(buf.data(), nr)) return 0;
+    return ink_suffix_seed_text(sc, tok, buf.data(), nr);
+}
+
+int ink_suffix_seed_dir(ink_suffix_cache *sc, const struct ink_tokenizer *tok, const char *path,
+                        int max_files, size_t max_file_bytes, ink_suffix_stats *stats) {
+    if (!sc || !tok || !path) return -1;
+    if (max_files <= 0) max_files = 2000;
+    if (max_file_bytes == 0) max_file_bytes = 512 * 1024;
+    ink_suffix_stats local{};
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    if (S_ISREG(st.st_mode)) {
+        int added = ink_suffix_seed_file(sc, tok, path, max_file_bytes);
+        if (added > 0) { local.files_indexed = 1; local.tokens_added = added; }
+        else local.files_skipped = 1;
+    } else if (S_ISDIR(st.st_mode)) {
+        std::vector<FileCand> cands;
+        walk_dir(path, max_file_bytes, max_files * 2, cands, local.files_skipped);
+        // Sort by mtime ascending so the most recently edited files sit at the newest head of the ring!
+        std::sort(cands.begin(), cands.end(), [](const FileCand &a, const FileCand &b) {
+            return a.mtime < b.mtime;
+        });
+        size_t start = (int)cands.size() > max_files ? (cands.size() - (size_t)max_files) : 0;
+        local.files_skipped += (int)start;
+        for (size_t i = start; i < cands.size(); i++) {
+            int added = ink_suffix_seed_file(sc, tok, cands[i].path.c_str(), max_file_bytes);
+            if (added > 0) { local.files_indexed++; local.tokens_added += added; }
+            else local.files_skipped++;
+        }
+    } else {
+        return -1;
+    }
+    ink_suffix_stats cur{};
+    ink_suffix_get_stats(sc, &cur);
+    local.total_tokens = cur.total_tokens;
+    local.capacity = cur.capacity;
+    if (stats) *stats = local;
+    return local.tokens_added;
 }

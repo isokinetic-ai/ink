@@ -12,6 +12,7 @@ extern "C" {
 
 typedef struct ink_model ink_model;
 typedef struct ink_session ink_session;
+typedef struct ink_lora ink_lora;
 
 typedef struct {
     // Dense attention weight repacking:
@@ -75,6 +76,11 @@ int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err
 // a single shared GPU pass (amortizing weight reads across all sessions). Each session's logits are
 // left in ink_logits(sessions[i]). Bitwise identical to individual ink_decode calls.
 int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char *err, size_t errlen);
+// Multi-session speculative batched forward: feeds lens[i] (>= 1) tokens to session i from `tokens`
+// (sum(lens) <= 16) in one shared GPU pass. Writes each session's logits/argmax to ink_batch_logits(sessions[i])
+// / ink_batch_argmax(sessions[i]) and records conv history so each session can call ink_rollback independently.
+int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *lens, int n,
+                      char *err, size_t errlen);
 
 // Prefill: runs tokens through the model in passes of up to 512 tokens with MMA-tiled matmuls (not
 // bitwise identical to decode). The last token's logits are left in ink_logits. With all_logits
@@ -162,6 +168,29 @@ int ink_suffix_draft_tree(const ink_suffix_cache *local, const ink_suffix_cache 
                           const int32_t *hist, int n_hist,
                           int max_depth, int max_out, int min_match,
                           ink_tree_node *out);
+
+// Workspace suffix indexing: seed a suffix cache from raw text, files, or a directory tree.
+struct ink_tokenizer;
+typedef struct {
+    int files_indexed;
+    int files_skipped;
+    int tokens_added;
+    int total_tokens;
+    int capacity;
+} ink_suffix_stats;
+void ink_suffix_get_stats(const ink_suffix_cache *sc, ink_suffix_stats *out);
+int ink_suffix_seed_text(ink_suffix_cache *sc, const struct ink_tokenizer *tok, const char *text, size_t len);
+int ink_suffix_seed_file(ink_suffix_cache *sc, const struct ink_tokenizer *tok, const char *path, size_t max_file_bytes);
+int ink_suffix_seed_dir(ink_suffix_cache *sc, const struct ink_tokenizer *tok, const char *path,
+                        int max_files, size_t max_file_bytes, ink_suffix_stats *stats);
+
+// Dynamic LoRA adapters (GGUF LoRA format, repacked on load to Q8 t32 layout in RAM).
+// Supports dense attention projections (q, k, v, rel, gate, sink, k_conv_proj, v_conv_proj, output)
+// and MoE experts (gate, up, down). Hot-swappable per session; zero overhead when detached.
+ink_lora *ink_lora_open(ink_model *model, const char *path, char *err, size_t errlen);
+void ink_lora_close(ink_lora *lora);
+size_t ink_lora_describe(const ink_lora *lora, char *out, size_t outlen);
+int ink_session_set_lora(ink_session *s, const ink_lora *lora, float scale, char *err, size_t errlen);
 
 // Debugging: a session buffer by name (mixed, proj, qn, rel, o, resid, y, router, act, slots, hb0..hb3, K0, V0).
 const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats);

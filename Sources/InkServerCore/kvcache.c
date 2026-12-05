@@ -12,6 +12,7 @@ typedef struct {
     ink_checkpoint *cp;
     int pos;
     uint64_t used;
+    uint64_t lora_tag;
     int32_t *toks;   // copy of tokens[0..pos) so cross-slot matching never mutates another slot's hist
 } mem_ck;
 
@@ -21,6 +22,7 @@ typedef struct {
     int n_ck;
     int busy;
     uint64_t used;
+    uint64_t lora_tag;
     int32_t *hist;
     int hist_cap;
 } kv_slot;
@@ -187,7 +189,7 @@ static void ck_take(kvcache *c, kv_slot *sl) {
     int pos = ink_session_pos(sl->s);
     if (pos < 16) return;
     for (int i = 0; i < sl->n_ck; i++)
-        if (sl->ck[i].pos == pos) { sl->ck[i].used = ++c->clock; return; }
+        if (sl->ck[i].pos == pos && sl->ck[i].lora_tag == sl->lora_tag) { sl->ck[i].used = ++c->clock; return; }
     if (sl->n_ck == c->o.max_checkpoints) {
         int lru = 0;
         for (int i = 1; i < sl->n_ck; i++) if (sl->ck[i].used < sl->ck[lru].used) lru = i;
@@ -200,11 +202,11 @@ static void ck_take(kvcache *c, kv_slot *sl) {
     int32_t *toks = malloc((size_t)(pos ? pos : 1) * sizeof *toks);
     if (nh >= pos) memcpy(toks, sl->hist, (size_t)pos * sizeof *toks);
     if (!sl->ck) sl->ck = calloc((size_t)c->o.max_checkpoints, sizeof *sl->ck);
-    sl->ck[sl->n_ck++] = (mem_ck){ cp, pos, ++c->clock, toks };
+    sl->ck[sl->n_ck++] = (mem_ck){ cp, pos, ++c->clock, sl->lora_tag, toks };
 }
 
 static void save_departing(kvcache *c, kv_slot *sl, int keep, kvcache_stats *st) {
-    if (!c->o.dir || !sl->s) return;
+    if (!c->o.dir || !sl->s || sl->lora_tag != 0) return;
     int deep = -1, shallow = -1;
     for (int i = 0; i < sl->n_ck; i++) {
         if (sl->ck[i].pos - keep < c->o.min_save_tokens) continue;
@@ -261,6 +263,11 @@ void kvcache_free(kvcache *c) {
 
 int kvcache_acquire(kvcache *c, const int32_t *P, int n, int *out_at, kvcache_stats *st,
                     char *err, size_t errlen) {
+    return kvcache_acquire_ex(c, P, n, NULL, 1.0f, 0, out_at, st, err, errlen);
+}
+
+int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora, float lora_scale,
+                       uint64_t lora_tag, int *out_at, kvcache_stats *st, char *err, size_t errlen) {
     memset(st, 0, sizeof *st);
     // 1. Choose the best idle slot: maximize same-slot prefix reuse; otherwise prefer an
     //    already-allocated idle slot (so single-client workloads stay at 1 slot and trigger
@@ -272,12 +279,12 @@ int kvcache_acquire(kvcache *c, const int32_t *P, int n, int *out_at, kvcache_st
         if (sl->busy) continue;
         int alloc = sl->s != NULL;
         int match = 0;
-        if (alloc) {
+        if (alloc && sl->lora_tag == lora_tag) {
             int nh = slot_tokens(sl);
             int L = lcp(sl->hist, nh, P, n);
             if (nh > 0 && nh <= L) match = nh;
             for (int i = 0; i < sl->n_ck; i++)
-                if (sl->ck[i].pos <= L && sl->ck[i].pos > match) match = sl->ck[i].pos;
+                if (sl->ck[i].lora_tag == lora_tag && sl->ck[i].pos <= L && sl->ck[i].pos > match) match = sl->ck[i].pos;
         }
         int better = chosen < 0 || match > chosen_match ||
                      (match == chosen_match && alloc > chosen_alloc) ||
@@ -293,23 +300,27 @@ int kvcache_acquire(kvcache *c, const int32_t *P, int n, int *out_at, kvcache_st
 
     kv_slot *sl = &c->slots[chosen];
     if (ensure_slot_session(c, sl, err, errlen)) return -1;
+    if (ink_session_set_lora(sl->s, lora, lora_scale, err, errlen)) return -1;
     sl->busy = 1;
     sl->used = ++c->clock;
 
     // 2. Find the longest prefix across same-slot live session, same-slot checkpoints, cross-slot checkpoints, and disk.
     enum { NONE, SESSION, MEMORY, CROSS, DISK } how = NONE;
     int best = 0, which = -1, cross_slot = -1;
-    int nh = slot_tokens(sl);
-    int L = lcp(sl->hist, nh, P, n);
-    if (nh > 0 && nh <= L) { best = nh; how = SESSION; }
-    for (int i = 0; i < sl->n_ck; i++)
-        if (sl->ck[i].pos <= L && sl->ck[i].pos > best) { best = sl->ck[i].pos; how = MEMORY; which = i; }
+    if (sl->lora_tag == lora_tag) {
+        int nh = slot_tokens(sl);
+        int L = lcp(sl->hist, nh, P, n);
+        if (nh > 0 && nh <= L) { best = nh; how = SESSION; }
+        for (int i = 0; i < sl->n_ck; i++)
+            if (sl->ck[i].lora_tag == lora_tag && sl->ck[i].pos <= L && sl->ck[i].pos > best) { best = sl->ck[i].pos; how = MEMORY; which = i; }
+    }
 
     // Cross-slot GPU checkpoint clone (safe even if source slot is actively decoding!)
     for (int j = 0; j < c->n_slots; j++) {
         if (j == chosen || !c->slots[j].s) continue;
         kv_slot *src = &c->slots[j];
         for (int i = 0; i < src->n_ck; i++) {
+            if (src->ck[i].lora_tag != lora_tag) continue;
             int cp_pos = src->ck[i].pos;
             if (cp_pos <= n && cp_pos > best + 16 && !memcmp(src->ck[i].toks, P, (size_t)cp_pos * sizeof *P)) {
                 best = cp_pos;
@@ -321,15 +332,18 @@ int kvcache_acquire(kvcache *c, const int32_t *P, int n, int *out_at, kvcache_st
     }
 
     int dbest = -1;
-    for (int i = 0; i < c->n_de; i++) {
-        const disk_ent *e = &c->de[i];
-        if (e->pos <= n && e->pos >= best + 64 && (dbest < 0 || e->pos > c->de[dbest].pos) &&
-            !memcmp(e->toks, P, (size_t)e->pos * sizeof *P))
-            dbest = i;
+    if (lora_tag == 0) {
+        for (int i = 0; i < c->n_de; i++) {
+            const disk_ent *e = &c->de[i];
+            if (e->pos <= n && e->pos >= best + 64 && (dbest < 0 || e->pos > c->de[dbest].pos) &&
+                !memcmp(e->toks, P, (size_t)e->pos * sizeof *P))
+                dbest = i;
+        }
     }
     if (dbest >= 0) { how = DISK; best = c->de[dbest].pos; which = dbest; }
 
     if (how != SESSION) save_departing(c, sl, how == MEMORY ? best : 0, st);
+    sl->lora_tag = lora_tag;
     double t0 = now_s();
     if (how == MEMORY) {
         mem_ck *k = &sl->ck[which];

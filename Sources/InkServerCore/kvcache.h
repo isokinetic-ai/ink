@@ -40,6 +40,8 @@ void kvcache_free(kvcache *c);
 // tokens. Returns slot index >= 0 on success, -1 if no slot is idle or on fatal error.
 int kvcache_acquire(kvcache *c, const int32_t *prompt, int n, int *out_at, kvcache_stats *st,
                     char *err, size_t errlen);
+int kvcache_acquire_ex(kvcache *c, const int32_t *prompt, int n, const ink_lora *lora, float lora_scale,
+                       uint64_t lora_tag, int *out_at, kvcache_stats *st, char *err, size_t errlen);
 
 // Runs up to `max_tokens` of prefill on an acquired slot (stopping at `split` to take a checkpoint
 // if split is within the chunk). Advances *at. Returns 1 when prefill is complete (*at == n),

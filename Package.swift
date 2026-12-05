@@ -7,8 +7,11 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [
         .library(name: "Ink", targets: ["Ink"]),
-        .executable(name: "ink", targets: ["InkCLI"]),
-        .executable(name: "ink-server", targets: ["InkServer"]),
+        .library(name: "InkServer", targets: ["InkServer"]),
+        .library(name: "InkHarness", targets: ["InkHarness"]),
+        .executable(name: "ink", targets: ["InkHarnessCLI"]),
+        .executable(name: "ink-server", targets: ["InkServerCLI"]),
+        .executable(name: "ink-tool", targets: ["InkToolCLI"]),
     ],
     targets: [
         // Inkling 2 Mini inference engine (C/Objective-C++ + Metal). See docs/INKLING.md.
@@ -16,8 +19,24 @@ let package = Package(
             name: "Ink",
             linkerSettings: [.linkedFramework("Metal"), .linkedFramework("Foundation")]
         ),
-        .executableTarget(name: "InkCLI", dependencies: ["Ink"], path: "Sources/ink-cli"),
-        // OpenAI-compatible HTTP server (chat template, sampling, SSE streaming).
-        .executableTarget(name: "InkServer", dependencies: ["Ink"], path: "Sources/ink-server"),
+        // Embeddable OpenAI-compatible server C core (chat template, continuous batching, KV cache, LoRA, suffix).
+        .target(
+            name: "InkServerCore",
+            dependencies: ["Ink"]
+        ),
+        // Idiomatic Swift wrapper around InkServerCore for embedding in macOS apps.
+        .target(
+            name: "InkServer",
+            dependencies: ["InkServerCore"]
+        ),
+        // Minimalist FreeHand + JavaScriptCore Code Mode agent harness (embeddable Swift library).
+        .target(
+            name: "InkHarness",
+            dependencies: ["InkServer"],
+            linkerSettings: [.linkedFramework("JavaScriptCore"), .linkedFramework("Foundation")]
+        ),
+        .executableTarget(name: "InkHarnessCLI", dependencies: ["InkHarness", "InkServer"], path: "Sources/ink-harness"),
+        .executableTarget(name: "InkServerCLI", dependencies: ["InkServerCore"], path: "Sources/ink-server"),
+        .executableTarget(name: "InkToolCLI", dependencies: ["Ink"], path: "Sources/ink-tool"),
     ]
 )
