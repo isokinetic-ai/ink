@@ -211,6 +211,7 @@ struct ink_model {
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso;
     // Metal 4 native command encoding (macOS 26+): zero hazard-tracking overhead, reusable allocators, residency sets.
     bool has_mtl4 = false;
+    bool has_neural_accel = false;     // Apple10+ (M5+): dedicated in-GPU Neural Accelerators for matmul2d
     id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
     dispatch_semaphore_t sem4 = nil;
     Layer L[N_LAYERS];
@@ -413,16 +414,22 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
     return true;
 }
 
-// Prefill GEMM variant (docs/INKLING.md, "Prefill"): INK_PF=exact (default; tensor units, hi/lo
-// split, matches FP32), fast (tensor units, plain half; small drift) or f32 (shader-ALU MMAs).
-static NSString *pf_gemm(NSString *name) {
-    static NSString *suffix = [] {
-        const char *v = getenv("INK_PF");
-        if (v && !strcmp(v, "fast")) return @"_fast";
-        if (v && !strcmp(v, "f32")) return @"_f32";
-        return @"";
-    }();
-    return [name stringByAppendingString:suffix];
+// Prefill GEMM mode (docs/INKLING.md, "Prefill"):
+//   0 = f32   (exact FP32 simdgroup_float8x8 + pf_attn2_f32; default on M1-M4 where matmul2d lowers to shader ALUs)
+//   1 = exact (hi/lo-split half matmul2d + pf_attn2; default on Apple10/M5+ with dedicated GPU Neural Accelerators)
+//   2 = fast  (plain half matmul2d + 64x64 pf_attn2_fast; small drift)
+static int pf_mode(const ink_model *m) {
+    const char *v = getenv("INK_PF");
+    if (v && !strcmp(v, "fast")) return 2;
+    if (v && !strcmp(v, "exact")) return 1;
+    if (v && !strcmp(v, "f32")) return 0;
+    return (m && m->has_neural_accel) ? 1 : 0;
+}
+static NSString *pf_gemm(const ink_model *m, NSString *name) {
+    int mode = pf_mode(m);
+    if (mode == 2) return [name stringByAppendingString:@"_fast"];
+    if (mode == 0) return [name stringByAppendingString:@"_f32"];
+    return name;
 }
 
 static int select_kv_fmt() {
@@ -443,6 +450,7 @@ static NSString *k_kv(NSString *base, int fmt) {
     if ([base isEqualToString:@"attn_split_b_sparse"]) return fmt == KV_F16 ? @"attn_split_b_sparse_f16" : fmt == KV_Q8 ? @"attn_split_b_sparse_q8" : @"attn_split_b_sparse_q4";
     if ([base isEqualToString:@"pf_qkv_post"]) return fmt == KV_F16 ? @"pf_qkv_post_f16" : fmt == KV_Q8 ? @"pf_qkv_post_q8" : @"pf_qkv_post_q4";
     if ([base isEqualToString:@"pf_attn"]) return fmt == KV_F16 ? @"pf_attn_f16" : fmt == KV_Q8 ? @"pf_attn_q8" : @"pf_attn_q4";
+    if ([base isEqualToString:@"pf_attn2_f32"]) return fmt == KV_F16 ? @"pf_attn2_f32_f16" : fmt == KV_Q8 ? @"pf_attn2_f32_q8" : @"pf_attn2_f32_q4";
     if ([base isEqualToString:@"pf_attn2"]) return fmt == KV_F16 ? @"pf_attn2_f16" : fmt == KV_Q8 ? @"pf_attn2_q8" : @"pf_attn2_q4";
     if ([base isEqualToString:@"pf_attn2_fast"]) return fmt == KV_F16 ? @"pf_attn2_fast_f16" : fmt == KV_Q8 ? @"pf_attn2_fast_q8" : @"pf_attn2_fast_q4";
     return [base stringByAppendingString:fmt == KV_F16 ? @"_f16" : fmt == KV_Q8 ? @"_q8" : @"_q4"];
@@ -468,18 +476,14 @@ static NSString *k_gate_up_b(uint32_t type, bool rp = false) {
     if (rp) return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b_rp" : @"moe_gate_up_q4_K_b_rp";
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
-static NSString *k_gate_up_pf(uint32_t type, bool rp = false) {
+static NSString *k_gate_up_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp && type == GGUF_TYPE_IQ2_XXS) {
-        static const int mode = [] {
-            const char *v = getenv("INK_PF");
-            if (v && !strcmp(v, "fast")) return 2;
-            if (v && !strcmp(v, "f32")) return 0;
-            return 1;
-        }();
+        int mode = pf_mode(m);
         if (mode == 2) return @"pf_gate_up_iq2_xxs_rp_fast";
         if (mode == 1) return @"pf_gate_up_iq2_xxs_rp";
+        return @"pf_gate_up_iq2_xxs_rp_f32";
     }
-    return pf_gemm(type == GGUF_TYPE_IQ2_XXS ? @"pf_gate_up_iq2_xxs" : @"pf_gate_up");
+    return pf_gemm(m, type == GGUF_TYPE_IQ2_XXS ? @"pf_gate_up_iq2_xxs" : @"pf_gate_up");
 }
 static NSString *k_down(uint32_t type, bool rp = false) {
     if (rp) {
@@ -501,10 +505,10 @@ static NSString *k_down_b(uint32_t type, bool rp = false) {
     if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b";
     return @"moe_down_b";
 }
-static NSString *k_down_pf(uint32_t type) {
-    if (type == GGUF_TYPE_Q2_0) return pf_gemm(@"pf_down_q2_0");
-    if (type == GGUF_TYPE_IQ4_NL) return pf_gemm(@"pf_down_iq4_nl");
-    return pf_gemm(@"pf_down");
+static NSString *k_down_pf(const ink_model *m, uint32_t type) {
+    if (type == GGUF_TYPE_Q2_0) return pf_gemm(m, @"pf_down_q2_0");
+    if (type == GGUF_TYPE_IQ4_NL) return pf_gemm(m, @"pf_down_iq4_nl");
+    return pf_gemm(m, @"pf_down");
 }
 
 static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
@@ -933,6 +937,7 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
         m->model_hash = compute_model_hash(&m->f);
         m->dev = MTLCreateSystemDefaultDevice();
         if (!m->dev) { snprintf(err, errlen, "no Metal device"); ink_model_close(m); return nullptr; }
+        m->has_neural_accel = [m->dev supportsFamily:(MTLGPUFamily)1010]; // MTLGPUFamilyApple10 (M5+)
         const int ram_mb = getenv("INK_RAM_MB") ? atoi(getenv("INK_RAM_MB")) : 0;
         const int cache_mb = getenv("INK_CACHE_MB") ? atoi(getenv("INK_CACHE_MB")) : 0;
         if (ram_mb > 0 || cache_mb > 0) {
@@ -4474,7 +4479,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
             pr.ntok = L; pr.yts = yts; pr.ep = ep;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
-            E.use(pf_gemm(@"pf_q8"));
+            E.use(pf_gemm(m, @"pf_q8"));
             W0(0);
             for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
             E.b(y, 4); E.p(pr, 5);
@@ -4689,12 +4694,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
 
             const uint32_t L_pad = ((L + 63u) / 64u) * 64u;
             AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, L_pad};
-            static const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr ||
-                                        (getenv("INK_PF") && !strcmp(getenv("INK_PF"), "f32"));
-            static const bool attn_fast = getenv("INK_PF") && !strcmp(getenv("INK_PF"), "fast");
-            E.use(k_kv(attn_v1 ? @"pf_attn" : attn_fast ? @"pf_attn2_fast" : @"pf_attn2", s->kv_fmt));
+            const int pfm = pf_mode(m);
+            const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr;
+            NSString *attn_base = attn_v1 ? @"pf_attn" : (pfm == 2 ? @"pf_attn2_fast" : pfm == 0 ? @"pf_attn2_f32" : @"pf_attn2");
+            E.use(k_kv(attn_base, s->kv_fmt));
             E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3); E.b(s->p_proj, 4); E.b(s->p_o, 5); E.p(ap, 6);
-            if (!attn_v1 && attn_fast) {
+            if (!attn_v1 && pfm == 2) {
                 E.b(s->p_qh, 7);
                 grid2(N_HEAD, (L + 63) / 64, 256);
             } else if (attn_v1) {
@@ -4761,15 +4766,14 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                 }
                 static const bool no_pf_rp = getenv("INK_NO_PF_RP") != nullptr;
-                static const bool pf_is_f32 = getenv("INK_PF") && !strcmp(getenv("INK_PF"), "f32");
-                const bool rp_gu_pf = !streamed && m->has_repack_moe && !no_pf_rp && !pf_is_f32 && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
+                const bool rp_gu_pf = !streamed && m->has_repack_moe && !no_pf_rp && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
                 if (has_gu_lora)
                     E.lora_moe_gu(s->lora, s->lora_scale, i, s->p_y, ffn_off, S4, s->p_lora_mid, s->p_lora_gu, 0, nil, l.router_bias, s->p_ids, 0, true, L);
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(),
                               streamed ? m->slot_stride : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                               B, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-                E.use(k_gate_up_pf(l.gate_up.t->type, rp_gu_pf));
+                E.use(k_gate_up_pf(m, l.gate_up.t->type, rp_gu_pf));
                 if (streamed) E.buf(m->cache_buf, 0, 0);
                 else if (rp_gu_pf) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
                 else E.w(l.gate_up, 0);
@@ -4778,7 +4782,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.b(has_gu_lora ? s->p_lora_gu : s->p_act, 8);
                 E.tgs_indirect(s->p_args, 0, 128);
                 PmoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), B, streamed ? 1u : 0u};
-                E.use(k_down_pf(l.down.t->type));
+                E.use(k_down_pf(m, l.down.t->type));
                 if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0); else E.w(l.down, 0);
                 E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
@@ -4820,7 +4824,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                 pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                 pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1; pr.xts[0] = S4;
-                E.use(pf_gemm(@"pf_q6_K"));
+                E.use(pf_gemm(m, @"pf_q6_K"));
                 W0(0); E.b(s->p_y, 1); E.b(s->p_y, 2); E.b(s->p_y, 3); E.b(s->p_logits, 4); E.p(pr, 5);
                 grid2(((uint32_t)m->lm_head.rows() + 63) / 64, ttiles, 128);
             } else {
@@ -5069,7 +5073,7 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
         pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
         for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
         memcpy(pr.seg, sg, sizeof sg);
-        E.use(@"d_q8_tc");
+        E.use((!E.m->has_neural_accel && L <= 8) ? @"d_q8_tc_m8" : @"d_q8_tc");
         E.buf(W, 0, 0);
         for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
         E.b(y, 4); E.p(pr, 5);
@@ -5217,7 +5221,7 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                     pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                     pr.ntok = (uint32_t)n; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
-                    E.use(@"d_q6_tc");
+                    E.use((!m->has_neural_accel && n <= 8) ? @"d_q6_tc_m8" : @"d_q6_tc");
                     E.buf(m->weights, 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
                     E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
@@ -5380,7 +5384,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                     pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                     pr.ntok = (uint32_t)D; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
-                    E.use(@"d_q6_tc");
+                    E.use((!m->has_neural_accel && D <= 8) ? @"d_q6_tc_m8" : @"d_q6_tc");
                     E.buf(m->weights, 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
                     E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
@@ -6462,7 +6466,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                     pr.cols = H; pr.row_bytes = m->lm_head.row_bytes(); pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1;
                     pr.xts[0] = pr.xts[1] = pr.xts[2] = 4 * H;
-                    E.use(pf_gemm(is_q6 ? @"pf_q6_K" : @"pf_q8"));
+                    E.use(pf_gemm(m, is_q6 ? @"pf_q6_K" : @"pf_q8"));
                     [E.e setBuffer:m->weights offset:0 atIndex:0];
                     for (int k = 1; k <= 3; k++) E.b(xb, k);
                     E.b(yb, 4); E.p(pr, 5);

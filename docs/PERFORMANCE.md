@@ -132,19 +132,21 @@ Measured end-to-end over HTTP on M5 Max (`128` generated tokens per concurrent r
 
 - **Coding-subagent workload (`IQ2_M`, `--slots 4 --dspark`, 4 simultaneous SSE chat streams sharing a ~1K system prompt):** 3/4 streams clone the primed system-prompt checkpoint GPU-to-GPU in ~4 ms (`source=cross`), batch together during concurrent generation, and seamlessly hand the last surviving stream back to DSpark speculative decoding (**118.8 tok/s aggregate**, 100% exact).
 
-## Apple M4 (10-core GPU), 32 GB, macOS 27.2.1 (ink `983493c`)
+## Apple M4 (10-core GPU), 32 GB, macOS 27.2.1
 
-Metal 4 `matmul2d` (both 4-SG `exact` and 8-SG `64×64` `fast` prefill), SSD streaming (`MTLIOCommandBuffer`), and DSpark all run cleanly out of the box on Apple M4 (`decode == batch-8` bitwise identical, matching M5 Max).
+Metal 4.1 native encoding (`MTL4CommandQueue`), `INKX0002` repacking, 2-bit shortlist `lm_head`, auto-selected exact FP32 prefill (`pf_attn2_f32` + `simdgroup_float8x8` on non-`Apple10` GPUs), `IQ2_XXS` 128-bit half-grid SWAR unpack, zero-divergence `Q2_0` LUT, `DM=8` DSpark tiles, SSD streaming (`MTLIOCommandBuffer`), and Suffix Tree + Adaptive Tree DSpark all run cleanly on Apple M4 (100% bitwise identical across raw, `INKX2`, `batch-8`, and `INK_RAM_MB=6144`).
 
-| | IQ2_M (8.7 GB) |
-|---|---|
-| Decode, short context | 26.2 tok/s wall (26.4 GPU) |
-| Decode at 4K / 16K context | 24.1 / 22.8 tok/s wall |
-| Batched forward, 4 / 8 tokens per pass | 57.8 / 63.1 tok/s wall (`68.8` / `126.4 ms/pass` GPU) |
-| Prefill 1K tokens, exact / fast | 93 / 228 tok/s GPU (11.1 s / 4.65 s wall) |
-| Code 128 tokens: plain / DSpark | 26.2 / **41.1 tok/s GPU** (`6.25 s` → `4.48 s` wall, `4.74 tok/pass`) |
-| Code 128 tokens (`INK_RAM_MB=6144`, `6.20 GiB`) + DSpark | **41.4 tok/s GPU** (`5.49 s` wall — faster than plain resident!) |
-| Prose 128 tokens: plain / DSpark | 26.3 / 26.8 tok/s GPU (`6.17 s` → `6.01 s` wall) |
-| `INK_RAM_MB=6144` decode, 0-ctx / 4K ctx | 19.9 / 19.4 tok/s wall (5.93 / 6.42 GiB `phys_footprint`) |
+| Configuration (Apple M4, `IQ2_M`, `INK_KV=q8`) | Phase 10 (`983493c`) | Phase 17 (M4-optimized) |
+|---|---|---|
+| Decode 0-ctx, raw GGUF | 26.2 / 26.4 tok/s (wall / GPU) | **27.9 / 28.2 tok/s** (`35.81 / 35.48 ms`) |
+| Decode 0-ctx, raw GGUF + shortlist `lm_head` | — | **29.5 / 29.8 tok/s** (`33.91 / 33.59 ms`) |
+| Decode 0-ctx, `INKX2 --dense q6` (no shortlist / shortlist) | — | **31.7 / 32.0 tok/s** → **33.8 / 34.2 tok/s** (`29.55 / 29.21 ms`) |
+| Decode 0-ctx, on-the-fly `--dense q4` + shortlist | — | **35.6 / 36.1 tok/s** (`28.05 / 27.72 ms`) |
+| Decode at 4K context (`INKX2 --dense q6` + shortlist) | 24.1 tok/s wall (raw) | **30.5 / 30.8 tok/s** (`32.78 / 32.45 ms`) |
+| Batched forward, 4 / 8 tokens per pass (`INKX2 --dense q6` + shortlist) | 57.8 / 63.1 tok/s (`68.8 / 126.4 ms`) | **61.4 / 66.8 tok/s** (`64.77 / 119.44 ms/pass` GPU) |
+| Prefill 1K tokens, exact (default) / fast | 93 / 228 tok/s GPU (`11.1 s` / `4.65 s`) | **216 / 237 tok/s GPU** (**`4.90 s` wall — 2.32× faster exact!**) |
+| Short prompt (33 tokens) TTFT, exact | 1,448 ms GPU (`23 tok/s`) | **605 ms GPU** (`55 tok/s`, **2.39× faster**) |
+| Code 128 tokens (`INKX2 --dense q6`): plain / `--suffix` / `--dspark` | 26.2 / — / 41.1 tok/s GPU | **33.8** / **57.8** (`4.41 tok/pass`) / **54.3 tok/s GPU** (`13.23 ms` draft) |
+| `INK_RAM_MB=6144` decode 0-ctx (`5.95 GiB` `phys_footprint`) | 19.9 tok/s wall (raw) | **21.4 tok/s wall** (`31.3 tok/s` GPU, `--dense q6` + shortlist) |
 
-Comparing a base 10-core M4 (~120 GB/s) against a 40-core M5 Max (~546 GB/s): decode scales with memory bandwidth (0.26× speed on ~0.22× bandwidth), while 1K fast prefill is ~10× slower overall — roughly 4× from having a quarter as many GPU cores and ~2.5× per GPU core from M5's dedicated Neural Accelerators vs M4's `simdgroup_matrix` lowering. On M4, `INK_PF=fast` gives a **2.45×** prefill speedup over `exact` (228 vs 93 tok/s).
+Comparing a base 10-core M4 (~120 GB/s) against a 40-core M5 Max (~546 GB/s): decode scales slightly better than raw memory bandwidth (**33.8 tok/s** on ~120 GB/s vs **124.1 tok/s** on ~546 GB/s = **0.27× speed on ~0.22× bandwidth**), while on prefill auto-selecting exact FP32 (`simdgroup_float8x8` + 4-SG `pf_attn2_f32`) on non-`Apple10` GPUs lifts exact 1K prefill from **93 → 216 tok/s** (within 9% of `INK_PF=fast`'s 237 tok/s with full FP32 precision).

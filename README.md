@@ -82,7 +82,7 @@ Environment variables:
 | Variable | Effect |
 |---|---|
 | `INK_KV=q8\|q4\|f16\|f32` | KV-cache format (default `q8`, ~18 KB/tok; `q4` is ~10 KB/tok and faster at long context) |
-| `INK_PF=exact\|fast\|f32` | Prefill precision. `fast` is about 2× faster with slightly lower accuracy |
+| `INK_PF=exact\|fast\|f32` | Prefill precision (default auto-selects exact `f32` on M1–M4 and hi/lo tensor `exact` on M5+; `fast` is faster on M5+ with slightly lower accuracy) |
 | `INK_RAM_MB=N` | Keep ink within about N MiB: pin the hottest layers and stream the other experts from the SSD |
 | `INK_CACHE_MB=N` | Set the expert cache size directly |
 | `INK_DENSE=q8\|q6\|q4\|off` | Force dense attention precision (repacks on the fly in RAM in ~0.2–0.3 s if no matching `.inkx` exists) |

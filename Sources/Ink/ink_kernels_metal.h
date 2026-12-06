@@ -134,71 +134,214 @@ constant int8_t kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
-constant uint2 iq2xxs_grid[256] = {
-    uint2(0x08080808u, 0x08080808u), uint2(0x0808082bu, 0x08080808u), uint2(0x08081919u, 0x08080808u), uint2(0x08082b08u, 0x08080808u),
-    uint2(0x08082b2bu, 0x08080808u), uint2(0x08190819u, 0x08080808u), uint2(0x08191908u, 0x08080808u), uint2(0x082b0808u, 0x08080808u),
-    uint2(0x082b082bu, 0x08080808u), uint2(0x082b2b08u, 0x08080808u), uint2(0x082b2b2bu, 0x08080808u), uint2(0x19080819u, 0x08080808u),
-    uint2(0x19081908u, 0x08080808u), uint2(0x19190808u, 0x08080808u), uint2(0x19192b08u, 0x08080808u), uint2(0x192b0819u, 0x08080808u),
-    uint2(0x192b1908u, 0x08080808u), uint2(0x2b080808u, 0x08080808u), uint2(0x2b08082bu, 0x08080808u), uint2(0x2b082b2bu, 0x08080808u),
-    uint2(0x2b2b082bu, 0x08080808u), uint2(0x08080819u, 0x08080819u), uint2(0x08081908u, 0x08080819u), uint2(0x08190808u, 0x08080819u),
-    uint2(0x08191919u, 0x08080819u), uint2(0x19080808u, 0x08080819u), uint2(0x2b081908u, 0x08080819u), uint2(0x2b192b08u, 0x08080819u),
-    uint2(0x08080808u, 0x0808082bu), uint2(0x0808082bu, 0x0808082bu), uint2(0x082b082bu, 0x0808082bu), uint2(0x2b08082bu, 0x0808082bu),
-    uint2(0x08080819u, 0x08081908u), uint2(0x08081908u, 0x08081908u), uint2(0x08190808u, 0x08081908u), uint2(0x082b0819u, 0x08081908u),
-    uint2(0x082b1908u, 0x08081908u), uint2(0x19080808u, 0x08081908u), uint2(0x1908082bu, 0x08081908u), uint2(0x19082b08u, 0x08081908u),
-    uint2(0x192b0808u, 0x08081908u), uint2(0x2b080819u, 0x08081908u), uint2(0x2b081908u, 0x08081908u), uint2(0x2b190808u, 0x08081908u),
-    uint2(0x2b2b1908u, 0x08081908u), uint2(0x08080808u, 0x08081919u), uint2(0x0808082bu, 0x08081919u), uint2(0x08082b08u, 0x08081919u),
-    uint2(0x082b0808u, 0x08081919u), uint2(0x1908192bu, 0x08081919u), uint2(0x192b2b19u, 0x08081919u), uint2(0x2b080808u, 0x08081919u),
-    uint2(0x2b190819u, 0x08081919u), uint2(0x08082b19u, 0x0808192bu), uint2(0x08190808u, 0x0808192bu), uint2(0x19080808u, 0x0808192bu),
-    uint2(0x2b081908u, 0x0808192bu), uint2(0x2b2b1908u, 0x0808192bu), uint2(0x08080808u, 0x08082b08u), uint2(0x08081919u, 0x08082b08u),
-    uint2(0x08082b08u, 0x08082b08u), uint2(0x08191908u, 0x08082b08u), uint2(0x082b2b08u, 0x08082b08u), uint2(0x19080819u, 0x08082b08u),
-    uint2(0x19081908u, 0x08082b08u), uint2(0x19190808u, 0x08082b08u), uint2(0x1919082bu, 0x08082b08u), uint2(0x2b082b08u, 0x08082b08u),
-    uint2(0x08081908u, 0x08082b19u), uint2(0x19080808u, 0x08082b19u), uint2(0x0808082bu, 0x08082b2bu), uint2(0x08191908u, 0x08082b2bu),
-    uint2(0x08080819u, 0x08190808u), uint2(0x08081908u, 0x08190808u), uint2(0x08190808u, 0x08190808u), uint2(0x082b0819u, 0x08190808u),
-    uint2(0x19080808u, 0x08190808u), uint2(0x192b0808u, 0x08190808u), uint2(0x2b081908u, 0x08190808u), uint2(0x2b190808u, 0x08190808u),
-    uint2(0x2b191919u, 0x08190808u), uint2(0x08080808u, 0x08190819u), uint2(0x08082b08u, 0x08190819u), uint2(0x082b0808u, 0x08190819u),
-    uint2(0x19190808u, 0x08190819u), uint2(0x19192b2bu, 0x08190819u), uint2(0x2b080808u, 0x08190819u), uint2(0x082b1908u, 0x0819082bu),
-    uint2(0x19081919u, 0x0819082bu), uint2(0x08080808u, 0x08191908u), uint2(0x08082b08u, 0x08191908u), uint2(0x082b0808u, 0x08191908u),
-    uint2(0x082b1919u, 0x08191908u), uint2(0x19082b19u, 0x08191908u), uint2(0x2b080808u, 0x08191908u), uint2(0x08192b08u, 0x08191919u),
-    uint2(0x192b082bu, 0x08191919u), uint2(0x08080808u, 0x0819192bu), uint2(0x0819192bu, 0x0819192bu), uint2(0x08080819u, 0x08192b08u),
-    uint2(0x08081908u, 0x08192b08u), uint2(0x08190808u, 0x08192b08u), uint2(0x19080808u, 0x08192b08u), uint2(0x2b080819u, 0x08192b08u),
-    uint2(0x08080808u, 0x08192b19u), uint2(0x08081919u, 0x08192b19u), uint2(0x2b2b0808u, 0x08192b19u), uint2(0x19190819u, 0x08192b2bu),
-    uint2(0x08080808u, 0x082b0808u), uint2(0x0808082bu, 0x082b0808u), uint2(0x08082b2bu, 0x082b0808u), uint2(0x19081908u, 0x082b0808u),
-    uint2(0x192b0819u, 0x082b0808u), uint2(0x2b080808u, 0x082b0808u), uint2(0x2b08082bu, 0x082b0808u), uint2(0x082b2b19u, 0x082b0819u),
-    uint2(0x19082b08u, 0x082b0819u), uint2(0x08080808u, 0x082b082bu), uint2(0x0808082bu, 0x082b082bu), uint2(0x08080819u, 0x082b1908u),
-    uint2(0x08081908u, 0x082b1908u), uint2(0x08190808u, 0x082b1908u), uint2(0x19080808u, 0x082b1908u), uint2(0x1919192bu, 0x082b1908u),
-    uint2(0x08080808u, 0x082b1919u), uint2(0x19080819u, 0x082b1919u), uint2(0x192b1908u, 0x082b1919u), uint2(0x2b190808u, 0x082b192bu),
-    uint2(0x08082b08u, 0x082b2b08u), uint2(0x082b0808u, 0x082b2b08u), uint2(0x2b191908u, 0x082b2b08u), uint2(0x19081908u, 0x082b2b2bu),
-    uint2(0x08080819u, 0x19080808u), uint2(0x08081908u, 0x19080808u), uint2(0x08190808u, 0x19080808u), uint2(0x08192b08u, 0x19080808u),
-    uint2(0x082b0819u, 0x19080808u), uint2(0x082b1908u, 0x19080808u), uint2(0x19080808u, 0x19080808u), uint2(0x19082b08u, 0x19080808u),
-    uint2(0x1919192bu, 0x19080808u), uint2(0x192b0808u, 0x19080808u), uint2(0x2b080819u, 0x19080808u), uint2(0x2b081908u, 0x19080808u),
-    uint2(0x2b190808u, 0x19080808u), uint2(0x08080808u, 0x19080819u), uint2(0x082b0808u, 0x19080819u), uint2(0x192b0819u, 0x19080819u),
-    uint2(0x2b080808u, 0x19080819u), uint2(0x2b081919u, 0x19080819u), uint2(0x08080819u, 0x1908082bu), uint2(0x08190808u, 0x1908082bu),
-    uint2(0x19082b08u, 0x1908082bu), uint2(0x1919192bu, 0x1908082bu), uint2(0x192b2b08u, 0x1908082bu), uint2(0x08080808u, 0x19081908u),
-    uint2(0x08082b08u, 0x19081908u), uint2(0x082b0808u, 0x19081908u), uint2(0x2b080808u, 0x19081908u), uint2(0x2b192b19u, 0x19081908u),
-    uint2(0x0819082bu, 0x19081919u), uint2(0x082b1908u, 0x19081919u), uint2(0x08080808u, 0x1908192bu), uint2(0x08080819u, 0x19082b08u),
-    uint2(0x08081908u, 0x19082b08u), uint2(0x08190808u, 0x19082b08u), uint2(0x19080808u, 0x19082b08u), uint2(0x19081919u, 0x19082b08u),
-    uint2(0x08080808u, 0x19082b19u), uint2(0x19192b08u, 0x19082b19u), uint2(0x192b0819u, 0x19082b19u), uint2(0x2b08082bu, 0x19082b19u),
-    uint2(0x19081919u, 0x19082b2bu), uint2(0x2b190808u, 0x19082b2bu), uint2(0x08080808u, 0x19190808u), uint2(0x08082b08u, 0x19190808u),
-    uint2(0x08190819u, 0x19190808u), uint2(0x08192b19u, 0x19190808u), uint2(0x082b0808u, 0x19190808u), uint2(0x2b080808u, 0x19190808u),
-    uint2(0x2b082b08u, 0x19190808u), uint2(0x08081908u, 0x19190819u), uint2(0x1908082bu, 0x19190819u), uint2(0x2b2b1908u, 0x19190819u),
-    uint2(0x2b190819u, 0x1919082bu), uint2(0x2b190808u, 0x19191908u), uint2(0x2b19082bu, 0x19191908u), uint2(0x08082b2bu, 0x19191919u),
-    uint2(0x08080819u, 0x1919192bu), uint2(0x19191908u, 0x1919192bu), uint2(0x08080808u, 0x19192b08u), uint2(0x08190819u, 0x19192b08u),
-    uint2(0x08192b19u, 0x19192b08u), uint2(0x192b1908u, 0x19192b08u), uint2(0x19080808u, 0x19192b19u), uint2(0x08082b08u, 0x19192b2bu),
-    uint2(0x08081908u, 0x192b0808u), uint2(0x08190808u, 0x192b0808u), uint2(0x19080808u, 0x192b0808u), uint2(0x192b2b08u, 0x192b0808u),
-    uint2(0x08080808u, 0x192b0819u), uint2(0x19191919u, 0x192b0819u), uint2(0x08192b08u, 0x192b082bu), uint2(0x192b0808u, 0x192b082bu),
-    uint2(0x08080808u, 0x192b1908u), uint2(0x08081919u, 0x192b1908u), uint2(0x08190808u, 0x192b1919u), uint2(0x0819082bu, 0x192b1919u),
-    uint2(0x2b081908u, 0x192b1919u), uint2(0x1908082bu, 0x192b2b08u), uint2(0x08080808u, 0x2b080808u), uint2(0x0808082bu, 0x2b080808u),
-    uint2(0x08082b2bu, 0x2b080808u), uint2(0x19080819u, 0x2b080808u), uint2(0x2b08082bu, 0x2b080808u), uint2(0x08081908u, 0x2b080819u),
-    uint2(0x08192b08u, 0x2b080819u), uint2(0x19080808u, 0x2b080819u), uint2(0x08190819u, 0x2b08082bu), uint2(0x08080819u, 0x2b081908u),
-    uint2(0x08081908u, 0x2b081908u), uint2(0x08190808u, 0x2b081908u), uint2(0x08191919u, 0x2b081908u), uint2(0x19080808u, 0x2b081908u),
-    uint2(0x192b0808u, 0x2b081908u), uint2(0x08080808u, 0x2b081919u), uint2(0x1908192bu, 0x2b081919u), uint2(0x2b191908u, 0x2b081919u),
-    uint2(0x08082b19u, 0x2b08192bu), uint2(0x19080808u, 0x2b08192bu), uint2(0x192b0808u, 0x2b08192bu), uint2(0x0808082bu, 0x2b082b08u),
-    uint2(0x08081908u, 0x2b082b19u), uint2(0x08190819u, 0x2b082b2bu), uint2(0x08081908u, 0x2b190808u), uint2(0x08190808u, 0x2b190808u),
-    uint2(0x082b1908u, 0x2b190808u), uint2(0x19080808u, 0x2b190808u), uint2(0x2b2b0819u, 0x2b190808u), uint2(0x0819192bu, 0x2b190819u),
-    uint2(0x2b080808u, 0x2b190819u), uint2(0x19081919u, 0x2b19082bu), uint2(0x08080808u, 0x2b191908u), uint2(0x082b082bu, 0x2b191908u),
-    uint2(0x19081908u, 0x2b191908u), uint2(0x19190819u, 0x2b191919u), uint2(0x2b080819u, 0x2b192b08u), uint2(0x082b0808u, 0x2b192b19u),
-    uint2(0x0808082bu, 0x2b2b0808u), uint2(0x19190808u, 0x2b2b0808u), uint2(0x2b081919u, 0x2b2b0808u), uint2(0x08082b19u, 0x2b2b0819u),
-    uint2(0x08080808u, 0x2b2b082bu), uint2(0x08192b08u, 0x2b2b1908u), uint2(0x19190808u, 0x2b2b2b08u), uint2(0x08081908u, 0x2b2b2b19u),
+// Pre-encoded IEEE-754 half bit patterns for iq2xxs_grid ({8,25,43} -> {0x4800,0x4e40,0x5160}):
+// single 128-bit ulong2 load + 64-bit SWAR sign-bit expansion (bitwise identical FP32).
+constant ulong2 iq2xxs_grid_h2[256] = {
+    ulong2(0x4800480048004800ULL, 0x4800480048004800ULL), ulong2(0x4800480048005160ULL, 0x4800480048004800ULL),
+    ulong2(0x480048004e404e40ULL, 0x4800480048004800ULL), ulong2(0x4800480051604800ULL, 0x4800480048004800ULL),
+    ulong2(0x4800480051605160ULL, 0x4800480048004800ULL), ulong2(0x48004e4048004e40ULL, 0x4800480048004800ULL),
+    ulong2(0x48004e404e404800ULL, 0x4800480048004800ULL), ulong2(0x4800516048004800ULL, 0x4800480048004800ULL),
+    ulong2(0x4800516048005160ULL, 0x4800480048004800ULL), ulong2(0x4800516051604800ULL, 0x4800480048004800ULL),
+    ulong2(0x4800516051605160ULL, 0x4800480048004800ULL), ulong2(0x4e40480048004e40ULL, 0x4800480048004800ULL),
+    ulong2(0x4e4048004e404800ULL, 0x4800480048004800ULL), ulong2(0x4e404e4048004800ULL, 0x4800480048004800ULL),
+    ulong2(0x4e404e4051604800ULL, 0x4800480048004800ULL), ulong2(0x4e40516048004e40ULL, 0x4800480048004800ULL),
+    ulong2(0x4e4051604e404800ULL, 0x4800480048004800ULL), ulong2(0x5160480048004800ULL, 0x4800480048004800ULL),
+    ulong2(0x5160480048005160ULL, 0x4800480048004800ULL), ulong2(0x5160480051605160ULL, 0x4800480048004800ULL),
+    ulong2(0x5160516048005160ULL, 0x4800480048004800ULL), ulong2(0x4800480048004e40ULL, 0x4800480048004e40ULL),
+    ulong2(0x480048004e404800ULL, 0x4800480048004e40ULL), ulong2(0x48004e4048004800ULL, 0x4800480048004e40ULL),
+    ulong2(0x48004e404e404e40ULL, 0x4800480048004e40ULL), ulong2(0x4e40480048004800ULL, 0x4800480048004e40ULL),
+    ulong2(0x516048004e404800ULL, 0x4800480048004e40ULL), ulong2(0x51604e4051604800ULL, 0x4800480048004e40ULL),
+    ulong2(0x4800480048004800ULL, 0x4800480048005160ULL), ulong2(0x4800480048005160ULL, 0x4800480048005160ULL),
+    ulong2(0x4800516048005160ULL, 0x4800480048005160ULL), ulong2(0x5160480048005160ULL, 0x4800480048005160ULL),
+    ulong2(0x4800480048004e40ULL, 0x480048004e404800ULL), ulong2(0x480048004e404800ULL, 0x480048004e404800ULL),
+    ulong2(0x48004e4048004800ULL, 0x480048004e404800ULL), ulong2(0x4800516048004e40ULL, 0x480048004e404800ULL),
+    ulong2(0x480051604e404800ULL, 0x480048004e404800ULL), ulong2(0x4e40480048004800ULL, 0x480048004e404800ULL),
+    ulong2(0x4e40480048005160ULL, 0x480048004e404800ULL), ulong2(0x4e40480051604800ULL, 0x480048004e404800ULL),
+    ulong2(0x4e40516048004800ULL, 0x480048004e404800ULL), ulong2(0x5160480048004e40ULL, 0x480048004e404800ULL),
+    ulong2(0x516048004e404800ULL, 0x480048004e404800ULL), ulong2(0x51604e4048004800ULL, 0x480048004e404800ULL),
+    ulong2(0x516051604e404800ULL, 0x480048004e404800ULL), ulong2(0x4800480048004800ULL, 0x480048004e404e40ULL),
+    ulong2(0x4800480048005160ULL, 0x480048004e404e40ULL), ulong2(0x4800480051604800ULL, 0x480048004e404e40ULL),
+    ulong2(0x4800516048004800ULL, 0x480048004e404e40ULL), ulong2(0x4e4048004e405160ULL, 0x480048004e404e40ULL),
+    ulong2(0x4e40516051604e40ULL, 0x480048004e404e40ULL), ulong2(0x5160480048004800ULL, 0x480048004e404e40ULL),
+    ulong2(0x51604e4048004e40ULL, 0x480048004e404e40ULL), ulong2(0x4800480051604e40ULL, 0x480048004e405160ULL),
+    ulong2(0x48004e4048004800ULL, 0x480048004e405160ULL), ulong2(0x4e40480048004800ULL, 0x480048004e405160ULL),
+    ulong2(0x516048004e404800ULL, 0x480048004e405160ULL), ulong2(0x516051604e404800ULL, 0x480048004e405160ULL),
+    ulong2(0x4800480048004800ULL, 0x4800480051604800ULL), ulong2(0x480048004e404e40ULL, 0x4800480051604800ULL),
+    ulong2(0x4800480051604800ULL, 0x4800480051604800ULL), ulong2(0x48004e404e404800ULL, 0x4800480051604800ULL),
+    ulong2(0x4800516051604800ULL, 0x4800480051604800ULL), ulong2(0x4e40480048004e40ULL, 0x4800480051604800ULL),
+    ulong2(0x4e4048004e404800ULL, 0x4800480051604800ULL), ulong2(0x4e404e4048004800ULL, 0x4800480051604800ULL),
+    ulong2(0x4e404e4048005160ULL, 0x4800480051604800ULL), ulong2(0x5160480051604800ULL, 0x4800480051604800ULL),
+    ulong2(0x480048004e404800ULL, 0x4800480051604e40ULL), ulong2(0x4e40480048004800ULL, 0x4800480051604e40ULL),
+    ulong2(0x4800480048005160ULL, 0x4800480051605160ULL), ulong2(0x48004e404e404800ULL, 0x4800480051605160ULL),
+    ulong2(0x4800480048004e40ULL, 0x48004e4048004800ULL), ulong2(0x480048004e404800ULL, 0x48004e4048004800ULL),
+    ulong2(0x48004e4048004800ULL, 0x48004e4048004800ULL), ulong2(0x4800516048004e40ULL, 0x48004e4048004800ULL),
+    ulong2(0x4e40480048004800ULL, 0x48004e4048004800ULL), ulong2(0x4e40516048004800ULL, 0x48004e4048004800ULL),
+    ulong2(0x516048004e404800ULL, 0x48004e4048004800ULL), ulong2(0x51604e4048004800ULL, 0x48004e4048004800ULL),
+    ulong2(0x51604e404e404e40ULL, 0x48004e4048004800ULL), ulong2(0x4800480048004800ULL, 0x48004e4048004e40ULL),
+    ulong2(0x4800480051604800ULL, 0x48004e4048004e40ULL), ulong2(0x4800516048004800ULL, 0x48004e4048004e40ULL),
+    ulong2(0x4e404e4048004800ULL, 0x48004e4048004e40ULL), ulong2(0x4e404e4051605160ULL, 0x48004e4048004e40ULL),
+    ulong2(0x5160480048004800ULL, 0x48004e4048004e40ULL), ulong2(0x480051604e404800ULL, 0x48004e4048005160ULL),
+    ulong2(0x4e4048004e404e40ULL, 0x48004e4048005160ULL), ulong2(0x4800480048004800ULL, 0x48004e404e404800ULL),
+    ulong2(0x4800480051604800ULL, 0x48004e404e404800ULL), ulong2(0x4800516048004800ULL, 0x48004e404e404800ULL),
+    ulong2(0x480051604e404e40ULL, 0x48004e404e404800ULL), ulong2(0x4e40480051604e40ULL, 0x48004e404e404800ULL),
+    ulong2(0x5160480048004800ULL, 0x48004e404e404800ULL), ulong2(0x48004e4051604800ULL, 0x48004e404e404e40ULL),
+    ulong2(0x4e40516048005160ULL, 0x48004e404e404e40ULL), ulong2(0x4800480048004800ULL, 0x48004e404e405160ULL),
+    ulong2(0x48004e404e405160ULL, 0x48004e404e405160ULL), ulong2(0x4800480048004e40ULL, 0x48004e4051604800ULL),
+    ulong2(0x480048004e404800ULL, 0x48004e4051604800ULL), ulong2(0x48004e4048004800ULL, 0x48004e4051604800ULL),
+    ulong2(0x4e40480048004800ULL, 0x48004e4051604800ULL), ulong2(0x5160480048004e40ULL, 0x48004e4051604800ULL),
+    ulong2(0x4800480048004800ULL, 0x48004e4051604e40ULL), ulong2(0x480048004e404e40ULL, 0x48004e4051604e40ULL),
+    ulong2(0x5160516048004800ULL, 0x48004e4051604e40ULL), ulong2(0x4e404e4048004e40ULL, 0x48004e4051605160ULL),
+    ulong2(0x4800480048004800ULL, 0x4800516048004800ULL), ulong2(0x4800480048005160ULL, 0x4800516048004800ULL),
+    ulong2(0x4800480051605160ULL, 0x4800516048004800ULL), ulong2(0x4e4048004e404800ULL, 0x4800516048004800ULL),
+    ulong2(0x4e40516048004e40ULL, 0x4800516048004800ULL), ulong2(0x5160480048004800ULL, 0x4800516048004800ULL),
+    ulong2(0x5160480048005160ULL, 0x4800516048004800ULL), ulong2(0x4800516051604e40ULL, 0x4800516048004e40ULL),
+    ulong2(0x4e40480051604800ULL, 0x4800516048004e40ULL), ulong2(0x4800480048004800ULL, 0x4800516048005160ULL),
+    ulong2(0x4800480048005160ULL, 0x4800516048005160ULL), ulong2(0x4800480048004e40ULL, 0x480051604e404800ULL),
+    ulong2(0x480048004e404800ULL, 0x480051604e404800ULL), ulong2(0x48004e4048004800ULL, 0x480051604e404800ULL),
+    ulong2(0x4e40480048004800ULL, 0x480051604e404800ULL), ulong2(0x4e404e404e405160ULL, 0x480051604e404800ULL),
+    ulong2(0x4800480048004800ULL, 0x480051604e404e40ULL), ulong2(0x4e40480048004e40ULL, 0x480051604e404e40ULL),
+    ulong2(0x4e4051604e404800ULL, 0x480051604e404e40ULL), ulong2(0x51604e4048004800ULL, 0x480051604e405160ULL),
+    ulong2(0x4800480051604800ULL, 0x4800516051604800ULL), ulong2(0x4800516048004800ULL, 0x4800516051604800ULL),
+    ulong2(0x51604e404e404800ULL, 0x4800516051604800ULL), ulong2(0x4e4048004e404800ULL, 0x4800516051605160ULL),
+    ulong2(0x4800480048004e40ULL, 0x4e40480048004800ULL), ulong2(0x480048004e404800ULL, 0x4e40480048004800ULL),
+    ulong2(0x48004e4048004800ULL, 0x4e40480048004800ULL), ulong2(0x48004e4051604800ULL, 0x4e40480048004800ULL),
+    ulong2(0x4800516048004e40ULL, 0x4e40480048004800ULL), ulong2(0x480051604e404800ULL, 0x4e40480048004800ULL),
+    ulong2(0x4e40480048004800ULL, 0x4e40480048004800ULL), ulong2(0x4e40480051604800ULL, 0x4e40480048004800ULL),
+    ulong2(0x4e404e404e405160ULL, 0x4e40480048004800ULL), ulong2(0x4e40516048004800ULL, 0x4e40480048004800ULL),
+    ulong2(0x5160480048004e40ULL, 0x4e40480048004800ULL), ulong2(0x516048004e404800ULL, 0x4e40480048004800ULL),
+    ulong2(0x51604e4048004800ULL, 0x4e40480048004800ULL), ulong2(0x4800480048004800ULL, 0x4e40480048004e40ULL),
+    ulong2(0x4800516048004800ULL, 0x4e40480048004e40ULL), ulong2(0x4e40516048004e40ULL, 0x4e40480048004e40ULL),
+    ulong2(0x5160480048004800ULL, 0x4e40480048004e40ULL), ulong2(0x516048004e404e40ULL, 0x4e40480048004e40ULL),
+    ulong2(0x4800480048004e40ULL, 0x4e40480048005160ULL), ulong2(0x48004e4048004800ULL, 0x4e40480048005160ULL),
+    ulong2(0x4e40480051604800ULL, 0x4e40480048005160ULL), ulong2(0x4e404e404e405160ULL, 0x4e40480048005160ULL),
+    ulong2(0x4e40516051604800ULL, 0x4e40480048005160ULL), ulong2(0x4800480048004800ULL, 0x4e4048004e404800ULL),
+    ulong2(0x4800480051604800ULL, 0x4e4048004e404800ULL), ulong2(0x4800516048004800ULL, 0x4e4048004e404800ULL),
+    ulong2(0x5160480048004800ULL, 0x4e4048004e404800ULL), ulong2(0x51604e4051604e40ULL, 0x4e4048004e404800ULL),
+    ulong2(0x48004e4048005160ULL, 0x4e4048004e404e40ULL), ulong2(0x480051604e404800ULL, 0x4e4048004e404e40ULL),
+    ulong2(0x4800480048004800ULL, 0x4e4048004e405160ULL), ulong2(0x4800480048004e40ULL, 0x4e40480051604800ULL),
+    ulong2(0x480048004e404800ULL, 0x4e40480051604800ULL), ulong2(0x48004e4048004800ULL, 0x4e40480051604800ULL),
+    ulong2(0x4e40480048004800ULL, 0x4e40480051604800ULL), ulong2(0x4e4048004e404e40ULL, 0x4e40480051604800ULL),
+    ulong2(0x4800480048004800ULL, 0x4e40480051604e40ULL), ulong2(0x4e404e4051604800ULL, 0x4e40480051604e40ULL),
+    ulong2(0x4e40516048004e40ULL, 0x4e40480051604e40ULL), ulong2(0x5160480048005160ULL, 0x4e40480051604e40ULL),
+    ulong2(0x4e4048004e404e40ULL, 0x4e40480051605160ULL), ulong2(0x51604e4048004800ULL, 0x4e40480051605160ULL),
+    ulong2(0x4800480048004800ULL, 0x4e404e4048004800ULL), ulong2(0x4800480051604800ULL, 0x4e404e4048004800ULL),
+    ulong2(0x48004e4048004e40ULL, 0x4e404e4048004800ULL), ulong2(0x48004e4051604e40ULL, 0x4e404e4048004800ULL),
+    ulong2(0x4800516048004800ULL, 0x4e404e4048004800ULL), ulong2(0x5160480048004800ULL, 0x4e404e4048004800ULL),
+    ulong2(0x5160480051604800ULL, 0x4e404e4048004800ULL), ulong2(0x480048004e404800ULL, 0x4e404e4048004e40ULL),
+    ulong2(0x4e40480048005160ULL, 0x4e404e4048004e40ULL), ulong2(0x516051604e404800ULL, 0x4e404e4048004e40ULL),
+    ulong2(0x51604e4048004e40ULL, 0x4e404e4048005160ULL), ulong2(0x51604e4048004800ULL, 0x4e404e404e404800ULL),
+    ulong2(0x51604e4048005160ULL, 0x4e404e404e404800ULL), ulong2(0x4800480051605160ULL, 0x4e404e404e404e40ULL),
+    ulong2(0x4800480048004e40ULL, 0x4e404e404e405160ULL), ulong2(0x4e404e404e404800ULL, 0x4e404e404e405160ULL),
+    ulong2(0x4800480048004800ULL, 0x4e404e4051604800ULL), ulong2(0x48004e4048004e40ULL, 0x4e404e4051604800ULL),
+    ulong2(0x48004e4051604e40ULL, 0x4e404e4051604800ULL), ulong2(0x4e4051604e404800ULL, 0x4e404e4051604800ULL),
+    ulong2(0x4e40480048004800ULL, 0x4e404e4051604e40ULL), ulong2(0x4800480051604800ULL, 0x4e404e4051605160ULL),
+    ulong2(0x480048004e404800ULL, 0x4e40516048004800ULL), ulong2(0x48004e4048004800ULL, 0x4e40516048004800ULL),
+    ulong2(0x4e40480048004800ULL, 0x4e40516048004800ULL), ulong2(0x4e40516051604800ULL, 0x4e40516048004800ULL),
+    ulong2(0x4800480048004800ULL, 0x4e40516048004e40ULL), ulong2(0x4e404e404e404e40ULL, 0x4e40516048004e40ULL),
+    ulong2(0x48004e4051604800ULL, 0x4e40516048005160ULL), ulong2(0x4e40516048004800ULL, 0x4e40516048005160ULL),
+    ulong2(0x4800480048004800ULL, 0x4e4051604e404800ULL), ulong2(0x480048004e404e40ULL, 0x4e4051604e404800ULL),
+    ulong2(0x48004e4048004800ULL, 0x4e4051604e404e40ULL), ulong2(0x48004e4048005160ULL, 0x4e4051604e404e40ULL),
+    ulong2(0x516048004e404800ULL, 0x4e4051604e404e40ULL), ulong2(0x4e40480048005160ULL, 0x4e40516051604800ULL),
+    ulong2(0x4800480048004800ULL, 0x5160480048004800ULL), ulong2(0x4800480048005160ULL, 0x5160480048004800ULL),
+    ulong2(0x4800480051605160ULL, 0x5160480048004800ULL), ulong2(0x4e40480048004e40ULL, 0x5160480048004800ULL),
+    ulong2(0x5160480048005160ULL, 0x5160480048004800ULL), ulong2(0x480048004e404800ULL, 0x5160480048004e40ULL),
+    ulong2(0x48004e4051604800ULL, 0x5160480048004e40ULL), ulong2(0x4e40480048004800ULL, 0x5160480048004e40ULL),
+    ulong2(0x48004e4048004e40ULL, 0x5160480048005160ULL), ulong2(0x4800480048004e40ULL, 0x516048004e404800ULL),
+    ulong2(0x480048004e404800ULL, 0x516048004e404800ULL), ulong2(0x48004e4048004800ULL, 0x516048004e404800ULL),
+    ulong2(0x48004e404e404e40ULL, 0x516048004e404800ULL), ulong2(0x4e40480048004800ULL, 0x516048004e404800ULL),
+    ulong2(0x4e40516048004800ULL, 0x516048004e404800ULL), ulong2(0x4800480048004800ULL, 0x516048004e404e40ULL),
+    ulong2(0x4e4048004e405160ULL, 0x516048004e404e40ULL), ulong2(0x51604e404e404800ULL, 0x516048004e404e40ULL),
+    ulong2(0x4800480051604e40ULL, 0x516048004e405160ULL), ulong2(0x4e40480048004800ULL, 0x516048004e405160ULL),
+    ulong2(0x4e40516048004800ULL, 0x516048004e405160ULL), ulong2(0x4800480048005160ULL, 0x5160480051604800ULL),
+    ulong2(0x480048004e404800ULL, 0x5160480051604e40ULL), ulong2(0x48004e4048004e40ULL, 0x5160480051605160ULL),
+    ulong2(0x480048004e404800ULL, 0x51604e4048004800ULL), ulong2(0x48004e4048004800ULL, 0x51604e4048004800ULL),
+    ulong2(0x480051604e404800ULL, 0x51604e4048004800ULL), ulong2(0x4e40480048004800ULL, 0x51604e4048004800ULL),
+    ulong2(0x5160516048004e40ULL, 0x51604e4048004800ULL), ulong2(0x48004e404e405160ULL, 0x51604e4048004e40ULL),
+    ulong2(0x5160480048004800ULL, 0x51604e4048004e40ULL), ulong2(0x4e4048004e404e40ULL, 0x51604e4048005160ULL),
+    ulong2(0x4800480048004800ULL, 0x51604e404e404800ULL), ulong2(0x4800516048005160ULL, 0x51604e404e404800ULL),
+    ulong2(0x4e4048004e404800ULL, 0x51604e404e404800ULL), ulong2(0x4e404e4048004e40ULL, 0x51604e404e404e40ULL),
+    ulong2(0x5160480048004e40ULL, 0x51604e4051604800ULL), ulong2(0x4800516048004800ULL, 0x51604e4051604e40ULL),
+    ulong2(0x4800480048005160ULL, 0x5160516048004800ULL), ulong2(0x4e404e4048004800ULL, 0x5160516048004800ULL),
+    ulong2(0x516048004e404e40ULL, 0x5160516048004800ULL), ulong2(0x4800480051604e40ULL, 0x5160516048004e40ULL),
+    ulong2(0x4800480048004800ULL, 0x5160516048005160ULL), ulong2(0x48004e4051604800ULL, 0x516051604e404800ULL),
+    ulong2(0x4e404e4048004800ULL, 0x5160516051604800ULL), ulong2(0x480048004e404800ULL, 0x5160516051604e40ULL),
+};
+inline void iq2_unpack8(uint aux0, uint aux1, uint l, thread float4 &w0, thread float4 &w1) {
+    ulong2 g = iq2xxs_grid_h2[(aux0 >> (8 * l)) & 0xFFu];
+    uint s7 = (aux1 >> (7 * l)) & 0x7Fu;
+    uint signs = s7 | ((popcount(s7) & 1u) << 7);
+    ulong m0 = (ulong(signs & 0xFu) * 0x1000200040008000ULL) & 0x8000800080008000ULL;
+    ulong m1 = (ulong(signs >> 4)   * 0x1000200040008000ULL) & 0x8000800080008000ULL;
+    w0 = float4(as_type<half4>(g.x ^ m0));
+    w1 = float4(as_type<half4>(g.y ^ m1));
+}
+
+// Exact 256-entry Q2_0 LUT: maps 1 byte (4 x 2-bit) -> half4({-1, 0, 1, 2}) for zero-ALU dequant.
+constant half4 q2_0_lut[256] = {
+    half4(-1.h,-1.h,-1.h,-1.h), half4(0.h,-1.h,-1.h,-1.h), half4(1.h,-1.h,-1.h,-1.h), half4(2.h,-1.h,-1.h,-1.h),
+    half4(-1.h,0.h,-1.h,-1.h), half4(0.h,0.h,-1.h,-1.h), half4(1.h,0.h,-1.h,-1.h), half4(2.h,0.h,-1.h,-1.h),
+    half4(-1.h,1.h,-1.h,-1.h), half4(0.h,1.h,-1.h,-1.h), half4(1.h,1.h,-1.h,-1.h), half4(2.h,1.h,-1.h,-1.h),
+    half4(-1.h,2.h,-1.h,-1.h), half4(0.h,2.h,-1.h,-1.h), half4(1.h,2.h,-1.h,-1.h), half4(2.h,2.h,-1.h,-1.h),
+    half4(-1.h,-1.h,0.h,-1.h), half4(0.h,-1.h,0.h,-1.h), half4(1.h,-1.h,0.h,-1.h), half4(2.h,-1.h,0.h,-1.h),
+    half4(-1.h,0.h,0.h,-1.h), half4(0.h,0.h,0.h,-1.h), half4(1.h,0.h,0.h,-1.h), half4(2.h,0.h,0.h,-1.h),
+    half4(-1.h,1.h,0.h,-1.h), half4(0.h,1.h,0.h,-1.h), half4(1.h,1.h,0.h,-1.h), half4(2.h,1.h,0.h,-1.h),
+    half4(-1.h,2.h,0.h,-1.h), half4(0.h,2.h,0.h,-1.h), half4(1.h,2.h,0.h,-1.h), half4(2.h,2.h,0.h,-1.h),
+    half4(-1.h,-1.h,1.h,-1.h), half4(0.h,-1.h,1.h,-1.h), half4(1.h,-1.h,1.h,-1.h), half4(2.h,-1.h,1.h,-1.h),
+    half4(-1.h,0.h,1.h,-1.h), half4(0.h,0.h,1.h,-1.h), half4(1.h,0.h,1.h,-1.h), half4(2.h,0.h,1.h,-1.h),
+    half4(-1.h,1.h,1.h,-1.h), half4(0.h,1.h,1.h,-1.h), half4(1.h,1.h,1.h,-1.h), half4(2.h,1.h,1.h,-1.h),
+    half4(-1.h,2.h,1.h,-1.h), half4(0.h,2.h,1.h,-1.h), half4(1.h,2.h,1.h,-1.h), half4(2.h,2.h,1.h,-1.h),
+    half4(-1.h,-1.h,2.h,-1.h), half4(0.h,-1.h,2.h,-1.h), half4(1.h,-1.h,2.h,-1.h), half4(2.h,-1.h,2.h,-1.h),
+    half4(-1.h,0.h,2.h,-1.h), half4(0.h,0.h,2.h,-1.h), half4(1.h,0.h,2.h,-1.h), half4(2.h,0.h,2.h,-1.h),
+    half4(-1.h,1.h,2.h,-1.h), half4(0.h,1.h,2.h,-1.h), half4(1.h,1.h,2.h,-1.h), half4(2.h,1.h,2.h,-1.h),
+    half4(-1.h,2.h,2.h,-1.h), half4(0.h,2.h,2.h,-1.h), half4(1.h,2.h,2.h,-1.h), half4(2.h,2.h,2.h,-1.h),
+    half4(-1.h,-1.h,-1.h,0.h), half4(0.h,-1.h,-1.h,0.h), half4(1.h,-1.h,-1.h,0.h), half4(2.h,-1.h,-1.h,0.h),
+    half4(-1.h,0.h,-1.h,0.h), half4(0.h,0.h,-1.h,0.h), half4(1.h,0.h,-1.h,0.h), half4(2.h,0.h,-1.h,0.h),
+    half4(-1.h,1.h,-1.h,0.h), half4(0.h,1.h,-1.h,0.h), half4(1.h,1.h,-1.h,0.h), half4(2.h,1.h,-1.h,0.h),
+    half4(-1.h,2.h,-1.h,0.h), half4(0.h,2.h,-1.h,0.h), half4(1.h,2.h,-1.h,0.h), half4(2.h,2.h,-1.h,0.h),
+    half4(-1.h,-1.h,0.h,0.h), half4(0.h,-1.h,0.h,0.h), half4(1.h,-1.h,0.h,0.h), half4(2.h,-1.h,0.h,0.h),
+    half4(-1.h,0.h,0.h,0.h), half4(0.h,0.h,0.h,0.h), half4(1.h,0.h,0.h,0.h), half4(2.h,0.h,0.h,0.h),
+    half4(-1.h,1.h,0.h,0.h), half4(0.h,1.h,0.h,0.h), half4(1.h,1.h,0.h,0.h), half4(2.h,1.h,0.h,0.h),
+    half4(-1.h,2.h,0.h,0.h), half4(0.h,2.h,0.h,0.h), half4(1.h,2.h,0.h,0.h), half4(2.h,2.h,0.h,0.h),
+    half4(-1.h,-1.h,1.h,0.h), half4(0.h,-1.h,1.h,0.h), half4(1.h,-1.h,1.h,0.h), half4(2.h,-1.h,1.h,0.h),
+    half4(-1.h,0.h,1.h,0.h), half4(0.h,0.h,1.h,0.h), half4(1.h,0.h,1.h,0.h), half4(2.h,0.h,1.h,0.h),
+    half4(-1.h,1.h,1.h,0.h), half4(0.h,1.h,1.h,0.h), half4(1.h,1.h,1.h,0.h), half4(2.h,1.h,1.h,0.h),
+    half4(-1.h,2.h,1.h,0.h), half4(0.h,2.h,1.h,0.h), half4(1.h,2.h,1.h,0.h), half4(2.h,2.h,1.h,0.h),
+    half4(-1.h,-1.h,2.h,0.h), half4(0.h,-1.h,2.h,0.h), half4(1.h,-1.h,2.h,0.h), half4(2.h,-1.h,2.h,0.h),
+    half4(-1.h,0.h,2.h,0.h), half4(0.h,0.h,2.h,0.h), half4(1.h,0.h,2.h,0.h), half4(2.h,0.h,2.h,0.h),
+    half4(-1.h,1.h,2.h,0.h), half4(0.h,1.h,2.h,0.h), half4(1.h,1.h,2.h,0.h), half4(2.h,1.h,2.h,0.h),
+    half4(-1.h,2.h,2.h,0.h), half4(0.h,2.h,2.h,0.h), half4(1.h,2.h,2.h,0.h), half4(2.h,2.h,2.h,0.h),
+    half4(-1.h,-1.h,-1.h,1.h), half4(0.h,-1.h,-1.h,1.h), half4(1.h,-1.h,-1.h,1.h), half4(2.h,-1.h,-1.h,1.h),
+    half4(-1.h,0.h,-1.h,1.h), half4(0.h,0.h,-1.h,1.h), half4(1.h,0.h,-1.h,1.h), half4(2.h,0.h,-1.h,1.h),
+    half4(-1.h,1.h,-1.h,1.h), half4(0.h,1.h,-1.h,1.h), half4(1.h,1.h,-1.h,1.h), half4(2.h,1.h,-1.h,1.h),
+    half4(-1.h,2.h,-1.h,1.h), half4(0.h,2.h,-1.h,1.h), half4(1.h,2.h,-1.h,1.h), half4(2.h,2.h,-1.h,1.h),
+    half4(-1.h,-1.h,0.h,1.h), half4(0.h,-1.h,0.h,1.h), half4(1.h,-1.h,0.h,1.h), half4(2.h,-1.h,0.h,1.h),
+    half4(-1.h,0.h,0.h,1.h), half4(0.h,0.h,0.h,1.h), half4(1.h,0.h,0.h,1.h), half4(2.h,0.h,0.h,1.h),
+    half4(-1.h,1.h,0.h,1.h), half4(0.h,1.h,0.h,1.h), half4(1.h,1.h,0.h,1.h), half4(2.h,1.h,0.h,1.h),
+    half4(-1.h,2.h,0.h,1.h), half4(0.h,2.h,0.h,1.h), half4(1.h,2.h,0.h,1.h), half4(2.h,2.h,0.h,1.h),
+    half4(-1.h,-1.h,1.h,1.h), half4(0.h,-1.h,1.h,1.h), half4(1.h,-1.h,1.h,1.h), half4(2.h,-1.h,1.h,1.h),
+    half4(-1.h,0.h,1.h,1.h), half4(0.h,0.h,1.h,1.h), half4(1.h,0.h,1.h,1.h), half4(2.h,0.h,1.h,1.h),
+    half4(-1.h,1.h,1.h,1.h), half4(0.h,1.h,1.h,1.h), half4(1.h,1.h,1.h,1.h), half4(2.h,1.h,1.h,1.h),
+    half4(-1.h,2.h,1.h,1.h), half4(0.h,2.h,1.h,1.h), half4(1.h,2.h,1.h,1.h), half4(2.h,2.h,1.h,1.h),
+    half4(-1.h,-1.h,2.h,1.h), half4(0.h,-1.h,2.h,1.h), half4(1.h,-1.h,2.h,1.h), half4(2.h,-1.h,2.h,1.h),
+    half4(-1.h,0.h,2.h,1.h), half4(0.h,0.h,2.h,1.h), half4(1.h,0.h,2.h,1.h), half4(2.h,0.h,2.h,1.h),
+    half4(-1.h,1.h,2.h,1.h), half4(0.h,1.h,2.h,1.h), half4(1.h,1.h,2.h,1.h), half4(2.h,1.h,2.h,1.h),
+    half4(-1.h,2.h,2.h,1.h), half4(0.h,2.h,2.h,1.h), half4(1.h,2.h,2.h,1.h), half4(2.h,2.h,2.h,1.h),
+    half4(-1.h,-1.h,-1.h,2.h), half4(0.h,-1.h,-1.h,2.h), half4(1.h,-1.h,-1.h,2.h), half4(2.h,-1.h,-1.h,2.h),
+    half4(-1.h,0.h,-1.h,2.h), half4(0.h,0.h,-1.h,2.h), half4(1.h,0.h,-1.h,2.h), half4(2.h,0.h,-1.h,2.h),
+    half4(-1.h,1.h,-1.h,2.h), half4(0.h,1.h,-1.h,2.h), half4(1.h,1.h,-1.h,2.h), half4(2.h,1.h,-1.h,2.h),
+    half4(-1.h,2.h,-1.h,2.h), half4(0.h,2.h,-1.h,2.h), half4(1.h,2.h,-1.h,2.h), half4(2.h,2.h,-1.h,2.h),
+    half4(-1.h,-1.h,0.h,2.h), half4(0.h,-1.h,0.h,2.h), half4(1.h,-1.h,0.h,2.h), half4(2.h,-1.h,0.h,2.h),
+    half4(-1.h,0.h,0.h,2.h), half4(0.h,0.h,0.h,2.h), half4(1.h,0.h,0.h,2.h), half4(2.h,0.h,0.h,2.h),
+    half4(-1.h,1.h,0.h,2.h), half4(0.h,1.h,0.h,2.h), half4(1.h,1.h,0.h,2.h), half4(2.h,1.h,0.h,2.h),
+    half4(-1.h,2.h,0.h,2.h), half4(0.h,2.h,0.h,2.h), half4(1.h,2.h,0.h,2.h), half4(2.h,2.h,0.h,2.h),
+    half4(-1.h,-1.h,1.h,2.h), half4(0.h,-1.h,1.h,2.h), half4(1.h,-1.h,1.h,2.h), half4(2.h,-1.h,1.h,2.h),
+    half4(-1.h,0.h,1.h,2.h), half4(0.h,0.h,1.h,2.h), half4(1.h,0.h,1.h,2.h), half4(2.h,0.h,1.h,2.h),
+    half4(-1.h,1.h,1.h,2.h), half4(0.h,1.h,1.h,2.h), half4(1.h,1.h,1.h,2.h), half4(2.h,1.h,1.h,2.h),
+    half4(-1.h,2.h,1.h,2.h), half4(0.h,2.h,1.h,2.h), half4(1.h,2.h,1.h,2.h), half4(2.h,2.h,1.h,2.h),
+    half4(-1.h,-1.h,2.h,2.h), half4(0.h,-1.h,2.h,2.h), half4(1.h,-1.h,2.h,2.h), half4(2.h,-1.h,2.h,2.h),
+    half4(-1.h,0.h,2.h,2.h), half4(0.h,0.h,2.h,2.h), half4(1.h,0.h,2.h,2.h), half4(2.h,0.h,2.h,2.h),
+    half4(-1.h,1.h,2.h,2.h), half4(0.h,1.h,2.h,2.h), half4(1.h,1.h,2.h,2.h), half4(2.h,1.h,2.h,2.h),
+    half4(-1.h,2.h,2.h,2.h), half4(0.h,2.h,2.h,2.h), half4(1.h,2.h,2.h,2.h), half4(2.h,2.h,2.h,2.h),
 };
 
 inline float softcap(float x, float c) { return tanh(x / c) * c; }
@@ -1480,14 +1623,9 @@ kernel void moe_gate_up_iq2_xxs(device const char *W [[buffer(0)]], device const
         for (uint r = 0; r < 2 * UNITS; r++) {
             uint aux0 = uint(qraw[r].x) | (uint(qraw[r].y) << 16);
             uint aux1 = uint(qraw[r].z) | (uint(qraw[r].w) << 16);
-            uint2 gv = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-            uint s7 = (aux1 >> (7 * l)) & 0x7Fu;
-            uint signs = s7 | ((popcount(s7) & 1u) << 7);
             float db = float(ds[r]) * (0.5f + float(aux1 >> 28)) * 0.25f;
-            float4 g0 = float4(as_type<uchar4>(gv.x));
-            float4 g1 = float4(as_type<uchar4>(gv.y));
-            float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
-            float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+            float4 w0, w1;
+            iq2_unpack8(aux0, aux1, l, w0, w1);
             acc[r] += db * (dot(w0, x0) + dot(w1, x1));
         }
     }
@@ -1509,6 +1647,10 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
                           uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
     threadgroup float tg_wts[8];
+    threadgroup half4 tlut[256];
+    uint tid = sg * 32 + lane;
+    tlut[tid] = q2_0_lut[tid];
+    tlut[tid + 128] = q2_0_lut[tid + 128];
     if (sg == 0) {
         uint ids[8]; float wts[8];
         top8(logits, bias, lane, ids, wts);
@@ -1531,10 +1673,8 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
             device const block_q2_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
             half d0 = b0->d, d1 = b1->d;
             uchar q0 = b0->qs[b], q1 = b1->qs[b];
-            float4 w0 = float4(q0 & 3, (q0 >> 2) & 3, (q0 >> 4) & 3, q0 >> 6) - 1.f;
-            float4 w1 = float4(q1 & 3, (q1 >> 2) & 3, (q1 >> 4) & 3, q1 >> 6) - 1.f;
-            acc0 += float(d0) * dot(w0, xv);
-            acc1 += float(d1) * dot(w1, xv);
+            acc0 += float(d0) * dot(float4(tlut[q0]), xv);
+            acc1 += float(d1) * dot(float4(tlut[q1]), xv);
         }
         float w = tg_wts[s];
         total0 += w * simd_sum(acc0);
@@ -2702,14 +2842,9 @@ kernel void moe_gate_up_iq2_xxs_b(device const char *W [[buffer(0)]], device con
             for (uint r = 0; r < 4; r++) {
                 uint aux0 = uint(qraw[r].x) | (uint(qraw[r].y) << 16);
                 uint aux1 = uint(qraw[r].z) | (uint(qraw[r].w) << 16);
-                uint2 gv = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-                uint s7 = (aux1 >> (7 * l)) & 0x7Fu;
-                uint signs = s7 | ((popcount(s7) & 1u) << 7);
                 float db = float(ds[r]) * (0.5f + float(aux1 >> 28)) * 0.25f;
-                float4 g0 = float4(as_type<uchar4>(gv.x));
-                float4 g1 = float4(as_type<uchar4>(gv.y));
-                float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
-                float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+                float4 w0, w1;
+                iq2_unpack8(aux0, aux1, l, w0, w1);
                 acc[r] += db * (dot(w0, x0) + dot(w1, x1));
             }
         }
@@ -2747,14 +2882,9 @@ kernel void moe_gate_up_iq2_xxs_b(device const char *W [[buffer(0)]], device con
             for (uint r = 0; r < 4; r++) {
                 uint aux0 = uint(qraw[r].x) | (uint(qraw[r].y) << 16);
                 uint aux1 = uint(qraw[r].z) | (uint(qraw[r].w) << 16);
-                uint2 gv = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-                uint s7 = (aux1 >> (7 * l)) & 0x7Fu;
-                uint signs = s7 | ((popcount(s7) & 1u) << 7);
                 float db = float(ds[r]) * (0.5f + float(aux1 >> 28)) * 0.25f;
-                float4 g0 = float4(as_type<uchar4>(gv.x));
-                float4 g1 = float4(as_type<uchar4>(gv.y));
-                float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
-                float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+                float4 w0, w1;
+                iq2_unpack8(aux0, aux1, l, w0, w1);
                 #pragma unroll
                 for (uint i = 0; i < 4; i++) {
                     if (i < m) {
@@ -2785,6 +2915,11 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
                             uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     if (tgp.x >= active[128]) return;
+    threadgroup half4 tlut[256];
+    uint tid = sg * 32 + lane;
+    tlut[tid] = q2_0_lut[tid];
+    tlut[tid + 128] = q2_0_lut[tid + 128];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint e = active[tgp.x], n = counts[e];
     uint row0 = (tgp.y * 4 + sg) * 2;
     if (row0 >= H) return;
@@ -2800,11 +2935,9 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
             device const block_q2_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
             float d0 = float(b0->d), d1 = float(b1->d);
             uchar q0 = b0->qs[b], q1 = b1->qs[b];
-            float4 w0 = float4(q0 & 3, (q0 >> 2) & 3, (q0 >> 4) & 3, q0 >> 6) - 1.f;
-            float4 w1 = float4(q1 & 3, (q1 >> 2) & 3, (q1 >> 4) & 3, q1 >> 6) - 1.f;
             float4 xv = *(device const float4 *)(ab0 + ib * 64);
-            acc0 += d0 * dot(w0, xv);
-            acc1 += d1 * dot(w1, xv);
+            acc0 += d0 * dot(float4(tlut[q0]), xv);
+            acc1 += d1 * dot(float4(tlut[q1]), xv);
         }
         float v0 = simd_sum(acc0), v1 = simd_sum(acc1);
         if (lane < 2) z[asgn0 * H + row0 + lane] = lane == 0 ? v0 : v1;
@@ -2819,9 +2952,8 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
         for (uint ib = half_; ib < nb; ib += 2) {
             device const block_q2_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
             float d0 = float(b0->d), d1 = float(b1->d);
-            uchar q0 = b0->qs[b], q1 = b1->qs[b];
-            float4 w0 = float4(q0 & 3, (q0 >> 2) & 3, (q0 >> 4) & 3, q0 >> 6) - 1.f;
-            float4 w1 = float4(q1 & 3, (q1 >> 2) & 3, (q1 >> 4) & 3, q1 >> 6) - 1.f;
+            float4 w0 = float4(tlut[b0->qs[b]]);
+            float4 w1 = float4(tlut[b1->qs[b]]);
             #pragma unroll
             for (uint i = 0; i < 4; i++) {
                 if (i < m) {
@@ -3416,14 +3548,9 @@ template [[host_name("mvs_b_q4_rp_16")]] kernel void mvs_b_q4_rp_t<16, 2>(device
 
 // Repacked IQ2_XXS MoE gate/up decode: 4 rows [g0, g1, u0, u1] contiguous in iq2_unit4 (2384 B).
 inline float iq2_dot8(uint aux0, uint aux1, float d, uint l, float4 x0, float4 x1) {
-    uint2 gv = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-    uint s7 = (aux1 >> (7 * l)) & 0x7Fu;
-    uint signs = s7 | ((popcount(s7) & 1u) << 7);
     float db = d * (0.5f + float(aux1 >> 28)) * 0.25f;
-    float4 g0 = float4(as_type<uchar4>(gv.x));
-    float4 g1 = float4(as_type<uchar4>(gv.y));
-    float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
-    float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+    float4 w0, w1;
+    iq2_unpack8(aux0, aux1, l, w0, w1);
     return db * (dot(w0, x0) + dot(w1, x1));
 }
 kernel void moe_gate_up_iq2_xxs_rp(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
@@ -3455,13 +3582,9 @@ kernel void moe_gate_up_iq2_xxs_rp(device const char *W [[buffer(0)]], device co
         float dds[4] = {float(dd.x), float(dd.y), float(dd.z), float(dd.w)};
         #pragma unroll
         for (uint r = 0; r < 4; r++) {
-            uint2 gv = iq2xxs_grid[(qr[r].x >> (8 * l)) & 0xFFu];
-            uint s7 = (qr[r].y >> (7 * l)) & 0x7Fu;
-            uint signs = s7 | ((popcount(s7) & 1u) << 7);
             float db = dds[r] * (0.5f + float(qr[r].y >> 28)) * 0.25f;
-            float4 g0 = float4(as_type<uchar4>(gv.x)), g1 = float4(as_type<uchar4>(gv.y));
-            float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
-            float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+            float4 w0, w1;
+            iq2_unpack8(qr[r].x, qr[r].y, l, w0, w1);
             acc[r] += db * (dot(w0, x0) + dot(w1, x1));
         }
     }
@@ -3500,13 +3623,9 @@ kernel void moe_gate_up_iq2_xxs_b_rp(device const char *W [[buffer(0)]], device 
             float dds[4] = {float(dd.x), float(dd.y), float(dd.z), float(dd.w)};
             #pragma unroll
             for (uint r = 0; r < 4; r++) {
-                uint2 gv = iq2xxs_grid[(qr[r].x >> (8 * l)) & 0xFFu];
-                uint s7 = (qr[r].y >> (7 * l)) & 0x7Fu;
-                uint signs = s7 | ((popcount(s7) & 1u) << 7);
                 float db = dds[r] * (0.5f + float(qr[r].y >> 28)) * 0.25f;
-                float4 g0 = float4(as_type<uchar4>(gv.x)), g1 = float4(as_type<uchar4>(gv.y));
-                float4 w0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
-                float4 w1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+                float4 w0, w1;
+                iq2_unpack8(qr[r].x, qr[r].y, l, w0, w1);
                 acc[r] += db * (dot(w0, x0) + dot(w1, x1));
             }
         }
@@ -3540,13 +3659,8 @@ kernel void moe_gate_up_iq2_xxs_b_rp(device const char *W [[buffer(0)]], device 
             float dbr[4];
             #pragma unroll
             for (uint r = 0; r < 4; r++) {
-                uint2 gv = iq2xxs_grid[(qr[r].x >> (8 * l)) & 0xFFu];
-                uint s7 = (qr[r].y >> (7 * l)) & 0x7Fu;
-                uint signs = s7 | ((popcount(s7) & 1u) << 7);
                 dbr[r] = dds[r] * (0.5f + float(qr[r].y >> 28)) * 0.25f;
-                float4 g0 = float4(as_type<uchar4>(gv.x)), g1 = float4(as_type<uchar4>(gv.y));
-                w0r[r] = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
-                w1r[r] = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+                iq2_unpack8(qr[r].x, qr[r].y, l, w0r[r], w1r[r]);
             }
             #pragma unroll
             for (uint i = 0; i < 4; i++) {
@@ -3580,6 +3694,10 @@ kernel void moe_down_q2_0_rp(device const char *W [[buffer(0)]], device const fl
                              uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
     threadgroup float tg_wts[8];
+    threadgroup half4 tlut[256];
+    uint tid = sg * 32 + lane;
+    tlut[tid] = q2_0_lut[tid];
+    tlut[tid + 128] = q2_0_lut[tid + 128];
     if (sg == 0) {
         uint ids[8]; float wts[8];
         top8(logits, bias, lane, ids, wts);
@@ -3588,7 +3706,7 @@ kernel void moe_down_q2_0_rp(device const char *W [[buffer(0)]], device const fl
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint row0 = (tg * 4 + sg) * 2;
     if (row0 >= H) return;
-    uint half_ = lane >> 4, b = lane & 15;
+    uint half_ = lane >> 4, b = lane & 15, qsh = half_ * 16;
     float total0 = 0.f, total1 = 0.f;
     for (uint s = 0; s < 8; s++) {
         uint eid = tg_ids[s];
@@ -3596,18 +3714,12 @@ kernel void moe_down_q2_0_rp(device const char *W [[buffer(0)]], device const fl
         device const q2_unit2 *u2 = (device const q2_unit2 *)We + (row0 >> 1);
         device const float *xs = act + s * p.ff;
         float acc0 = 0.f, acc1 = 0.f;
-        for (uint pp = half_; pp < 9; pp += 2) {
-            float4 xa = *(device const float4 *)(xs + (pp * 2) * 64 + b * 4);
-            float4 xb = *(device const float4 *)(xs + (pp * 2 + 1) * 64 + b * 4);
-            half4 dd = *(device const half4 *)(u2->d[pp]);
-            uint q = u2->q[pp][b];
-            uint q0a = q & 0xFFu, q1a = (q >> 8) & 0xFFu, q0b = (q >> 16) & 0xFFu, q1b = q >> 24;
-            float4 w0a = float4(q0a & 3, (q0a >> 2) & 3, (q0a >> 4) & 3, q0a >> 6) - 1.f;
-            float4 w1a = float4(q1a & 3, (q1a >> 2) & 3, (q1a >> 4) & 3, q1a >> 6) - 1.f;
-            float4 w0b = float4(q0b & 3, (q0b >> 2) & 3, (q0b >> 4) & 3, q0b >> 6) - 1.f;
-            float4 w1b = float4(q1b & 3, (q1b >> 2) & 3, (q1b >> 4) & 3, q1b >> 6) - 1.f;
-            acc0 += float(dd.x) * dot(w0a, xa) + float(dd.z) * dot(w0b, xb);
-            acc1 += float(dd.y) * dot(w1a, xa) + float(dd.w) * dot(w1b, xb);
+        for (uint pp = 0; pp < 9; pp++) {
+            float4 xv = *(device const float4 *)(xs + (pp * 2 + half_) * 64 + b * 4);
+            half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
+            uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
+            acc0 += float(dd.x) * dot(float4(tlut[q16 & 0xFFu]), xv);
+            acc1 += float(dd.y) * dot(float4(tlut[q16 >> 8]), xv);
         }
         float w = tg_wts[s];
         total0 += w * simd_sum(acc0);
@@ -3632,29 +3744,28 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
                                uint lane [[thread_index_in_simdgroup]]) {
     uint aidx = tgp.x;
     if (aidx >= active[128]) return;
+    threadgroup half4 tlut[256];
+    uint tid = sg * 32 + lane;
+    tlut[tid] = q2_0_lut[tid];
+    tlut[tid + 128] = q2_0_lut[tid + 128];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint eid = active[aidx], n = counts[eid];
     device const uint *list = lists + eid * 128;
     uint row0 = (tgp.y * 4 + sg) * 2;
     if (row0 >= H) return;
     device const char *We = W + ulong(p.use_map ? slot_map[eid] : eid) * p.expert_stride;
     device const q2_unit2 *u2 = (device const q2_unit2 *)We + (row0 >> 1);
-    uint half_ = lane >> 4, b = lane & 15;
+    uint half_ = lane >> 4, b = lane & 15, qsh = half_ * 16;
     if (n == 1) {
         uint asgn = list[0];
         device const float *xs = act + asgn * p.ff;
         float acc0 = 0.f, acc1 = 0.f;
-        for (uint pp = half_; pp < 9; pp += 2) {
-            float4 xa = *(device const float4 *)(xs + (pp * 2) * 64 + b * 4);
-            float4 xb = *(device const float4 *)(xs + (pp * 2 + 1) * 64 + b * 4);
-            half4 dd = *(device const half4 *)(u2->d[pp]);
-            uint q = u2->q[pp][b];
-            uint q0a = q & 0xFFu, q1a = (q >> 8) & 0xFFu, q0b = (q >> 16) & 0xFFu, q1b = q >> 24;
-            float4 w0a = float4(q0a & 3, (q0a >> 2) & 3, (q0a >> 4) & 3, q0a >> 6) - 1.f;
-            float4 w1a = float4(q1a & 3, (q1a >> 2) & 3, (q1a >> 4) & 3, q1a >> 6) - 1.f;
-            float4 w0b = float4(q0b & 3, (q0b >> 2) & 3, (q0b >> 4) & 3, q0b >> 6) - 1.f;
-            float4 w1b = float4(q1b & 3, (q1b >> 2) & 3, (q1b >> 4) & 3, q1b >> 6) - 1.f;
-            acc0 += float(dd.x) * dot(w0a, xa) + float(dd.z) * dot(w0b, xb);
-            acc1 += float(dd.y) * dot(w1a, xa) + float(dd.w) * dot(w1b, xb);
+        for (uint pp = 0; pp < 9; pp++) {
+            float4 xv = *(device const float4 *)(xs + (pp * 2 + half_) * 64 + b * 4);
+            half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
+            uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
+            acc0 += float(dd.x) * dot(float4(tlut[q16 & 0xFFu]), xv);
+            acc1 += float(dd.y) * dot(float4(tlut[q16 >> 8]), xv);
         }
         acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
         if (lane == 0) { z[asgn * H + row0] = acc0; z[asgn * H + row0 + 1] = acc1; }
@@ -3666,22 +3777,18 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
         #pragma unroll
         for (uint i = 0; i < 4; i++) asgn[i] = i < m ? list[base + i] : 0u;
         float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
-        for (uint pp = half_; pp < 9; pp += 2) {
-            half4 dd = *(device const half4 *)(u2->d[pp]);
-            uint q = u2->q[pp][b];
-            uint q0a = q & 0xFFu, q1a = (q >> 8) & 0xFFu, q0b = (q >> 16) & 0xFFu, q1b = q >> 24;
-            float4 w0a = float4(q0a & 3, (q0a >> 2) & 3, (q0a >> 4) & 3, q0a >> 6) - 1.f;
-            float4 w1a = float4(q1a & 3, (q1a >> 2) & 3, (q1a >> 4) & 3, q1a >> 6) - 1.f;
-            float4 w0b = float4(q0b & 3, (q0b >> 2) & 3, (q0b >> 4) & 3, q0b >> 6) - 1.f;
-            float4 w1b = float4(q1b & 3, (q1b >> 2) & 3, (q1b >> 4) & 3, q1b >> 6) - 1.f;
+        for (uint pp = 0; pp < 9; pp++) {
+            half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
+            uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
+            float4 w0 = float4(tlut[q16 & 0xFFu]);
+            float4 w1 = float4(tlut[q16 >> 8]);
             #pragma unroll
             for (uint i = 0; i < 4; i++) {
                 if (i >= m) break;
                 device const float *xs = act + asgn[i] * p.ff;
-                float4 xa = *(device const float4 *)(xs + (pp * 2) * 64 + b * 4);
-                float4 xb = *(device const float4 *)(xs + (pp * 2 + 1) * 64 + b * 4);
-                acc0[i] += float(dd.x) * dot(w0a, xa) + float(dd.z) * dot(w0b, xb);
-                acc1[i] += float(dd.y) * dot(w1a, xa) + float(dd.w) * dot(w1b, xb);
+                float4 xv = *(device const float4 *)(xs + (pp * 2 + half_) * 64 + b * 4);
+                acc0[i] += float(dd.x) * dot(w0, xv);
+                acc1[i] += float(dd.y) * dot(w1, xv);
             }
         }
         #pragma unroll
@@ -4289,14 +4396,9 @@ struct WIQ2XXSGlu {
         uint aux1 = uint(r.qraw.z) | (uint(r.qraw.w) << 16);
         float db = float(r.d) * (0.5f + float(aux1 >> 28)) * 0.25f;
         for (uint u = 0; u < 2; u++) {
-            uint l = h * 2 + u;
-            uint2 gv = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-            uint s7 = (aux1 >> (7 * l)) & 0x7Fu;
-            uint signs = s7 | ((popcount(s7) & 1u) << 7);
-            float4 g0 = float4(as_type<uchar4>(gv.x));
-            float4 g1 = float4(as_type<uchar4>(gv.y));
-            float4 f0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0) * db;
-            float4 f1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0) * db;
+            float4 w0, w1;
+            iq2_unpack8(aux0, aux1, h * 2 + u, w0, w1);
+            float4 f0 = w0 * db, f1 = w1 * db;
             v[8 * u + 0] = f0.x; v[8 * u + 1] = f0.y; v[8 * u + 2] = f0.z; v[8 * u + 3] = f0.w;
             v[8 * u + 4] = f1.x; v[8 * u + 5] = f1.y; v[8 * u + 6] = f1.z; v[8 * u + 7] = f1.w;
         }
@@ -4315,11 +4417,8 @@ struct WQ2_0 {
     void deq(thread float *v, thread const Raw &r, uint, uint) const {
         float d = float(r.d);
         for (uint j = 0; j < 4; j++) {
-            uchar q = r.q[j];
-            v[4 * j + 0] = d * float(int(q & 3) - 1);
-            v[4 * j + 1] = d * float(int((q >> 2) & 3) - 1);
-            v[4 * j + 2] = d * float(int((q >> 4) & 3) - 1);
-            v[4 * j + 3] = d * float(int(q >> 6) - 1);
+            float4 f = float4(q2_0_lut[r.q[j]]) * d;
+            v[4 * j + 0] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
         }
     }
 };
@@ -4693,13 +4792,9 @@ kernel void pf_gate_up_iq2_xxs_rp_t(device const char *W [[buffer(0)]], device c
         float db = d_sb * (0.5f + float(q.y >> 28));
         #pragma unroll
         for (uint uu = 0; uu < 2; uu++) {
-            uint l = h * 2 + uu;
-            uint2 gv = iq2xxs_grid[(q.x >> (8 * l)) & 0xFFu];
-            uint s7 = (q.y >> (7 * l)) & 0x7Fu;
-            uint signs = s7 | ((popcount(s7) & 1u) << 7);
-            float4 g0 = float4(as_type<uchar4>(gv.x)), g1 = float4(as_type<uchar4>(gv.y));
-            float4 f0 = select(g0, -g0, (uint4(signs) & uint4(1, 2, 4, 8)) != 0) * db;
-            float4 f1 = select(g1, -g1, (uint4(signs) & uint4(16, 32, 64, 128)) != 0) * db;
+            float4 w0, w1;
+            iq2_unpack8(q.x, q.y, h * 2 + uu, w0, w1);
+            float4 f0 = w0 * db, f1 = w1 * db;
             half4 h0 = half4(f0), h1 = half4(f1);
             *(threadgroup half4 *)(Wh + wo + uu * 8)     = h0;
             *(threadgroup half4 *)(Wh + wo + uu * 8 + 4) = h1;
@@ -4747,6 +4842,56 @@ kernel void pf_gate_up_iq2_xxs_rp_t(device const char *W [[buffer(0)]], device c
 }
 template [[host_name("pf_gate_up_iq2_xxs_rp")]] kernel void pf_gate_up_iq2_xxs_rp_t<true>(device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, device const float *, uint2, uint);
 template [[host_name("pf_gate_up_iq2_xxs_rp_fast")]] kernel void pf_gate_up_iq2_xxs_rp_t<false>(device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, device const float *, uint2, uint);
+
+// Repacked IQ2_XXS prefill gate/up for exact FP32 shader-ALU MMAs (M1-M4 / INK_PF=f32):
+// reads 16B-aligned iq2_unit4 with superblock-hoisted scales and feeds gemm_tile directly.
+struct WIQ2XXSGluRp {
+    device const iq2_unit4 *We; uint j0;
+    struct Raw { float d_sb; uint2 q; };
+    void fetch(thread Raw &r, uint tid, uint k0) const {
+        uint i = tid >> 1;
+        uint g = i & 31, u = (j0 >> 1) + (g >> 1), r4 = ((i >> 5) << 1) | (g & 1);
+        device const iq2_unit4 *un = We + u;
+        uint sb = k0 >> 8, ib32 = (k0 >> 5) & 7;
+        r.d_sb = float(un->d[sb][r4]) * 0.25f;
+        r.q = un->q[sb][r4][ib32];
+    }
+    void deq(thread float *v, thread const Raw &r, uint tid, uint) const {
+        uint h = tid & 1;
+        float db = r.d_sb * (0.5f + float(r.q.y >> 28));
+        #pragma unroll
+        for (uint uu = 0; uu < 2; uu++) {
+            float4 w0, w1;
+            iq2_unpack8(r.q.x, r.q.y, h * 2 + uu, w0, w1);
+            float4 f0 = w0 * db, f1 = w1 * db;
+            v[8 * uu + 0] = f0.x; v[8 * uu + 1] = f0.y; v[8 * uu + 2] = f0.z; v[8 * uu + 3] = f0.w;
+            v[8 * uu + 4] = f1.x; v[8 * uu + 5] = f1.y; v[8 * uu + 6] = f1.z; v[8 * uu + 7] = f1.w;
+        }
+    }
+};
+kernel void pf_gate_up_iq2_xxs_rp_f32(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                                      device float *act [[buffer(2)]], constant PMOE &p [[buffer(3)]],
+                                      device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
+                                      device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
+                                      device const float *lora_gu [[buffer(8)]],
+                                      uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sm[TGF];
+    uint2 tl = tiles[tgp.x];
+    uint e = tl.x, start = tl.y, n = counts[e], j0 = tgp.y * 32;
+    device const uint *list = lists + e * p.cap;
+    WIQ2XXSGluRp wl{(device const iq2_unit4 *)(W + ulong((p.use_map & 1u) ? slot_map[e] : e) * p.expert_stride), j0};
+    XGather xl{x, p.xts, list, start, n, 8};
+    gemm_run<PF_F32>(wl, xl, H, sm, tid, sg);
+    for (uint i = tid; i < PT * 32; i += 128) {
+        uint t = i / 32, u = i % 32;
+        if (start + t >= n) continue;
+        uint asgn = list[start + t];
+        float g = sm[t * 64 + u], up = sm[t * 64 + 32 + u];
+        if (p.use_map & 2u) { g += lora_gu[(asgn * 2u) * p.ff + j0 + u]; up += lora_gu[(asgn * 2u + 1u) * p.ff + j0 + u]; }
+        act[asgn * p.ff + j0 + u] = softcap(g, 4.f) * sigm(g) * softcap(up, 25.f);
+    }
+}
 template <uint MODE>
 kernel void pf_down_q2_0(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]],
                          device float *z [[buffer(2)]], constant PMOE &p [[buffer(3)]],
@@ -5064,6 +5209,171 @@ kernel void pf_attn(device const float *q [[buffer(0)]], device const char *K [[
     }
 }
 KV_INST(pf_attn, device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint)
+
+// Exact 4-SG FP32 Flash Attention v2 using simdgroup_float8x8 (for M1-M4 / INK_PF=f32):
+// 32 queries x 32 keys per tile (4x less K/V traffic than pf_attn v1), 4-SG parallel softmax,
+// overlapped V loads, diagonal-matrix in-register O rescaling, and branchless interior global path.
+template <uint KV_FMT>
+kernel void pf_attn2_f32_t(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
+                           device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
+                           device const float *proj [[buffer(4)]], device float *o [[buffer(5)]],
+                           constant ATTP &p [[buffer(6)]],
+                           uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    threadgroup float KVt[32 * 128];   // 16 KB: stages Q once, then K and V tiles
+    threadgroup float St[32 * 32];     // 4 KB: S scores then P weights
+    threadgroup float Dg[4 * 64];      // 1 KB: 4 per-SG 8x8 diagonal rescale matrices
+    threadgroup float fac[32];         // 0.125 KB: final 1/l norm
+    uint h = tgp.x, hk = h / 3, g0 = tgp.y * 32;
+    const float scale = rsqrt(128.f);
+    for (uint i = tid; i < 256; i += 128) Dg[i] = 0.f;
+    for (uint r = tid / 32; r < 32; r += 4) {
+        uint d4 = (tid % 32) * 4;
+        float4 qv = g0 + r < p.L ? *(device const float4 *)(q + (g0 + r) * 3072 + h * 128 + d4) * scale : float4(0.f);
+        *(threadgroup float4 *)(KVt + r * 128 + d4) = qv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 qm[16], om[16];
+    #pragma unroll
+    for (uint dc = 0; dc < 16; dc++) {
+        simdgroup_load(qm[dc], KVt + sg * 8 * 128 + dc * 8, 128);
+        om[dc] = simdgroup_float8x8(0.f);
+    }
+    uint row = tid / 4, part = tid & 3u, kbase = part * 8u;
+    bool rowvalid = g0 + row < p.L;
+    uint qpos = p.pos + g0 + row;
+    float m = -INFINITY, l = 0.f;
+    if (rowvalid) { m = proj[(g0 + row) * 8664 + 6528 + h]; l = 1.f; }
+    uint qfirst = p.pos + g0, qlast = p.pos + min(g0 + 32u, p.L) - 1u;
+    uint lo = p.is_global ? 0u : (qfirst >= 1023u ? qfirst - 1023u : 0u);
+    device const float *relq = rowvalid ? (rel + (g0 + row) * 24 * 1024 + h * 1024) : rel;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kb = lo & ~31u; kb <= qlast; kb += 32) {
+        for (uint ri = 0; ri < 8; ri++) {
+            uint r = (tid / 32) + ri * 4;
+            uint key = kb + r;
+            uint slot = p.slot_mod ? key % p.slot_mod : key;
+            uint ln = tid % 32;
+            *(threadgroup float4 *)(KVt + r * 128 + ln * 4) =
+                key <= qlast ? kv_load<KV_FMT>(K, p.kv_stride, hk, slot, ln) : float4(0.f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 s0(0.f), s1(0.f), s2(0.f), s3(0.f);
+        #pragma unroll
+        for (uint dc = 0; dc < 16; dc++) {
+            simdgroup_float8x8 k0, k1, k2, k3;
+            simdgroup_load(k0, KVt +  0 * 128 + dc * 8, 128, ulong2(0, 0), true);
+            simdgroup_load(k1, KVt +  8 * 128 + dc * 8, 128, ulong2(0, 0), true);
+            simdgroup_load(k2, KVt + 16 * 128 + dc * 8, 128, ulong2(0, 0), true);
+            simdgroup_load(k3, KVt + 24 * 128 + dc * 8, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s0, qm[dc], k0, s0);
+            simdgroup_multiply_accumulate(s1, qm[dc], k1, s1);
+            simdgroup_multiply_accumulate(s2, qm[dc], k2, s2);
+            simdgroup_multiply_accumulate(s3, qm[dc], k3, s3);
+        }
+        simdgroup_store(s0, St + sg * 8 * 32 +  0, 32);
+        simdgroup_store(s1, St + sg * 8 * 32 +  8, 32);
+        simdgroup_store(s2, St + sg * 8 * 32 + 16, 32);
+        simdgroup_store(s3, St + sg * 8 * 32 + 24, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Overlap V loads into KVt with reading scores from St into registers.
+        for (uint ri = 0; ri < 8; ri++) {
+            uint r = (tid / 32) + ri * 4;
+            uint key = kb + r;
+            uint slot = p.slot_mod ? key % p.slot_mod : key;
+            uint ln = tid % 32;
+            *(threadgroup float4 *)(KVt + r * 128 + ln * 4) =
+                key <= qlast ? kv_load<KV_FMT>(V, p.kv_stride, hk, slot, ln) : float4(0.f);
+        }
+        float sv[8];
+        float bm = -INFINITY;
+        bool interior = p.is_global && (kb + 31u <= qfirst) && (qfirst - (kb + 31u) >= 1024u);
+        if (rowvalid) {
+            if (interior) {
+                for (uint j = 0; j < 8; j++) {
+                    float x = St[row * 32 + kbase + j];
+                    sv[j] = x; bm = max(bm, x);
+                }
+            } else {
+                for (uint j = 0; j < 8; j++) {
+                    uint key = kb + kbase + j;
+                    bool vis = key <= qpos && key >= lo && (p.is_global || qpos - key < 1024);
+                    float x = -INFINITY;
+                    if (vis) {
+                        uint d = qpos - key;
+                        x = St[row * 32 + kbase + j] + (d < 1024 ? relq[d] : 0.f);
+                    }
+                    sv[j] = x; bm = max(bm, x);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bm = max(bm, simd_shuffle_xor(bm, 1));
+        bm = max(bm, simd_shuffle_xor(bm, 2));
+        if (rowvalid) {
+            float mn = max(m, bm);
+            float f = exp2((m - mn) * LOG2E);
+            float sum = 0.f;
+            if (interior) {
+                for (uint j = 0; j < 8; j++) {
+                    float e = exp2((sv[j] - mn) * LOG2E);
+                    St[row * 32 + kbase + j] = e;
+                    sum += e;
+                }
+            } else {
+                for (uint j = 0; j < 8; j++) {
+                    float e = sv[j] == -INFINITY ? 0.f : exp2((sv[j] - mn) * LOG2E);
+                    St[row * 32 + kbase + j] = e;
+                    sum += e;
+                }
+            }
+            sum += simd_shuffle_xor(sum, 1);
+            sum += simd_shuffle_xor(sum, 2);
+            l = l * f + sum; m = mn;
+            if (part == 0) Dg[sg * 64 + (row & 7u) * 9u] = f;
+        } else {
+            for (uint j = 0; j < 8; j++) St[row * 32 + kbase + j] = 0.f;
+            if (part == 0) Dg[sg * 64 + (row & 7u) * 9u] = 1.f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 dm, p0, p1, p2, p3;
+        simdgroup_load(dm, Dg + sg * 64, 8);
+        simdgroup_load(p0, St + sg * 8 * 32 +  0, 32);
+        simdgroup_load(p1, St + sg * 8 * 32 +  8, 32);
+        simdgroup_load(p2, St + sg * 8 * 32 + 16, 32);
+        simdgroup_load(p3, St + sg * 8 * 32 + 24, 32);
+        #pragma unroll
+        for (uint dc = 0; dc < 16; dc++) {
+            simdgroup_multiply(om[dc], dm, om[dc]);
+            simdgroup_float8x8 v0, v1, v2, v3;
+            simdgroup_load(v0, KVt +  0 * 128 + dc * 8, 128);
+            simdgroup_load(v1, KVt +  8 * 128 + dc * 8, 128);
+            simdgroup_load(v2, KVt + 16 * 128 + dc * 8, 128);
+            simdgroup_load(v3, KVt + 24 * 128 + dc * 8, 128);
+            simdgroup_multiply_accumulate(om[dc], p0, v0, om[dc]);
+            simdgroup_multiply_accumulate(om[dc], p1, v1, om[dc]);
+            simdgroup_multiply_accumulate(om[dc], p2, v2, om[dc]);
+            simdgroup_multiply_accumulate(om[dc], p3, v3, om[dc]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (part == 0) fac[row] = rowvalid ? 1.f / l : 0.f;
+    #pragma unroll
+    for (uint dc = 0; dc < 16; dc++) simdgroup_store(om[dc], KVt + sg * 8 * 128 + dc * 8, 128);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = tid / 32; r < 32; r += 4) {
+        if (g0 + r >= p.L) continue;
+        uint d4 = (tid % 32) * 4;
+        float4 ov = *(threadgroup float4 *)(KVt + r * 128 + d4) * fac[r];
+        float4 gv = *(device const float4 *)(proj + (g0 + r) * 8664 + 3456 + h * 128 + d4);
+        *(device float4 *)(o + (g0 + r) * 3072 + h * 128 + d4) = ov / (1.f + exp(-gv));
+    }
+}
+template [[host_name("pf_attn2_f32")]] kernel void pf_attn2_f32_t<KV_F32>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_f32_f16")]] kernel void pf_attn2_f32_t<KV_F16>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_f32_q8")]] kernel void pf_attn2_f32_t<KV_Q8>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
+template [[host_name("pf_attn2_f32_q4")]] kernel void pf_attn2_f32_t<KV_Q4>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
 
 // Flash attention v2 on Metal 4 tensor units (matmul2d):
 // - EXACT=true (default, INK_PF=exact): 32 queries x 32 keys, hi+lo split (~22 bits, matches FP32),
@@ -5585,13 +5895,15 @@ kernel void d_qk_post(device const float *qkv [[buffer(0)]], device float *qo [[
     }
 }
 
-// Small-M tensor-unit Q8_0 matmul for DSpark (L <= 16): 64 weight rows x 16 tokens, DK = 64, plain half
-// on Metal 4 matmul2d (10 KB aliased TG memory, 2x fewer barriers, 1 full Q8_0 block per thread).
-kernel void d_q8_tc(device const char *W [[buffer(0)]], device const float *x0 [[buffer(1)]],
-                    device const float *x1 [[buffer(2)]], device const float *x2 [[buffer(3)]],
-                    device float *y [[buffer(4)]], constant PSEG &p [[buffer(5)]],
-                    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    constexpr uint DM = 16, DN = 64, DK = 64;
+// Small-M tensor-unit Q8_0 matmul for DSpark (L <= 16): 64 weight rows x DM tokens, DK = 64, plain half
+// on Metal 4 matmul2d (aliased TG memory, 2x fewer barriers, 1 full Q8_0 block per thread).
+// DM = 8 halves matmul work on M1-M4 (no Neural Accelerators); DM = 16 matches M5 Neural Accelerators.
+template <uint DM>
+kernel void d_q8_tc_t(device const char *W [[buffer(0)]], device const float *x0 [[buffer(1)]],
+                      device const float *x1 [[buffer(2)]], device const float *x2 [[buffer(3)]],
+                      device float *y [[buffer(4)]], constant PSEG &p [[buffer(5)]],
+                      uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint DN = 64, DK = 64;
     threadgroup union {
         struct { half Wt[DN * DK]; half Xt[DM * DK]; } s;
         float Ct[DM * DN];
@@ -5614,7 +5926,6 @@ kernel void d_q8_tc(device const char *W [[buffer(0)]], device const float *x0 [
     #pragma unroll
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.f;
     uint wi = tid >> 1, wb = tid & 1;
-    uint xj = tid >> 3, xc = (tid & 7) * 8;
     for (uint k0 = 0; k0 < p.cols; k0 += DK) {
         if (wi < nvalid) {
             device const block_q8_0 *b = (device const block_q8_0 *)(wbase + ulong(wi) * p.row_bytes) + (k0 >> 5) + wb;
@@ -5628,12 +5939,23 @@ kernel void d_q8_tc(device const char *W [[buffer(0)]], device const float *x0 [
             #pragma unroll
             for (uint j = 0; j < 8; j++) wd[j] = half4(0.h);
         }
-        threadgroup half4 *xd = (threadgroup half4 *)(tg.s.Xt + xj * DK + xc);
-        if (tok0 + xj < p.ntok) {
-            device const float4 *xf = (device const float4 *)(xs + (tok0 + xj) * xts + k0 + xc);
-            xd[0] = half4(xf[0]); xd[1] = half4(xf[1]);
+        if constexpr (DM == 8) {
+            uint xj = tid >> 4, xc = (tid & 15) * 4;
+            threadgroup half4 *xd = (threadgroup half4 *)(tg.s.Xt + xj * DK + xc);
+            if (tok0 + xj < p.ntok) {
+                xd[0] = half4(*(device const float4 *)(xs + (tok0 + xj) * xts + k0 + xc));
+            } else {
+                xd[0] = half4(0.h);
+            }
         } else {
-            xd[0] = half4(0.h); xd[1] = half4(0.h);
+            uint xj = tid >> 3, xc = (tid & 7) * 8;
+            threadgroup half4 *xd = (threadgroup half4 *)(tg.s.Xt + xj * DK + xc);
+            if (tok0 + xj < p.ntok) {
+                device const float4 *xf = (device const float4 *)(xs + (tok0 + xj) * xts + k0 + xc);
+                xd[0] = half4(xf[0]); xd[1] = half4(xf[1]);
+            } else {
+                xd[0] = half4(0.h); xd[1] = half4(0.h);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tX, tW, cT);
@@ -5647,13 +5969,16 @@ kernel void d_q8_tc(device const char *W [[buffer(0)]], device const float *x0 [
         if (tok0 + t < p.ntok && r < nvalid) y[(tok0 + t) * p.yts + s.out_off + local0 + r] = tg.Ct[i];
     }
 }
+template [[host_name("d_q8_tc")]]    kernel void d_q8_tc_t<16>(device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint);
+template [[host_name("d_q8_tc_m8")]] kernel void d_q8_tc_t<8>(device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint);
 
 // Small-M tensor-unit Q6_K matmul for DSpark target lm_head (L = 4..16), DK = 64.
-kernel void d_q6_tc(device const char *W [[buffer(0)]], device const float *x0 [[buffer(1)]],
-                    device const float *x1 [[buffer(2)]], device const float *x2 [[buffer(3)]],
-                    device float *y [[buffer(4)]], constant PSEG &p [[buffer(5)]],
-                    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    constexpr uint DM = 16, DN = 64, DK = 64;
+template <uint DM>
+kernel void d_q6_tc_t(device const char *W [[buffer(0)]], device const float *x0 [[buffer(1)]],
+                      device const float *x1 [[buffer(2)]], device const float *x2 [[buffer(3)]],
+                      device float *y [[buffer(4)]], constant PSEG &p [[buffer(5)]],
+                      uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint DN = 64, DK = 64;
     threadgroup union {
         struct { half Wt[DN * DK]; half Xt[DM * DK]; } s;
         float Ct[DM * DN];
@@ -5674,7 +5999,6 @@ kernel void d_q6_tc(device const char *W [[buffer(0)]], device const float *x0 [
     #pragma unroll
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.f;
     uint wi = tid >> 1, wh = (tid & 1) * 16;
-    uint xj = tid >> 3, xc = (tid & 7) * 8;
     for (uint k0 = 0; k0 < p.cols; k0 += DK) {
         WQ6K::Raw wr0, wr1;
         wl.fetch(wr0, tid, k0);
@@ -5689,12 +6013,23 @@ kernel void d_q6_tc(device const char *W [[buffer(0)]], device const float *x0 [
             wd0[j] = half4(v0[4 * j], v0[4 * j + 1], v0[4 * j + 2], v0[4 * j + 3]);
             wd1[j] = half4(v1[4 * j], v1[4 * j + 1], v1[4 * j + 2], v1[4 * j + 3]);
         }
-        threadgroup half4 *xd = (threadgroup half4 *)(tg.s.Xt + xj * DK + xc);
-        if (tok0 + xj < p.ntok) {
-            device const float4 *xf = (device const float4 *)(xs + (tok0 + xj) * xts + k0 + xc);
-            xd[0] = half4(xf[0]); xd[1] = half4(xf[1]);
+        if constexpr (DM == 8) {
+            uint xj = tid >> 4, xc = (tid & 15) * 4;
+            threadgroup half4 *xd = (threadgroup half4 *)(tg.s.Xt + xj * DK + xc);
+            if (tok0 + xj < p.ntok) {
+                xd[0] = half4(*(device const float4 *)(xs + (tok0 + xj) * xts + k0 + xc));
+            } else {
+                xd[0] = half4(0.h);
+            }
         } else {
-            xd[0] = half4(0.h); xd[1] = half4(0.h);
+            uint xj = tid >> 3, xc = (tid & 7) * 8;
+            threadgroup half4 *xd = (threadgroup half4 *)(tg.s.Xt + xj * DK + xc);
+            if (tok0 + xj < p.ntok) {
+                device const float4 *xf = (device const float4 *)(xs + (tok0 + xj) * xts + k0 + xc);
+                xd[0] = half4(xf[0]); xd[1] = half4(xf[1]);
+            } else {
+                xd[0] = half4(0.h); xd[1] = half4(0.h);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tX, tW, cT);
@@ -5708,6 +6043,8 @@ kernel void d_q6_tc(device const char *W [[buffer(0)]], device const float *x0 [
         if (tok0 + t < p.ntok && r < nvalid) y[(tok0 + t) * p.yts + s.out_off + local0 + r] = tg.Ct[i];
     }
 }
+template [[host_name("d_q6_tc")]]    kernel void d_q6_tc_t<16>(device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint);
+template [[host_name("d_q6_tc_m8")]] kernel void d_q6_tc_t<8>(device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint);
 
 // Block attention: grid (8 KV heads, nch), 256 threads (8 simdgroups = 8 block rows). Each SG holds
 // all 3 GQA heads of its block row, sharing cooperatively-loaded 8-key K/V tiles (24x less KV reads).
