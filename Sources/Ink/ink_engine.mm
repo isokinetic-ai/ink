@@ -1030,6 +1030,8 @@ static NSString *k_mvs_b_rp(uint32_t f, uint32_t L) {
     return L <= 4 ? @"mvs_b_rp_4" : L <= 8 ? @"mvs_b_rp_8" : @"mvs_b_rp_16";
 }
 
+int ink_model_has_neural_accel(const ink_model *m) { return (m && m->has_neural_accel) ? 1 : 0; }
+
 size_t ink_model_describe(const ink_model *m, char *out, size_t outlen) {
     uint64_t by_type[64] = {0};
     for (uint64_t i = 0; i < m->f.n_tensors; i++) {
@@ -6105,11 +6107,22 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
     const bool use_tree = s->dr && !s->dr->use_q8_w2 && getenv("INK_NO_TREE") == nullptr;
     int k_now = std::min(spec_k, s->dr ? spec_k : 4), misses = 0, cooldown = 0, backoff = 0;
     bool have_dec_ms = false;
-    double dec_ms_ema = 0.0, draft_ms_ema = 3.0;
-    float extra[MAXB + 1] = {
-        0.f, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f,
-        2.25f, 2.65f, 3.05f, 3.45f, 3.85f, 4.25f, 4.65f, 5.05f
-    };
+    const bool has_na = s->m->has_neural_accel;
+    double dec_ms_ema = 0.0, draft_ms_ema = has_na ? 3.0 : 13.0;
+    float extra[MAXB + 1];
+    if (has_na) {
+        static const float kM5[MAXB + 1] = {
+            0.f, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f,
+            2.25f, 2.65f, 3.05f, 3.45f, 3.85f, 4.25f, 4.65f, 5.05f
+        };
+        memcpy(extra, kM5, sizeof extra);
+    } else {
+        static const float kM4[MAXB + 1] = {
+            0.f, 0.00f, 0.47f, 0.84f, 1.21f, 1.70f, 2.18f, 2.63f, 3.08f,
+            3.60f, 4.12f, 4.65f, 5.20f, 5.72f, 6.25f, 6.77f, 7.30f
+        };
+        memcpy(extra, kM4, sizeof extra);
+    }
     float rank_hit[4] = {4.f, 2.f, 1.f, 0.5f}, rank_pred[4] = {4.f, 2.f, 1.f, 0.5f};
     float depth_ema = 5.0f, rate_ema = 1.15f;
     auto pick_suffix_tree = [&](int max_d, int max_m_lim, int min_m, float min_rate,
@@ -6166,9 +6179,10 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                 int sf_nd = 0;
                 if (use_suffix) {
                     int sf_d = std::min(MAXB - 1, std::min(std::max(spec_k, 12), max_rem));
-                    sf_nd = pick_suffix_tree(sf_d, std::min((int)MAXB, 1 + sf_d), 4, 1.25f,
+                    sf_nd = pick_suffix_tree(sf_d, std::min((int)MAXB, 1 + sf_d),
+                                             has_na ? 4 : 3, has_na ? 1.25f : 1.15f,
                                              batch, t_par, t_rank, t_conf);
-                    if (sf_nd < 3) sf_nd = 0;   // let DSpark handle short matches
+                    if (sf_nd < (has_na ? 3 : 2)) sf_nd = 0;   // let DSpark handle short matches
                 } else if (cooldown == 0) {
                     int lk = lookup_draft(hist, std::min(spec_k, max_rem), batch + 1, 3);
                     if (lk >= 2) sf_nd = lk;
@@ -6228,7 +6242,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                     nd = best_m - 1;
                     is_tree_step = nd > 0;
                     // Account for draft cost when deciding whether to keep drafting or back off.
-                    float dr_ratio = (have_dec_ms && dec_ms_ema > 0.1) ? (float)(draft_ms_ema / dec_ms_ema) : 0.33f;
+                    float dr_ratio = (have_dec_ms && dec_ms_ema > 0.1) ? (float)(draft_ms_ema / dec_ms_ema) : (has_na ? 0.33f : 0.45f);
                     float full_rate = (1.0f + best_gain) / (1.0f + extra[best_m] + dr_ratio);
                     rate_ema = 0.65f * rate_ema + 0.35f * full_rate;
                     if (nd == 0 || rate_ema < 1.03f) {
@@ -6287,7 +6301,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         if (rc) { restore_greedy(); return -1; }
         double dt = wall_ms() - t0;
         if (1 + nd <= (int)MAXB && have_dec_ms && dec_ms_ema > 0.1) {
-            float obs = (float)std::max(0.05, std::min(6.0, dt / dec_ms_ema - 1.0));
+            float obs = (float)std::max(0.05, std::min(9.0, dt / dec_ms_ema - 1.0));
             extra[1 + nd] = 0.75f * extra[1 + nd] + 0.25f * obs;
         }
         st->passes++; st->drafted += nd;

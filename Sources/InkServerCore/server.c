@@ -54,20 +54,35 @@ static float *g_work;      // sampling scratch (scheduler thread only), g_vocab 
 static int32_t *g_counts;  // per-token counts scratch (scheduler thread only), g_vocab ints
 
 typedef struct {
-    int have_dec_ms;
+    int have_dec_ms;   // 0 = unset, 1 = measured single-slot ink_decode, 2 = bootstrapped from batch
+    int has_na;        // 1 = Apple10+ Neural Accelerators (M5+), 0 = M1-M4
     double dec_ms_ema;
     double draft_ms_ema;
     float extra[17];
     float rank_hit[4];
     float rank_pred[4];
 } spec_cal_t;
-static spec_cal_t g_cal = {
-    0, 0.0, 3.0,
-    {0, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f,
-     2.25f, 2.65f, 3.05f, 3.45f, 3.85f, 4.25f, 4.65f, 5.05f},
-    {4.f, 2.f, 1.f, 0.5f},
-    {4.f, 2.f, 1.f, 0.5f}
-};
+static spec_cal_t g_cal;
+
+static void spec_cal_init(const ink_model *m) {
+    static const float kM5[17] = {
+        0.f, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f,
+        2.25f, 2.65f, 3.05f, 3.45f, 3.85f, 4.25f, 4.65f, 5.05f
+    };
+    static const float kM4[17] = {
+        0.f, 0.00f, 0.47f, 0.84f, 1.21f, 1.70f, 2.18f, 2.63f, 3.08f,
+        3.60f, 4.12f, 4.65f, 5.20f, 5.72f, 6.25f, 6.77f, 7.30f
+    };
+    int na = ink_model_has_neural_accel(m);
+    memset(&g_cal, 0, sizeof g_cal);
+    g_cal.has_na = na;
+    g_cal.draft_ms_ema = na ? 3.0 : 13.0;
+    memcpy(g_cal.extra, na ? kM5 : kM4, sizeof g_cal.extra);
+    g_cal.rank_hit[0] = g_cal.rank_pred[0] = 4.f;
+    g_cal.rank_hit[1] = g_cal.rank_pred[1] = 2.f;
+    g_cal.rank_hit[2] = g_cal.rank_pred[2] = 1.f;
+    g_cal.rank_hit[3] = g_cal.rank_pred[3] = 0.5f;
+}
 
 static int32_t T_USER, T_MODEL, T_SYSTEM, T_TOOL, T_TEXT, T_THINK, T_END, T_EOS, T_EOT, T_XML, T_TOOLJSON;
 
@@ -1076,9 +1091,10 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 int sf_d = max_rem < sf_lim ? max_rem : sf_lim;
                 if (pos + 1 + sf_d > g_ctx) sf_d = g_ctx - (pos + 1);
                 sf_nd = pick_suffix_draft(a->local_sc, g_suffix, a->hist, a->n_hist,
-                                          sf_d, 1 + sf_d < 16 ? 1 + sf_d : 16, 4, 1.25f, allow_tree,
+                                          sf_d, 1 + sf_d < 16 ? 1 + sf_d : 16,
+                                          g_cal.has_na ? 4 : 3, g_cal.has_na ? 1.25f : 1.15f, allow_tree,
                                           batch, t_par, t_rank, t_conf, &sf_tree);
-                if (sf_nd < 3) { sf_nd = 0; sf_tree = 0; }
+                if (sf_nd < (g_cal.has_na ? 3 : 2)) { sf_nd = 0; sf_tree = 0; }
             } else if (a->cooldown == 0) {
                 int lk = lookup_draft(a->hist, a->n_hist, max_draft, batch + 1, 3);
                 if (lk >= 2) sf_nd = lk;
@@ -1135,7 +1151,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 }
                 nd = best_m - 1;
                 is_tree_step = nd > 0;
-                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : 0.33f;
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.33f : 0.45f);
                 float full_rate = (1.0f + best_gain) / (1.0f + g_cal.extra[best_m] + dr_ratio);
                 a->rate_ema = 0.65f * a->rate_ema + 0.35f * full_rate;
                 if (nd == 0 || a->rate_ema < 1.03f) {
@@ -1165,7 +1181,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                     if (rate > best_rate) { best_rate = rate; best_gain = gain; keep = k + 1; }
                 }
                 nd = keep;
-                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : 0.33f;
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.33f : 0.45f);
                 float full_rate = (1.0f + best_gain) / (1.0f + g_cal.extra[1 + nd] + dr_ratio);
                 a->rate_ema = 0.65f * a->rate_ema + 0.35f * full_rate;
                 if (nd == 0 || a->rate_ema < 1.03f) {
@@ -1204,7 +1220,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         double dt0 = now_s();
         if (ink_decode(a->s, a->next, err, sizeof err)) { slot_retire(a, -1, err); return; }
         double dt_ms = (now_s() - dt0) * 1e3;
-        g_cal.dec_ms_ema = g_cal.have_dec_ms ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
+        g_cal.dec_ms_ema = (g_cal.have_dec_ms == 1) ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
         g_cal.have_dec_ms = 1;
         j->st.passes++;
         a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
@@ -1220,7 +1236,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     if (1 + nd <= 16 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
         double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
         if (obs < 0.05) obs = 0.05;
-        if (obs > 6.0) obs = 6.0;
+        if (obs > 9.0) obs = 9.0;
         g_cal.extra[1 + nd] = 0.75f * g_cal.extra[1 + nd] + 0.25f * (float)obs;
     }
     j->st.passes++;
@@ -1459,6 +1475,7 @@ static void *sched_thread(void *arg) {
             int32_t root_toks[16];
             int nd_want[16] = {0}, nd_use[16] = {0};
             int32_t drafts[16][16];
+            float draft_q[16][16];
             int any_draft = 0;
             for (int k = 0; k < n_dec; k++) {
                 ss[k] = dec[k]->s;
@@ -1475,40 +1492,67 @@ static void *sched_thread(void *arg) {
                     int cap = spec_k < avail ? spec_k : avail;
                     if (cap > budget) cap = budget;
                     if (cap < 1) continue;
-                    int32_t tmp_b[16], tmp_par[16];
-                    uint32_t tmp_rk[16]; float tmp_cf[16]; int is_tr = 0;
                     int got = 0;
                     if (a->local_sc || g_suffix) {
-                        got = pick_suffix_draft(a->local_sc, g_suffix, a->hist, a->n_hist,
-                                                cap, cap + 1, 3, 1.15f, 0, tmp_b, tmp_par, tmp_rk, tmp_cf, &is_tr);
+                        ink_tree_node pool[32];
+                        if (g_suffix) pthread_mutex_lock(&g_suffix_mu);
+                        int nn = ink_suffix_draft_tree(a->local_sc, g_suffix, a->hist, a->n_hist,
+                                                       cap, cap + 8 < 32 ? cap + 8 : 32, 3, pool);
+                        if (g_suffix) pthread_mutex_unlock(&g_suffix_mu);
+                        int cur = 0;
+                        while (got < cap) {
+                            int nxt = -1;
+                            for (int i = 1; i < nn; i++) {
+                                if (pool[i].parent == cur && pool[i].rank == 0) { nxt = i; break; }
+                            }
+                            if (nxt < 0) break;
+                            drafts[k][got] = pool[nxt].token;
+                            draft_q[k][got] = pool[nxt].cum_q;
+                            got++;
+                            cur = nxt;
+                        }
                     } else if (a->hist) {
-                        got = lookup_draft(a->hist, a->n_hist, cap, tmp_b + 1, 3);
+                        got = lookup_draft(a->hist, a->n_hist, cap, drafts[k], 3);
+                        float cq = 1.0f;
+                        for (int d = 0; d < got; d++) { cq *= 0.78f; draft_q[k][d] = cq; }
                     }
                     if (got > 0 && j->gram) {
                         ink_grammar *tg = ink_grammar_clone(j->gram);
                         for (int d = 0; d < got; d++) {
-                            if (ink_grammar_advance(tg, tmp_b[1 + d]) != 0) { got = d; break; }
+                            if (ink_grammar_advance(tg, drafts[k][d]) != 0) { got = d; break; }
                         }
                         ink_grammar_free(tg);
                     }
                     nd_want[k] = got;
-                    for (int d = 0; d < got; d++) drafts[k][d] = tmp_b[1 + d];
                 }
-                // Fair round-robin allocation of up to `budget` draft tokens across active slots.
-                // Only engage speculative verify when total drafted >= n_dec (worth the extra batch cost).
-                int rem = budget, tot_d = 0;
-                for (int progressed = 1; rem > 0 && progressed; ) {
-                    progressed = 0;
-                    for (int k = 0; k < n_dec && rem > 0; k++) {
-                        if (nd_use[k] < nd_want[k]) {
-                            nd_use[k]++;
-                            rem--;
-                            tot_d++;
-                            progressed = 1;
+                // Greedy marginal-gain allocation across all active slots using true multi-slot batch cost:
+                //   rate = ((n_dec + sum(cum_q)) / n_dec) / ((1 + extra[n_dec + d]) / (1 + extra[n_dec]))
+                // Only engage speculative verify when expected aggregate throughput beats plain n_dec batching.
+                int cur_idx[16] = {0}, pick_slot[16];
+                float base_cost = 1.0f + g_cal.extra[n_dec];
+                float tot_gain = 0.f, best_rate = 1.04f;
+                int best_d = 0;
+                for (int d = 1; d <= budget; d++) {
+                    int bk = -1;
+                    float bq = -1.f;
+                    for (int k = 0; k < n_dec; k++) {
+                        if (cur_idx[k] < nd_want[k] && draft_q[k][cur_idx[k]] > bq) {
+                            bq = draft_q[k][cur_idx[k]];
+                            bk = k;
                         }
                     }
+                    if (bk < 0) break;
+                    pick_slot[d - 1] = bk;
+                    cur_idx[bk]++;
+                    tot_gain += bq;
+                    float new_cost = 1.0f + g_cal.extra[n_dec + d];
+                    float rate = (((float)n_dec + tot_gain) / (float)n_dec) * (base_cost / new_cost);
+                    if (rate > best_rate) { best_rate = rate; best_d = d; }
                 }
-                any_draft = tot_d >= n_dec;
+                if (best_d > 0) {
+                    for (int i = 0; i < best_d; i++) nd_use[pick_slot[i]]++;
+                    any_draft = 1;
+                }
             }
             char err[512] = "";
             if (any_draft) {
@@ -1519,9 +1563,17 @@ static void *sched_thread(void *arg) {
                     for (int d = 0; d < nd_use[k]; d++) flat_toks[total_L++] = drafts[k][d];
                     lens[k] = 1 + nd_use[k];
                 }
+                double ft0 = now_s();
                 if (ink_forward_batch(ss, flat_toks, lens, n_dec, err, sizeof err)) {
                     for (int k = 0; k < n_dec; k++) slot_retire(dec[k], -1, err);
                 } else {
+                    double ft_ms = (now_s() - ft0) * 1e3;
+                    if (total_L <= 16 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
+                        double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
+                        if (obs < 0.05) obs = 0.05;
+                        if (obs > 9.0) obs = 9.0;
+                        g_cal.extra[total_L] = 0.80f * g_cal.extra[total_L] + 0.20f * (float)obs;
+                    }
                     for (int k = 0; k < n_dec; k++) {
                         active_slot *a = dec[k];
                         req_job *j = a->job;
@@ -1560,15 +1612,30 @@ static void *sched_thread(void *arg) {
                         slot_emit(a, a->next);
                     }
                 }
-            } else if (ink_decode_batch(ss, root_toks, n_dec, err, sizeof err)) {
-                for (int k = 0; k < n_dec; k++) slot_retire(dec[k], -1, err);
             } else {
-                for (int k = 0; k < n_dec; k++) {
-                    active_slot *a = dec[k];
-                    a->job->st.passes++;
-                    a->job->st.batched_steps++;
-                    a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), a->job->gram);
-                    slot_emit(a, a->next);
+                double bt0 = now_s();
+                if (ink_decode_batch(ss, root_toks, n_dec, err, sizeof err)) {
+                    for (int k = 0; k < n_dec; k++) slot_retire(dec[k], -1, err);
+                } else {
+                    double bt_ms = (now_s() - bt0) * 1e3;
+                    if (n_dec <= 16) {
+                        if (g_cal.have_dec_ms == 0) {
+                            g_cal.dec_ms_ema = bt_ms / (1.0 + g_cal.extra[n_dec]);
+                            g_cal.have_dec_ms = 2;
+                        } else if (g_cal.have_dec_ms == 1 && g_cal.dec_ms_ema > 0.1) {
+                            double obs = bt_ms / g_cal.dec_ms_ema - 1.0;
+                            if (obs < 0.05) obs = 0.05;
+                            if (obs > 9.0) obs = 9.0;
+                            g_cal.extra[n_dec] = 0.80f * g_cal.extra[n_dec] + 0.20f * (float)obs;
+                        }
+                    }
+                    for (int k = 0; k < n_dec; k++) {
+                        active_slot *a = dec[k];
+                        a->job->st.passes++;
+                        a->job->st.batched_steps++;
+                        a->next = sample_or_accept(ink_logits(a->s), &a->job->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), a->job->gram);
+                        slot_emit(a, a->next);
+                    }
                 }
             }
         }
@@ -2200,6 +2267,7 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     ink_model_opts mopts = { cfg->dense_bits, cfg->auto_pack, NULL };
     g_model = ink_model_open_ex(path, &mopts, eb, el);
     if (!g_model) goto fail;
+    spec_cal_init(g_model);
     if (cfg->dspark_path) {
         g_drafter = ink_drafter_open(g_model, cfg->dspark_path, eb, el);
         if (!g_drafter) goto fail;

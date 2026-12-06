@@ -143,10 +143,27 @@ Metal 4.1 native encoding (`MTL4CommandQueue`), `INKX0002` repacking, 2-bit shor
 | Decode 0-ctx, `INKX2 --dense q6` (no shortlist / shortlist) | — | **31.7 / 32.0 tok/s** → **33.8 / 34.2 tok/s** (`29.55 / 29.21 ms`) |
 | Decode 0-ctx, on-the-fly `--dense q4` + shortlist | — | **35.6 / 36.1 tok/s** (`28.05 / 27.72 ms`) |
 | Decode at 4K context (`INKX2 --dense q6` + shortlist) | 24.1 tok/s wall (raw) | **30.5 / 30.8 tok/s** (`32.78 / 32.45 ms`) |
+| Decode at 16K context: dense / Quest `--kv-sparse 32` | — | **28.7 / 30.7 tok/s wall** (`29.0 / 31.0 GPU`, `.inkkv` load `44–157 ms`) |
+| Decode at 32K context: dense / `--kv-sparse 64` / `32` | — | **26.6 / 29.8 / 30.6 tok/s wall** (`+15%`, `.inkkv` load `72–272 ms`) |
 | Batched forward, 4 / 8 tokens per pass (`INKX2 --dense q6` + shortlist) | 57.8 / 63.1 tok/s (`68.8 / 126.4 ms`) | **61.4 / 66.8 tok/s** (`64.77 / 119.44 ms/pass` GPU) |
 | Prefill 1K tokens, exact (default) / fast | 93 / 228 tok/s GPU (`11.1 s` / `4.65 s`) | **216 / 237 tok/s GPU** (**`4.90 s` wall — 2.32× faster exact!**) |
 | Short prompt (33 tokens) TTFT, exact | 1,448 ms GPU (`23 tok/s`) | **605 ms GPU** (`55 tok/s`, **2.39× faster**) |
 | Code 128 tokens (`INKX2 --dense q6`): plain / `--suffix` / `--dspark` | 26.2 / — / 41.1 tok/s GPU | **33.8** / **57.8** (`4.41 tok/pass`) / **54.3 tok/s GPU** (`13.23 ms` draft) |
 | `INK_RAM_MB=6144` decode 0-ctx (`5.95 GiB` `phys_footprint`) | 19.9 tok/s wall (raw) | **21.4 tok/s wall** (`31.3 tok/s` GPU, `--dense q6` + shortlist) |
 
-Comparing a base 10-core M4 (~120 GB/s) against a 40-core M5 Max (~546 GB/s): decode scales slightly better than raw memory bandwidth (**33.8 tok/s** on ~120 GB/s vs **124.1 tok/s** on ~546 GB/s = **0.27× speed on ~0.22× bandwidth**), while on prefill auto-selecting exact FP32 (`simdgroup_float8x8` + 4-SG `pf_attn2_f32`) on non-`Apple10` GPUs lifts exact 1K prefill from **93 → 216 tok/s** (within 9% of `INK_PF=fast`'s 237 tok/s with full FP32 precision).
+### `ink-server` concurrent batching, speculation & SSD streaming (Apple M4, `IQ2_M`, `INKX2 --dense q6`)
+
+Measured end-to-end over HTTP on Apple M4 (`temperature=0`, 100% character-for-character identical output across plain, `--suffix`, `--seed-dir`, `--dspark`, and `INK_RAM_MB=6144`):
+
+| Concurrent streams (`N`, 128 tok/stream) | Plain warm (cold) | Plain per-stream (warm) | `--suffix` warm (cold) | `--suffix` per-stream (warm) |
+|---|---|---|---|---|
+| `N = 1` (serial) | **33.2 tok/s** (29.6 cold) | 33.2 tok/s | — | — |
+| `N = 2` | **43.9 tok/s** (40.3 cold) | 21.9 tok/s | **65.6 tok/s** (+49%, 37.8 cold) | **32.8 tok/s** |
+| `N = 4` | **56.9 tok/s** (50.9 cold) | 14.2 tok/s | **63.7 tok/s** (+12%, 49.6 cold) | **15.9 tok/s** |
+| `N = 8` | **63.0 tok/s** (56.0 cold) | 7.9 tok/s | **61.9 tok/s** (55.8 cold) | 7.7 tok/s |
+| `N = 4` (`INK_RAM_MB=6144` SSD streaming) | **38.2 tok/s** (31.6 cold) | 9.6 tok/s | — | — |
+
+- **Single-slot `ink-server` (`IQ2_M` `INKX2 --dense q6`, warmed, 100% exact):**
+  - **Code refactor / edit (200–220 tok):** plain `30.8–33.1 tok/s` decode → **`--suffix` `35.4–37.3 tok/s`** (`+13–15%`, 78–85% acc), `--dspark` `34.2–35.8 tok/s` (70–76% acc). `--seed-dir Sources/Ink` indexes 10 files (393K tokens) into the 256K rolling suffix cache in **0.10 s**.
+  - **Structured JSON schema (`response_format`, valid JSON):** plain `25.8` HTTP tok/s → **`--dspark` `30.6` HTTP tok/s** (`+19%` on 182-tok schema).
+- **M4 scaling takeaway:** Comparing a base 10-core M4 (~120 GB/s) against a 40-core M5 Max (~546 GB/s), decode scales slightly better than raw memory bandwidth (**33.8 tok/s** on ~120 GB/s vs **124.1 tok/s** on ~546 GB/s = **0.27× speed on ~0.22× bandwidth**), while auto-selecting exact FP32 (`simdgroup_float8x8` + 4-SG `pf_attn2_f32`) on non-`Apple10` GPUs lifts exact 1K prefill from **93 → 216 tok/s** (within 9% of `INK_PF=fast`'s 237 tok/s with full FP32 precision). Because M4's 10-core GPU saturates around `~65 tok/s` aggregate (`batch-8 = 66.8 tok/s`, `N=8` server = `63.0 tok/s`, warm `N=2 --suffix` = `65.6 tok/s`), hardware-calibrated `extra[]` cost curves (`!has_neural_accel`) and multi-slot marginal-rate gating prevent cold-request over-drafting while letting 2 concurrent warm users each run at full single-stream speed (**32.8 tok/s/stream**).
