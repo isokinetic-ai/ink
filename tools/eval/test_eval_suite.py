@@ -634,6 +634,72 @@ return 'wrote incident.json';
             self.assertTrue(grpo_row["has_learning_signal"])
             self.assertEqual(len(grpo_row["rollouts"]), 2)
 
+    def test_overnight_dry_run_and_split_guard(self):
+        # Valid disjoint dry-run
+        ok = subprocess.run(
+            [sys.executable, str(EVAL_DIR / "overnight_loop.py"), "--dry-run", "--rounds", "2"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+        self.assertIn("Round 1: explore SWE-bench test[0:12]", ok.stdout)
+        self.assertIn("Round 2: explore SWE-bench test[12:24]", ok.stdout)
+
+        # Overlapping train/val on same split must be rejected!
+        bad = subprocess.run(
+            [
+                sys.executable,
+                str(EVAL_DIR / "overnight_loop.py"),
+                "--dry-run",
+                "--val-split",
+                "dev",
+                "--train-split",
+                "dev",
+                "--val-offset",
+                "0",
+                "--val-tasks",
+                "10",
+                "--train-offset",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("overlap", bad.stderr.lower())
+
+    def test_train_mlx_chat_template_and_assistant_masking(self):
+        from train_mlx_lora import encode_ink_trajectory, pack_window
+
+        class DummyTok:
+            def encode(self, s, add_special_tokens=False):
+                return [100 + (ord(c) % 50) for c in s[:8]] or [100]
+
+        sp = {k: 200000 + i for i, k in enumerate(["user", "model", "system", "tool", "text", "think", "end", "eos", "xml", "tooljson"])}
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "fix bug"},
+            {
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "eval_js", "arguments": '{"code":"1+1"}'}}],
+            },
+            {"role": "tool", "name": "eval_js", "tool_call_id": "c1", "content": "2"},
+            {"role": "assistant", "content": "done"},
+        ]
+        toks, mask = encode_ink_trajectory(DummyTok(), sp, msgs, tools=[{"type": "function", "function": {"name": "eval_js"}}])
+        self.assertEqual(len(toks), len(mask))
+        # System/user/tool tokens masked (0); assistant thinking, tool_call, final content, eos trained (1)
+        self.assertGreater(sum(mask), 0)
+        self.assertLess(sum(mask), len(mask))
+        # Window packing preserves prefix + tail for long sequences
+        wins = pack_window(toks * 5, mask * 5, max_seq_len=60, prefix_keep=15)
+        self.assertTrue(len(wins) >= 1)
+        self.assertLessEqual(len(wins[0][0]), 60)
+        self.assertEqual(sum(wins[0][1][:15]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

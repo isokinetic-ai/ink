@@ -149,28 +149,55 @@ python3 tools/eval/analyze_traces.py eval_runs/<base_run> --compare eval_runs/<l
 
 ---
 
-## 4. Exporting Traces for Colab / Local M5 Max LoRA Training
+## 4. Local Overnight LoRA Training Loop (`overnight_loop.py` + `train_mlx_lora.py`)
 
+You can run the full **collect → curate → train MLX QLoRA → export `.gguf` → validate (held-out SWE-bench + Automation gate) → KEEP/DISCARD** loop locally overnight on a 64–128 GB Apple Silicon Mac—zero cloud GPUs required.
+
+### How Local MLX QLoRA Training Works
+- [`train_mlx_lora.py`](train_mlx_lora.py) loads the cached `mlx-community/Inkling-2-Mini-oQ4e-mtp` model (under `~/.omlx/models/`) via `oMLX`'s `inkling2` MLX runtime (`mlx` on Metal GPU), attaches separate `r=16` LoRAs across all 24 layers × 6 dense attention projections (`attn_q`, `attn_k`, `attn_v`, `attn_rel`, `attn_gate`, `attn_output` — 144 dense pairs, ~19.6 MB), trains with exact `ink-server` chat-template tokenization + assistant-only loss masking + gradient checkpointing, and writes BOTH a native `ink` `.gguf` LoRA (loads in `0.00s` as `Q8-t32`) and an HF PEFT directory.
+- [`overnight_loop.py`](overnight_loop.py) manages `ink-server` automatically: starts it with your deployment settings (`INK_PF=fast`, `INK_KV=q4`, `--kv-sparse 32`, `--suffix`, `--dspark`) for exploration & validation, stops it cleanly before MLX training so MLX gets full unified RAM, enforces strict disjoint train (`test` split) vs. held-out validation (`dev` split + 6-task automation non-regression gate), and writes a live `OVERNIGHT_REPORT.md` + `best_lora.gguf`.
+
+### Kick Off an Overnight Run (M5 Max 128 GB)
+Stop any manual `ink-server` first so the orchestrator has full GPU/RAM, preview the plan with `--dry-run`, then launch:
 ```bash
-# 1. Rejection-sampling SFT dataset (all passing episodes -> OpenAI/TRL ChatML + tool calls):
+# Preview splits & rounds (verifies zero train/val overlap):
+python3 tools/eval/overnight_loop.py --dry-run --rounds 3 --train-tasks 12 --rollouts 4 --val-tasks 10
+
+# Run overnight (seed with any existing winning eval_runs if desired; resumable with --resume):
+python3 tools/eval/overnight_loop.py \
+    --model models/Inkling-2-Mini-AD-IQ2_M.gguf \
+    --dspark models/dspark-Inkling-2-Mini-Q8_0.gguf \
+    --rounds 3 \
+    --train-tasks 12 --rollouts 4 --train-temp 0.6 \
+    --val-tasks 10 --workers 4 --ctx 65536 \
+    --train-steps 40 --grad-accum 4 --lr 5e-5 --max-seq-len 2048 \
+    --reopt-prompt
+```
+
+### Standalone Local MLX LoRA Training (or Colab Export)
+```bash
+# 1. Export traces to SFT / GRPO / DPO JSONL:
 python3 tools/eval/export_training.py eval_runs/<run_dir> \
     --format sft --min-reward 1.0 --dedup-best \
     --out training_data/sft.jsonl
 
-# 2. GRPO grouped rollouts with per-group normalized advantages:
 python3 tools/eval/export_training.py eval_runs/<rl_rollouts> \
     --format grpo --out training_data/grpo.jsonl
 
-# 3. DPO (chosen, rejected) trajectory pairs:
 python3 tools/eval/export_training.py eval_runs/<rl_rollouts> \
     --format dpo --margin 0.3 --out training_data/dpo.jsonl
-```
 
-Train a PEFT LoRA adapter on Google Colab (TRL `SFTTrainer` / `DPOTrainer` / `GRPOTrainer`) or locally on Apple Silicon, convert it to `ink`'s Q8-t32 LoRA format, and A/B test it side by side on the same `ink-server`:
-```bash
+# 2a. Train locally on M5 Max (exports native ink .gguf directly):
+/opt/homebrew/Cellar/omlx/0.8.2/libexec/bin/python3.11 tools/eval/train_mlx_lora.py \
+    --data training_data/sft.jsonl --out models/harness-v1.gguf \
+    --peft-out training_data/peft_v1 --steps 40 --grad-accum 4 --rank 16
+
+# 2b. Or train HF PEFT LoRA on Google Colab (Unsloth / TRL) and convert:
 python3 tools/convert_lora.py /path/to/hf_peft_lora -o models/harness-v1.gguf
+
+# 3. Serve & A/B compare base vs LoRA:
 .build/release/ink-server models/Inkling-2-Mini-AD-IQ2_M.gguf \
-    --port 8080 --ctx 32768 --slots 4 --suffix --lora v1=models/harness-v1.gguf
+    --port 8080 --ctx 65536 --slots 4 --suffix --lora v1=models/harness-v1.gguf
 
 python3 tools/eval/run_eval.py --suite automation --lora v1 --workers 4
 python3 tools/eval/analyze_traces.py eval_runs/<base_run> --compare eval_runs/<v1_run>
