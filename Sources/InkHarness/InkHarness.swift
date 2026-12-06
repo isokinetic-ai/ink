@@ -187,6 +187,8 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         var totalGenSeconds = 0.0
         var toolCallsCount = 0
         var toolErrorsCount = 0
+        var lengthNudges = 0
+        let maxLengthNudges = 2
         var exitReason = "max_turns"
         var capturedError: Error? = nil
 
@@ -213,6 +215,36 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             totalGenSeconds += resp.metrics.elapsedSeconds
             peakContextTokens = max(peakContextTokens, resp.metrics.promptTokens + resp.metrics.completionTokens)
 
+            if resp.toolCalls.isEmpty && resp.finishReason == "length" && resp.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                turnTraces.append(HarnessTurnTrace(
+                    turn: turn,
+                    promptTokens: resp.metrics.promptTokens,
+                    cachedTokens: resp.metrics.cachedTokens,
+                    completionTokens: resp.metrics.completionTokens,
+                    elapsedSeconds: resp.metrics.elapsedSeconds,
+                    tokensPerSecond: resp.metrics.tokensPerSecond,
+                    finishReason: resp.finishReason,
+                    reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
+                    content: nil,
+                    toolResults: []
+                ))
+                if lengthNudges < maxLengthNudges && turn < configuration.maxTurns {
+                    lengthNudges += 1
+                    let nudge = ChatMessage(
+                        role: "user",
+                        content: "Your previous response hit the token limit during reasoning before calling `eval_js` or answering. Keep reasoning very brief, prune stale turns via `transcript.replace`/`transcript.prune` if context is high, and immediately emit your next `eval_js` tool call or final answer."
+                    )
+                    msgLock.withLock {
+                        messages.append(nudge)
+                        fullMessages.append(nudge)
+                    }
+                    continue
+                }
+                exitReason = "length_truncated"
+                onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
+                break
+            }
+
             let assistantMsg = ChatMessage(
                 role: "assistant",
                 content: resp.content.isEmpty && !resp.toolCalls.isEmpty ? nil : resp.content,
@@ -226,7 +258,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
 
             if resp.toolCalls.isEmpty {
                 lastAnswer = resp.content
-                exitReason = "completed"
+                exitReason = resp.finishReason == "length" ? "length_truncated" : "completed"
                 turnTraces.append(HarnessTurnTrace(
                     turn: turn,
                     promptTokens: resp.metrics.promptTokens,
@@ -340,34 +372,34 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         return trace
     }
 
-    // MARK: - Minimalist FreeHand + Code Mode Prompt (~200 words)
+    // MARK: - Minimalist FreeHand + Code Mode Prompt (~220 words)
 
     private func buildSystemPrompt() -> String {
         var lines: [String] = [
             "You are a coding and automation assistant operating in workspace: \(configuration.workspaceRoot.path).",
-            "You have one tool: `eval_js({ code })`, which runs JavaScript inside a persistent, sandboxed JavaScriptCore VM.",
-            "Combine multiple reads, searches, filtering, or edits inside a single `eval_js` call and `return` a concise result. Store cross-turn variables on `state`.",
+            "You have one tool: `eval_js({ code })`, executing JavaScript in a sandboxed JavaScriptCore VM.",
+            "Batch related reads, searches, filtering, or edits inside one `eval_js` call and return only the concise slice you need. Use JS template literals (`...`) for multiline strings or shell commands to avoid quote-escaping errors. Store cross-turn data on `state`.",
             "",
             "Injected globals:",
             "- `fs`: `read(path, startLine?, endLine?) -> {content, totalLines, ...}`, `write(path, content)`, `edit(path, oldText, newText, replaceAll?)`, `list(dir?)`, `stat(path)`, `remove(path)` (jailed to workspace).",
             "- `search`: `glob(pattern) -> string[]`, `grep(pattern, pathOrGlob?, maxResults?) -> [{file, line, text}]`.",
-            "- `transcript`: `list()`, `get(i)`, `replace(i, summary)`, `prune(indices)` to compress or drop stale turns when context grows.",
-            "- `suffix`: `seed(pathsOrText)`, `stats()` to index relevant files into the server's Suffix Tree for faster speculative decoding when `tok/s` drops.",
-            "- `state`: persistent object surviving across `eval_js` calls; `console`: `log(...)`, `warn(...)`, `error(...)`."
+            "- `transcript`: `list()`, `get(i)`, `replace(i, summary)`, `prune(indices)` to compress or drop stale turns.",
+            "- `suffix`: `seed(pathsOrText)`, `stats()` to index key files for faster speculative decoding.",
+            "- `state`: persistent object across turns; `console`: `log(...)`, `warn(...)`, `error(...)`."
         ]
         if configuration.allowExec {
             switch configuration.shellBackend {
             case .local:
                 lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` runs a workspace-scoped shell command.")
             case .appleContainer(_, let workdir, _, _, _):
-                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` runs a shell command inside the Linux container at `\(workdir)` (synced with workspace files).")
+                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` runs a shell command inside the Linux container at `\(workdir)` (synced with workspace files; `fs` maps `\(workdir)` to workspace root).")
             }
         }
         for cap in configuration.customCapabilities {
             lines.append("- `\(cap.name)`: \(cap.summary)")
         }
         lines.append("")
-        lines.append("After each tool result, a `[meter: ...]` line reports context usage and decode speed (`tok/s`). Manage context and suffix seeding autonomously.")
+        lines.append("After each tool result, `[meter: ...]` reports context usage and `tok/s`. Keep reasoning brief and action-oriented; when `ctx` exceeds ~40%, compress old verbose tool outputs with `transcript.replace`/`transcript.prune`, and call `suffix.seed([paths])` on key files you are editing.")
         if let extra = configuration.extraSystemPrompt, !extra.isEmpty {
             lines.append("")
             lines.append(extra)

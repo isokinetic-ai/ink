@@ -152,14 +152,23 @@ def load_swebench_tasks(
 
         problem = str(row.get("problem_statement", "")).strip()
         prompt = (
-            f"Resolve the following issue in repository `{repo_name}` (checked out at `/testbed`, "
-            "synced directly with your workspace).\n\n"
-            "Instructions:\n"
-            "- Inspect the codebase with `search` / `fs`, reproduce the bug via `sh.run(...)`, "
-            "and make a clean, minimal fix.\n"
-            "- Run the relevant existing tests via `sh.run(...)` to verify your fix and check for regressions.\n"
-            "- Leave your changes uncommitted in the working tree (do not commit or revert your fix).\n\n"
-            f"## Issue Description\n\n{problem}"
+            f"<pr_description>\n"
+            f"Consider the following issue in repository `{repo_name}` (checked out at `/testbed`):\n\n"
+            f"{problem}\n"
+            f"</pr_description>\n\n"
+            f"<instructions>\n"
+            f"Fix the issue described above in a clean, general way consistent with the codebase.\n\n"
+            f"Important boundaries:\n"
+            f"- MODIFY only regular non-test source files in `/testbed` (leave your fix uncommitted in the working tree).\n"
+            f"- DO NOT modify existing test files or build/packaging configs (`pyproject.toml`, `setup.cfg`, etc.).\n"
+            f"- `fs` is jailed to `/testbed`; if you create a temporary reproduction script, place it inside `/testbed` and remove it before finishing.\n\n"
+            f"Recommended workflow:\n"
+            f"1. Locate relevant files with `search.grep`/`search.glob` and read targeted line ranges with `fs.read(path, startLine, endLine)`. Call `suffix.seed([paths])` once you identify the key files.\n"
+            f"2. Reproduce the bug via `sh.run(...)` (use JS template literals for multiline commands/Python snippets).\n"
+            f"3. Apply a minimal, general fix using `fs.edit(...)`.\n"
+            f"4. Re-run your reproduction and the relevant existing tests via `sh.run(...)` to verify the fix and check for regressions.\n"
+            f"5. Run `sh.run('git status && git diff')` before giving your final answer to verify only intended source changes remain.\n"
+            f"</instructions>"
         )
         tasks.append(
             TaskSpec(
@@ -233,13 +242,12 @@ def build_test_command(repo: str, test_patch: str, fail_to_pass: list[str], pass
         return "sympy", f"PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' bin/test -C --verbose {targets}"
 
     # Default: pytest with -rA so every PASSED/FAILED/ERROR line is emitted cleanly.
+    # Omit `--no-header` because older SWE-bench repos ship pytest 3.x/4.x which reject it.
     targets = " ".join(test_files) if test_files else ""
     extra = ""
     if r == "sphinx-doc/sphinx":
         extra = "-o addopts=''"
-    elif r == "pytest-dev/pytest":
-        extra = "-rA"
-    return "pytest", f"pytest --no-header --color=no -rA --tb=short -p no:cacheprovider {extra} {targets}".strip()
+    return "pytest", f"pytest --color=no -rA --tb=short -p no:cacheprovider {extra} {targets}".strip()
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -366,6 +374,11 @@ def run_swebench_task(
             mount_mode = "DIRECT_VIRTIOFS_MOUNT"
             host_repo_dir = vm.host_repo_dir
 
+            # Capture any pre-existing dirty diff baked into the base container image
+            # (e.g., setuptools pin in pyproject.toml on some Epoch images) so we don't
+            # mistake an untouched repo for an agent patch.
+            baseline_diff = vm.exec("git diff", workdir="/testbed", timeout=30.0).stdout
+
             # Run InkHarness natively on macOS with `sh.run` proxied into the Apple microVM
             rc, _stdout, stderr, trace_data = invoke_ink(
                 task,
@@ -380,7 +393,8 @@ def run_swebench_task(
 
             # Capture the agent's git diff inside the VM
             diff_res = vm.exec("git diff", workdir="/testbed", timeout=30.0)
-            model_patch = diff_res.stdout
+            raw_patch = diff_res.stdout
+            model_patch = "" if raw_patch.strip() == baseline_diff.strip() else raw_patch
             (task_dir / "model.patch").write_text(model_patch, encoding="utf-8")
 
             # Apply official test_patch and run test verification

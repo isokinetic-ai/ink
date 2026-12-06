@@ -59,6 +59,8 @@ def classify_failure(rec: dict[str, Any], trace: Optional[dict[str, Any]]) -> st
             return "empty_patch"
 
     summ = (trace or {}).get("summary") or rec.get("harness_summary") or {}
+    if summ.get("exit_reason") == "length_truncated":
+        return "length_truncated"
     if summ.get("exit_reason") == "max_turns":
         return "hit_max_turns"
     if summ.get("exit_reason") == "error":

@@ -101,8 +101,9 @@ class MockOpenAIServer:
                     self.wfile.write(_make_sse_chunk({"tool_calls": turn_resp["tool_calls"]}))
                     self.wfile.write(_make_sse_chunk({}, finish_reason="tool_calls", usage=usage))
                 else:
-                    self.wfile.write(_make_sse_chunk({"content": turn_resp.get("content", "done")}))
-                    self.wfile.write(_make_sse_chunk({}, finish_reason="stop", usage=usage))
+                    if turn_resp.get("content", "done"):
+                        self.wfile.write(_make_sse_chunk({"content": turn_resp.get("content", "done")}))
+                    self.wfile.write(_make_sse_chunk({}, finish_reason=turn_resp.get("finish_reason", "stop"), usage=usage))
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
 
@@ -297,6 +298,10 @@ exit 0
                             }
                         ],
                     }
+                if step["n"] == 4:
+                    # Simulate hitting max_tokens inside reasoning with no tool call or content:
+                    # InkHarness should inject a recovery nudge instead of aborting as "completed".
+                    return {"reasoning": "long reasoning...", "content": "", "finish_reason": "length"}
                 return {"content": "All checks succeeded."}
 
             trace_out = td_path / "trace.json"
@@ -340,7 +345,9 @@ exit 0
             tr = json.loads(trace_out.read_text(encoding="utf-8"))
             self.assertEqual(tr["task_id"], "smoke_test_1")
             self.assertEqual(tr["shell_backend"], "apple-container:ink-test-vm@/testbed")
-            self.assertEqual(tr["summary"]["total_turns"], 4)
+            self.assertEqual(tr["summary"]["total_turns"], 5)
+            self.assertEqual(tr["summary"]["exit_reason"], "completed")
+            self.assertEqual(tr["turns"][3]["finish_reason"], "length")
             self.assertEqual(tr["summary"]["suffix_seed_count"], 1)
             self.assertEqual(tr["summary"]["transcript_ops_count"], 1)
             self.assertEqual(tr["summary"]["shell_calls_count"], 1)
