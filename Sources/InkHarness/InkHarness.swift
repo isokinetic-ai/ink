@@ -17,6 +17,7 @@ public struct InkHarnessConfiguration: Sendable {
     public var maxTurns: Int
     public var evalTimeoutSeconds: Double
     public var maxOutputChars: Int
+    public var systemPromptOverride: String?
     public var extraSystemPrompt: String?
     public var customCapabilities: [InkCapability]
 
@@ -26,7 +27,8 @@ public struct InkHarnessConfiguration: Sendable {
         shellBackend: ShellBackend = .local,
         maxTurns: Int = 24,
         evalTimeoutSeconds: Double? = nil,
-        maxOutputChars: Int = 16_384,
+        maxOutputChars: Int = 8_192,
+        systemPromptOverride: String? = nil,
         extraSystemPrompt: String? = nil,
         customCapabilities: [InkCapability] = []
     ) {
@@ -41,6 +43,7 @@ public struct InkHarnessConfiguration: Sendable {
         self.shellBackend = shellBackend
         self.maxTurns = maxTurns
         self.maxOutputChars = maxOutputChars
+        self.systemPromptOverride = systemPromptOverride
         self.extraSystemPrompt = extraSystemPrompt
         self.customCapabilities = customCapabilities
     }
@@ -245,18 +248,31 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 break
             }
 
+            // Sanitize tool_calls arguments so a malformed JSON string from the model
+            // never causes `ink-server` to return HTTP 400 on the subsequent turn.
+            let safeToolCalls: [ChatToolCall] = resp.toolCalls.map { tc in
+                if let data = tc.arguments.data(using: .utf8),
+                   (try? JSONSerialization.jsonObject(with: data)) != nil {
+                    return tc
+                }
+                let wrappedObj: [String: Any] = ["code": tc.arguments]
+                let safeJSON = (try? JSONSerialization.data(withJSONObject: wrappedObj))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"code\":\"\"}"
+                return ChatToolCall(id: tc.id, name: tc.name, arguments: safeJSON)
+            }
+
             let assistantMsg = ChatMessage(
                 role: "assistant",
-                content: resp.content.isEmpty && !resp.toolCalls.isEmpty ? nil : resp.content,
+                content: resp.content.isEmpty && !safeToolCalls.isEmpty ? nil : resp.content,
                 reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
-                toolCalls: resp.toolCalls.isEmpty ? nil : resp.toolCalls
+                toolCalls: safeToolCalls.isEmpty ? nil : safeToolCalls
             )
             msgLock.withLock {
                 messages.append(assistantMsg)
                 fullMessages.append(assistantMsg)
             }
 
-            if resp.toolCalls.isEmpty {
+            if safeToolCalls.isEmpty {
                 lastAnswer = resp.content
                 exitReason = resp.finishReason == "length" ? "length_truncated" : "completed"
                 turnTraces.append(HarnessTurnTrace(
@@ -276,7 +292,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             }
 
             var toolTraces: [HarnessToolTrace] = []
-            for tc in resp.toolCalls {
+            for tc in safeToolCalls {
                 toolCallsCount += 1
                 let code = extractCode(from: tc)
                 onEvent?(.toolCall(turn: turn, code: code))
@@ -372,34 +388,42 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         return trace
     }
 
-    // MARK: - Minimalist FreeHand + Code Mode Prompt (~220 words)
+    // MARK: - Minimalist FreeHand + Code Mode Prompt (~175 words, autoresearch-optimized)
 
     private func buildSystemPrompt() -> String {
+        if let override = configuration.systemPromptOverride, !override.isEmpty {
+            let expanded = override
+                .replacingOccurrences(of: "{{workspace}}", with: configuration.workspaceRoot.path)
+            if let extra = configuration.extraSystemPrompt, !extra.isEmpty {
+                return expanded + "\n\n" + extra
+            }
+            return expanded
+        }
         var lines: [String] = [
-            "You are a coding and automation assistant operating in workspace: \(configuration.workspaceRoot.path).",
-            "You have one tool: `eval_js({ code })`, executing JavaScript in a sandboxed JavaScriptCore VM.",
-            "Batch related reads, searches, filtering, or edits inside one `eval_js` call and return only the concise slice you need. Use JS template literals (`...`) for multiline strings or shell commands to avoid quote-escaping errors. Store cross-turn data on `state`.",
+            "You are a coding and automation assistant in workspace: \(configuration.workspaceRoot.path).",
+            "Tool: `eval_js({ code })` — runs synchronous JavaScript in a sandboxed JavaScriptCore VM (all globals are synchronous; do not use `.then`/Promises).",
+            "Batch related searches, reads, or edits in one call and return only concise slices. Always use JS backtick template literals (`...`) for multiline strings or shell commands—never put raw newlines inside `'...'` or `\"...\"`. Store cross-turn data on `state`.",
             "",
-            "Injected globals:",
-            "- `fs`: `read(path, startLine?, endLine?) -> {content, totalLines, ...}`, `write(path, content)`, `edit(path, oldText, newText, replaceAll?)`, `list(dir?)`, `stat(path)`, `remove(path)` (jailed to workspace).",
+            "Globals:",
+            "- `fs`: `read(path, startLine?, endLine?) -> {content, totalLines}`, `write(path, content)`, `edit(path, oldText, newText, replaceAll?)`, `list(dir?)`, `stat(path)`, `remove(path)` (jailed to workspace).",
             "- `search`: `glob(pattern) -> string[]`, `grep(pattern, pathOrGlob?, maxResults?) -> [{file, line, text}]`.",
-            "- `transcript`: `list()`, `get(i)`, `replace(i, summary)`, `prune(indices)` to compress or drop stale turns.",
-            "- `suffix`: `seed(pathsOrText)`, `stats()` to index key files for faster speculative decoding.",
-            "- `state`: persistent object across turns; `console`: `log(...)`, `warn(...)`, `error(...)`."
+            "- `transcript`: `list()`, `get(i)`, `replace(i, summary)`, `prune(indices)` — compress stale outputs when `ctx` grows (indices 0–1 are protected).",
+            "- `suffix`: `seed(pathsOrText)`, `stats()` — index key files you are editing.",
+            "- `state`, `console`."
         ]
         if configuration.allowExec {
             switch configuration.shellBackend {
             case .local:
-                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` runs a workspace-scoped shell command.")
+                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` (workspace shell).")
             case .appleContainer(_, let workdir, _, _, _):
-                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` runs a shell command inside the Linux container at `\(workdir)` (synced with workspace files; `fs` maps `\(workdir)` to workspace root).")
+                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` (Linux container at `\(workdir)`; `fs`/`search` map `\(workdir)` to workspace).")
             }
         }
         for cap in configuration.customCapabilities {
             lines.append("- `\(cap.name)`: \(cap.summary)")
         }
         lines.append("")
-        lines.append("After each tool result, `[meter: ...]` reports context usage and `tok/s`. Keep reasoning brief and action-oriented; when `ctx` exceeds ~40%, compress old verbose tool outputs with `transcript.replace`/`transcript.prune`, and call `suffix.seed([paths])` on key files you are editing.")
+        lines.append("Keep reasoning brief and move quickly from reading to editing and running tests. After each tool result, `[meter: ...]` reports `ctx` and `tok/s`.")
         if let extra = configuration.extraSystemPrompt, !extra.isEmpty {
             lines.append("")
             lines.append(extra)
@@ -489,8 +513,9 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     public func replaceEntry(index: Int, summary: String) -> [String: Any] {
         msgLock.lock()
         defer { msgLock.unlock() }
-        guard index > 0 && index < messages.count else {
-            return ["ok": false, "error": "cannot replace system prompt or out-of-range index"]
+        // Protect index 0 (system prompt) and index 1 (initial user task prompt) from accidental loss.
+        guard index > 1 && index < messages.count else {
+            return ["ok": false, "error": "cannot replace system prompt, initial task prompt (index 0–1), or out-of-range index"]
         }
         let oldLen = messages[index].content?.count ?? 0
         messages[index].content = summary
@@ -500,7 +525,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     public func pruneEntries(indices: [Int]) -> [String: Any] {
         msgLock.lock()
         defer { msgLock.unlock() }
-        let unique = Set(indices.filter { $0 > 0 && $0 < messages.count })
+        let unique = Set(indices.filter { $0 > 1 && $0 < messages.count })
         if unique.isEmpty { return ["pruned": 0] }
         messages = messages.enumerated().compactMap { unique.contains($0.offset) ? nil : $0.element }
         return ["pruned": unique.count, "remaining": messages.count]

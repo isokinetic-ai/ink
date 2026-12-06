@@ -275,8 +275,8 @@ exit 0
                         ],
                     }
                 if step["n"] == 2:
-                    # Bare expression without `return` (with trailing semicolon) should return its value directly!
-                    code = "search.grep('beta', '/testbed/hello.txt');"
+                    # Bare expression without `return` (with trailing semicolon) + `/testbed` glob!
+                    code = "({ grep: search.grep('beta', '/testbed/hello.txt'), glob: search.glob('/testbed/*.txt') });"
                     return {
                         "tool_calls": [
                             {
@@ -287,20 +287,36 @@ exit 0
                         ],
                     }
                 if step["n"] == 3:
+                    # Malformed JSON arguments (unterminated string) must be sanitized before next turn so server never 400s!
+                    return {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_3_badjson",
+                                "function": {"name": "eval_js", "arguments": '{"code": "sh.run(\'unterminated'},
+                            }
+                        ],
+                    }
+                if step["n"] == 4:
+                    # Verify every previous tool_call argument sent back in `req["messages"]` is valid JSON!
+                    for m in req.get("messages", []):
+                        for tc in m.get("tool_calls", []) or []:
+                            json.loads(tc["function"]["arguments"])
                     code = (
+                        "const p = transcript.prune([0, 1]);\n"
                         "transcript.replace(3, 'compressed tool result 1');\n"
-                        "return { persisted: state.saved };"
+                        "return { persisted: state.saved, prunedProtected: p.pruned };"
                     )
                     return {
                         "tool_calls": [
                             {
                                 "index": 0,
-                                "id": "call_3",
+                                "id": "call_4",
                                 "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
                             }
                         ],
                     }
-                if step["n"] == 4:
+                if step["n"] == 5:
                     # Simulate hitting max_tokens inside reasoning with no tool call or content:
                     # InkHarness should inject a recovery nudge instead of aborting as "completed".
                     return {"reasoning": "long reasoning...", "content": "", "finish_reason": "length"}
@@ -347,22 +363,25 @@ exit 0
             tr = json.loads(trace_out.read_text(encoding="utf-8"))
             self.assertEqual(tr["task_id"], "smoke_test_1")
             self.assertEqual(tr["shell_backend"], "apple-container:ink-test-vm@/testbed")
-            self.assertEqual(tr["summary"]["total_turns"], 5)
+            self.assertEqual(tr["summary"]["total_turns"], 6)
             self.assertEqual(tr["summary"]["exit_reason"], "completed")
-            self.assertEqual(tr["turns"][3]["finish_reason"], "length")
+            self.assertEqual(tr["turns"][4]["finish_reason"], "length")
             self.assertEqual(tr["summary"]["suffix_seed_count"], 1)
-            self.assertEqual(tr["summary"]["transcript_ops_count"], 1)
+            self.assertEqual(tr["summary"]["transcript_ops_count"], 2)
             self.assertEqual(tr["summary"]["shell_calls_count"], 1)
             t1_val = json.loads(tr["turns"][0]["tool_results"][0]["value"])
             self.assertEqual(t1_val["saved"], 42)
             self.assertIn("FAKE_VM_EXEC_OK", t1_val["shOut"])
             self.assertIn("matched 2 times", t1_val["ambigErr"])
-            # Turn 2: bare expression without `return` should return grep hits directly!
-            t2_hits = json.loads(tr["turns"][1]["tool_results"][0]["value"])
-            self.assertEqual(len(t2_hits), 1)
-            self.assertEqual(t2_hits[0]["line"], 2)
-            t3_val = json.loads(tr["turns"][2]["tool_results"][0]["value"])
-            self.assertEqual(t3_val["persisted"], 42)
+            # Turn 2: bare expression without `return` + `/testbed/*.txt` glob!
+            t2_obj = json.loads(tr["turns"][1]["tool_results"][0]["value"])
+            self.assertEqual(len(t2_obj["grep"]), 1)
+            self.assertEqual(t2_obj["grep"][0]["line"], 2)
+            self.assertEqual(t2_obj["glob"], ["hello.txt"])
+            # Turn 4: persistent state survived malformed turn 3 cleanly & index 0–1 protected from prune
+            t4_val = json.loads(tr["turns"][3]["tool_results"][0]["value"])
+            self.assertEqual(t4_val["persisted"], 42)
+            self.assertEqual(t4_val["prunedProtected"], 0)
             # Active messages should have the replaced summary, while full_messages retains unpruned history
             self.assertEqual(tr["messages"][3]["content"], "compressed tool result 1")
             self.assertNotEqual(tr["full_messages"][3].get("content"), "compressed tool result 1")

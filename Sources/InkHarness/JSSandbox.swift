@@ -334,7 +334,9 @@ public final class JSSandbox: @unchecked Sendable {
             }
             do {
                 try self.fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try content.write(to: url, atomically: true, encoding: .utf8)
+                // Write in-place (atomically: false) so Virtiofs-mounted Linux microVMs keep the
+                // same inode and never hit a transient stale-dentry ENOENT right after an edit.
+                try content.write(to: url, atomically: false, encoding: .utf8)
                 return ["path": self.relativePath(of: url), "bytes": content.utf8.count]
             } catch {
                 self.setError("fs.write failed: \(error.localizedDescription)")
@@ -380,7 +382,7 @@ public final class JSSandbox: @unchecked Sendable {
                 updated = text
             }
             do {
-                try updated.write(to: url, atomically: true, encoding: .utf8)
+                try updated.write(to: url, atomically: false, encoding: .utf8)
                 return ["path": self.relativePath(of: url), "replacements": count]
             } catch {
                 self.setError("fs.edit: write failed: \(error.localizedDescription)")
@@ -511,11 +513,23 @@ public final class JSSandbox: @unchecked Sendable {
 
         let globFn: @convention(block) (String) -> Any = { [weak self] pattern in
             guard let self else { return [] }
+            var normPattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            if case .appleContainer(_, let workdir, _, _, _) = self.shellBackend {
+                let wd = workdir.hasSuffix("/") ? String(workdir.dropLast()) : workdir
+                if normPattern == wd {
+                    normPattern = "*"
+                } else if normPattern.hasPrefix(wd + "/") {
+                    normPattern = String(normPattern.dropFirst(wd.count + 1))
+                }
+            }
+            if normPattern.hasPrefix("./") {
+                normPattern = String(normPattern.dropFirst(2))
+            }
             let files = self.walkWorkspaceFiles(under: self.workspaceRoot)
             var matches: [String] = []
             for f in files {
                 let rel = self.relativePath(of: f)
-                if self.globMatches(pattern: pattern, path: rel) || self.globMatches(pattern: pattern, path: f.lastPathComponent) {
+                if self.globMatches(pattern: normPattern, path: rel) || self.globMatches(pattern: normPattern, path: f.lastPathComponent) {
                     matches.append(rel)
                 }
             }

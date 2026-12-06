@@ -7,10 +7,10 @@ private func printUsage() {
     usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf]
                [--dir WORKSPACE] [--lora NAME] [--lora-scale 1.0] [--model-name inkling-2-mini]
                [--reasoning-effort low] [--temperature 0.0] [--seed INT] [--max-tokens 4096]
-               [--ctx 32768] [--max-turns 24] [--eval-timeout 10]
+               [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
                [--allow-exec] [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
-               [--extra-system TEXT | --extra-system-file PATH]
+               [--system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
                [-p "PROMPT" | --prompt-file PATH]
@@ -39,11 +39,13 @@ struct InkHarnessCLI {
         var contextLimit = 32768
         var maxTurns = 24
         var evalTimeout: Double? = nil
+        var maxOutputChars = 8_192
         var allowExec = false
         var containerName: String? = nil
         var containerWorkdir = "/testbed"
         var containerBin = "container"
         var containerSetup: String? = nil
+        var systemPromptOverride: String? = nil
         var extraSystem: String? = nil
         var tracePath: String? = nil
         var traceJSONLPath: String? = nil
@@ -96,6 +98,9 @@ struct InkHarnessCLI {
             case "--eval-timeout":
                 guard i + 1 < args.count, let v = Double(args[i + 1]) else { printUsage(); exit(2) }
                 evalTimeout = max(1.0, v); i += 2
+            case "--max-output-chars":
+                guard i + 1 < args.count, let v = Int(args[i + 1]) else { printUsage(); exit(2) }
+                maxOutputChars = max(512, v); i += 2
             case "--allow-exec":
                 allowExec = true; i += 1
             case "--container":
@@ -110,6 +115,13 @@ struct InkHarnessCLI {
             case "--container-setup":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 containerSetup = args[i + 1]; i += 2
+            case "--system-prompt-file":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                guard let txt = try? String(contentsOfFile: args[i + 1], encoding: .utf8) else {
+                    stderrPrint("ink: cannot read --system-prompt-file \(args[i + 1])")
+                    exit(2)
+                }
+                systemPromptOverride = txt; i += 2
             case "--extra-system":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 extraSystem = args[i + 1]; i += 2
@@ -172,6 +184,8 @@ struct InkHarnessCLI {
             shellBackend: shellBackend,
             maxTurns: maxTurns,
             evalTimeoutSeconds: evalTimeout,
+            maxOutputChars: maxOutputChars,
+            systemPromptOverride: systemPromptOverride,
             extraSystemPrompt: extraSystem
         )
 

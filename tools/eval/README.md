@@ -93,15 +93,31 @@ python3 tools/eval/run_eval.py --suite automation \
 *(For rubric-only external tasks without a `verify.py`, pass `--judge-url` and `--judge-model`.)*
 
 ### SWE-bench Verified (Dev / Test Split via Apple `container`)
-Use the deterministic `dev` split (~50 tasks) while iterating on harness prompts & LoRA adapters; keep `test` (~450 tasks) held out. Pass `--max-turns 40` for repository-level coding tasks:
+Use the deterministic `dev` split (~50 tasks) while iterating on harness prompts & LoRA adapters; keep `test` (~450 tasks) held out. Pass `--max-turns 40` and match `--ctx` to your `ink-server`:
 ```bash
 # Preview tasks without running:
 python3 tools/eval/run_eval.py --suite swebench --split dev --limit 10 --list
 
-# Run 5 dev tasks across 2 Apple microVMs:
+# Run 5 dev tasks across 4 Apple microVMs (uses autoresearch-optimized minimal prompt & 8K output cap):
 python3 tools/eval/run_eval.py --suite swebench --split dev --limit 5 \
-    --max-turns 40 --workers 2 --server http://127.0.0.1:8080
+    --max-turns 40 --ctx 65536 --workers 4 --server http://127.0.0.1:8080
 ```
+
+### Autoresearch Prompt & Settings Optimizer (`autoresearch.py`)
+Sweep minimal system prompts, SWE-bench instance prompt styles (`minimal` | `concise` | `workflow`), `reasoning_effort`, `--max-output-chars`, sampling settings, or LoRA adapters against a fixed slice and automatically generate `leaderboard.md` + `experiments.jsonl` with `KEEP` / `DISCARD` decisions:
+```bash
+# Built-in minimal-prompt + settings sweep on 5 SWE-bench dev tasks:
+python3 tools/eval/autoresearch.py --suite swebench --split dev --limit 5 \
+    --ctx 65536 --workers 4 --server http://127.0.0.1:8080 --validate-automation
+
+# Custom experiment plan (JSON list of arm dicts) or post-LoRA re-optimization:
+python3 tools/eval/autoresearch.py --plan my_arms.json --lora v1 \
+    --ctx 65536 --workers 4 --server http://127.0.0.1:8080
+```
+
+> **Verified M5 Max Baseline (`IQ2_M` + `INK_KV=q4` + `--kv-sparse 32` + `INK_PF=fast`, greedy `temp=0.0`, `effort=low`, `--max-turns 40`):**
+> - **Autoresearch winner (`minimal` prompt + ~175-word FreeHand system prompt + 6K–8K output cap):** **5/10 (50.0%)** across the first 10 SWE-bench Verified dev tasks (`3/5` on tasks 1–5, `2/5` on held-out tasks 6–10), **3.5% tool error rate** (down from 9.2%), **94.5% KV cache hit**, `0` HTTP errors, `0` length truncations.
+> - **OpenClaw Automation Starter Pack:** **6/6 (100.0%)**, `2.5%` tool error rate, `7.7` mean turns.
 
 ### Combined Suite (Coding + Automation)
 ```bash

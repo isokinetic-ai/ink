@@ -117,6 +117,10 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.extend(["--seed", str(1000 + rollout_idx)])
         if cfg.eval_timeout is not None:
             cmd.extend(["--eval-timeout", str(cfg.eval_timeout)])
+        if cfg.max_output_chars is not None:
+            cmd.extend(["--max-output-chars", str(cfg.max_output_chars)])
+        if cfg.system_prompt_file is not None:
+            cmd.extend(["--system-prompt-file", str(cfg.system_prompt_file)])
         if allow_exec:
             cmd.append("--allow-exec")
         if container_name:
@@ -181,9 +185,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--ctx", type=int, default=32768, help="Server context limit for meter reporting")
     p.add_argument("--max-turns", type=int, default=24, help="Max tool-use turns per episode")
     p.add_argument("--eval-timeout", type=float, default=None, help="Per eval_js call timeout (seconds)")
+    p.add_argument("--max-output-chars", type=int, default=None, help="Max tool output chars before truncation")
     p.add_argument("--episode-timeout", type=float, default=600.0, help="Max wall time per episode (seconds)")
     p.add_argument("--allow-exec", action="store_true", help="Enable local `sh.run` for automation tasks")
+    p.add_argument("--system-prompt-file", type=Path, default=None, help="Override InkHarness system prompt from file")
     p.add_argument("--extra-system", default=None, help="Optional extra system prompt instructions")
+    p.add_argument(
+        "--swebench-prompt-style",
+        choices=["minimal", "concise", "workflow"],
+        default="minimal",
+        help="SWE-bench instance prompt template style (default: minimal)",
+    )
 
     # Parallelism & RL rollouts
     p.add_argument("--workers", type=int, default=2, help="Parallel task workers (match ink-server --slots)")
@@ -247,6 +259,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             limit=args.limit,
             offset=args.offset,
             image_template=args.image_template,
+            prompt_style=args.swebench_prompt_style,
         )
         tasks.extend(swe_tasks)
 
@@ -292,9 +305,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         context_limit=args.ctx,
         max_turns=args.max_turns,
         eval_timeout=args.eval_timeout,
+        max_output_chars=args.max_output_chars,
         episode_timeout=args.episode_timeout,
         allow_exec=args.allow_exec,
         container_bin=args.container_bin,
+        system_prompt_file=args.system_prompt_file.resolve() if args.system_prompt_file else None,
         extra_system=args.extra_system,
     )
 

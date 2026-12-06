@@ -115,6 +115,46 @@ def fetch_swebench_verified(cache_path: Path = DEFAULT_CACHE_PATH) -> list[dict[
     return rows
 
 
+def build_swebench_prompt(repo_name: str, problem: str, style: str = "workflow") -> str:
+    """Format a SWE-bench instance prompt in one of several minimal styles for prompt optimization."""
+    if style == "minimal":
+        return (
+            f"Resolve this issue in `{repo_name}` (checked out at `/testbed`):\n\n"
+            f"{problem}\n\n"
+            "Make a minimal, general fix to regular non-test source files in `/testbed` "
+            "(do not modify tests or build configs, leave changes uncommitted, remove any temporary files, "
+            "and verify with existing tests via `sh.run`)."
+        )
+    if style == "concise":
+        return (
+            f"<issue repo=\"{repo_name}\" dir=\"/testbed\">\n{problem}\n</issue>\n\n"
+            "Fix the root cause in non-test source files under `/testbed` (leave your fix uncommitted; "
+            "do not edit test files or `pyproject.toml`/`setup.cfg`; delete any temp scripts).\n"
+            "Work efficiently: locate the exact lines with `search.grep` + bounded `fs.read(path, start, end)`, "
+            "apply a clean `fs.edit`, and run the relevant unit test file via `sh.run` to verify."
+        )
+    # Default: `workflow` (mini-swe-agent inspired)
+    return (
+        f"<pr_description>\n"
+        f"Consider the following issue in repository `{repo_name}` (checked out at `/testbed`):\n\n"
+        f"{problem}\n"
+        f"</pr_description>\n\n"
+        f"<instructions>\n"
+        f"Fix the issue described above in a clean, general way consistent with the codebase.\n\n"
+        f"Important boundaries:\n"
+        f"- MODIFY only regular non-test source files in `/testbed` (leave your fix uncommitted in the working tree).\n"
+        f"- DO NOT modify existing test files or build/packaging configs (`pyproject.toml`, `setup.cfg`, etc.).\n"
+        f"- `fs` is jailed to `/testbed`; if you create a temporary reproduction script, place it inside `/testbed` and remove it before finishing.\n\n"
+        f"Recommended workflow:\n"
+        f"1. Locate relevant files with `search.grep`/`search.glob` and read targeted line ranges with `fs.read(path, startLine, endLine)`. Call `suffix.seed([paths])` once you identify the key files.\n"
+        f"2. Reproduce the bug via `sh.run(...)` (use JS template literals for multiline commands/Python snippets).\n"
+        f"3. Apply a minimal, general fix using `fs.edit(...)`.\n"
+        f"4. Re-run your reproduction and the relevant existing tests via `sh.run(...)` to verify the fix and check for regressions.\n"
+        f"5. Run `sh.run('git status && git diff')` before giving your final answer to verify only intended source changes remain.\n"
+        f"</instructions>"
+    )
+
+
 def load_swebench_tasks(
     *,
     dataset_path: Optional[Path] = None,
@@ -125,6 +165,7 @@ def load_swebench_tasks(
     limit: Optional[int] = None,
     offset: int = 0,
     image_template: str = DEFAULT_IMAGE_TEMPLATE,
+    prompt_style: str = "workflow",
 ) -> list[TaskSpec]:
     """Load SWE-bench Verified tasks into `TaskSpec` objects."""
     rows: list[dict[str, Any]] = []
@@ -151,25 +192,7 @@ def load_swebench_tasks(
             continue
 
         problem = str(row.get("problem_statement", "")).strip()
-        prompt = (
-            f"<pr_description>\n"
-            f"Consider the following issue in repository `{repo_name}` (checked out at `/testbed`):\n\n"
-            f"{problem}\n"
-            f"</pr_description>\n\n"
-            f"<instructions>\n"
-            f"Fix the issue described above in a clean, general way consistent with the codebase.\n\n"
-            f"Important boundaries:\n"
-            f"- MODIFY only regular non-test source files in `/testbed` (leave your fix uncommitted in the working tree).\n"
-            f"- DO NOT modify existing test files or build/packaging configs (`pyproject.toml`, `setup.cfg`, etc.).\n"
-            f"- `fs` is jailed to `/testbed`; if you create a temporary reproduction script, place it inside `/testbed` and remove it before finishing.\n\n"
-            f"Recommended workflow:\n"
-            f"1. Locate relevant files with `search.grep`/`search.glob` and read targeted line ranges with `fs.read(path, startLine, endLine)`. Call `suffix.seed([paths])` once you identify the key files.\n"
-            f"2. Reproduce the bug via `sh.run(...)` (use JS template literals for multiline commands/Python snippets).\n"
-            f"3. Apply a minimal, general fix using `fs.edit(...)`.\n"
-            f"4. Re-run your reproduction and the relevant existing tests via `sh.run(...)` to verify the fix and check for regressions.\n"
-            f"5. Run `sh.run('git status && git diff')` before giving your final answer to verify only intended source changes remain.\n"
-            f"</instructions>"
-        )
+        prompt = build_swebench_prompt(repo_name, problem, style=prompt_style)
         tasks.append(
             TaskSpec(
                 suite="swebench_verified",
@@ -241,14 +264,19 @@ def build_test_command(repo: str, test_patch: str, fail_to_pass: list[str], pass
         targets = " ".join(test_files) if test_files else ""
         return "sympy", f"PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' bin/test -C --verbose {targets}"
 
-    # Default: pytest with `-v -rA` so BOTH older pytest 3.x/4.x (`path::test PASSED [100%]`)
-    # and newer pytest 5.x+ (`PASSED path::test`) emit unambiguous per-test status lines.
-    # Omit `--no-header` because pytest 3.x/4.x reject it.
+    # Default: pytest with `-v -rA` and auto-detected `--no-header`:
+    #  - pytest 6.x+ supports `--no-header` (matching official SWE-bench; also avoids astropy
+    #    pytest_report_header side-effects on pytest 7.4+ in Epoch arm64 images)
+    #  - pytest 3.x/4.x omits `--no-header` and emits per-test status lines via `-v`.
     targets = " ".join(test_files) if test_files else ""
     extra = ""
     if r == "sphinx-doc/sphinx":
         extra = "-o addopts=''"
-    return "pytest", f"pytest -v --color=no -rA --tb=short -p no:cacheprovider {extra} {targets}".strip()
+    cmd = (
+        f"HDR=''; pytest --help 2>&1 | grep -q -- --no-header && HDR='--no-header'; "
+        f"pytest -v $HDR --color=no -rA --tb=short -p no:cacheprovider {extra} {targets}"
+    ).strip()
+    return "pytest", cmd
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")

@@ -23,9 +23,11 @@ class HarnessRunConfig:
     context_limit: int = 32768
     max_turns: int = 24
     eval_timeout: Optional[float] = None
+    max_output_chars: Optional[int] = None
     episode_timeout: float = 600.0
     allow_exec: bool = False
     container_bin: Optional[str] = None
+    system_prompt_file: Optional[Path] = None
     extra_system: Optional[str] = None
 
 
