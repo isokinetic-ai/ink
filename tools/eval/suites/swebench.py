@@ -241,13 +241,14 @@ def build_test_command(repo: str, test_patch: str, fail_to_pass: list[str], pass
         targets = " ".join(test_files) if test_files else ""
         return "sympy", f"PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' bin/test -C --verbose {targets}"
 
-    # Default: pytest with -rA so every PASSED/FAILED/ERROR line is emitted cleanly.
-    # Omit `--no-header` because older SWE-bench repos ship pytest 3.x/4.x which reject it.
+    # Default: pytest with `-v -rA` so BOTH older pytest 3.x/4.x (`path::test PASSED [100%]`)
+    # and newer pytest 5.x+ (`PASSED path::test`) emit unambiguous per-test status lines.
+    # Omit `--no-header` because pytest 3.x/4.x reject it.
     targets = " ".join(test_files) if test_files else ""
     extra = ""
     if r == "sphinx-doc/sphinx":
         extra = "-o addopts=''"
-    return "pytest", f"pytest --color=no -rA --tb=short -p no:cacheprovider {extra} {targets}".strip()
+    return "pytest", f"pytest -v --color=no -rA --tb=short -p no:cacheprovider {extra} {targets}".strip()
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -258,12 +259,19 @@ def parse_test_status(parser_kind: str, output: str) -> dict[str, str]:
     clean_output = ANSI_RE.sub("", output)
     statuses: dict[str, str] = {}
     if parser_kind == "pytest":
-        for line in clean_output.splitlines():
-            m = re.match(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS|SKIPPED)\s+(.+)$", line.strip())
+        for raw_line in clean_output.splitlines():
+            line = raw_line.strip()
+            # Format 1 (`-rA` summary in pytest 5+): `PASSED path/to/test.py::test_name`
+            m = re.match(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS|SKIPPED)\s+(.+)$", line)
             if m:
                 st, rest = m.group(1), m.group(2).strip()
-                # FAILED/ERROR/SKIPPED lines may append ` - <reason>` after the node ID
                 name = rest.split(" - ", 1)[0].strip() if st in ("FAILED", "ERROR", "XFAIL", "XPASS", "SKIPPED") else rest
+                statuses[name] = "PASSED" if st in ("PASSED", "XFAIL") else st
+                continue
+            # Format 2 (`-v` lines in pytest 3.x–9.x): `path/to/test.py::test_name PASSED [ 50%]`
+            m_v = re.match(r"^(\S+::.+?)\s+(PASSED|FAILED|ERROR|XFAIL|XPASS|SKIPPED)(?:\s+\[\s*\d+%\])?$", line)
+            if m_v:
+                name, st = m_v.group(1).strip(), m_v.group(2)
                 statuses[name] = "PASSED" if st in ("PASSED", "XFAIL") else st
     elif parser_kind == "django":
         # Django unittest verbosity=2 prints either:

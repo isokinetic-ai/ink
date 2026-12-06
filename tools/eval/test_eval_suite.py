@@ -143,14 +143,16 @@ class EvalSuiteTests(unittest.TestCase):
             ],
         )
 
-        # Pytest parser (including ANSI escape codes and parametrized names with spaces)
+        # Pytest parser (ANSI escape codes, spaced params, AND pytest 3.x `-v` format)
         out_py = (
             "\x1b[32mPASSED\x1b[0m tests/test_a.py::\x1b[1mtest_one[0.1 nm]\x1b[0m\n"
             "\x1b[31mFAILED\x1b[0m tests/test_a.py::test_two - AssertionError: boom\n"
+            "astropy/utils/tests/test_introspection.py::test_minversion PASSED [ 50%]\n"
         )
         st_py = parse_test_status("pytest", out_py)
         self.assertEqual(st_py["tests/test_a.py::test_one[0.1 nm]"], "PASSED")
         self.assertEqual(st_py["tests/test_a.py::test_two"], "FAILED")
+        self.assertEqual(st_py["astropy/utils/tests/test_introspection.py::test_minversion"], "PASSED")
 
         # Django parser (single-line AND multi-line docstring format keyed by both id and docstring)
         out_dj = (
