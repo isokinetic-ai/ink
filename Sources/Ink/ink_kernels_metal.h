@@ -276,73 +276,12 @@ inline void iq2_unpack8(uint aux0, uint aux1, uint l, thread float4 &w0, thread 
     w1 = float4(as_type<half4>(g.y ^ m1));
 }
 
-// Exact 256-entry Q2_0 LUT: maps 1 byte (4 x 2-bit) -> half4({-1, 0, 1, 2}) for zero-ALU dequant.
-constant half4 q2_0_lut[256] = {
-    half4(-1.h,-1.h,-1.h,-1.h), half4(0.h,-1.h,-1.h,-1.h), half4(1.h,-1.h,-1.h,-1.h), half4(2.h,-1.h,-1.h,-1.h),
-    half4(-1.h,0.h,-1.h,-1.h), half4(0.h,0.h,-1.h,-1.h), half4(1.h,0.h,-1.h,-1.h), half4(2.h,0.h,-1.h,-1.h),
-    half4(-1.h,1.h,-1.h,-1.h), half4(0.h,1.h,-1.h,-1.h), half4(1.h,1.h,-1.h,-1.h), half4(2.h,1.h,-1.h,-1.h),
-    half4(-1.h,2.h,-1.h,-1.h), half4(0.h,2.h,-1.h,-1.h), half4(1.h,2.h,-1.h,-1.h), half4(2.h,2.h,-1.h,-1.h),
-    half4(-1.h,-1.h,0.h,-1.h), half4(0.h,-1.h,0.h,-1.h), half4(1.h,-1.h,0.h,-1.h), half4(2.h,-1.h,0.h,-1.h),
-    half4(-1.h,0.h,0.h,-1.h), half4(0.h,0.h,0.h,-1.h), half4(1.h,0.h,0.h,-1.h), half4(2.h,0.h,0.h,-1.h),
-    half4(-1.h,1.h,0.h,-1.h), half4(0.h,1.h,0.h,-1.h), half4(1.h,1.h,0.h,-1.h), half4(2.h,1.h,0.h,-1.h),
-    half4(-1.h,2.h,0.h,-1.h), half4(0.h,2.h,0.h,-1.h), half4(1.h,2.h,0.h,-1.h), half4(2.h,2.h,0.h,-1.h),
-    half4(-1.h,-1.h,1.h,-1.h), half4(0.h,-1.h,1.h,-1.h), half4(1.h,-1.h,1.h,-1.h), half4(2.h,-1.h,1.h,-1.h),
-    half4(-1.h,0.h,1.h,-1.h), half4(0.h,0.h,1.h,-1.h), half4(1.h,0.h,1.h,-1.h), half4(2.h,0.h,1.h,-1.h),
-    half4(-1.h,1.h,1.h,-1.h), half4(0.h,1.h,1.h,-1.h), half4(1.h,1.h,1.h,-1.h), half4(2.h,1.h,1.h,-1.h),
-    half4(-1.h,2.h,1.h,-1.h), half4(0.h,2.h,1.h,-1.h), half4(1.h,2.h,1.h,-1.h), half4(2.h,2.h,1.h,-1.h),
-    half4(-1.h,-1.h,2.h,-1.h), half4(0.h,-1.h,2.h,-1.h), half4(1.h,-1.h,2.h,-1.h), half4(2.h,-1.h,2.h,-1.h),
-    half4(-1.h,0.h,2.h,-1.h), half4(0.h,0.h,2.h,-1.h), half4(1.h,0.h,2.h,-1.h), half4(2.h,0.h,2.h,-1.h),
-    half4(-1.h,1.h,2.h,-1.h), half4(0.h,1.h,2.h,-1.h), half4(1.h,1.h,2.h,-1.h), half4(2.h,1.h,2.h,-1.h),
-    half4(-1.h,2.h,2.h,-1.h), half4(0.h,2.h,2.h,-1.h), half4(1.h,2.h,2.h,-1.h), half4(2.h,2.h,2.h,-1.h),
-    half4(-1.h,-1.h,-1.h,0.h), half4(0.h,-1.h,-1.h,0.h), half4(1.h,-1.h,-1.h,0.h), half4(2.h,-1.h,-1.h,0.h),
-    half4(-1.h,0.h,-1.h,0.h), half4(0.h,0.h,-1.h,0.h), half4(1.h,0.h,-1.h,0.h), half4(2.h,0.h,-1.h,0.h),
-    half4(-1.h,1.h,-1.h,0.h), half4(0.h,1.h,-1.h,0.h), half4(1.h,1.h,-1.h,0.h), half4(2.h,1.h,-1.h,0.h),
-    half4(-1.h,2.h,-1.h,0.h), half4(0.h,2.h,-1.h,0.h), half4(1.h,2.h,-1.h,0.h), half4(2.h,2.h,-1.h,0.h),
-    half4(-1.h,-1.h,0.h,0.h), half4(0.h,-1.h,0.h,0.h), half4(1.h,-1.h,0.h,0.h), half4(2.h,-1.h,0.h,0.h),
-    half4(-1.h,0.h,0.h,0.h), half4(0.h,0.h,0.h,0.h), half4(1.h,0.h,0.h,0.h), half4(2.h,0.h,0.h,0.h),
-    half4(-1.h,1.h,0.h,0.h), half4(0.h,1.h,0.h,0.h), half4(1.h,1.h,0.h,0.h), half4(2.h,1.h,0.h,0.h),
-    half4(-1.h,2.h,0.h,0.h), half4(0.h,2.h,0.h,0.h), half4(1.h,2.h,0.h,0.h), half4(2.h,2.h,0.h,0.h),
-    half4(-1.h,-1.h,1.h,0.h), half4(0.h,-1.h,1.h,0.h), half4(1.h,-1.h,1.h,0.h), half4(2.h,-1.h,1.h,0.h),
-    half4(-1.h,0.h,1.h,0.h), half4(0.h,0.h,1.h,0.h), half4(1.h,0.h,1.h,0.h), half4(2.h,0.h,1.h,0.h),
-    half4(-1.h,1.h,1.h,0.h), half4(0.h,1.h,1.h,0.h), half4(1.h,1.h,1.h,0.h), half4(2.h,1.h,1.h,0.h),
-    half4(-1.h,2.h,1.h,0.h), half4(0.h,2.h,1.h,0.h), half4(1.h,2.h,1.h,0.h), half4(2.h,2.h,1.h,0.h),
-    half4(-1.h,-1.h,2.h,0.h), half4(0.h,-1.h,2.h,0.h), half4(1.h,-1.h,2.h,0.h), half4(2.h,-1.h,2.h,0.h),
-    half4(-1.h,0.h,2.h,0.h), half4(0.h,0.h,2.h,0.h), half4(1.h,0.h,2.h,0.h), half4(2.h,0.h,2.h,0.h),
-    half4(-1.h,1.h,2.h,0.h), half4(0.h,1.h,2.h,0.h), half4(1.h,1.h,2.h,0.h), half4(2.h,1.h,2.h,0.h),
-    half4(-1.h,2.h,2.h,0.h), half4(0.h,2.h,2.h,0.h), half4(1.h,2.h,2.h,0.h), half4(2.h,2.h,2.h,0.h),
-    half4(-1.h,-1.h,-1.h,1.h), half4(0.h,-1.h,-1.h,1.h), half4(1.h,-1.h,-1.h,1.h), half4(2.h,-1.h,-1.h,1.h),
-    half4(-1.h,0.h,-1.h,1.h), half4(0.h,0.h,-1.h,1.h), half4(1.h,0.h,-1.h,1.h), half4(2.h,0.h,-1.h,1.h),
-    half4(-1.h,1.h,-1.h,1.h), half4(0.h,1.h,-1.h,1.h), half4(1.h,1.h,-1.h,1.h), half4(2.h,1.h,-1.h,1.h),
-    half4(-1.h,2.h,-1.h,1.h), half4(0.h,2.h,-1.h,1.h), half4(1.h,2.h,-1.h,1.h), half4(2.h,2.h,-1.h,1.h),
-    half4(-1.h,-1.h,0.h,1.h), half4(0.h,-1.h,0.h,1.h), half4(1.h,-1.h,0.h,1.h), half4(2.h,-1.h,0.h,1.h),
-    half4(-1.h,0.h,0.h,1.h), half4(0.h,0.h,0.h,1.h), half4(1.h,0.h,0.h,1.h), half4(2.h,0.h,0.h,1.h),
-    half4(-1.h,1.h,0.h,1.h), half4(0.h,1.h,0.h,1.h), half4(1.h,1.h,0.h,1.h), half4(2.h,1.h,0.h,1.h),
-    half4(-1.h,2.h,0.h,1.h), half4(0.h,2.h,0.h,1.h), half4(1.h,2.h,0.h,1.h), half4(2.h,2.h,0.h,1.h),
-    half4(-1.h,-1.h,1.h,1.h), half4(0.h,-1.h,1.h,1.h), half4(1.h,-1.h,1.h,1.h), half4(2.h,-1.h,1.h,1.h),
-    half4(-1.h,0.h,1.h,1.h), half4(0.h,0.h,1.h,1.h), half4(1.h,0.h,1.h,1.h), half4(2.h,0.h,1.h,1.h),
-    half4(-1.h,1.h,1.h,1.h), half4(0.h,1.h,1.h,1.h), half4(1.h,1.h,1.h,1.h), half4(2.h,1.h,1.h,1.h),
-    half4(-1.h,2.h,1.h,1.h), half4(0.h,2.h,1.h,1.h), half4(1.h,2.h,1.h,1.h), half4(2.h,2.h,1.h,1.h),
-    half4(-1.h,-1.h,2.h,1.h), half4(0.h,-1.h,2.h,1.h), half4(1.h,-1.h,2.h,1.h), half4(2.h,-1.h,2.h,1.h),
-    half4(-1.h,0.h,2.h,1.h), half4(0.h,0.h,2.h,1.h), half4(1.h,0.h,2.h,1.h), half4(2.h,0.h,2.h,1.h),
-    half4(-1.h,1.h,2.h,1.h), half4(0.h,1.h,2.h,1.h), half4(1.h,1.h,2.h,1.h), half4(2.h,1.h,2.h,1.h),
-    half4(-1.h,2.h,2.h,1.h), half4(0.h,2.h,2.h,1.h), half4(1.h,2.h,2.h,1.h), half4(2.h,2.h,2.h,1.h),
-    half4(-1.h,-1.h,-1.h,2.h), half4(0.h,-1.h,-1.h,2.h), half4(1.h,-1.h,-1.h,2.h), half4(2.h,-1.h,-1.h,2.h),
-    half4(-1.h,0.h,-1.h,2.h), half4(0.h,0.h,-1.h,2.h), half4(1.h,0.h,-1.h,2.h), half4(2.h,0.h,-1.h,2.h),
-    half4(-1.h,1.h,-1.h,2.h), half4(0.h,1.h,-1.h,2.h), half4(1.h,1.h,-1.h,2.h), half4(2.h,1.h,-1.h,2.h),
-    half4(-1.h,2.h,-1.h,2.h), half4(0.h,2.h,-1.h,2.h), half4(1.h,2.h,-1.h,2.h), half4(2.h,2.h,-1.h,2.h),
-    half4(-1.h,-1.h,0.h,2.h), half4(0.h,-1.h,0.h,2.h), half4(1.h,-1.h,0.h,2.h), half4(2.h,-1.h,0.h,2.h),
-    half4(-1.h,0.h,0.h,2.h), half4(0.h,0.h,0.h,2.h), half4(1.h,0.h,0.h,2.h), half4(2.h,0.h,0.h,2.h),
-    half4(-1.h,1.h,0.h,2.h), half4(0.h,1.h,0.h,2.h), half4(1.h,1.h,0.h,2.h), half4(2.h,1.h,0.h,2.h),
-    half4(-1.h,2.h,0.h,2.h), half4(0.h,2.h,0.h,2.h), half4(1.h,2.h,0.h,2.h), half4(2.h,2.h,0.h,2.h),
-    half4(-1.h,-1.h,1.h,2.h), half4(0.h,-1.h,1.h,2.h), half4(1.h,-1.h,1.h,2.h), half4(2.h,-1.h,1.h,2.h),
-    half4(-1.h,0.h,1.h,2.h), half4(0.h,0.h,1.h,2.h), half4(1.h,0.h,1.h,2.h), half4(2.h,0.h,1.h,2.h),
-    half4(-1.h,1.h,1.h,2.h), half4(0.h,1.h,1.h,2.h), half4(1.h,1.h,1.h,2.h), half4(2.h,1.h,1.h,2.h),
-    half4(-1.h,2.h,1.h,2.h), half4(0.h,2.h,1.h,2.h), half4(1.h,2.h,1.h,2.h), half4(2.h,2.h,1.h,2.h),
-    half4(-1.h,-1.h,2.h,2.h), half4(0.h,-1.h,2.h,2.h), half4(1.h,-1.h,2.h,2.h), half4(2.h,-1.h,2.h,2.h),
-    half4(-1.h,0.h,2.h,2.h), half4(0.h,0.h,2.h,2.h), half4(1.h,0.h,2.h,2.h), half4(2.h,0.h,2.h,2.h),
-    half4(-1.h,1.h,2.h,2.h), half4(0.h,1.h,2.h,2.h), half4(1.h,1.h,2.h,2.h), half4(2.h,1.h,2.h,2.h),
-    half4(-1.h,2.h,2.h,2.h), half4(0.h,2.h,2.h,2.h), half4(1.h,2.h,2.h,2.h), half4(2.h,2.h,2.h,2.h),
-};
+// Zero-LUT, zero-TG 64-bit SWAR Q2_0 unpack: scatters 4 x 2-bit values into 4 IEEE-754 half lanes
+// at 1024.h + {0,1,2,3} (0x6400..0x6403) and subtracts 1025.h -> exact {-1, 0, 1, 2}.
+inline float4 q2_unpack4(uint q) {
+    ulong u = ((ulong(q) * 0x0000040010004001ULL) & 0x0003000300030003ULL) | 0x6400640064006400ULL;
+    return float4(as_type<half4>(u) - half4(1025.h));
+}
 
 inline float softcap(float x, float c) { return tanh(x / c) * c; }
 inline float sigm(float x) { return 1.f / (1.f + exp(-x)); }
@@ -1647,10 +1586,6 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
                           uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
     threadgroup float tg_wts[8];
-    threadgroup half4 tlut[256];
-    uint tid = sg * 32 + lane;
-    tlut[tid] = q2_0_lut[tid];
-    tlut[tid + 128] = q2_0_lut[tid + 128];
     if (sg == 0) {
         uint ids[8]; float wts[8];
         top8(logits, bias, lane, ids, wts);
@@ -1673,8 +1608,8 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
             device const block_q2_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
             half d0 = b0->d, d1 = b1->d;
             uchar q0 = b0->qs[b], q1 = b1->qs[b];
-            acc0 += float(d0) * dot(float4(tlut[q0]), xv);
-            acc1 += float(d1) * dot(float4(tlut[q1]), xv);
+            acc0 += float(d0) * dot(q2_unpack4(q0), xv);
+            acc1 += float(d1) * dot(q2_unpack4(q1), xv);
         }
         float w = tg_wts[s];
         total0 += w * simd_sum(acc0);
@@ -2915,11 +2850,6 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
                             uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     if (tgp.x >= active[128]) return;
-    threadgroup half4 tlut[256];
-    uint tid = sg * 32 + lane;
-    tlut[tid] = q2_0_lut[tid];
-    tlut[tid + 128] = q2_0_lut[tid + 128];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint e = active[tgp.x], n = counts[e];
     uint row0 = (tgp.y * 4 + sg) * 2;
     if (row0 >= H) return;
@@ -2936,8 +2866,8 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
             float d0 = float(b0->d), d1 = float(b1->d);
             uchar q0 = b0->qs[b], q1 = b1->qs[b];
             float4 xv = *(device const float4 *)(ab0 + ib * 64);
-            acc0 += d0 * dot(float4(tlut[q0]), xv);
-            acc1 += d1 * dot(float4(tlut[q1]), xv);
+            acc0 += d0 * dot(q2_unpack4(q0), xv);
+            acc1 += d1 * dot(q2_unpack4(q1), xv);
         }
         float v0 = simd_sum(acc0), v1 = simd_sum(acc1);
         if (lane < 2) z[asgn0 * H + row0 + lane] = lane == 0 ? v0 : v1;
@@ -2952,8 +2882,8 @@ kernel void moe_down_q2_0_b(device const char *W [[buffer(0)]], device const flo
         for (uint ib = half_; ib < nb; ib += 2) {
             device const block_q2_0 *b0 = bk0 + ib, *b1 = bk1 + ib;
             float d0 = float(b0->d), d1 = float(b1->d);
-            float4 w0 = float4(tlut[b0->qs[b]]);
-            float4 w1 = float4(tlut[b1->qs[b]]);
+            float4 w0 = q2_unpack4(b0->qs[b]);
+            float4 w1 = q2_unpack4(b1->qs[b]);
             #pragma unroll
             for (uint i = 0; i < 4; i++) {
                 if (i < m) {
@@ -3694,10 +3624,6 @@ kernel void moe_down_q2_0_rp(device const char *W [[buffer(0)]], device const fl
                              uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint tg_ids[8];
     threadgroup float tg_wts[8];
-    threadgroup half4 tlut[256];
-    uint tid = sg * 32 + lane;
-    tlut[tid] = q2_0_lut[tid];
-    tlut[tid + 128] = q2_0_lut[tid + 128];
     if (sg == 0) {
         uint ids[8]; float wts[8];
         top8(logits, bias, lane, ids, wts);
@@ -3718,8 +3644,8 @@ kernel void moe_down_q2_0_rp(device const char *W [[buffer(0)]], device const fl
             float4 xv = *(device const float4 *)(xs + (pp * 2 + half_) * 64 + b * 4);
             half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
             uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
-            acc0 += float(dd.x) * dot(float4(tlut[q16 & 0xFFu]), xv);
-            acc1 += float(dd.y) * dot(float4(tlut[q16 >> 8]), xv);
+            acc0 += float(dd.x) * dot(q2_unpack4(q16 & 0xFFu), xv);
+            acc1 += float(dd.y) * dot(q2_unpack4(q16 >> 8), xv);
         }
         float w = tg_wts[s];
         total0 += w * simd_sum(acc0);
@@ -3744,11 +3670,6 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
                                uint lane [[thread_index_in_simdgroup]]) {
     uint aidx = tgp.x;
     if (aidx >= active[128]) return;
-    threadgroup half4 tlut[256];
-    uint tid = sg * 32 + lane;
-    tlut[tid] = q2_0_lut[tid];
-    tlut[tid + 128] = q2_0_lut[tid + 128];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint eid = active[aidx], n = counts[eid];
     device const uint *list = lists + eid * 128;
     uint row0 = (tgp.y * 4 + sg) * 2;
@@ -3764,8 +3685,8 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
             float4 xv = *(device const float4 *)(xs + (pp * 2 + half_) * 64 + b * 4);
             half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
             uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
-            acc0 += float(dd.x) * dot(float4(tlut[q16 & 0xFFu]), xv);
-            acc1 += float(dd.y) * dot(float4(tlut[q16 >> 8]), xv);
+            acc0 += float(dd.x) * dot(q2_unpack4(q16 & 0xFFu), xv);
+            acc1 += float(dd.y) * dot(q2_unpack4(q16 >> 8), xv);
         }
         acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
         if (lane == 0) { z[asgn * H + row0] = acc0; z[asgn * H + row0 + 1] = acc1; }
@@ -3780,8 +3701,8 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
         for (uint pp = 0; pp < 9; pp++) {
             half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
             uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
-            float4 w0 = float4(tlut[q16 & 0xFFu]);
-            float4 w1 = float4(tlut[q16 >> 8]);
+            float4 w0 = q2_unpack4(q16 & 0xFFu);
+            float4 w1 = q2_unpack4(q16 >> 8);
             #pragma unroll
             for (uint i = 0; i < 4; i++) {
                 if (i >= m) break;
@@ -4417,7 +4338,7 @@ struct WQ2_0 {
     void deq(thread float *v, thread const Raw &r, uint, uint) const {
         float d = float(r.d);
         for (uint j = 0; j < 4; j++) {
-            float4 f = float4(q2_0_lut[r.q[j]]) * d;
+            float4 f = q2_unpack4(r.q[j]) * d;
             v[4 * j + 0] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
         }
     }

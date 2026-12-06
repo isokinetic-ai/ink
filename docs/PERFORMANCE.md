@@ -35,7 +35,7 @@ With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllo
 |---|---|---|---|---|---|
 | `IQ2_M` raw GGUF | 0.04 s | **107.4 / 110.3 tok/s** (`9.31 / 9.07 ms`) | — | 95.2 / 97.4 tok/s | 226.9 / **284.3 tok/s** |
 | `IQ2_M` on-the-fly `--dense q8` | 0.08 s | **108.4 / 111.7 tok/s** (`9.23 / 8.95 ms`) | — | — | — |
-| `IQ2_M` `INKX2 --dense q6` (6.5 bpw) | 0.04 s | **119.2 / 122.9 tok/s** (`8.39 / 8.14 ms`) | **124.1 / 127.9 tok/s** (`8.06 / 7.82 ms`) | **104.2 / 107.2 tok/s** | **236.1 / 278.7 tok/s** |
+| `IQ2_M` `INKX2 --dense q6` (6.5 bpw) | 0.04 s | **121.3 / 124.8 tok/s** (`8.24 / 8.02 ms`) | **128.4 / 132.3 tok/s** (`7.79 / 7.56 ms`) | **105.8 / 108.6 tok/s** | **236.1 / 281.0 tok/s** |
 | `IQ2_M` on-the-fly `--dense q4` (5.0 bpw) | 0.36 s | **122.2 / 126.0 tok/s** (`8.18 / 7.94 ms`) | — | — | — |
 | `Q4_K` raw GGUF | 0.07 s | **93.2 / 95.5 tok/s** (`10.72 / 10.48 ms`) | **97.5 / 99.9 tok/s** (`10.26 / 10.01 ms`) | 80.4 / 81.9 tok/s | 188.4 / 242.5 tok/s |
 
@@ -134,7 +134,7 @@ Measured end-to-end over HTTP on M5 Max (`128` generated tokens per concurrent r
 
 ## Apple M4 (10-core GPU), 32 GB, macOS 27.2.1
 
-Metal 4.1 native encoding (`MTL4CommandQueue`), `INKX0002` repacking, 2-bit shortlist `lm_head`, auto-selected exact FP32 prefill (`pf_attn2_f32` + `simdgroup_float8x8` on non-`Apple10` GPUs), `IQ2_XXS` 128-bit half-grid SWAR unpack, zero-divergence `Q2_0` LUT, `DM=8` DSpark tiles, SSD streaming (`MTLIOCommandBuffer`), and Suffix Tree + Adaptive Tree DSpark all run cleanly on Apple M4 (100% bitwise identical across raw, `INKX2`, `batch-8`, and `INK_RAM_MB=6144`).
+Metal 4.1 native encoding (`MTL4CommandQueue`), `INKX0002` repacking, 2-bit shortlist `lm_head`, auto-selected exact FP32 prefill (`pf_attn2_f32` + `simdgroup_float8x8` on non-`Apple10` GPUs), `IQ2_XXS` 128-bit half-grid SWAR unpack, zero-divergence 64-bit SWAR `Q2_0` unpack, `DM=8` DSpark tiles, SSD streaming (`MTLIOCommandBuffer`), and Suffix Tree + Adaptive Tree DSpark all run cleanly on Apple M4 (100% bitwise identical across raw, `INKX2`, `batch-8`, and `INK_RAM_MB=6144`).
 
 | Configuration (Apple M4, `IQ2_M`, `INK_KV=q8`) | Phase 10 (`983493c`) | Phase 17 (M4-optimized) |
 |---|---|---|
@@ -166,4 +166,4 @@ Measured end-to-end over HTTP on Apple M4 (`temperature=0`, 100% character-for-c
 - **Single-slot `ink-server` (`IQ2_M` `INKX2 --dense q6`, warmed, 100% exact):**
   - **Code refactor / edit (200–220 tok):** plain `30.8–33.1 tok/s` decode → **`--suffix` `35.4–37.3 tok/s`** (`+13–15%`, 78–85% acc), `--dspark` `34.2–35.8 tok/s` (70–76% acc). `--seed-dir Sources/Ink` indexes 10 files (393K tokens) into the 256K rolling suffix cache in **0.10 s**.
   - **Structured JSON schema (`response_format`, valid JSON):** plain `25.8` HTTP tok/s → **`--dspark` `30.6` HTTP tok/s** (`+19%` on 182-tok schema).
-- **M4 scaling takeaway:** Comparing a base 10-core M4 (~120 GB/s) against a 40-core M5 Max (~546 GB/s), decode scales slightly better than raw memory bandwidth (**33.8 tok/s** on ~120 GB/s vs **124.1 tok/s** on ~546 GB/s = **0.27× speed on ~0.22× bandwidth**), while auto-selecting exact FP32 (`simdgroup_float8x8` + 4-SG `pf_attn2_f32`) on non-`Apple10` GPUs lifts exact 1K prefill from **93 → 216 tok/s** (within 9% of `INK_PF=fast`'s 237 tok/s with full FP32 precision). Because M4's 10-core GPU saturates around `~65 tok/s` aggregate (`batch-8 = 66.8 tok/s`, `N=8` server = `63.0 tok/s`, warm `N=2 --suffix` = `65.6 tok/s`), hardware-calibrated `extra[]` cost curves (`!has_neural_accel`) and multi-slot marginal-rate gating prevent cold-request over-drafting while letting 2 concurrent warm users each run at full single-stream speed (**32.8 tok/s/stream**).
+- **M4 scaling takeaway:** Comparing a base 10-core M4 (~120 GB/s) against a 40-core M5 Max (~546 GB/s), decode scales slightly better than raw memory bandwidth (**33.8 tok/s** on ~120 GB/s vs **128.4 tok/s** on ~546 GB/s = **0.26× speed on ~0.22× bandwidth**), while auto-selecting exact FP32 (`simdgroup_float8x8` + 4-SG `pf_attn2_f32`) on non-`Apple10` GPUs lifts exact 1K prefill from **93 → 216 tok/s** (within 9% of `INK_PF=fast`'s 237 tok/s with full FP32 precision). Because M4's 10-core GPU saturates around `~65 tok/s` aggregate (`batch-8 = 66.8 tok/s`, `N=8` server = `63.0 tok/s`, warm `N=2 --suffix` = `65.6 tok/s`), hardware-calibrated `extra[]` cost curves (`!has_neural_accel`) and multi-slot marginal-rate gating prevent cold-request over-drafting while letting 2 concurrent warm users each run at full single-stream speed (**32.8 tok/s/stream**).
