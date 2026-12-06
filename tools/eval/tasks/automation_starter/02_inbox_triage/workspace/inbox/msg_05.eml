@@ -1,0 +1,7 @@
+Message-ID: msg_05
+From: security@acme.internal
+Date: 2026-11-02
+Subject: Rotate staging webhook certificate
+
+Alert: staging TLS cert expires soon.
+Owner: SecOps — rotate the staging webhook certificate by 2026-11-03.

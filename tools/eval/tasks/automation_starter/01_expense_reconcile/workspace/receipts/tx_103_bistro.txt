@@ -1,0 +1,8 @@
+BISTRO NORD
+Date: 2026-10-12
+Salmon Entree: $34.00
+House Wine (2 glasses - alcohol): $18.00
+Sparkling Water: $4.00
+Tax & Tip: $6.00
+TOTAL: $62.00
+Ref: TX-103

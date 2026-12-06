@@ -6,8 +6,14 @@ private func printUsage() {
     let msg = """
     usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf]
                [--dir WORKSPACE] [--lora NAME] [--lora-scale 1.0] [--model-name inkling-2-mini]
-               [--reasoning-effort low] [--max-turns 24] [--allow-exec] [--show-reasoning]
-               [-p "PROMPT"]
+               [--reasoning-effort low] [--temperature 0.0] [--seed INT] [--max-tokens 4096]
+               [--ctx 32768] [--max-turns 24] [--eval-timeout 10]
+               [--allow-exec] [--container NAME] [--container-workdir /testbed]
+               [--container-bin container] [--container-setup CMD]
+               [--extra-system TEXT | --extra-system-file PATH]
+               [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
+               [--show-reasoning] [--quiet]
+               [-p "PROMPT" | --prompt-file PATH]
     """
     FileHandle.standardError.write(Data((msg + "\n").utf8))
 }
@@ -27,9 +33,24 @@ struct InkHarnessCLI {
         var loraScale = 1.0
         var modelName = "inkling-2-mini"
         var effort = "low"
+        var temperature = 0.0
+        var seed: Int? = nil
+        var maxTokens = 4096
+        var contextLimit = 32768
         var maxTurns = 24
+        var evalTimeout: Double? = nil
         var allowExec = false
+        var containerName: String? = nil
+        var containerWorkdir = "/testbed"
+        var containerBin = "container"
+        var containerSetup: String? = nil
+        var extraSystem: String? = nil
+        var tracePath: String? = nil
+        var traceJSONLPath: String? = nil
+        var taskId: String? = nil
+        var suiteName: String? = nil
         var showReasoning = false
+        var quiet = false
         var prompt: String? = nil
 
         var i = 1
@@ -57,16 +78,74 @@ struct InkHarnessCLI {
             case "--reasoning-effort":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 effort = args[i + 1]; i += 2
+            case "--temperature":
+                guard i + 1 < args.count, let v = Double(args[i + 1]) else { printUsage(); exit(2) }
+                temperature = v; i += 2
+            case "--seed":
+                guard i + 1 < args.count, let v = Int(args[i + 1]) else { printUsage(); exit(2) }
+                seed = v; i += 2
+            case "--max-tokens":
+                guard i + 1 < args.count, let v = Int(args[i + 1]) else { printUsage(); exit(2) }
+                maxTokens = max(1, v); i += 2
+            case "--ctx":
+                guard i + 1 < args.count, let v = Int(args[i + 1]) else { printUsage(); exit(2) }
+                contextLimit = max(512, v); i += 2
             case "--max-turns":
                 guard i + 1 < args.count, let v = Int(args[i + 1]) else { printUsage(); exit(2) }
                 maxTurns = max(1, v); i += 2
+            case "--eval-timeout":
+                guard i + 1 < args.count, let v = Double(args[i + 1]) else { printUsage(); exit(2) }
+                evalTimeout = max(1.0, v); i += 2
             case "--allow-exec":
                 allowExec = true; i += 1
+            case "--container":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                containerName = args[i + 1]; allowExec = true; i += 2
+            case "--container-workdir":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                containerWorkdir = args[i + 1]; i += 2
+            case "--container-bin":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                containerBin = args[i + 1]; i += 2
+            case "--container-setup":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                containerSetup = args[i + 1]; i += 2
+            case "--extra-system":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                extraSystem = args[i + 1]; i += 2
+            case "--extra-system-file":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                guard let txt = try? String(contentsOfFile: args[i + 1], encoding: .utf8) else {
+                    stderrPrint("ink: cannot read --extra-system-file \(args[i + 1])")
+                    exit(2)
+                }
+                extraSystem = txt; i += 2
+            case "--trace":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                tracePath = args[i + 1]; i += 2
+            case "--trace-jsonl":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                traceJSONLPath = args[i + 1]; i += 2
+            case "--task-id":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                taskId = args[i + 1]; i += 2
+            case "--suite":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                suiteName = args[i + 1]; i += 2
             case "--show-reasoning":
                 showReasoning = true; i += 1
+            case "--quiet":
+                quiet = true; i += 1
             case "-p", "--prompt":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 prompt = args[i + 1]; i += 2
+            case "--prompt-file":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                guard let txt = try? String(contentsOfFile: args[i + 1], encoding: .utf8) else {
+                    stderrPrint("ink: cannot read --prompt-file \(args[i + 1])")
+                    exit(2)
+                }
+                prompt = txt; i += 2
             case "-h", "--help":
                 printUsage(); exit(0)
             default:
@@ -76,10 +155,24 @@ struct InkHarnessCLI {
         }
 
         let workspaceURL = URL(fileURLWithPath: dirPath).standardizedFileURL
+        let shellBackend: ShellBackend
+        if let cname = containerName {
+            shellBackend = .appleContainer(
+                name: cname,
+                workdir: containerWorkdir,
+                binary: containerBin,
+                setupCommand: containerSetup
+            )
+        } else {
+            shellBackend = .local
+        }
         let cfg = InkHarnessConfiguration(
             workspaceRoot: workspaceURL,
             allowExec: allowExec,
-            maxTurns: maxTurns
+            shellBackend: shellBackend,
+            maxTurns: maxTurns,
+            evalTimeoutSeconds: evalTimeout,
+            extraSystemPrompt: extraSystem
         )
 
         var embedded: InkServer? = nil
@@ -89,6 +182,7 @@ struct InkHarnessCLI {
                 let scfg = InkServer.Configuration(
                     modelPath: mpath,
                     port: 0,
+                    contextLength: contextLimit,
                     slots: 2,
                     suffix: true,
                     seedDirs: [workspaceURL.path]
@@ -100,7 +194,11 @@ struct InkHarnessCLI {
                     model: modelName,
                     lora: loraName,
                     loraScale: loraScale,
+                    temperature: temperature,
+                    seed: seed,
+                    maxTokens: maxTokens,
                     reasoningEffort: effort,
+                    contextLimit: contextLimit,
                     configuration: cfg
                 )
             } catch {
@@ -117,37 +215,73 @@ struct InkHarnessCLI {
                 model: modelName,
                 lora: loraName,
                 loraScale: loraScale,
+                temperature: temperature,
+                seed: seed,
+                maxTokens: maxTokens,
                 reasoningEffort: effort,
+                contextLimit: contextLimit,
                 configuration: cfg
             )
         }
         defer { embedded?.stop() }
 
         let showR = showReasoning
+        let isQuiet = quiet
         let onEvent: @Sendable (HarnessEvent) -> Void = { ev in
             switch ev {
             case .textDelta(let s):
-                FileHandle.standardOutput.write(Data(s.utf8))
+                if !isQuiet { FileHandle.standardOutput.write(Data(s.utf8)) }
             case .reasoningDelta(let s):
-                if showR { FileHandle.standardError.write(Data(s.utf8)) }
+                if showR && !isQuiet { FileHandle.standardError.write(Data(s.utf8)) }
             case .toolCall(let turn, let code):
-                let preview = code.split(separator: "\n").prefix(6).joined(separator: "\n")
-                stderrPrint("\n[turn \(turn) eval_js]\n\(preview)\(code.split(separator: "\n").count > 6 ? "\n..." : "")")
+                if !isQuiet {
+                    let preview = code.split(separator: "\n").prefix(6).joined(separator: "\n")
+                    stderrPrint("\n[turn \(turn) eval_js]\n\(preview)\(code.split(separator: "\n").count > 6 ? "\n..." : "")")
+                }
             case .toolResult(let turn, let res, let meter):
-                let status = res.error != nil ? "ERR: \(res.error!)" : "ok (\(String(format: "%.0f", res.elapsedSeconds * 1000)) ms)"
-                stderrPrint("[turn \(turn) result: \(status)] \(meter)")
+                if !isQuiet {
+                    let status = res.error != nil ? "ERR: \(res.error!)" : "ok (\(String(format: "%.0f", res.elapsedSeconds * 1000)) ms)"
+                    stderrPrint("[turn \(turn) result: \(status)] \(meter)")
+                }
             case .turnComplete:
                 break
             case .finished(_, let turns, let dt):
-                FileHandle.standardOutput.write(Data("\n".utf8))
-                stderrPrint("[done in \(turns) turn(s), \(String(format: "%.2f", dt))s]")
+                if !isQuiet {
+                    FileHandle.standardOutput.write(Data("\n".utf8))
+                    stderrPrint("[done in \(turns) turn(s), \(String(format: "%.2f", dt))s]")
+                }
+            }
+        }
+
+        func persistTrace(_ trace: HarnessTrace?) {
+            guard let trace else { return }
+            if let tp = tracePath {
+                do {
+                    try trace.writeJSON(to: URL(fileURLWithPath: tp))
+                } catch {
+                    stderrPrint("ink: failed to write trace to \(tp): \(error.localizedDescription)")
+                }
+            }
+            if let jp = traceJSONLPath {
+                do {
+                    try trace.appendJSONL(to: URL(fileURLWithPath: jp))
+                } catch {
+                    stderrPrint("ink: failed to append trace JSONL to \(jp): \(error.localizedDescription)")
+                }
             }
         }
 
         if let p = prompt {
             do {
-                _ = try await harness.run(prompt: p, onEvent: onEvent)
+                let trace = try await harness.runWithTrace(
+                    prompt: p,
+                    taskId: taskId,
+                    suite: suiteName,
+                    onEvent: onEvent
+                )
+                persistTrace(trace)
             } catch {
+                persistTrace(harness.lastTrace)
                 stderrPrint("ink: \(error.localizedDescription)")
                 exit(1)
             }
@@ -164,8 +298,15 @@ struct InkHarnessCLI {
             if trimmed == "/quit" || trimmed == "/exit" { break }
             if trimmed == "/reset" { harness.reset(); stderrPrint("[session reset]"); continue }
             do {
-                _ = try await harness.run(prompt: trimmed, onEvent: onEvent)
+                let trace = try await harness.runWithTrace(
+                    prompt: trimmed,
+                    taskId: taskId,
+                    suite: suiteName,
+                    onEvent: onEvent
+                )
+                persistTrace(trace)
             } catch {
+                persistTrace(harness.lastTrace)
                 stderrPrint("ink: \(error.localizedDescription)")
             }
         }

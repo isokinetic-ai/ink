@@ -1,0 +1,10 @@
+Message-ID: msg_01
+From: elena@acme.internal
+Date: 2026-11-02
+Subject: Q4 Launch Sign-Off Blocked
+
+Hi team,
+We cannot cut the release branch until the Metal 4 memory audit is signed off.
+Owner: Marcus — please deliver the signed memory audit report by 2026-11-04.
+Thanks,
+Elena

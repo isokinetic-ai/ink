@@ -21,6 +21,32 @@ public protocol TranscriptBackend: AnyObject {
     func pruneEntries(indices: [Int]) -> [String: Any]
 }
 
+public struct SandboxTelemetry: Sendable {
+    public let transcriptOpsCount: Int
+    public let suffixSeedCount: Int
+    public let shellCallsCount: Int
+}
+
+public enum ShellBackend: Sendable, Equatable {
+    case local
+    /// Execute commands inside a running Apple Containerization Linux microVM via `container exec`.
+    case appleContainer(
+        name: String,
+        workdir: String = "/testbed",
+        binary: String = "container",
+        shell: String = "/bin/bash",
+        setupCommand: String? = nil
+    )
+
+    public var label: String {
+        switch self {
+        case .local: return "local"
+        case .appleContainer(let name, let workdir, _, _, _):
+            return "apple-container:\(name)@\(workdir)"
+        }
+    }
+}
+
 public struct InkCapability: @unchecked Sendable {
     public let name: String
     public let summary: String
@@ -35,10 +61,12 @@ public struct InkCapability: @unchecked Sendable {
 
 /// Locked-down macOS JavaScriptCore Code Mode sandbox.
 /// Provides zero ambient host access; injects workspace-jailed `fs`, `search`, `transcript`,
-/// `suffix`, optional opt-in `sh`, and any host-app custom capabilities.
+/// `suffix`, optional opt-in `sh` (local or Apple Containerization microVM), persistent `state`,
+/// and any host-app custom capabilities.
 public final class JSSandbox: @unchecked Sendable {
     public let workspaceRoot: URL
     public let allowExec: Bool
+    public let shellBackend: ShellBackend
     public let maxOutputChars: Int
     public let defaultTimeoutSeconds: Double
 
@@ -47,12 +75,17 @@ public final class JSSandbox: @unchecked Sendable {
     private let fm = FileManager.default
     private var logLines: [String] = []
     private let queue = DispatchQueue(label: "ink.harness.jsc", qos: .userInitiated)
+    private let telemetryLock = NSLock()
+    private var _transcriptOpsCount = 0
+    private var _suffixSeedCount = 0
+    private var _shellCallsCount = 0
     private weak var transcript: TranscriptBackend?
     private let suffix: SuffixBackend?
 
     public init(
         workspaceRoot: URL,
         allowExec: Bool = false,
+        shellBackend: ShellBackend = .local,
         maxOutputChars: Int = 16_384,
         defaultTimeoutSeconds: Double = 10.0,
         transcript: TranscriptBackend? = nil,
@@ -61,6 +94,7 @@ public final class JSSandbox: @unchecked Sendable {
     ) {
         self.workspaceRoot = workspaceRoot.standardizedFileURL.resolvingSymlinksInPath()
         self.allowExec = allowExec
+        self.shellBackend = shellBackend
         self.maxOutputChars = maxOutputChars
         self.defaultTimeoutSeconds = defaultTimeoutSeconds
         self.transcript = transcript
@@ -68,6 +102,7 @@ public final class JSSandbox: @unchecked Sendable {
         self.vm = JSVirtualMachine()
         self.ctx = JSContext(virtualMachine: vm)
 
+        _ = ctx.evaluateScript("var state = {};")
         installConsole()
         installFS()
         installSearch()
@@ -77,6 +112,16 @@ public final class JSSandbox: @unchecked Sendable {
         for cap in customCapabilities {
             cap.install(ctx)
         }
+    }
+
+    public func telemetrySnapshot() -> SandboxTelemetry {
+        telemetryLock.lock()
+        defer { telemetryLock.unlock() }
+        return SandboxTelemetry(
+            transcriptOpsCount: _transcriptOpsCount,
+            suffixSeedCount: _suffixSeedCount,
+            shellCallsCount: _shellCallsCount
+        )
     }
 
     private final class Box<T>: @unchecked Sendable {
@@ -100,14 +145,27 @@ public final class JSSandbox: @unchecked Sendable {
                 jsErr = exc?.toString() ?? "JavaScript error"
             }
 
-            // Try as function body first (allows top-level `return ...` and `const`/`let`),
-            // falling back to direct eval for single expressions.
-            let wrapped = "(function(){\n\(code)\n})()"
-            var val = self.ctx.evaluateScript(wrapped)
-            if jsErr != nil, !code.contains("return "), !code.contains("\n") {
-                jsErr = nil
-                self.ctx.exception = nil
-                val = self.ctx.evaluateScript(code)
+            // Evaluate JS cleanly inside an isolated function scope so `const`/`let` don't collide
+            // across turns, while still returning the value of single expressions (e.g. `sh.run(...)`
+            // or `search.grep(...)`) when the caller omits an explicit `return`.
+            let hasExplicitReturn = code.range(of: #"\breturn\b"#, options: .regularExpression) != nil
+            var val: JSValue? = nil
+            if !hasExplicitReturn {
+                var exprCandidate = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                while exprCandidate.hasSuffix(";") {
+                    exprCandidate = String(exprCandidate.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let exprWrapped = "(function(){\nreturn (\n\(exprCandidate)\n);\n})()"
+                val = self.ctx.evaluateScript(exprWrapped)
+                if jsErr != nil {
+                    jsErr = nil
+                    self.ctx.exception = nil
+                    let stmtWrapped = "(function(){\n\(code)\n})()"
+                    val = self.ctx.evaluateScript(stmtWrapped)
+                }
+            } else {
+                let wrapped = "(function(){\n\(code)\n})()"
+                val = self.ctx.evaluateScript(wrapped)
             }
 
             let rawStdout = self.logLines.joined(separator: "\n")
@@ -166,8 +224,18 @@ public final class JSSandbox: @unchecked Sendable {
     }
 
     /// Resolves `relPath` strictly inside `workspaceRoot`, preventing traversal or symlink escapes.
+    /// When running with an Apple container shell backend, maps the container workdir prefix
+    /// (e.g. `/testbed/...`) transparently onto `workspaceRoot`.
     private func resolveInWorkspace(_ relPath: String, mustExist: Bool = false) -> URL? {
-        let cleaned = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if case .appleContainer(_, let workdir, _, _, _) = shellBackend {
+            let wd = workdir.hasSuffix("/") ? String(workdir.dropLast()) : workdir
+            if cleaned == wd {
+                cleaned = "."
+            } else if cleaned.hasPrefix(wd + "/") {
+                cleaned = String(cleaned.dropFirst(wd.count + 1))
+            }
+        }
         let candidate: URL
         if cleaned.isEmpty || cleaned == "." {
             candidate = workspaceRoot
@@ -289,19 +357,27 @@ public final class JSSandbox: @unchecked Sendable {
                 return [:]
             }
             let replaceAll = (!allVal.isUndefined && !allVal.isNull) ? allVal.toBool() : false
-            var count = 0
-            var updated = ""
+            let comps = text.components(separatedBy: oldStr)
+            let occurrences = comps.count - 1
+            if occurrences == 0 {
+                self.setError("fs.edit: oldText not found in \(path)")
+                return ["replacements": 0]
+            }
+            if !replaceAll && occurrences > 1 {
+                self.setError("fs.edit: oldText matched \(occurrences) times in \(path); provide more surrounding context or pass replaceAll=true")
+                return ["replacements": 0, "matches": occurrences]
+            }
+            let count: Int
+            let updated: String
             if replaceAll {
-                let comps = text.components(separatedBy: oldStr)
-                count = comps.count - 1
+                count = occurrences
                 updated = comps.joined(separator: newStr)
             } else if let range = text.range(of: oldStr) {
                 count = 1
                 updated = text.replacingCharacters(in: range, with: newStr)
-            }
-            if count == 0 {
-                self.setError("fs.edit: oldText not found in \(path)")
-                return ["replacements": 0]
+            } else {
+                count = 0
+                updated = text
             }
             do {
                 try updated.write(to: url, atomically: true, encoding: .utf8)
@@ -506,12 +582,15 @@ public final class JSSandbox: @unchecked Sendable {
             self?.transcript?.getEntry(index: idx) ?? [:]
         }
         let replaceFn: @convention(block) (Int, String) -> Any = { [weak self] idx, summary in
-            self?.transcript?.replaceEntry(index: idx, summary: summary) ?? ["ok": false]
+            guard let self else { return ["ok": false] }
+            self.telemetryLock.withLock { self._transcriptOpsCount += 1 }
+            return self.transcript?.replaceEntry(index: idx, summary: summary) ?? ["ok": false]
         }
         let pruneFn: @convention(block) (JSValue) -> Any = { [weak self] arrVal in
-            guard let arr = arrVal.toArray() as? [NSNumber] else { return ["pruned": 0] }
+            guard let self, let arr = arrVal.toArray() as? [NSNumber] else { return ["pruned": 0] }
             let idxs = arr.map { $0.intValue }
-            return self?.transcript?.pruneEntries(indices: idxs) ?? ["pruned": 0]
+            self.telemetryLock.withLock { self._transcriptOpsCount += 1 }
+            return self.transcript?.pruneEntries(indices: idxs) ?? ["pruned": 0]
         }
         tr.setObject(listFn, forKeyedSubscript: "list" as NSString)
         tr.setObject(getFn, forKeyedSubscript: "get" as NSString)
@@ -526,6 +605,7 @@ public final class JSSandbox: @unchecked Sendable {
         let sx = JSValue(newObjectIn: ctx)!
         let seedFn: @convention(block) (JSValue) -> Any = { [weak self] arg in
             guard let self, let backend = self.suffix else { return ["enabled": false] }
+            self.telemetryLock.withLock { self._suffixSeedCount += 1 }
             var resolvedPaths: [String] = []
             var rawText: String? = nil
             if arg.isString, let s = arg.toString() {
@@ -560,17 +640,54 @@ public final class JSSandbox: @unchecked Sendable {
         ctx.setObject(sx, forKeyedSubscript: "suffix" as NSString)
     }
 
-    // MARK: - opt-in sh capability
+    // MARK: - opt-in sh capability (local or Apple Containerization microVM)
+
+    private static func resolveExecutable(_ binary: String) -> (URL, [String]) {
+        if binary.hasPrefix("/") {
+            return (URL(fileURLWithPath: binary), [])
+        }
+        let candidates = [
+            "/usr/local/bin/\(binary)",
+            "/opt/homebrew/bin/\(binary)",
+            "/usr/bin/\(binary)",
+            "\(NSHomeDirectory())/.local/bin/\(binary)"
+        ]
+        for path in candidates {
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return (URL(fileURLWithPath: path), [])
+            }
+        }
+        return (URL(fileURLWithPath: "/usr/bin/env"), [binary])
+    }
 
     private func installShell() {
         let sh = JSValue(newObjectIn: ctx)!
         let runFn: @convention(block) (String, JSValue) -> Any = { [weak self] command, timeoutVal in
             guard let self else { return [:] }
-            let limit = (!timeoutVal.isUndefined && !timeoutVal.isNull) ? max(1.0, timeoutVal.toDouble()) : 15.0
+            self.telemetryLock.withLock { self._shellCallsCount += 1 }
+            let defaultShellTimeout: Double
+            switch self.shellBackend {
+            case .local: defaultShellTimeout = 15.0
+            case .appleContainer: defaultShellTimeout = 60.0
+            }
+            let limit = (!timeoutVal.isUndefined && !timeoutVal.isNull) ? max(1.0, timeoutVal.toDouble()) : defaultShellTimeout
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            proc.arguments = ["-lc", command]
-            proc.currentDirectoryURL = self.workspaceRoot
+            switch self.shellBackend {
+            case .local:
+                proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                proc.arguments = ["-lc", command]
+                proc.currentDirectoryURL = self.workspaceRoot
+            case .appleContainer(let name, let workdir, let binary, let shell, let setupCommand):
+                let (execURL, prefixArgs) = Self.resolveExecutable(binary)
+                proc.executableURL = execURL
+                let fullCmd: String
+                if let setup = setupCommand, !setup.isEmpty {
+                    fullCmd = "\(setup)\n\(command)"
+                } else {
+                    fullCmd = command
+                }
+                proc.arguments = prefixArgs + ["exec", "-w", workdir, name, shell, "-lc", fullCmd]
+            }
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardOutput = outPipe
@@ -580,6 +697,19 @@ public final class JSSandbox: @unchecked Sendable {
             } catch {
                 return ["exitCode": -1, "stdout": "", "stderr": error.localizedDescription]
             }
+            let outBox = Box<Data>(Data())
+            let errBox = Box<Data>(Data())
+            let readGroup = DispatchGroup()
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outBox.value = outPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errBox.value = errPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
             let done = DispatchSemaphore(value: 0)
             proc.terminationHandler = { _ in done.signal() }
             var timedOut = false
@@ -588,8 +718,9 @@ public final class JSSandbox: @unchecked Sendable {
                 proc.terminate()
                 _ = done.wait(timeout: .now() + 1.0)
             }
-            let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            _ = readGroup.wait(timeout: .now() + 2.0)
+            let outStr = String(data: outBox.value, encoding: .utf8) ?? ""
+            let errStr = String(data: errBox.value, encoding: .utf8) ?? ""
             return [
                 "exitCode": timedOut ? -1 : Int(proc.terminationStatus),
                 "timedOut": timedOut,

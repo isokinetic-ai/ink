@@ -1,0 +1,5 @@
+2026-11-15T14:01:10Z INFO req_002 job=create_order status=ok
+2026-11-15T14:02:03Z ERROR req_003 job=export_invoice upstream=db msg="query failed"
+2026-11-15T14:02:44Z ERROR req_005 job=export_invoice upstream=db msg="query failed"
+2026-11-15T14:03:19Z ERROR req_007 job=export_invoice upstream=db msg="query failed"
+2026-11-15T14:04:00Z INFO req_008 job=export_invoice status=ok

@@ -54,10 +54,20 @@ ink --model MODEL.gguf --dir /path/to/repo -p "Summarize Package.swift"
 ink --server http://127.0.0.1:8080
 ```
 
-- **Minimalist ~200-word prompt + single `eval_js` tool:** executes JavaScript in a persistent, locked-down `JavaScriptCore` VM with zero ambient host access.
-- **Capability-injected globals:** workspace-jailed `fs` (`read`, `write`, `edit`, `list`, `stat`, `remove`), `search` (`glob`, `grep`), self-managed `transcript` (`list`, `get`, `replace`, `prune`), live `suffix` (`seed`, `stats`), optional opt-in `sh` (`--allow-exec`), and host-app custom capabilities via `InkCapability`.
-- **Per-turn resource meter:** reports context usage (`ctx`), KV cache reuse, turn count, and live decode `tok/s` after every tool result so the model can prune its transcript or call `suffix.seed(...)` autonomously.
+- **Minimalist ~200-word prompt + single `eval_js` tool:** executes JavaScript in a persistent, locked-down `JavaScriptCore` VM with zero ambient host access (with persistent `state` across turns and automatic expression return evaluation).
+- **Capability-injected globals:** workspace-jailed `fs` (`read`, `write`, `edit`, `list`, `stat`, `remove`), `search` (`glob`, `grep`), self-managed `transcript` (`list`, `get`, `replace`, `prune`), live `suffix` (`seed`, `stats`), optional opt-in `sh` (`--allow-exec`, locally or inside an Apple Containerization Linux microVM via `--container NAME`), and host-app custom capabilities via `InkCapability`.
+- **Per-turn resource meter & trajectory tracing:** reports context usage (`ctx`), KV cache reuse, turn count, and live decode `tok/s` after every tool result, and writes full JSON/JSONL traces (`--trace`, `--trace-jsonl`) with both active and unpruned transcripts for analysis and LoRA SFT/RL training.
 - **Embeddable in Swift:** import `InkServer` and `InkHarness` directly from SwiftPM to embed both the server and custom-capability Code Mode agents in macOS apps.
+
+### Evaluation & Harness Optimization (`tools/eval`)
+
+A unified benchmark, trace-analysis, and LoRA training-export suite for `InkHarness` lives in [`tools/eval`](tools/eval/README.md):
+
+- **Coding (`--suite swebench`):** SWE-bench Verified running inside **Apple's native `container` microVMs** (no Docker/Podman), with `/testbed` Virtiofs-synced so `InkHarness` stays native in macOS `JavaScriptCore` while `sh.run` executes inside the Linux VM.
+- **OpenClaw-style Automation (`--suite automation`):** built-in 6-task deterministic messy-workspace pack plus direct support for external PinchBench/ShellBench Markdown+YAML suites (`--tasks-dir`).
+- **Analysis & LoRA export:** [`analyze_traces.py`](tools/eval/analyze_traces.py) (failure taxonomy, turn inspection, A/B run diffs) and [`export_training.py`](tools/eval/export_training.py) (SFT, GRPO, and DPO JSONL for Google Colab or local Apple Silicon LoRA training).
+
+See [`tools/eval/README.md`](tools/eval/README.md) for Apple `container` installation, recommended M5 Max server configs, and full usage.
 
 ## Engine Utility (`ink-tool`)
 

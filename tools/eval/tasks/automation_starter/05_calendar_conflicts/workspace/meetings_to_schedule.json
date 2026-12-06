@@ -1,0 +1,5 @@
+[
+  {"id": "design_review", "duration_min": 30, "attendees": ["alice", "bob", "cara"]},
+  {"id": "backend_sync", "duration_min": 60, "attendees": ["alice", "bob"]},
+  {"id": "eu_handover", "duration_min": 30, "attendees": ["bob", "cara"]}
+]

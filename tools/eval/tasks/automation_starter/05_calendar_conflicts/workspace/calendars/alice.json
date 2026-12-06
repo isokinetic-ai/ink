@@ -1,0 +1,11 @@
+{
+  "person": "alice",
+  "timezone": "America/Los_Angeles",
+  "utc_offset_hours": -8,
+  "work_hours_local": {"start": "08:00", "end": "17:00"},
+  "busy_local": [
+    {"start": "08:00", "end": "09:00", "title": "Standup"},
+    {"start": "10:30", "end": "11:30", "title": "1:1"},
+    {"start": "12:30", "end": "14:00", "title": "Deep Work"}
+  ]
+}

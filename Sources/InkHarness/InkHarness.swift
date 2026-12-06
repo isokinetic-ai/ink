@@ -13,6 +13,7 @@ public enum HarnessEvent: Sendable {
 public struct InkHarnessConfiguration: Sendable {
     public var workspaceRoot: URL
     public var allowExec: Bool
+    public var shellBackend: ShellBackend
     public var maxTurns: Int
     public var evalTimeoutSeconds: Double
     public var maxOutputChars: Int
@@ -22,16 +23,23 @@ public struct InkHarnessConfiguration: Sendable {
     public init(
         workspaceRoot: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
         allowExec: Bool = false,
+        shellBackend: ShellBackend = .local,
         maxTurns: Int = 24,
-        evalTimeoutSeconds: Double = 10.0,
+        evalTimeoutSeconds: Double? = nil,
         maxOutputChars: Int = 16_384,
         extraSystemPrompt: String? = nil,
         customCapabilities: [InkCapability] = []
     ) {
         self.workspaceRoot = workspaceRoot
-        self.allowExec = allowExec
+        if case .appleContainer = shellBackend {
+            self.allowExec = true
+            self.evalTimeoutSeconds = evalTimeoutSeconds ?? 90.0
+        } else {
+            self.allowExec = allowExec
+            self.evalTimeoutSeconds = evalTimeoutSeconds ?? 10.0
+        }
+        self.shellBackend = shellBackend
         self.maxTurns = maxTurns
-        self.evalTimeoutSeconds = evalTimeoutSeconds
         self.maxOutputChars = maxOutputChars
         self.extraSystemPrompt = extraSystemPrompt
         self.customCapabilities = customCapabilities
@@ -45,6 +53,8 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     public let transport: InkHarnessTransport
     public let configuration: InkHarnessConfiguration
     public private(set) var messages: [ChatMessage] = []
+    public private(set) var fullMessages: [ChatMessage] = []
+    public private(set) var lastTrace: HarnessTrace?
     private var sandbox: JSSandbox!
     private let msgLock = NSLock()
     private var sessionStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
@@ -55,13 +65,16 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         self.sandbox = JSSandbox(
             workspaceRoot: configuration.workspaceRoot,
             allowExec: configuration.allowExec,
+            shellBackend: configuration.shellBackend,
             maxOutputChars: configuration.maxOutputChars,
             defaultTimeoutSeconds: configuration.evalTimeoutSeconds,
             transcript: self,
             suffix: transport.makeSuffixBackend(),
             customCapabilities: configuration.customCapabilities
         )
-        self.messages = [ChatMessage(role: "system", content: buildSystemPrompt())]
+        let sys = ChatMessage(role: "system", content: buildSystemPrompt())
+        self.messages = [sys]
+        self.fullMessages = [sys]
     }
 
     public convenience init(
@@ -69,7 +82,11 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         model: String = "inkling-2-mini",
         lora: String? = nil,
         loraScale: Double = 1.0,
+        temperature: Double = 0.0,
+        seed: Int? = nil,
+        maxTokens: Int = 4096,
         reasoningEffort: String? = "low",
+        contextLimit: Int = 32768,
         configuration: InkHarnessConfiguration = InkHarnessConfiguration()
     ) {
         let transport = OpenAIHTTPTransport(
@@ -77,7 +94,11 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             model: model,
             lora: lora,
             loraScale: loraScale,
-            reasoningEffort: reasoningEffort
+            temperature: temperature,
+            seed: seed,
+            maxTokens: maxTokens,
+            reasoningEffort: reasoningEffort,
+            contextLimit: contextLimit
         )
         self.init(transport: transport, configuration: configuration)
     }
@@ -87,7 +108,11 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         model: String = "inkling-2-mini",
         lora: String? = nil,
         loraScale: Double = 1.0,
+        temperature: Double = 0.0,
+        seed: Int? = nil,
+        maxTokens: Int = 4096,
         reasoningEffort: String? = "low",
+        contextLimit: Int = 32768,
         configuration: InkHarnessConfiguration = InkHarnessConfiguration()
     ) {
         let transport = OpenAIHTTPTransport(
@@ -95,19 +120,27 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             model: model,
             lora: lora,
             loraScale: loraScale,
-            reasoningEffort: reasoningEffort
+            temperature: temperature,
+            seed: seed,
+            maxTokens: maxTokens,
+            reasoningEffort: reasoningEffort,
+            contextLimit: contextLimit
         )
         self.init(transport: transport, configuration: configuration)
     }
 
     /// Resets conversation history (keeping the system prompt and a fresh JS sandbox).
     public func reset() {
+        let sys = ChatMessage(role: "system", content: buildSystemPrompt())
         msgLock.lock()
-        messages = [ChatMessage(role: "system", content: buildSystemPrompt())]
+        messages = [sys]
+        fullMessages = [sys]
         msgLock.unlock()
+        lastTrace = nil
         sandbox = JSSandbox(
             workspaceRoot: configuration.workspaceRoot,
             allowExec: configuration.allowExec,
+            shellBackend: configuration.shellBackend,
             maxOutputChars: configuration.maxOutputChars,
             defaultTimeoutSeconds: configuration.evalTimeoutSeconds,
             transcript: self,
@@ -123,79 +156,212 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         prompt: String,
         onEvent: (@Sendable (HarnessEvent) -> Void)? = nil
     ) async throws -> String {
+        let trace = try await runWithTrace(prompt: prompt, onEvent: onEvent)
+        return trace.finalAnswer
+    }
+
+    /// Runs a user turn to completion and returns a structured `HarnessTrace` suitable for analysis,
+    /// A/B evaluation, and SFT/RL trajectory export.
+    @discardableResult
+    public func runWithTrace(
+        prompt: String,
+        taskId: String? = nil,
+        suite: String? = nil,
+        onEvent: (@Sendable (HarnessEvent) -> Void)? = nil
+    ) async throws -> HarnessTrace {
+        let startedAt = ISO8601DateFormatter().string(from: Date())
         let t0 = CFAbsoluteTimeGetCurrent()
-        msgLock.withLock { messages.append(ChatMessage(role: "user", content: prompt)) }
+        let userMsg = ChatMessage(role: "user", content: prompt)
+        msgLock.withLock {
+            messages.append(userMsg)
+            fullMessages.append(userMsg)
+        }
 
         let tools = [Self.evalJSToolSchema()]
         var lastAnswer = ""
+        var turnTraces: [HarnessTurnTrace] = []
+        var totalPromptTokens = 0
+        var totalCachedTokens = 0
+        var totalCompletionTokens = 0
+        var peakContextTokens = 0
+        var totalGenSeconds = 0.0
+        var toolCallsCount = 0
+        var toolErrorsCount = 0
+        var exitReason = "max_turns"
+        var capturedError: Error? = nil
 
         for turn in 1...configuration.maxTurns {
             let snapshot = msgLock.withLock { messages }
-
-            let resp = try await transport.complete(
-                messages: snapshot,
-                tools: tools,
-                onTextDelta: { delta in onEvent?(.textDelta(delta)) },
-                onReasoningDelta: { delta in onEvent?(.reasoningDelta(delta)) }
-            )
+            let resp: CompletionResponse
+            do {
+                resp = try await transport.complete(
+                    messages: snapshot,
+                    tools: tools,
+                    onTextDelta: { delta in onEvent?(.textDelta(delta)) },
+                    onReasoningDelta: { delta in onEvent?(.reasoningDelta(delta)) }
+                )
+            } catch {
+                exitReason = "error"
+                capturedError = error
+                break
+            }
             onEvent?(.turnComplete(turn: turn, metrics: resp.metrics))
 
+            totalPromptTokens += resp.metrics.promptTokens
+            totalCachedTokens += resp.metrics.cachedTokens
+            totalCompletionTokens += resp.metrics.completionTokens
+            totalGenSeconds += resp.metrics.elapsedSeconds
+            peakContextTokens = max(peakContextTokens, resp.metrics.promptTokens + resp.metrics.completionTokens)
+
+            let assistantMsg = ChatMessage(
+                role: "assistant",
+                content: resp.content.isEmpty && !resp.toolCalls.isEmpty ? nil : resp.content,
+                reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
+                toolCalls: resp.toolCalls.isEmpty ? nil : resp.toolCalls
+            )
             msgLock.withLock {
-                messages.append(ChatMessage(
-                    role: "assistant",
-                    content: resp.content.isEmpty && !resp.toolCalls.isEmpty ? nil : resp.content,
-                    reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
-                    toolCalls: resp.toolCalls.isEmpty ? nil : resp.toolCalls
-                ))
+                messages.append(assistantMsg)
+                fullMessages.append(assistantMsg)
             }
 
             if resp.toolCalls.isEmpty {
                 lastAnswer = resp.content
+                exitReason = "completed"
+                turnTraces.append(HarnessTurnTrace(
+                    turn: turn,
+                    promptTokens: resp.metrics.promptTokens,
+                    cachedTokens: resp.metrics.cachedTokens,
+                    completionTokens: resp.metrics.completionTokens,
+                    elapsedSeconds: resp.metrics.elapsedSeconds,
+                    tokensPerSecond: resp.metrics.tokensPerSecond,
+                    finishReason: resp.finishReason,
+                    reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
+                    content: resp.content.isEmpty ? nil : resp.content,
+                    toolResults: []
+                ))
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
-                return lastAnswer
+                break
             }
 
+            var toolTraces: [HarnessToolTrace] = []
             for tc in resp.toolCalls {
+                toolCallsCount += 1
                 let code = extractCode(from: tc)
                 onEvent?(.toolCall(turn: turn, code: code))
                 let res = sandbox.evaluate(code)
+                if res.error != nil { toolErrorsCount += 1 }
                 let meter = formatMeter(turn: turn, metrics: resp.metrics, elapsed: CFAbsoluteTimeGetCurrent() - t0)
                 onEvent?(.toolResult(turn: turn, result: res, meter: meter))
 
+                toolTraces.append(HarnessToolTrace(
+                    toolCallId: tc.id,
+                    name: tc.name,
+                    code: code,
+                    stdout: res.stdout,
+                    value: res.value,
+                    error: res.error,
+                    elapsedSeconds: res.elapsedSeconds,
+                    truncated: res.truncated,
+                    meter: meter
+                ))
+
                 let payload = formatToolResult(res, meter: meter)
+                let toolMsg = ChatMessage(
+                    role: "tool",
+                    content: payload,
+                    toolCallId: tc.id,
+                    name: tc.name
+                )
                 msgLock.withLock {
-                    messages.append(ChatMessage(
-                        role: "tool",
-                        content: payload,
-                        toolCallId: tc.id,
-                        name: tc.name
-                    ))
+                    messages.append(toolMsg)
+                    fullMessages.append(toolMsg)
                 }
             }
+
+            turnTraces.append(HarnessTurnTrace(
+                turn: turn,
+                promptTokens: resp.metrics.promptTokens,
+                cachedTokens: resp.metrics.cachedTokens,
+                completionTokens: resp.metrics.completionTokens,
+                elapsedSeconds: resp.metrics.elapsedSeconds,
+                tokensPerSecond: resp.metrics.tokensPerSecond,
+                finishReason: resp.finishReason,
+                reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
+                content: resp.content.isEmpty ? nil : resp.content,
+                toolResults: toolTraces
+            ))
         }
 
         let elapsed = CFAbsoluteTimeGetCurrent() - t0
-        onEvent?(.finished(answer: lastAnswer, totalTurns: configuration.maxTurns, elapsedSeconds: elapsed))
-        return lastAnswer
+        if exitReason == "max_turns" {
+            onEvent?(.finished(answer: lastAnswer, totalTurns: configuration.maxTurns, elapsedSeconds: elapsed))
+        }
+
+        let telem = sandbox.telemetrySnapshot()
+        let meanTps = totalGenSeconds > 0.001 ? Double(totalCompletionTokens) / totalGenSeconds : 0.0
+        let (activeMsgs, allMsgs) = msgLock.withLock {
+            (messages.map(TraceMessage.init(from:)), fullMessages.map(TraceMessage.init(from:)))
+        }
+        let summary = HarnessTraceSummary(
+            totalTurns: turnTraces.count,
+            totalPromptTokens: totalPromptTokens,
+            totalCachedTokens: totalCachedTokens,
+            totalCompletionTokens: totalCompletionTokens,
+            peakContextTokens: peakContextTokens,
+            meanTokensPerSecond: meanTps,
+            toolCallsCount: toolCallsCount,
+            toolErrorsCount: toolErrorsCount,
+            transcriptOpsCount: telem.transcriptOpsCount,
+            suffixSeedCount: telem.suffixSeedCount,
+            shellCallsCount: telem.shellCallsCount,
+            elapsedSeconds: elapsed,
+            exitReason: exitReason
+        )
+        let trace = HarnessTrace(
+            schemaVersion: 1,
+            taskId: taskId,
+            suite: suite,
+            startedAt: startedAt,
+            workspaceRoot: configuration.workspaceRoot.path,
+            shellBackend: configuration.shellBackend.label,
+            transport: transport.transportMetadata,
+            prompt: prompt,
+            finalAnswer: lastAnswer,
+            error: capturedError?.localizedDescription,
+            summary: summary,
+            turns: turnTraces,
+            messages: activeMsgs,
+            fullMessages: allMsgs
+        )
+        self.lastTrace = trace
+        if let err = capturedError {
+            throw err
+        }
+        return trace
     }
 
     // MARK: - Minimalist FreeHand + Code Mode Prompt (~200 words)
 
     private func buildSystemPrompt() -> String {
         var lines: [String] = [
-            "You are a coding assistant operating in workspace: \(configuration.workspaceRoot.path).",
+            "You are a coding and automation assistant operating in workspace: \(configuration.workspaceRoot.path).",
             "You have one tool: `eval_js({ code })`, which runs JavaScript inside a persistent, sandboxed JavaScriptCore VM.",
-            "Combine multiple reads, searches, filtering, or edits inside a single `eval_js` call and `return` a concise result.",
+            "Combine multiple reads, searches, filtering, or edits inside a single `eval_js` call and `return` a concise result. Store cross-turn variables on `state`.",
             "",
             "Injected globals:",
-            "- `fs`: `read(path, startLine?, endLine?)`, `write(path, content)`, `edit(path, oldText, newText, replaceAll?)`, `list(dir?)`, `stat(path)`, `remove(path)` (jailed to workspace).",
-            "- `search`: `glob(pattern)`, `grep(pattern, pathOrGlob?, maxResults?)`.",
+            "- `fs`: `read(path, startLine?, endLine?) -> {content, totalLines, ...}`, `write(path, content)`, `edit(path, oldText, newText, replaceAll?)`, `list(dir?)`, `stat(path)`, `remove(path)` (jailed to workspace).",
+            "- `search`: `glob(pattern) -> string[]`, `grep(pattern, pathOrGlob?, maxResults?) -> [{file, line, text}]`.",
             "- `transcript`: `list()`, `get(i)`, `replace(i, summary)`, `prune(indices)` to compress or drop stale turns when context grows.",
             "- `suffix`: `seed(pathsOrText)`, `stats()` to index relevant files into the server's Suffix Tree for faster speculative decoding when `tok/s` drops.",
-            "- `console`: `log(...)`, `warn(...)`, `error(...)`."
+            "- `state`: persistent object surviving across `eval_js` calls; `console`: `log(...)`, `warn(...)`, `error(...)`."
         ]
         if configuration.allowExec {
-            lines.append("- `sh`: `run(command, timeoutSec?)` runs a workspace-scoped shell command.")
+            switch configuration.shellBackend {
+            case .local:
+                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` runs a workspace-scoped shell command.")
+            case .appleContainer(_, let workdir, _, _, _):
+                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` runs a shell command inside the Linux container at `\(workdir)` (synced with workspace files).")
+            }
         }
         for cap in configuration.customCapabilities {
             lines.append("- `\(cap.name)`: \(cap.summary)")

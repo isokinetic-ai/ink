@@ -1,0 +1,10 @@
+tx_id,date,merchant,category,amount
+TX-101,2026-10-12,Metro Rail,transport,18.50
+TX-102,2026-10-12,Harbor Hotel,lodging,240.00
+TX-103,2026-10-12,Bistro Nord,meals,62.00
+TX-104,2026-10-12,Bistro Nord,meals,62.00
+TX-105,2026-10-13,Cafe Sol,meals,28.00
+TX-106,2026-10-13,Steakhouse Prime,meals,74.00
+TX-107,2026-10-13,City Cab,transport,41.00
+TX-108,2026-10-14,Airport Lounge Bar,entertainment,35.00
+TX-109,2026-10-14,Blue Shuttle,transport,22.00

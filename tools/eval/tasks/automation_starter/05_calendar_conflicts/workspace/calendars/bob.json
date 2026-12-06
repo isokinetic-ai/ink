@@ -1,0 +1,11 @@
+{
+  "person": "bob",
+  "timezone": "America/New_York",
+  "utc_offset_hours": -5,
+  "work_hours_local": {"start": "09:00", "end": "17:00"},
+  "busy_local": [
+    {"start": "09:00", "end": "10:00", "title": "Sprint Planning"},
+    {"start": "10:30", "end": "11:00", "title": "Triage"},
+    {"start": "12:00", "end": "13:00", "title": "Lunch"}
+  ]
+}

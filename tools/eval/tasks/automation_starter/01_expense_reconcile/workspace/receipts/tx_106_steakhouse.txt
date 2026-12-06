@@ -1,0 +1,7 @@
+STEAKHOUSE PRIME
+Date: 2026-10-13
+Ribeye Dinner: $56.00
+Craft Beer (alcohol): $12.00
+Tax: $6.00
+TOTAL: $74.00
+Ref: TX-106

@@ -1,0 +1,6 @@
+2026-11-15T14:01:10Z INFO req_002 query=INSERT_ORDER ms=12
+2026-11-15T14:02:02Z ERROR req_003 code=ERR_POOL_EXHAUSTED pool=replica_ro active=64 max=64
+2026-11-15T14:02:43Z ERROR req_005 code=ERR_POOL_EXHAUSTED pool=replica_ro active=64 max=64
+2026-11-15T14:03:18Z ERROR req_007 code=ERR_POOL_EXHAUSTED pool=replica_ro active=64 max=64
+2026-11-15T14:03:55Z INFO pool=replica_ro recycled idle connections active=4 max=64
+2026-11-15T14:04:00Z INFO req_008 query=EXPORT_INVOICE ms=41

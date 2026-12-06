@@ -69,6 +69,7 @@ public struct CompletionResponse: Sendable {
 
 public protocol InkHarnessTransport: Sendable {
     var contextLimit: Int { get }
+    var transportMetadata: HarnessTransportMetadata { get }
     func complete(
         messages: [ChatMessage],
         tools: [[String: Any]],
@@ -76,6 +77,12 @@ public protocol InkHarnessTransport: Sendable {
         onReasoningDelta: (@Sendable (String) -> Void)?
     ) async throws -> CompletionResponse
     func makeSuffixBackend() -> SuffixBackend
+}
+
+public extension InkHarnessTransport {
+    var transportMetadata: HarnessTransportMetadata {
+        HarnessTransportMetadata(model: "unknown", contextLimit: contextLimit)
+    }
 }
 
 public struct HarnessTransportError: Error, LocalizedError, Sendable {
@@ -90,11 +97,25 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
     public let lora: String?
     public let loraScale: Double
     public let temperature: Double
+    public let seed: Int?
     public let maxTokens: Int
     public let reasoningEffort: String?
     public let contextLimit: Int
     private let session: URLSession
     private let embeddedServer: InkServer?
+
+    public var transportMetadata: HarnessTransportMetadata {
+        HarnessTransportMetadata(
+            model: model,
+            lora: lora,
+            loraScale: loraScale,
+            temperature: temperature,
+            seed: seed,
+            maxTokens: maxTokens,
+            reasoningEffort: reasoningEffort,
+            contextLimit: contextLimit
+        )
+    }
 
     public init(
         baseURL: URL,
@@ -102,6 +123,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         lora: String? = nil,
         loraScale: Double = 1.0,
         temperature: Double = 0.0,
+        seed: Int? = nil,
         maxTokens: Int = 4096,
         reasoningEffort: String? = "low",
         contextLimit: Int = 32768,
@@ -112,6 +134,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         self.lora = lora
         self.loraScale = loraScale
         self.temperature = temperature
+        self.seed = seed
         self.maxTokens = maxTokens
         self.reasoningEffort = reasoningEffort
         self.contextLimit = contextLimit
@@ -128,6 +151,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         lora: String? = nil,
         loraScale: Double = 1.0,
         temperature: Double = 0.0,
+        seed: Int? = nil,
         maxTokens: Int = 4096,
         reasoningEffort: String? = "low",
         contextLimit: Int = 32768
@@ -138,6 +162,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             lora: lora,
             loraScale: loraScale,
             temperature: temperature,
+            seed: seed,
             maxTokens: maxTokens,
             reasoningEffort: reasoningEffort,
             contextLimit: contextLimit,
@@ -159,6 +184,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             "stream": true,
             "stream_options": ["include_usage": true]
         ]
+        if let seed { body["seed"] = seed }
         if !tools.isEmpty { body["tools"] = tools }
         if let lora, !lora.isEmpty {
             body["lora"] = lora

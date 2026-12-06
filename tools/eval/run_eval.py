@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Unified evaluation & rollout driver for InkHarness (Coding + OpenClaw-style Automation).
+
+Examples:
+  # Run the built-in OpenClaw-style automation starter pack natively on macOS:
+  python3 tools/eval/run_eval.py --suite automation --server http://127.0.0.1:8080 --workers 4
+
+  # Run an external PinchBench or ShellBench task directory:
+  python3 tools/eval/run_eval.py --suite automation --tasks-dir ~/pinchbench/tasks --server http://127.0.0.1:8080
+
+  # Run a 10-task SWE-bench Verified dev slice using Apple's `container` microVMs (no Docker/Podman):
+  python3 tools/eval/run_eval.py --suite swebench --split dev --limit 10 --workers 2 --server http://127.0.0.1:8080
+
+  # Run BOTH suites in one benchmark pass with a LoRA adapter & 4x GRPO rollouts:
+  python3 tools/eval/run_eval.py --suite all --limit 10 --lora harness --temperature 0.6 --rollouts 4 --workers 4
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Optional
+
+EVAL_DIR = Path(__file__).resolve().parent
+REPO_ROOT = EVAL_DIR.parent.parent
+if str(EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(EVAL_DIR))
+
+from suites.automation import DEFAULT_STARTER_DIR, load_automation_tasks, run_automation_task
+from suites.base import EvalRecord, HarnessRunConfig, TaskSpec
+from suites.swebench import (
+    DEFAULT_CACHE_PATH,
+    DEFAULT_IMAGE_TEMPLATE,
+    load_swebench_tasks,
+    run_swebench_task,
+)
+
+
+def default_ink_bin() -> Path:
+    for rel in (".build/release/ink", ".build/debug/ink"):
+        p = REPO_ROOT / rel
+        if p.exists():
+            return p
+    return REPO_ROOT / ".build/release/ink"
+
+
+def check_server_health(server_url: str) -> dict[str, Any]:
+    url = server_url.rstrip("/") + "/health"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        # Fallback to /v1/models for generic OpenAI-compatible servers (e.g. frontier teacher API)
+        with urllib.request.urlopen(server_url.rstrip("/") + "/v1/models", timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+
+def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
+    """Build an `InkInvoker` closure that executes `.build/release/ink` and captures its trace JSON."""
+
+    def invoke(
+        task: TaskSpec,
+        workspace_dir: Path,
+        trace_json_path: Path,
+        container_name: Optional[str],
+        container_workdir: Optional[str],
+        container_setup: Optional[str],
+        extra_system: Optional[str],
+        allow_exec: bool,
+    ) -> tuple[int, str, str, Optional[dict[str, Any]]]:
+        prompt_file = trace_json_path.parent / f"prompt_{task.task_id}.txt"
+        prompt_file.parent.mkdir(parents=True, exist_ok=True)
+        prompt_file.write_text(task.prompt, encoding="utf-8")
+
+        cmd = [
+            str(cfg.ink_bin),
+            "--server",
+            cfg.server_url,
+            "--dir",
+            str(workspace_dir),
+            "--model-name",
+            cfg.model_name,
+            "--reasoning-effort",
+            cfg.reasoning_effort,
+            "--temperature",
+            str(cfg.temperature),
+            "--max-tokens",
+            str(cfg.max_tokens),
+            "--ctx",
+            str(cfg.context_limit),
+            "--max-turns",
+            str(cfg.max_turns),
+            "--trace",
+            str(trace_json_path),
+            "--task-id",
+            task.task_id,
+            "--suite",
+            task.suite,
+            "--prompt-file",
+            str(prompt_file),
+            "--quiet",
+        ]
+        if cfg.lora:
+            cmd.extend(["--lora", cfg.lora, "--lora-scale", str(cfg.lora_scale)])
+        if cfg.seed is not None:
+            cmd.extend(["--seed", str(cfg.seed + rollout_idx)])
+        elif rollout_idx > 0:
+            cmd.extend(["--seed", str(1000 + rollout_idx)])
+        if cfg.eval_timeout is not None:
+            cmd.extend(["--eval-timeout", str(cfg.eval_timeout)])
+        if allow_exec:
+            cmd.append("--allow-exec")
+        if container_name:
+            cmd.extend(["--container", container_name])
+            if container_workdir:
+                cmd.extend(["--container-workdir", container_workdir])
+            if cfg.container_bin:
+                cmd.extend(["--container-bin", cfg.container_bin])
+            if container_setup:
+                cmd.extend(["--container-setup", container_setup])
+        if extra_system:
+            extra_file = trace_json_path.parent / "extra_system.txt"
+            extra_file.write_text(extra_system, encoding="utf-8")
+            cmd.extend(["--extra-system-file", str(extra_file)])
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=cfg.episode_timeout,
+            )
+            rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            rc = -1
+            stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = (
+                (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+                + f"\n[episode timed out after {cfg.episode_timeout:.0f}s]"
+            )
+
+        trace_data: Optional[dict[str, Any]] = None
+        if trace_json_path.exists():
+            try:
+                trace_data = json.loads(trace_json_path.read_text(encoding="utf-8"))
+            except Exception:
+                trace_data = None
+        return rc, stdout, stderr, trace_data
+
+    return invoke
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Unified InkHarness evaluation & RL rollout suite (SWE-bench Verified + OpenClaw Automation)"
+    )
+    p.add_argument(
+        "--suite",
+        choices=["automation", "swebench", "all"],
+        default="automation",
+        help="Which benchmark suite(s) to run",
+    )
+    p.add_argument("--server", default="http://127.0.0.1:8080", help="OpenAI-compatible ink-server URL")
+    p.add_argument("--ink-bin", type=Path, default=default_ink_bin(), help="Path to `ink` CLI binary")
+    p.add_argument("--model-name", default="inkling-2-mini", help="Model name sent to server")
+    p.add_argument("--lora", default=None, help="Optional LoRA adapter name loaded in ink-server")
+    p.add_argument("--lora-scale", type=float, default=1.0, help="LoRA scale")
+    p.add_argument("--reasoning-effort", default="low", help="Reasoning effort (none|minimal|low|medium|high)")
+    p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (use >0 with --rollouts >1)")
+    p.add_argument("--seed", type=int, default=None, help="Base RNG seed (incremented per rollout)")
+    p.add_argument("--max-tokens", type=int, default=4096, help="Max completion tokens per turn")
+    p.add_argument("--ctx", type=int, default=32768, help="Server context limit for meter reporting")
+    p.add_argument("--max-turns", type=int, default=24, help="Max tool-use turns per episode")
+    p.add_argument("--eval-timeout", type=float, default=None, help="Per eval_js call timeout (seconds)")
+    p.add_argument("--episode-timeout", type=float, default=600.0, help="Max wall time per episode (seconds)")
+    p.add_argument("--allow-exec", action="store_true", help="Enable local `sh.run` for automation tasks")
+    p.add_argument("--extra-system", default=None, help="Optional extra system prompt instructions")
+
+    # Parallelism & RL rollouts
+    p.add_argument("--workers", type=int, default=2, help="Parallel task workers (match ink-server --slots)")
+    p.add_argument("--rollouts", type=int, default=1, help="Rollouts per task (e.g. 4 or 8 for pass@k / GRPO)")
+
+    # SWE-bench Verified options (Apple Containerization)
+    p.add_argument("--swebench-dataset", type=Path, default=None, help="Local SWE-bench Verified JSON/JSONL file")
+    p.add_argument("--swebench-cache", type=Path, default=DEFAULT_CACHE_PATH, help="HF download cache path")
+    p.add_argument("--split", choices=["all", "dev", "test"], default="dev", help="SWE-bench deterministic split")
+    p.add_argument("--repo", default=None, help="Filter SWE-bench tasks by repo substring (e.g. django)")
+    p.add_argument("--image-template", default=DEFAULT_IMAGE_TEMPLATE, help="OCI image template for SWE-bench")
+    p.add_argument("--container-bin", default=None, help="Explicit path to Apple `container` binary")
+    p.add_argument("--vm-cpus", type=int, default=4, help="vCPUs per Apple microVM")
+    p.add_argument("--vm-memory", default="4G", help="RAM per Apple microVM")
+
+    # Automation (OpenClaw / PinchBench / ShellBench) options
+    p.add_argument(
+        "--tasks-dir",
+        type=Path,
+        default=None,
+        help=f"Automation tasks dir (default: {DEFAULT_STARTER_DIR})",
+    )
+    p.add_argument("--category", default=None, help="Filter automation tasks by category")
+    p.add_argument("--judge-url", default=None, help="Optional OpenAI-compatible URL for rubric-only tasks")
+    p.add_argument("--judge-model", default=None, help="Optional model name for rubric judging")
+    p.add_argument("--keep-workspaces", action="store_true", help="Keep post-run automation workspaces for inspection")
+
+    # Selection & Output
+    p.add_argument("--ids", default=None, help="Comma-separated task IDs to run")
+    p.add_argument("--limit", type=int, default=None, help="Limit number of tasks per suite")
+    p.add_argument("--offset", type=int, default=0, help="Skip first N tasks")
+    p.add_argument("--out", type=Path, default=None, help="Output run directory (default: eval_runs/<timestamp>)")
+    p.add_argument("--resume", action="store_true", help="Skip (task_id, rollout) pairs already in results.jsonl")
+    p.add_argument("--list", action="store_true", help="List selected tasks and exit without running")
+    p.add_argument("--skip-health-check", action="store_true", help="Skip initial server /health check")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    id_list = [x.strip() for x in args.ids.split(",") if x.strip()] if args.ids else None
+
+    tasks: list[TaskSpec] = []
+    if args.suite in ("automation", "all"):
+        auto_tasks = load_automation_tasks(
+            tasks_dir=args.tasks_dir,
+            ids=id_list,
+            category=args.category,
+            limit=args.limit,
+            offset=args.offset,
+        )
+        tasks.extend(auto_tasks)
+
+    if args.suite in ("swebench", "all"):
+        swe_tasks = load_swebench_tasks(
+            dataset_path=args.swebench_dataset,
+            cache_path=args.swebench_cache,
+            ids=id_list,
+            repo=args.repo,
+            split=None if args.split == "all" else args.split,
+            limit=args.limit,
+            offset=args.offset,
+            image_template=args.image_template,
+        )
+        tasks.extend(swe_tasks)
+
+    if not tasks:
+        print("No tasks matched the given filters.", file=sys.stderr)
+        return 1
+
+    if args.list:
+        print(f"Selected {len(tasks)} task(s):")
+        for idx, t in enumerate(tasks, start=1):
+            print(f"  {idx:3d}. [{t.suite}] {t.task_id} ({t.category})")
+        return 0
+
+    if not args.ink_bin.exists():
+        print(f"Error: ink binary not found at {args.ink_bin}. Run `make ink` first.", file=sys.stderr)
+        return 2
+
+    if not args.skip_health_check:
+        try:
+            health = check_server_health(args.server)
+            print(f"Connected to server {args.server} ({health.get('status', 'ok')})")
+        except Exception as exc:
+            print(f"Error: cannot reach server at {args.server}: {exc}", file=sys.stderr)
+            return 2
+
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag = f"{args.suite}_{args.lora or 'base'}_{stamp}"
+    run_dir = (args.out or (REPO_ROOT / "eval_runs" / tag)).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    results_jsonl = run_dir / "results.jsonl"
+    traces_jsonl = run_dir / "traces.jsonl"
+
+    cfg = HarnessRunConfig(
+        ink_bin=args.ink_bin.resolve(),
+        server_url=args.server,
+        model_name=args.model_name,
+        lora=args.lora,
+        lora_scale=args.lora_scale,
+        reasoning_effort=args.reasoning_effort,
+        temperature=args.temperature,
+        seed=args.seed,
+        max_tokens=args.max_tokens,
+        context_limit=args.ctx,
+        max_turns=args.max_turns,
+        eval_timeout=args.eval_timeout,
+        episode_timeout=args.episode_timeout,
+        allow_exec=args.allow_exec,
+        container_bin=args.container_bin,
+        extra_system=args.extra_system,
+    )
+
+    manifest = {
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "suite": args.suite,
+        "task_count": len(tasks),
+        "rollouts": args.rollouts,
+        "workers": args.workers,
+        "server": args.server,
+        "model_name": args.model_name,
+        "lora": args.lora,
+        "lora_scale": args.lora_scale,
+        "reasoning_effort": args.reasoning_effort,
+        "temperature": args.temperature,
+        "seed": args.seed,
+        "max_turns": args.max_turns,
+        "ctx": args.ctx,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # Resume support
+    completed_keys: set[tuple[str, int]] = set()
+    existing_records: list[dict[str, Any]] = []
+    if args.resume and results_jsonl.exists():
+        for line in results_jsonl.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            existing_records.append(rec)
+            completed_keys.add((str(rec["task_id"]), int(rec.get("rollout", 0))))
+
+    work_items: list[tuple[TaskSpec, int]] = []
+    for task in tasks:
+        for r in range(args.rollouts):
+            if (task.task_id, r) not in completed_keys:
+                work_items.append((task, r))
+
+    print(
+        f"Running {len(work_items)} episode(s) ({len(tasks)} task(s) x {args.rollouts} rollout(s)) "
+        f"with {args.workers} worker(s) -> {run_dir}"
+    )
+
+    write_lock = threading.Lock()
+    all_records: list[dict[str, Any]] = list(existing_records)
+    t_start = time.monotonic()
+
+    def run_one(item: tuple[TaskSpec, int]) -> dict[str, Any]:
+        task, rollout_idx = item
+        ep_dir = run_dir if args.rollouts == 1 else (run_dir / f"rollout_{rollout_idx}")
+        invoker = make_ink_invoker(cfg, rollout_idx=rollout_idx)
+        if task.suite == "swebench_verified":
+            rec = run_swebench_task(
+                task,
+                cfg,
+                invoker,
+                ep_dir,
+                cpus=args.vm_cpus,
+                memory=args.vm_memory,
+            )
+        else:
+            rec = run_automation_task(
+                task,
+                cfg,
+                invoker,
+                ep_dir,
+                judge_url=args.judge_url,
+                judge_model=args.judge_model,
+                keep_workspace=args.keep_workspaces,
+            )
+        rec_dict = rec.to_dict()
+        rec_dict["rollout"] = rollout_idx
+
+        with write_lock:
+            with results_jsonl.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec_dict) + "\n")
+            if rec.trace_path and Path(rec.trace_path).exists():
+                try:
+                    tr = json.loads(Path(rec.trace_path).read_text(encoding="utf-8"))
+                    tr["eval"] = {
+                        "resolved": rec.resolved,
+                        "score": rec.score,
+                        "reward": rec.reward,
+                        "rollout": rollout_idx,
+                        "criteria": rec.criteria,
+                        "error": rec.error,
+                    }
+                    with traces_jsonl.open("a", encoding="utf-8") as tf:
+                        tf.write(json.dumps(tr) + "\n")
+                except Exception:
+                    pass
+            status = "PASS" if rec.resolved else "FAIL"
+            summ = rec.harness_summary
+            turns = summ.get("total_turns", 0)
+            tps = summ.get("mean_tokens_per_second", 0.0)
+            err_note = f" | err={rec.error[:70]}" if rec.error else ""
+            r_tag = f" r={rollout_idx}" if args.rollouts > 1 else ""
+            print(
+                f"  [{status}] {task.suite}:{task.task_id}{r_tag} "
+                f"score={rec.score:.2f} reward={rec.reward:.2f} "
+                f"turns={turns} tok/s={tps:.1f} time={rec.elapsed_seconds:.1f}s{err_note}",
+                flush=True,
+            )
+        return rec_dict
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futs = [pool.submit(run_one, item) for item in work_items]
+        for fut in concurrent.futures.as_completed(futs):
+            all_records.append(fut.result())
+
+    elapsed_total = time.monotonic() - t_start
+    total = len(all_records)
+    resolved_n = sum(1 for r in all_records if r.get("resolved"))
+    mean_score = sum(float(r.get("score", 0.0)) for r in all_records) / max(1, total)
+    mean_reward = sum(float(r.get("reward", 0.0)) for r in all_records) / max(1, total)
+
+    # pass@k summary if multiple rollouts
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for r in all_records:
+        by_task.setdefault(str(r["task_id"]), []).append(r)
+    pass_at_k = sum(1 for rs in by_task.values() if any(x.get("resolved") for x in rs))
+
+    print("\n" + "=" * 72)
+    print(f"Run complete in {elapsed_total:.1f}s -> {run_dir}")
+    print(
+        f"Resolved: {resolved_n}/{total} ({100.0 * resolved_n / max(1, total):.1f}%) | "
+        f"Mean score: {mean_score:.3f} | Mean reward: {mean_reward:.3f}"
+    )
+    if args.rollouts > 1:
+        print(f"pass@{args.rollouts}: {pass_at_k}/{len(by_task)} ({100.0 * pass_at_k / max(1, len(by_task)):.1f}%)")
+    print(f"Inspect traces:  python3 tools/eval/analyze_traces.py {run_dir}")
+    print(f"Export training: python3 tools/eval/export_training.py {run_dir} --format sft")
+    print("=" * 72)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

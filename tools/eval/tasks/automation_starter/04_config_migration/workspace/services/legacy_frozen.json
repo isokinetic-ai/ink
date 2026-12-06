@@ -1,0 +1,8 @@
+{
+  "name": "legacy-soap",
+  "version": 1,
+  "frozen": true,
+  "host": "10.0.9.99",
+  "port": 7000,
+  "timeout_sec": 30
+}

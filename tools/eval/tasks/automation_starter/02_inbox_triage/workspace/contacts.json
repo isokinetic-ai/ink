@@ -1,0 +1,7 @@
+[
+  {"email": "elena@acme.internal", "name": "Elena", "role": "VP Engineering", "vip": true},
+  {"email": "marcus@acme.internal", "name": "Marcus", "role": "Staff Engineer", "vip": false},
+  {"email": "priya@acme.internal", "name": "Priya", "role": "Finance Lead", "vip": true},
+  {"email": "security@acme.internal", "name": "SecOps", "role": "Security", "vip": true},
+  {"email": "deals@cloudpromo.example", "name": "CloudPromo", "role": "External", "vip": false}
+]
