@@ -109,6 +109,13 @@ Auto-detected via `--dflash` / `--dspark` (fixed **22.3 MiB** sliding-window dra
 | `Q4_K` `Q8_0` + `.inkx --dense q8` (`d_rp_reg8_q8`) | ~502 MiB | 128.7 (`4.38 t/p`) | **132.1 (`6.03 t/p`)** | 112.4 (`3.89 t/p`) |
 | `Q4_K` `Q8_0` + `.inkx --dense q4` (`d_rp_reg8_q4`) | **~343 MiB** | **133.0 (`4.73 t/p`)** | 116.2 (`5.00 t/p`) | **114.7 (`4.12 t/p`)** |
 
+### Phase 21: TensorFold-Style Factored-Scale `d_rp_tf4` & Fused DFlash 2 Producers (M5 Max, macOS 27.2)
+
+- **Factored-scale `matmul2d(16, 32, 32)` + `0x6400` FP16 bit-trick + software prefetch + 4 KB half-row reduction + fused `half/xsum` producers (`d_norm_xh`, `d2_conv0_xh`, `d2_conv1_norm_xh`, `d2_attn_*_xh`, `d2_swiglu_xh`):**
+  - Eliminates **41 dispatches/barriers per draft** (90% of `d_f32_to_f16` calls removed) and cuts `q4` backbone matmuls from `82.85 → 61.20 ms` (**`0.956 ms/draft`**, **−26.1%** vs Phase 20, **2.06×** vs scalar `mvs_b_q4_rp_8`).
+  - Total Metal 4 drafting time drops to **`1.81 ms/draft`** (`q4`, **−36%** vs Phase 19's `2.83 ms/draft`), `q6` `136 → 122 ms`, `q8` `147 → 134 ms`.
+  - End-to-end `ink-server` (`.inkx --dense q4`, ~343 MiB RSS): `IQ2_M` `code_T0` ABBA **`180.7 → 187.1 tok/s (+3.5%)`**; `Q4_K` **`code_T0` `138.6 tok/s` (`4.73 t/p`, +70% over Plain)**, `code_T08_p95` **`126.6 tok/s` (`5.00 t/p`)**, `math_T0` **`120.7 tok/s` (`4.12 t/p`, +52% over Plain)**.
+
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 
 `ink pack MODEL.gguf [--dense q8|q6|q4]` (or `./tools/download-models.sh --pack [--dense q8|q6|q4]`) writes an `INKX0002` sidecar (`MODEL.gguf.inkx`, auto-detected by `ink` and `ink-server` via zero-copy `mmap`, leaving the `.gguf` untouched). Adaptive Tree DSpark runs automatically when `--dspark` is passed (disable with `INK_NO_TREE=1`).

@@ -303,6 +303,7 @@ struct ink_session {
     id<MTLBuffer> d_cand_meta, d_cand_raw, d_cand_rows, d_cand_base; // DSpark / DFlash 2 shortlist scratch (224 KB)
     id<MTLBuffer> d_d2_dyn, d_d2_live_K, d_d2_live_V, d_d2_gate, d_d2_cids, d_d2_cval; // DFlash 2 scratch (~110 KB)
     id<MTLBuffer> d_xh = nil; // [3][16][9216] half scratch for register-direct drafter matmul2d (864 KB)
+    id<MTLBuffer> d_xs = nil; // [3][288][8] float per-32-group input sums for factored Q4 drafter matmul (27 KB)
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
     id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
@@ -1853,7 +1854,7 @@ static void refresh_res4(ink_session *s) {
             add(s->d_tpart); add(s->d_topk); add(s->d_tnodes); add(s->d_front);
             add(s->d_cand_meta); add(s->d_cand_raw); add(s->d_cand_rows); add(s->d_cand_base);
             add(s->d_d2_dyn); add(s->d_d2_live_K); add(s->d_d2_live_V);
-            add(s->d_d2_gate); add(s->d_d2_cids); add(s->d_d2_cval); add(s->d_xh);
+            add(s->d_d2_gate); add(s->d_d2_cids); add(s->d_d2_cval); add(s->d_xh); add(s->d_xs);
         }
         [rs commit];
         [rs requestResidency];
@@ -5717,6 +5718,7 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     s->d_cand_rows = pbuf(m, (size_t)DBLOCK * 2048u);
     s->d_cand_base = pbuf(m, (size_t)DBLOCK * 2048u);
     s->d_xh = pbuf(m, (size_t)3u * 8u * 9216u);
+    s->d_xs = pbuf(m, (size_t)3u * 288u * 8u);
     if (d->is_dflash2) {
         s->d_d2_dyn    = pbuf(m, (size_t)DBLOCK * 576u);
         s->d_d2_live_K = pbuf(m, (size_t)DBLOCK * 1024u);
@@ -5750,6 +5752,7 @@ struct DtexpParams { uint32_t step, out_st_base, keep_k, b_next; };
 struct D2GatherParams { uint32_t L, path[16]; };
 struct D2KvcParams { uint64_t knorm_off[3]; uint32_t pos, ring, layer0, kvts; float theta; uint32_t pad; };
 struct D2ConvParams { uint64_t base_off; uint32_t side, D; };
+struct D2ConvNormParams { uint64_t base_off; uint64_t norm_off; uint32_t D, xh_row0; };
 struct D2QkpParams { uint64_t qnorm_off, knorm_off; uint32_t pos; float theta; };
 struct D2AttParams { uint32_t pos, lo_min, layer, ring, chunk, nchunks, D, pad; };
 struct D2SelParams {
@@ -5759,17 +5762,57 @@ struct D2SelParams {
     uint64_t seed; uint32_t base_pos, salt;
 };
 
-struct F32ToF16Params { uint32_t cols, xts, L, pad; };
+struct F32ToF16Params { uint32_t cols, xts, L, write_xs; };
+
+static int rp_tf_mode() {
+    static const int mode = []() {
+        const char *e = getenv("INK_RP_TF");
+        if (!e) return 4; // default: TensorFold 4KB half-row factored-scale
+        if (!strcmp(e, "0") || !strcmp(e, "off")) return 0; // Phase 20 baseline
+        if (!strcmp(e, "8")) return 8;
+        return 4;
+    }();
+    return mode;
+}
+
+// Direct factored-scale drafter matmul using pre-populated s->d_xh (half) and s->d_xs (per-32-group sums), L <= 8.
+static void dmm_pre(Enc &E, const ink_session *s, std::initializer_list<DSeg> segs,
+                    id<MTLBuffer> y, uint32_t yts, uint32_t L) {
+    const ink_drafter *d = s->dr;
+    PsegParams pr{};
+    uint32_t row = 0, cols = 0;
+    for (const DSeg &ds : segs) {
+        pr.seg[pr.nseg++] = Seg{row, (uint32_t)ds.t->rows(), 0u, ds.out_off, ds.t->rp_off};
+        row += ((uint32_t)ds.t->rows() + 31u) / 32u * 32u;
+        cols = (uint32_t)ds.t->cols();
+    }
+    pr.ntok = L; pr.cols = cols; pr.yts = yts; pr.ep = 0;
+    for (int k = 0; k < 3; k++) pr.xts[k] = cols;
+    const int tfm = rp_tf_mode();
+    NSString *kn = (tfm == 8)
+        ? (d->rp_fmt == 1 ? @"d_rp_tf8_q6" : (d->rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"))
+        : (d->rp_fmt == 1 ? @"d_rp_tf4_q6" : (d->rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"));
+    E.use(kn);
+    E.buf(d->rp_buf, 0, 0);
+    for (int k = 0; k < 3; k++) {
+        E.buf(s->d_xh, 0, 1 + k);
+        E.buf(s->d_xs, 0, 6 + k);
+    }
+    E.b(y, 4); E.p(pr, 5);
+    E.tgs2(row / 32u, 1u, 256u);
+}
 
 // Segmented matmul for DSpark / DFlash 2 over L tokens, supporting Q8_0, Q4_K, and Q6_K (including mixed segments).
 void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer> const x[3], const size_t xoff[3],
          const uint32_t xts[3], id<MTLBuffer> y, uint32_t yts, uint32_t L,
-         id<MTLBuffer> rp = nil, uint32_t rp_fmt = 0, bool rp_tile32 = false, id<MTLBuffer> d_xh = nil) {
+         id<MTLBuffer> rp = nil, uint32_t rp_fmt = 0, bool rp_tile32 = false,
+         id<MTLBuffer> d_xh = nil, id<MTLBuffer> d_xs = nil) {
     if (rp && L <= (uint32_t)MAXB) {
         bool all_rp = true;
         for (const DSeg &d : segs) if (d.t->rp_off == UINT64_MAX) { all_rp = false; break; }
         if (all_rp) {
             if (rp_tile32 && d_xh) {
+                const int tf_mode = rp_tf_mode();
                 PsegParams pr{};
                 uint32_t row = 0, cols = 0, in_mask = 0;
                 for (const DSeg &d : segs) {
@@ -5780,13 +5823,44 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
                 }
                 uint32_t last_k = 0;
                 for (uint32_t k = 0; k < 3; k++) if (in_mask & (1u << k)) last_k = k;
+                if (tf_mode != 0 && d_xs) {
+                    const uint32_t ng = cols >> 5;
+                    NSString *kn = (tf_mode == 4)
+                        ? (rp_fmt == 1 ? @"d_rp_tf4_q6" : (rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"))
+                        : (rp_fmt == 1 ? @"d_rp_tf8_q6" : (rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"));
+                    for (uint32_t tok0 = 0; tok0 < L; tok0 += 8u) {
+                        uint32_t chunk = std::min(8u, L - tok0);
+                        for (uint32_t k = 0; k < 3; k++) {
+                            if (!(in_mask & (1u << k))) continue;
+                            F32ToF16Params fp{cols, xts[k], chunk, rp_fmt == 2u ? 1u : 0u};
+                            E.use(@"d_f32_to_f16");
+                            E.b(x[k], 0, xoff[k] + (size_t)tok0 * xts[k]);
+                            E.buf(d_xh, (size_t)k * 8u * cols * 2u, 1);
+                            E.buf(d_xs, (size_t)k * ng * 8u * 4u, 2);
+                            E.p(fp, 3);
+                            E.tgs2((cols + 255u) / 256u, chunk, 256u, k == last_k);
+                        }
+                        pr.ntok = chunk; pr.cols = cols; pr.yts = yts; pr.ep = 0;
+                        for (int k = 0; k < 3; k++) pr.xts[k] = cols;
+                        E.use(kn);
+                        E.buf(rp, 0, 0);
+                        for (uint32_t k = 0; k < 3; k++) {
+                            E.buf(d_xh, (in_mask & (1u << k)) ? (size_t)k * 8u * cols * 2u : 0u, 1 + (int)k);
+                            E.buf(d_xs, (in_mask & (1u << k)) ? (size_t)k * ng * 8u * 4u : 0u, 6 + (int)k);
+                        }
+                        E.b(y, 4, (size_t)tok0 * yts); E.p(pr, 5);
+                        E.tgs2(row / 32u, 1u, 256u);
+                    }
+                    return;
+                }
                 for (uint32_t k = 0; k < 3; k++) {
                     if (!(in_mask & (1u << k))) continue;
                     F32ToF16Params fp{cols, xts[k], L, 0u};
                     E.use(@"d_f32_to_f16");
                     E.b(x[k], 0, xoff[k]);
                     E.buf(d_xh, (size_t)k * 16u * cols * 2u, 1);
-                    E.p(fp, 2);
+                    E.buf(d_xs ? d_xs : d_xh, 0, 2);
+                    E.p(fp, 3);
                     E.tgs2((cols + 255u) / 256u, 16u, 256u, k == last_k);
                 }
                 pr.ntok = L; pr.cols = cols; pr.yts = yts; pr.ep = 0;
@@ -5903,7 +5977,7 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
 void dmm(Enc &E, const ink_session *s, std::initializer_list<DSeg> segs, id<MTLBuffer> const x[3], const size_t xoff[3],
          const uint32_t xts[3], id<MTLBuffer> y, uint32_t yts, uint32_t L) {
     const ink_drafter *d = s->dr;
-    dmm(E, d->w, segs, x, xoff, xts, y, yts, L, d->rp_buf, d->rp_fmt, d->rp_tile32, s->d_xh);
+    dmm(E, d->w, segs, x, xoff, xts, y, yts, L, d->rp_buf, d->rp_fmt, d->rp_tile32, s->d_xh, s->d_xs);
 }
 }  // namespace
 
@@ -6024,82 +6098,156 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
     const uint32_t dchunk = 256u;
     const uint32_t dnch = std::max<uint32_t>(1u, (n_ctx + dchunk - 1u) / dchunk);
 
-    for (uint32_t li = 0; li < 5; li++) {
-        const D2Layer &l = d->L2[li];
-        // Attention block: norm -> conv_proj -> conv(side 0) -> qkv -> qk_post -> attn -> out -> conv(side 1) -> add
-        norm(s->d_h, s->d_a, l.attn_norm);
-        id<MTLBuffer> xa[3] = {s->d_a, nil, nil};
-        dmm(E, s, {{&l.attn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
-        {
-            D2ConvParams cp{l.attn_conv_base.off(), 0u, DBLOCK};
-            E.use(@"d2_conv");
-            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_y, 3); E.p(cp, 4);
-            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
-        }
-        id<MTLBuffer> xy[3] = {s->d_y, nil, nil};
-        dmm(E, s, {{&l.q, 0, 0}, {&l.k, 0, 4096}, {&l.v, 0, 5120}}, xy, z3, ts1, s->d_qkv, 6144, DBLOCK);
-        {
-            D2QkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, d->d2_rope_theta};
-            E.use(@"d2_qk_post");
-            E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_d2_live_K, 2); E.b(s->d_d2_live_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
-            E.tgs2(32u + 8u, DBLOCK, 128);
-        }
-        {
-            D2AttParams ap{pos, lo_min, li, DRING, dchunk, dnch, DBLOCK, 0u};
-            E.use(@"d2_attn_split");
-            E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->d_d2_live_K, 3); E.b(s->d_d2_live_V, 4);
-            E.b(s->b_att, 5); E.b(s->d_o, 6); E.p(ap, 7);
-            E.tgs3(8, dnch, DBLOCK, 128);
-            if (dnch > 1u) {
-                E.use(@"d2_attn_combine");
-                E.b(s->b_att, 0); E.b(s->d_o, 1); E.p(ap, 2);
-                E.tgs2(32, DBLOCK, 32);
+    static const bool no_fuse = getenv("INK_D2_NO_FUSE") != nullptr;
+    const bool use_fused = !no_fuse && d->rp_buf && d->rp_tile32 && s->d_xh && s->d_xs && rp_tf_mode() != 0;
+
+    if (use_fused) {
+        // Layer 0 initial norm -> d_a (float) + d_xh (half) + d_xs (32-group sum).
+        E.use(@"d_norm_xh");
+        E.b(s->d_h, 0); E.b(s->d_a, 1); DW(d->L2[0].attn_norm, 2); E.b(s->d_xh, 3); E.b(s->d_xs, 4);
+        E.tgs(DBLOCK, 256);
+
+        for (uint32_t li = 0; li < 5; li++) {
+            const D2Layer &l = d->L2[li];
+            // Attention block: conv_proj -> conv0_xh -> qkv -> qk_post -> attn_xh -> out -> conv1_norm_xh(ffn_norm)
+            dmm_pre(E, s, {{&l.attn_conv_proj, 0, 0}}, s->d_d2_dyn, 576, DBLOCK);
+            {
+                D2ConvParams cp{l.attn_conv_base.off(), 0u, DBLOCK};
+                E.use(@"d2_conv0_xh");
+                E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_xh, 3); E.b(s->d_xs, 4); E.p(cp, 5);
+                E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+            }
+            dmm_pre(E, s, {{&l.q, 0, 0}, {&l.k, 0, 4096}, {&l.v, 0, 5120}}, s->d_qkv, 6144, DBLOCK);
+            {
+                D2QkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, d->d2_rope_theta};
+                E.use(@"d2_qk_post");
+                E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_d2_live_K, 2); E.b(s->d_d2_live_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
+                E.tgs2(32u + 8u, DBLOCK, 128);
+            }
+            {
+                D2AttParams ap{pos, lo_min, li, DRING, dchunk, dnch, DBLOCK, 0u};
+                E.use(@"d2_attn_split_xh");
+                E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->d_d2_live_K, 3); E.b(s->d_d2_live_V, 4);
+                E.b(s->b_att, 5); E.b(s->d_xh, 6); E.b(s->d_xs, 7); E.p(ap, 8);
+                E.tgs3(8, dnch, DBLOCK, 128);
+                if (dnch > 1u) {
+                    E.use(@"d2_attn_combine_xh");
+                    E.b(s->b_att, 0); E.b(s->d_xh, 1); E.b(s->d_xs, 2); E.p(ap, 3);
+                    E.tgs2(32, DBLOCK, 32);
+                }
+            }
+            dmm_pre(E, s, {{&l.out, 0, 0}}, s->d_y, H, DBLOCK);
+            {
+                D2ConvNormParams cnp{l.attn_conv_base.off(), l.ffn_norm.off(), DBLOCK, 0u};
+                E.use(@"d2_conv1_norm_xh");
+                E.b(s->d_y, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3);
+                E.b(s->d_a, 4); E.b(s->d_xh, 5); E.b(s->d_xs, 6); E.p(cnp, 7);
+                E.tgs(DBLOCK, 256);
+            }
+
+            // FFN block: conv_proj -> conv0_xh -> gate/up -> swiglu_xh -> down -> conv1_norm_xh(next_norm)
+            dmm_pre(E, s, {{&l.ffn_conv_proj, 0, 0}}, s->d_d2_dyn, 576, DBLOCK);
+            {
+                D2ConvParams cp{l.ffn_conv_base.off(), 0u, DBLOCK};
+                E.use(@"d2_conv0_xh");
+                E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_xh, 3); E.b(s->d_xs, 4); E.p(cp, 5);
+                E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+            }
+            dmm_pre(E, s, {{&l.gate, 0, 0}, {&l.up, 0, 6912}}, s->d_gu, 13824, DBLOCK);
+            E.use(@"d2_swiglu_xh");
+            E.b(s->d_gu, 0); E.b(s->d_xh, 1); E.b(s->d_xs, 2);
+            E.tgs2(6912u / 256u, DBLOCK, 256);
+            dmm_pre(E, s, {{&l.down, 0, 0}}, s->d_y, H, DBLOCK);
+            {
+                const bool last_l = (li == 4u);
+                D2ConvNormParams cnp{l.ffn_conv_base.off(),
+                                     last_l ? d->out_norm.off() : d->L2[li + 1u].attn_norm.off(),
+                                     DBLOCK, last_l ? 1u : 0u};
+                E.use(@"d2_conv1_norm_xh");
+                E.b(s->d_y, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3);
+                E.b(last_l ? s->d_hid : s->d_a, 4); E.b(s->d_xh, 5); E.b(s->d_xs, 6); E.p(cnp, 7);
+                E.tgs(DBLOCK, 256);
             }
         }
-        {
-            id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
-            const uint32_t ts4[3] = {4096, 4096, 4096};
-            dmm(E, s, {{&l.out, 0, 0}}, xo, z3, ts4, s->d_a, H, DBLOCK);
-        }
-        {
-            D2ConvParams cp{l.attn_conv_base.off(), 1u, DBLOCK};
-            E.use(@"d2_conv");
-            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3); E.p(cp, 4);
-            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
-        }
+        dmm_pre(E, s, {{&d->d2_sel_hid, 0, 0}}, s->d_d2_gate, 256, (uint32_t)n);
+    } else {
+        for (uint32_t li = 0; li < 5; li++) {
+            const D2Layer &l = d->L2[li];
+            // Attention block: norm -> conv_proj -> conv(side 0) -> qkv -> qk_post -> attn -> out -> conv(side 1) -> add
+            norm(s->d_h, s->d_a, l.attn_norm);
+            id<MTLBuffer> xa[3] = {s->d_a, nil, nil};
+            dmm(E, s, {{&l.attn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
+            {
+                D2ConvParams cp{l.attn_conv_base.off(), 0u, DBLOCK};
+                E.use(@"d2_conv");
+                E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_y, 3); E.p(cp, 4);
+                E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+            }
+            id<MTLBuffer> xy[3] = {s->d_y, nil, nil};
+            dmm(E, s, {{&l.q, 0, 0}, {&l.k, 0, 4096}, {&l.v, 0, 5120}}, xy, z3, ts1, s->d_qkv, 6144, DBLOCK);
+            {
+                D2QkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, d->d2_rope_theta};
+                E.use(@"d2_qk_post");
+                E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_d2_live_K, 2); E.b(s->d_d2_live_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
+                E.tgs2(32u + 8u, DBLOCK, 128);
+            }
+            {
+                D2AttParams ap{pos, lo_min, li, DRING, dchunk, dnch, DBLOCK, 0u};
+                E.use(@"d2_attn_split");
+                E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->d_d2_live_K, 3); E.b(s->d_d2_live_V, 4);
+                E.b(s->b_att, 5); E.b(s->d_o, 6); E.p(ap, 7);
+                E.tgs3(8, dnch, DBLOCK, 128);
+                if (dnch > 1u) {
+                    E.use(@"d2_attn_combine");
+                    E.b(s->b_att, 0); E.b(s->d_o, 1); E.p(ap, 2);
+                    E.tgs2(32, DBLOCK, 32);
+                }
+            }
+            {
+                id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
+                const uint32_t ts4[3] = {4096, 4096, 4096};
+                dmm(E, s, {{&l.out, 0, 0}}, xo, z3, ts4, s->d_a, H, DBLOCK);
+            }
+            {
+                D2ConvParams cp{l.attn_conv_base.off(), 1u, DBLOCK};
+                E.use(@"d2_conv");
+                E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3); E.p(cp, 4);
+                E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+            }
 
-        // FFN block: norm -> conv_proj -> conv(side 0) -> gate/up -> swiglu -> down -> conv(side 1, fused += h)
-        norm(s->d_h, s->d_a, l.ffn_norm);
-        dmm(E, s, {{&l.ffn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
-        {
-            D2ConvParams cp{l.ffn_conv_base.off(), 0u, DBLOCK};
-            E.use(@"d2_conv");
-            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_y, 3); E.p(cp, 4);
-            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+            // FFN block: norm -> conv_proj -> conv(side 0) -> gate/up -> swiglu -> down -> conv(side 1, fused += h)
+            norm(s->d_h, s->d_a, l.ffn_norm);
+            dmm(E, s, {{&l.ffn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
+            {
+                D2ConvParams cp{l.ffn_conv_base.off(), 0u, DBLOCK};
+                E.use(@"d2_conv");
+                E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_y, 3); E.p(cp, 4);
+                E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+            }
+            dmm(E, s, {{&l.gate, 0, 0}, {&l.up, 0, 6912}}, xy, z3, ts1, s->d_gu, 13824, DBLOCK);
+            E.use(@"d2_swiglu");
+            E.b(s->d_gu, 0); E.b(s->d_act, 1);
+            E.tgs2((1728u + 255u) / 256u, DBLOCK, 256);
+            {
+                id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
+                const uint32_t ts6[3] = {6912, 6912, 6912};
+                dmm(E, s, {{&l.down, 0, 0}}, xf, z3, ts6, s->d_a, H, DBLOCK);
+            }
+            {
+                D2ConvParams cp{l.ffn_conv_base.off(), 1u, DBLOCK};
+                E.use(@"d2_conv");
+                E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3); E.p(cp, 4);
+                E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+            }
         }
-        dmm(E, s, {{&l.gate, 0, 0}, {&l.up, 0, 6912}}, xy, z3, ts1, s->d_gu, 13824, DBLOCK);
-        E.use(@"d2_swiglu");
-        E.b(s->d_gu, 0); E.b(s->d_act, 1);
-        E.tgs2((1728u + 255u) / 256u, DBLOCK, 256);
-        {
-            id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
-            const uint32_t ts6[3] = {6912, 6912, 6912};
-            dmm(E, s, {{&l.down, 0, 0}}, xf, z3, ts6, s->d_a, H, DBLOCK);
-        }
-        {
-            D2ConvParams cp{l.ffn_conv_base.off(), 1u, DBLOCK};
-            E.use(@"d2_conv");
-            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3); E.p(cp, 4);
-            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
-        }
-    }
-    norm(s->d_h, s->d_hid, d->out_norm);
+        norm(s->d_h, s->d_hid, d->out_norm);
 
-    // Selector hidden projection gate[0..n-1] = selector_hidden(d_hid[1..n])
-    {
-        id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
-        const size_t xho[3] = {(size_t)H, 0, 0};
-        dmm(E, s, {{&d->d2_sel_hid, 0, 0}}, xh, xho, ts1, s->d_d2_gate, 256, (uint32_t)n);
+        // Selector hidden projection gate[0..n-1] = selector_hidden(d_hid[1..n])
+        {
+            id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
+            const size_t xho[3] = {(size_t)H, 0, 0};
+            dmm(E, s, {{&d->d2_sel_hid, 0, 0}}, xh, xho, ts1, s->d_d2_gate, 256, (uint32_t)n);
+        }
     }
 
     // Target lm_head on rows 1..n (no w2_b, no pre-softcap) -> exact top-16 candidates per row
