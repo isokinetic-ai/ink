@@ -60,6 +60,20 @@ With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllo
   - **Mixed base + LoRA 4-way concurrent batch:** 2 base + 2 `dense_r32` LoRA slots run simultaneously in `ink_forward_batch` with LoRA-tagged cross-slot KV reuse (`1–2 ms`) and 100% character-for-character exactness.
 - **Workspace suffix seeding & `ink` / `InkHarness` (JSC Code Mode):** `ink-tool index` / `--seed-dir` indexes a 40-file workspace (~560K tokens) in **~0.2 s**, delivering **`121.4 tok/s` (47/74 acc, 1.70 tok/pass) on Turn 1** of an embedded `InkServer` + `InkHarness` `eval_js` tool call (with `0–5 ms` JSC execution time).
 
+### Phase 18: GPU Stochastic Sampling, Lossless Ratio DSpark, Shortlisted DSpark, Wide-Chunk Prefill, & Tensor-Unit Batched Shortlist (M5 Max, macOS 27.2)
+
+- **GPU stochastic sampling & lossless `min(1, p/q)` ratio DSpark (`ink-server`, `IQ2_M` `INKX2 --dense q6`, `T=0.8 / 1.0`, `top_p=0.95`, `top_k=40`):**
+  - Plain stochastic decode: `108.9–109.1` → **`114.4–114.7 tok/s`** (**+5%**, zero CPU logit readback via sort-free GPU histogram top-p/top-k/min-p + Philox PRNG).
+  - Stochastic DSpark (`code_T08_p95` / `code_T10_p95_k40`): `108.2` → **`126.9–163.3 / 136.0–142.6 tok/s`** (**+26–43%**, exact `min(1, p/q)` acceptance + residual `max(p - q, 0)` sampling).
+  - Stochastic DSpark (`prose_T08_p95`): `101.3` → **`111.9 tok/s`** (per-channel depth/backoff gating avoids slowdowns on unpredictable prose).
+- **Two-stage exact shortlist inside DSpark (`d_q2_tc_screen` → `d_q6_cand`/`d_q8_cand` → `d_w2_q4_cand`):** cuts profiled DSpark draft latency **−44.5%** (`4.14 → 2.30 ms/draft`, 0 extra weight RAM, 100% exact greedy match on `IQ2_M` & `Q4_K`), lifting greedy `ink-server` DSpark `code_T0` from `120.1–125.9` → **`133.4–138.7 tok/s`**.
+- **Metal 4 tensor-unit batched shortlist (`lm_head_q2_tc_b_8/16`, `INK_LM_SHORTLIST=1`):** `3.15×` faster screen (`2.37 → 0.75 ms/pass`), lifting **Batch-8** `28.66 → 27.05 ms/pass` (**295.7 tok/s GPU, +6.0%**) and **Batch-16** `56.01 → 49.94 ms/pass` (**320.4 tok/s GPU, +12.2%**).
+- **Wide-chunk prefill (`1024`/`2048` with 512-token attention sub-slicing) + online-softmax skip-rescale (`IQ2_M` `INKX2`, GPU tok/s):**
+  - **1K:** `fast` `2,304 → 2,527 tok/s` (**+9.7%**), `exact` `1,218 → 1,327 tok/s` (**+9.0%**), `f32` `1,027 → 1,118 tok/s` (**+8.9%**).
+  - **4K:** `fast` `1,897 → 2,073 tok/s` (**+9.3%**), `exact` `910 → 952 tok/s` (**+4.6%**), `f32` `804 → 892 tok/s` (**+10.9%**).
+  - **16K:** `fast` `1,531 → 1,699 tok/s` (**+11.0%**), `exact` `737 → 755 tok/s` (**+2.4%**).
+- **Incremental global KV resize (`ensure_kv_cap`):** resizes one global visit at a time, cutting peak memory overhead during context growth by **8×**.
+
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 
 `ink pack MODEL.gguf [--dense q8|q6|q4]` (or `./tools/download-models.sh --pack [--dense q8|q6|q4]`) writes an `INKX0002` sidecar (`MODEL.gguf.inkx`, auto-detected by `ink` and `ink-server` via zero-copy `mmap`, leaving the `.gguf` untouched). Adaptive Tree DSpark runs automatically when `--dspark` is passed (disable with `INK_NO_TREE=1`).

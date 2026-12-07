@@ -53,6 +53,32 @@ const int32_t *ink_batch_argmax(const ink_session *s);
 // Hint that only GPU argmax (not full 200K logits) will be read for subsequent decode/forward calls,
 // enabling the 2-bit shortlist lm_head screen (exact greedy argmax, ~2.6x-3.5x less lm_head DRAM).
 void ink_session_set_greedy(ink_session *s, int greedy_only);
+
+// GPU-side stochastic sampling configuration (temperature > 0, no logit_bias/penalties/grammar).
+typedef struct {
+    float temperature;   // > 0
+    float top_p;         // (0, 1]; >= 1.0 disables top-p
+    float min_p;         // [0, 1); <= 0.0 disables min-p
+    int   top_k;         // <= 0 disables top-k
+    uint64_t seed;       // base RNG seed (combined with session position & purpose via Philox-4x32-10)
+} ink_sample_cfg;
+
+// GPU-side stochastic sampling from the last logits row of `s` (e.g. after prefill or checkpoint restore).
+int ink_sample_last(ink_session *s, const ink_sample_cfg *cfg, int32_t *out_tok, char *err, size_t errlen);
+// Decode + fused GPU stochastic sampling in the same command buffer (zero full-logit CPU readback).
+int ink_decode_sample(ink_session *s, int32_t token, const ink_sample_cfg *cfg, int32_t *out_tok,
+                      char *err, size_t errlen);
+// DSpark stochastic drafting: samples up to 7 tokens from DSpark's filtered distribution q_i on GPU
+// (keeping full draft logits + filtered law stats on GPU for exact ratio verification).
+int ink_draft_sample(ink_session *s, int32_t anchor, int n, const ink_sample_cfg *cfg,
+                     int32_t *out_tok, char *err, size_t errlen);
+// Batched forward + fused GPU speculative verification in the same command buffer:
+//   ratio_mode == 1: exact Leviathan-Chen min(1, p/q) + max(p - q, 0) residual against last ink_draft_sample
+//   ratio_mode == 0: exact point-mass p(draft_tok) + (p \ {draft_tok}) residual (for Suffix/Copy drafts)
+// Outputs accepted draft count (0..n-1) in *out_accepted and the next (corrected or bonus) token in *out_next_tok.
+int ink_forward_verify_sample(ink_session *s, const int32_t *tokens, int n, const ink_sample_cfg *cfg,
+                              int ratio_mode, int32_t *out_accepted, int32_t *out_next_tok,
+                              char *err, size_t errlen);
 // Seconds spent in the last ink_decode on the GPU.
 double ink_last_gpu_seconds(const ink_session *s);
 // With INK_PROFILE=1 in the environment: per-kernel GPU time summed over decoded tokens.

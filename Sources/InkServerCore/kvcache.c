@@ -402,6 +402,8 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
     }
     int len = target - *at;
     double t0 = now_s();
+    // Always compute full exact logits during prefill so checkpoints are valid for both greedy and stochastic reuse.
+    ink_session_set_greedy(sl->s, 0);
     int rc;
     if (len == 1) {
         rc = ink_decode(sl->s, P[*at], err, errlen);

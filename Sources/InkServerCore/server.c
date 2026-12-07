@@ -896,7 +896,13 @@ typedef struct {
     ink_suffix_cache *local_sc;
     int32_t next;
     int k_now, misses, cooldown, backoff;
-    float depth_ema, rate_ema;
+    int cur_ch;          // protocol channel: 0 = THINK, 1 = TEXT, 2 = TOOL
+    float ch_depth[3];   // per-channel accepted depth EMA (greedy Adaptive Tree DSpark)
+    float ch_rate[3];    // per-channel net rate EMA (greedy/CPU-stoch DSpark)
+    float ch_acc[3];     // decayed per-proposal acceptance rate per channel (GPU-stoch DSpark)
+    float ch_w[3];       // decayed observation weight per channel
+    float sf_acc_ema;    // suffix-copy prefix-window acceptance EMA
+    int sf_wcap;         // smooth suffix-copy width cap (4..15)
 } active_slot;
 
 static pthread_mutex_t g_sched_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -953,6 +959,56 @@ static int is_fast_greedy(const req_job *j) {
     return greedy && !has_bias && !has_pen && !j->gram;
 }
 
+static int is_gpu_stoch(const req_job *j) {
+    const samp_t *sp = &j->sp;
+    if (sp->temperature <= 0.f || sp->top_k == 1) return 0;
+    int has_bias = sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0;
+    int has_pen = sp->presence != 0 || sp->frequency != 0;
+    if (has_bias || has_pen || j->gram) return 0;
+    return !getenv("INK_NO_GPU_SAMP");
+}
+
+static ink_sample_cfg make_gpu_samp_cfg(const req_job *j) {
+    ink_sample_cfg c;
+    c.temperature = j->sp.temperature;
+    c.top_p = j->sp.top_p;
+    c.min_p = j->sp.min_p;
+    c.top_k = j->sp.top_k;
+    c.seed = j->sp.rng;
+    return c;
+}
+
+static void slot_track_channel(active_slot *a, int32_t tok) {
+    int nc = a->cur_ch;
+    if (tok == T_THINK) nc = 0;
+    else if (tok == T_TEXT) nc = 1;
+    else if (tok == T_TOOLJSON) nc = 2;
+    if (nc != a->cur_ch) {
+        a->cur_ch = nc;
+        // Reset backoff/cooldown when entering a new channel (e.g. reasoning -> tool JSON or text).
+        a->cooldown = 0;
+        a->backoff = 0;
+        if (a->ch_rate[nc] < 1.05f) a->ch_rate[nc] = 1.10f;
+    }
+}
+
+static void slot_observe_suffix(active_slot *a, int nd, int acc) {
+    if (nd <= 0) return;
+    float obs = (float)acc / (float)nd;
+    a->sf_acc_ema = 0.70f * a->sf_acc_ema + 0.30f * obs;
+    if (acc == nd) {
+        a->sf_wcap += 3;
+        if (a->sf_wcap > 15) a->sf_wcap = 15;
+    } else if (obs >= 0.60f) {
+        if (a->sf_wcap < 15) a->sf_wcap++;
+    } else if (obs < 0.25f) {
+        a->sf_wcap -= 3;
+        if (a->sf_wcap < 4) a->sf_wcap = 4;
+    } else {
+        if (a->sf_wcap > 5) a->sf_wcap--;
+    }
+}
+
 static void slot_retire(active_slot *a, int rc, const char *err) {
     req_job *j = a->job;
     if (a->s) ink_session_set_greedy(a->s, 0);
@@ -993,6 +1049,7 @@ static int slot_emit(active_slot *a, int32_t tok) {
     if (a->hist) a->hist[a->n_hist++] = tok;
     if (a->local_sc) ink_suffix_add(a->local_sc, &tok, 1, 0);
     if (a->job->gram) ink_grammar_advance(a->job->gram, tok);
+    slot_track_channel(a, tok);
     job_push_tok(a->job, tok);
     if (is_stop_tok(a->job->chat, tok) || a->n_gen >= a->job->max_new || ink_session_pos(a->s) + 1 > g_ctx) {
         slot_retire(a, 0, NULL);
@@ -1002,7 +1059,7 @@ static int slot_emit(active_slot *a, int32_t tok) {
 }
 
 static int pick_suffix_draft(const ink_suffix_cache *local_sc, const ink_suffix_cache *global_sc,
-                             const int32_t *hist, int n_hist, int max_d, int max_m_lim, int min_m,
+                             const int32_t *hist, int n_hist, int max_d, int soft_d, int max_m_lim, int min_m,
                              float min_rate, int allow_tree,
                              int32_t *batch, int32_t *t_par, uint32_t *t_rank, float *t_conf, int *out_is_tree) {
     *out_is_tree = 0;
@@ -1013,11 +1070,14 @@ static int pick_suffix_draft(const ink_suffix_cache *local_sc, const ink_suffix_
                                    max_d, max_m_lim + 8 < 32 ? max_m_lim + 8 : 32, min_m, pool);
     if (global_sc) pthread_mutex_unlock(&g_suffix_mu);
     if (nn <= 1) return 0;
+    // Apply smooth width cap unless a high-confidence (>=5-gram) prefix copy match appears at the cursor.
+    int eff_d = (soft_d > 0 && soft_d < max_d && pool[1].conf < 0.89f) ? soft_d : max_d;
+    int eff_m_lim = 1 + eff_d < max_m_lim ? 1 + eff_d : max_m_lim;
     if (!allow_tree) {
         // Extract top-1 linear spine (rank == 0) for stochastic / grammar-constrained verification.
         int cur = 0, nd = 0, best_nd = 0;
         float gain = 0.f, best_rate = min_rate;
-        while (nd < max_d && nd + 1 < max_m_lim) {
+        while (nd < eff_d && nd + 1 < eff_m_lim) {
             int nxt = -1;
             for (int i = 1; i < nn; i++) {
                 if (pool[i].parent == cur && pool[i].rank == 0) { nxt = i; break; }
@@ -1038,14 +1098,14 @@ static int pick_suffix_draft(const ink_suffix_cache *local_sc, const ink_suffix_
     int pool_to_sel[32];
     for (int i = 0; i < nn; i++) pool_to_sel[i] = -1;
     pool_to_sel[0] = 0;
-    int max_m = max_m_lim < nn ? max_m_lim : nn;
+    int max_m = eff_m_lim < nn ? eff_m_lim : nn;
     float gain = 0.f, best_rate = min_rate;
     int best_m = 1, cur_m = 1;
     for (int k = 1; k < max_m; k++) {
         float bq = -1.f; int bi = -1;
         for (int i = 1; i < nn; i++) {
             if (pool_to_sel[i] >= 0 || pool_to_sel[pool[i].parent] < 0) continue;
-            if ((int)pool[i].depth > max_d) continue;
+            if ((int)pool[i].depth > eff_d) continue;
             if (pool[i].cum_q > bq) { bq = pool[i].cum_q; bi = i; }
         }
         if (bi < 0) break;
@@ -1075,7 +1135,10 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     int nd = 0, from_lookup = 0, is_tree_step = 0;
     const int allow_tree = j->sp.temperature <= 0.f && !j->gram && !getenv("INK_NO_TREE");
     const int use_tree = g_drafter && allow_tree;
+    const int use_gpu_stoch = is_gpu_stoch(j);
+    const ink_sample_cfg scfg = use_gpu_stoch ? make_gpu_samp_cfg(j) : (ink_sample_cfg){0};
     const int use_suffix = !getenv("INK_NO_SUFFIX");
+    int used_dspark_ratio = 0;
     int rem_new = j->max_new - a->n_gen;
     int rem_ctx = g_ctx - (pos + 1);
     int max_rem = rem_new < rem_ctx ? rem_new : rem_ctx;
@@ -1086,12 +1149,11 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         if (g_drafter) {
             int sf_nd = 0, sf_tree = 0;
             if (use_suffix) {
-                int sf_lim = spec_k > 12 ? spec_k : 12;
-                if (sf_lim > 15) sf_lim = 15;
+                int sf_lim = 15;
                 int sf_d = max_rem < sf_lim ? max_rem : sf_lim;
                 if (pos + 1 + sf_d > g_ctx) sf_d = g_ctx - (pos + 1);
                 sf_nd = pick_suffix_draft(a->local_sc, g_suffix, a->hist, a->n_hist,
-                                          sf_d, 1 + sf_d < 16 ? 1 + sf_d : 16,
+                                          sf_d, a->sf_wcap, 1 + sf_d < 16 ? 1 + sf_d : 16,
                                           g_cal.has_na ? 4 : 3, g_cal.has_na ? 1.25f : 1.15f, allow_tree,
                                           batch, t_par, t_rank, t_conf, &sf_tree);
                 if (sf_nd < (g_cal.has_na ? 3 : 2)) { sf_nd = 0; sf_tree = 0; }
@@ -1104,7 +1166,8 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 from_lookup = 1;
                 is_tree_step = sf_tree;
             } else if (a->cooldown == 0 && pos + 8 <= g_ctx && use_tree) {
-                int want_d = a->backoff >= 2 ? 4 : ((int)ceilf(a->depth_ema) + 2);
+                int ch = a->cur_ch;
+                int want_d = a->backoff >= 2 ? 4 : ((int)ceilf(a->ch_depth[ch]) + 2);
                 if (want_d < 3) want_d = 3;
                 if (want_d > max_draft) want_d = max_draft;
                 if (want_d < 1) want_d = 1;
@@ -1151,10 +1214,10 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 }
                 nd = best_m - 1;
                 is_tree_step = nd > 0;
-                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.33f : 0.45f);
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.28f : 0.45f);
                 float full_rate = (1.0f + best_gain) / (1.0f + g_cal.extra[best_m] + dr_ratio);
-                a->rate_ema = 0.65f * a->rate_ema + 0.35f * full_rate;
-                if (nd == 0 || a->rate_ema < 1.03f) {
+                a->ch_rate[ch] = 0.65f * a->ch_rate[ch] + 0.35f * full_rate;
+                if (nd == 0 || a->ch_rate[ch] < 1.03f) {
                     a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4);
                     if (a->backoff < 5) a->backoff++;
                 } else if (full_rate < 0.92f) {
@@ -1162,7 +1225,39 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 } else if (full_rate >= 1.06f) {
                     a->backoff = 0;
                 }
+            } else if (a->cooldown == 0 && pos + 8 <= g_ctx && use_gpu_stoch) {
+                // Pre-draft depth selection from per-channel empirical acceptance rate (DepthByYield style)
+                int ch = a->cur_ch;
+                float acc_p = a->ch_acc[ch];
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1)
+                    ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema)
+                    : (g_cal.has_na ? 0.28f : 0.45f);
+                int max_k = max_draft < 7 ? max_draft : 7;
+                if (a->backoff >= 2 && max_k > 4) max_k = 4;
+                int best_k = 0;
+                float best_rate = 1.04f, cum = 1.f, gain = 0.f;
+                for (int k = 1; k <= max_k; k++) {
+                    cum *= acc_p;
+                    gain += cum;
+                    float rate = (1.0f + gain) / (1.0f + g_cal.extra[1 + k] + dr_ratio);
+                    if (rate > best_rate) { best_rate = rate; best_k = k; }
+                }
+                // Probe on cooldown expiry (depth 3) so ch_acc can recover when the text becomes predictable.
+                int is_probe = 0;
+                if (best_k == 0) {
+                    best_k = max_k < 3 ? max_k : 3;
+                    is_probe = 1;
+                }
+                if (best_k > 0) {
+                    double dt0 = now_s();
+                    nd = ink_draft_sample(a->s, a->next, best_k, &scfg, batch + 1, err, sizeof err);
+                    if (nd < 0) { slot_retire(a, -1, err); return; }
+                    double dr_ms = (now_s() - dt0) * 1e3;
+                    g_cal.draft_ms_ema = 0.7 * g_cal.draft_ms_ema + 0.3 * dr_ms;
+                    used_dspark_ratio = is_probe ? 2 : 1;
+                }
             } else if (a->cooldown == 0 && pos + 8 <= g_ctx) {
+                int ch = a->cur_ch;
                 if (a->backoff >= 2 && want > 4) want = 4;
                 float conf[8];
                 double dt0 = now_s();
@@ -1181,10 +1276,10 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                     if (rate > best_rate) { best_rate = rate; best_gain = gain; keep = k + 1; }
                 }
                 nd = keep;
-                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.33f : 0.45f);
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.28f : 0.45f);
                 float full_rate = (1.0f + best_gain) / (1.0f + g_cal.extra[1 + nd] + dr_ratio);
-                a->rate_ema = 0.65f * a->rate_ema + 0.35f * full_rate;
-                if (nd == 0 || a->rate_ema < 1.03f) {
+                a->ch_rate[ch] = 0.65f * a->ch_rate[ch] + 0.35f * full_rate;
+                if (nd == 0 || a->ch_rate[ch] < 1.03f) {
                     a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4);
                     if (a->backoff < 5) a->backoff++;
                 } else if (full_rate < 0.92f) {
@@ -1195,8 +1290,10 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             }
         } else if (use_suffix) {
             int sf_tree = 0;
+            int sf_lim = max_draft > 15 ? 15 : max_draft;
+            if (max_rem > sf_lim && sf_lim < 15) sf_lim = max_rem < 15 ? max_rem : 15;
             nd = pick_suffix_draft(a->local_sc, g_suffix, a->hist, a->n_hist,
-                                   max_draft, 1 + max_draft < 16 ? 1 + max_draft : 16, 2, 1.03f, allow_tree,
+                                   sf_lim, a->sf_wcap, 1 + sf_lim < 16 ? 1 + sf_lim : 16, 2, 1.03f, allow_tree,
                                    batch, t_par, t_rank, t_conf, &sf_tree);
             from_lookup = nd > 0;
             is_tree_step = sf_tree;
@@ -1218,12 +1315,72 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
 
     if (nd == 0) {
         double dt0 = now_s();
+        if (use_gpu_stoch) {
+            int32_t next_tok = 0;
+            if (ink_decode_sample(a->s, a->next, &scfg, &next_tok, err, sizeof err)) { slot_retire(a, -1, err); return; }
+            double dt_ms = (now_s() - dt0) * 1e3;
+            g_cal.dec_ms_ema = (g_cal.have_dec_ms == 1) ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
+            g_cal.have_dec_ms = 1;
+            j->st.passes++;
+            a->next = next_tok;
+            slot_emit(a, a->next);
+            return;
+        }
         if (ink_decode(a->s, a->next, err, sizeof err)) { slot_retire(a, -1, err); return; }
         double dt_ms = (now_s() - dt0) * 1e3;
         g_cal.dec_ms_ema = (g_cal.have_dec_ms == 1) ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
         g_cal.have_dec_ms = 1;
         j->st.passes++;
         a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
+        slot_emit(a, a->next);
+        return;
+    }
+
+    if (use_gpu_stoch && !is_tree_step) {
+        int32_t acc = 0, pred = 0;
+        double ft0 = now_s();
+        int frc = ink_forward_verify_sample(a->s, batch, 1 + nd, &scfg, used_dspark_ratio != 0, &acc, &pred, err, sizeof err);
+        if (frc) { slot_retire(a, -1, err); return; }
+        double ft_ms = (now_s() - ft0) * 1e3;
+        if (1 + nd <= 16 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
+            double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
+            if (obs < 0.05) obs = 0.05;
+            if (obs > 9.0) obs = 9.0;
+            g_cal.extra[1 + nd] = 0.75f * g_cal.extra[1 + nd] + 0.25f * (float)obs;
+        }
+        j->st.passes++;
+        j->st.drafted += nd;
+        j->st.accepted += acc;
+        if (from_lookup) slot_observe_suffix(a, nd, acc);
+        if (used_dspark_ratio) {
+            int ch = a->cur_ch;
+            // Geometric acceptance estimator: observed `acc` accepts + (acc < nd ? 1 reject : 0) trials
+            int trials = acc < nd ? acc + 1 : nd;
+            a->ch_w[ch] = 0.80f * a->ch_w[ch] + (float)trials;
+            float num = a->ch_acc[ch] * (a->ch_w[ch] - (float)trials) + (float)acc;
+            float est = num / (a->ch_w[ch] > 1e-3f ? a->ch_w[ch] : 1.f);
+            if (est < 0.10f) est = 0.10f; else if (est > 0.96f) est = 0.96f;
+            a->ch_acc[ch] = est;
+            if (acc >= 2 && est >= 0.56f) {
+                a->backoff = 0;
+            } else if (used_dspark_ratio == 2 || est < 0.56f) {
+                a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4);
+                if (a->backoff < 5) a->backoff++;
+            }
+        }
+        int stopped = 0;
+        for (int k = 0; k < acc; k++) {
+            int32_t tok = batch[1 + k];
+            a->gen[a->n_gen++] = tok;
+            if (a->hist) a->hist[a->n_hist++] = tok;
+            if (a->local_sc) ink_suffix_add(a->local_sc, &tok, 1, 0);
+            slot_track_channel(a, tok);
+            job_push_tok(j, tok);
+            if (is_stop_tok(j->chat, tok) || a->n_gen >= j->max_new) { stopped = 1; break; }
+        }
+        if (ink_rollback(a->s, 1 + acc, err, sizeof err)) { slot_retire(a, -1, err); return; }
+        if (stopped) { slot_retire(a, 0, NULL); return; }
+        a->next = pred;
         slot_emit(a, a->next);
         return;
     }
@@ -1267,6 +1424,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             a->gen[a->n_gen++] = pred;
             if (a->hist) a->hist[a->n_hist++] = pred;
             if (a->local_sc) ink_suffix_add(a->local_sc, &pred, 1, 0);
+            slot_track_channel(a, pred);
             job_push_tok(j, pred);
             path[n_keep++] = matched;
             cur_node = matched;
@@ -1274,7 +1432,8 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             pred = sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[cur_node], NULL);
         }
         j->st.accepted += acc;
-        if (!from_lookup) a->depth_ema = 0.75f * a->depth_ema + 0.25f * (float)acc;
+        if (from_lookup) slot_observe_suffix(a, nd, acc);
+        else a->ch_depth[a->cur_ch] = 0.75f * a->ch_depth[a->cur_ch] + 0.25f * (float)acc;
         if (ink_rollback_tree(a->s, path, n_keep, err, sizeof err)) { slot_retire(a, -1, err); return; }
         if (stopped) { slot_retire(a, 0, NULL); return; }
         a->next = pred;
@@ -1290,6 +1449,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         if (a->hist) a->hist[a->n_hist++] = pred;
         if (a->local_sc) ink_suffix_add(a->local_sc, &pred, 1, 0);
         if (j->gram) ink_grammar_advance(j->gram, pred);
+        slot_track_channel(a, pred);
         job_push_tok(j, pred);
         if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
     }
@@ -1297,6 +1457,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[nd], j->gram);
     }
     j->st.accepted += acc;
+    if (from_lookup) slot_observe_suffix(a, nd, acc);
     if (ink_rollback(a->s, 1 + acc, err, sizeof err)) { slot_retire(a, -1, err); return; }
     if (stopped) { slot_retire(a, 0, NULL); return; }
 
@@ -1376,7 +1537,7 @@ static void *sched_thread(void *arg) {
             a->state = SL_PREFILL;
             a->kv_slot = kv_sl;
             a->s = kvcache_session(g_kv, kv_sl);
-            ink_session_set_greedy(a->s, is_fast_greedy(j));
+            ink_session_set_greedy(a->s, 0);
             a->job = j;
             a->at = at;
             a->dec_t0 = 0;
@@ -1394,8 +1555,18 @@ static void *sched_thread(void *arg) {
             }
             a->k_now = g_drafter ? spec_k : (spec_k < 4 ? spec_k : 4);
             a->misses = a->cooldown = a->backoff = 0;
-            a->depth_ema = 5.0f;
-            a->rate_ema = 1.15f;
+            a->cur_ch = 1; // default TEXT; prompt tail updates if inside THINK
+            for (int pi = j->n_prompt - 1; pi >= 0 && pi >= j->n_prompt - 16; pi--) {
+                if (j->prompt[pi] == T_THINK) { a->cur_ch = 0; break; }
+                if (j->prompt[pi] == T_TEXT) { a->cur_ch = 1; break; }
+                if (j->prompt[pi] == T_TOOLJSON) { a->cur_ch = 2; break; }
+            }
+            a->ch_depth[0] = 4.0f; a->ch_depth[1] = 5.0f; a->ch_depth[2] = 6.0f;
+            a->ch_rate[0] = 1.12f; a->ch_rate[1] = 1.15f; a->ch_rate[2] = 1.20f;
+            a->ch_acc[0] = 0.68f;  a->ch_acc[1] = 0.74f;  a->ch_acc[2] = 0.86f;
+            a->ch_w[0] = 2.5f;     a->ch_w[1] = 2.5f;     a->ch_w[2] = 2.5f;
+            a->sf_acc_ema = 0.75f;
+            a->sf_wcap = 15;
             n_active++;
             refresh_health_kv();
             pthread_mutex_lock(&g_sched_mu);
@@ -1421,7 +1592,13 @@ static void *sched_thread(void *arg) {
                     if (j->max_new <= 0) {
                         slot_retire(a, 0, NULL);
                     } else {
-                        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
+                        if (is_gpu_stoch(j)) {
+                            ink_sample_cfg sc = make_gpu_samp_cfg(j);
+                            if (ink_sample_last(a->s, &sc, &a->next, err, sizeof err)) { slot_retire(a, -1, err); continue; }
+                        } else {
+                            a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
+                        }
+                        ink_session_set_greedy(a->s, is_fast_greedy(j));
                         if (!slot_emit(a, a->next)) a->state = SL_DECODE;
                     }
                 }
@@ -1446,10 +1623,21 @@ static void *sched_thread(void *arg) {
                 if (j->max_new <= 0) {
                     slot_retire(a, 0, NULL);
                 } else {
-                    a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
-                    if (!slot_emit(a, a->next)) {
-                        a->state = SL_DECODE;
-                        dec[n_dec++] = a;
+                    int s_rc = 0;
+                    if (is_gpu_stoch(j)) {
+                        ink_sample_cfg sc = make_gpu_samp_cfg(j);
+                        s_rc = ink_sample_last(a->s, &sc, &a->next, err, sizeof err);
+                    } else {
+                        a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
+                    }
+                    if (s_rc) {
+                        slot_retire(a, -1, err);
+                    } else {
+                        ink_session_set_greedy(a->s, is_fast_greedy(j));
+                        if (!slot_emit(a, a->next)) {
+                            a->state = SL_DECODE;
+                            dec[n_dec++] = a;
+                        }
                     }
                 }
             }
@@ -1462,7 +1650,17 @@ static void *sched_thread(void *arg) {
                 slot_step_single_spec(a, spec_k);
             } else {
                 char err[512] = "";
-                if (ink_decode(a->s, a->next, err, sizeof err)) {
+                if (is_gpu_stoch(a->job)) {
+                    ink_sample_cfg sc = make_gpu_samp_cfg(a->job);
+                    int32_t next_tok = 0;
+                    if (ink_decode_sample(a->s, a->next, &sc, &next_tok, err, sizeof err)) {
+                        slot_retire(a, -1, err);
+                    } else {
+                        a->job->st.passes++;
+                        a->next = next_tok;
+                        slot_emit(a, a->next);
+                    }
+                } else if (ink_decode(a->s, a->next, err, sizeof err)) {
                     slot_retire(a, -1, err);
                 } else {
                     a->job->st.passes++;

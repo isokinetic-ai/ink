@@ -267,7 +267,7 @@ struct ink_session {
     id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
     // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
     id<MTLBuffer> p_tokens, p_hb[4], p_slots, p_mixed, p_msgs, p_xin, p_low, p_proj, p_qn, p_rel, p_o, p_a, p_resid, p_y;
-    id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh;
+    id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh, p_dfeat;
     size_t p_cap = 0;
     int last_L = 0, last_pos = 0;
     bool last_is_tree = false;
@@ -284,6 +284,7 @@ struct ink_session {
     id<MTLBuffer> d_feat, d_ctx, d_kvp, d_K, d_V, d_frnn;
     id<MTLBuffer> d_h, d_a, d_qkv, d_q, d_o, d_y, d_gu, d_act, d_hid, d_base, d_jconst, d_st, d_lat, d_lg, d_part, d_tok, d_conf;
     id<MTLBuffer> d_tpart, d_topk, d_tnodes, d_front;
+    id<MTLBuffer> d_cand_meta, d_cand_raw, d_cand_rows, d_cand_base; // DSpark 2-stage shortlist scratch (224 KB)
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
     id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
@@ -301,6 +302,11 @@ struct ink_session {
     id<MTLBuffer> lora_gu = nil;               // [MAXB][8][2*FF] float scratch (lazy, MoE only)
     id<MTLBuffer> p_lora_mid = nil;            // transient prefill LoRA scratch
     id<MTLBuffer> p_lora_gu = nil;
+    // GPU stochastic sampling & ratio-verify scratch (lazy-allocated on first temperature > 0 call)
+    id<MTLBuffer> samp_law = nil, d_samp_law = nil, samp_part = nil;
+    id<MTLBuffer> samp_hist_cnt = nil, samp_hist_mass = nil;
+    id<MTLBuffer> samp_cand_d = nil, samp_cand_id = nil, samp_cand_cnt = nil;
+    id<MTLBuffer> samp_out = nil;
     // profiling (INK_PROFILE=1): GPU seconds and dispatch counts per kernel, summed over tokens
     NSMutableArray<id<MTLCounterSampleBuffer>> *samples;
     NSMutableDictionary<NSString *, NSNumber *> *prof_time, *prof_count;
@@ -1506,18 +1512,24 @@ static id<MTLBuffer> pbuf(ink_model *m, size_t floats) {
 }
 
 static void ensure_prefill_scratch(ink_session *s, size_t P) {
-    if (s->p_cap >= P) return;
     ink_model *m = s->m;
+    if (s->p_cap >= P) {
+        if (s->dr && P > (size_t)PB && !s->p_dfeat) s->p_dfeat = pbuf(m, P * 4 * H);
+        return;
+    }
+    const size_t P_attn = std::min<size_t>(P, PB);
     s->p_cap = P;
     s->p_tokens = buf(m, P);
     for (int k = 0; k < 4; k++) s->p_hb[k] = pbuf(m, P * H);
     s->p_slots = pbuf(m, 8 * P * H); s->p_mixed = pbuf(m, P * 4 * H); s->p_msgs = pbuf(m, P * 4 * H); s->p_xin = pbuf(m, P * 4 * H);
-    s->p_low = pbuf(m, P * 4 * 64); s->p_proj = pbuf(m, P * P_END); s->p_qn = pbuf(m, P * 3072); s->p_rel = pbuf(m, P * 24 * 1024);
+    s->p_low = pbuf(m, P * 4 * 64); s->p_proj = pbuf(m, P * P_END);
+    s->p_qn = pbuf(m, P_attn * 3072); s->p_rel = pbuf(m, P_attn * 24 * 1024);
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
     s->p_lists = pbuf(m, 128 * P); s->p_tiles = pbuf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
     s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
-    s->p_qh = pbuf(m, align_up(P, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
+    s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
+    if (s->dr && P > (size_t)PB) s->p_dfeat = pbuf(m, P * 4 * H);
     if (s->lora) {
         s->p_lora_mid = buf(m, P * 8 * 128);
         if (s->lora->has_moe_gu) s->p_lora_gu = pbuf(m, P * 8 * 2 * FF);
@@ -1531,7 +1543,7 @@ static void release_prefill_scratch(ink_session *s) {
     for (int k = 0; k < 4; k++) s->p_hb[k] = nil;
     s->p_slots = s->p_mixed = s->p_msgs = s->p_xin = s->p_low = s->p_proj = s->p_qn = s->p_rel = nil;
     s->p_o = s->p_a = s->p_resid = s->p_y = s->p_router = s->p_ids = s->p_wts = s->p_counts = nil;
-    s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = s->p_qh = nil;
+    s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = s->p_qh = s->p_dfeat = nil;
     s->p_lora_mid = s->p_lora_gu = nil;
 }
 
@@ -1565,6 +1577,9 @@ static void refresh_res4(ink_session *s) {
         add(s->att_sel);
         add(s->lora_mid); add(s->lora_gu);
         if (s->lora) add(s->lora->buf);
+        add(s->samp_law); add(s->d_samp_law); add(s->samp_part);
+        add(s->samp_hist_cnt); add(s->samp_hist_mass);
+        add(s->samp_cand_d); add(s->samp_cand_id); add(s->samp_cand_cnt); add(s->samp_out);
         if (s->dr) {
             add(s->dr->w); add(s->dr->w2_q4); add(s->dr->w2_q8); add(s->dr->joint_small);
             add(s->d_feat); add(s->d_ctx); add(s->d_kvp); add(s->d_K); add(s->d_V); add(s->d_frnn);
@@ -1572,6 +1587,7 @@ static void refresh_res4(ink_session *s) {
             add(s->d_gu); add(s->d_act); add(s->d_hid); add(s->d_base); add(s->d_jconst);
             add(s->d_st); add(s->d_lat); add(s->d_lg); add(s->d_part); add(s->d_tok); add(s->d_conf);
             add(s->d_tpart); add(s->d_topk); add(s->d_tnodes); add(s->d_front);
+            add(s->d_cand_meta); add(s->d_cand_raw); add(s->d_cand_rows); add(s->d_cand_base);
         }
         [rs commit];
         [rs requestResidency];
@@ -1614,27 +1630,30 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
             const size_t old_head_stride = (size_t)s->kv_cap * hb;
             const size_t new_head_stride = (size_t)new_cap * hb;
             const size_t copy_bytes = (size_t)s->pos * hb;
-            std::vector<id<MTLBuffer>> newK(m->schedule.size(), nil), newV(m->schedule.size(), nil);
+            // Resize one global visit at a time so peak memory overhead during growth is 1/8th (1 visit)
+            // instead of keeping all 8 old + all 8 new global KV caches resident simultaneously.
             for (size_t v = 0; v < m->schedule.size(); v++) {
                 if (!is_global(m->schedule[v].layer)) continue;
-                newK[v] = pbuf(m, (size_t)new_cap * kv_slot_floats(s->kv_fmt));
-                newV[v] = pbuf(m, (size_t)new_cap * kv_slot_floats(s->kv_fmt));
-                if (!newK[v] || !newV[v]) {
-                    if (err && errlen) snprintf(err, errlen, "cannot grow global KV cache to %u tokens", new_cap);
-                    return false;
-                }
-                if (copy_bytes > 0 && s->K[v] && s->V[v]) {
-                    id<MTLBlitCommandEncoder> be = get_blit();
-                    for (uint32_t hk = 0; hk < 8; hk++) {
-                        [be copyFromBuffer:s->K[v] sourceOffset:hk * old_head_stride toBuffer:newK[v] destinationOffset:hk * new_head_stride size:copy_bytes];
-                        [be copyFromBuffer:s->V[v] sourceOffset:hk * old_head_stride toBuffer:newV[v] destinationOffset:hk * new_head_stride size:copy_bytes];
+                @autoreleasepool {
+                    id<MTLBuffer> nK = pbuf(m, (size_t)new_cap * kv_slot_floats(s->kv_fmt));
+                    id<MTLBuffer> nV = pbuf(m, (size_t)new_cap * kv_slot_floats(s->kv_fmt));
+                    if (!nK || !nV) {
+                        if (err && errlen) snprintf(err, errlen, "cannot grow global KV cache to %u tokens", new_cap);
+                        return false;
                     }
-                }
-            }
-            if (blit) { [blit endEncoding]; [blit_cb commit]; [blit_cb waitUntilCompleted]; blit = nil; blit_cb = nil; }
-            for (size_t v = 0; v < m->schedule.size(); v++) {
-                if (is_global(m->schedule[v].layer)) {
-                    s->K[v] = newK[v]; s->V[v] = newV[v];
+                    if (copy_bytes > 0 && s->K[v] && s->V[v]) {
+                        id<MTLCommandBuffer> bcb = [m->queue commandBuffer];
+                        id<MTLBlitCommandEncoder> be = [bcb blitCommandEncoder];
+                        for (uint32_t hk = 0; hk < 8; hk++) {
+                            [be copyFromBuffer:s->K[v] sourceOffset:hk * old_head_stride toBuffer:nK destinationOffset:hk * new_head_stride size:copy_bytes];
+                            [be copyFromBuffer:s->V[v] sourceOffset:hk * old_head_stride toBuffer:nV destinationOffset:hk * new_head_stride size:copy_bytes];
+                        }
+                        [be endEncoding];
+                        [bcb commit];
+                        [bcb waitUntilCompleted];
+                    }
+                    s->K[v] = nK;
+                    s->V[v] = nV;
                     if (s->kv_sparse_k > 0) {
                         uint32_t nb = (new_cap + 63u) / 64u;
                         s->K_bbox[v] = pbuf(m, (size_t)nb * 8u * 128u);
@@ -2102,12 +2121,20 @@ struct Enc {
     // Batched two-stage 2-bit shortlist lm_head for L <= 16 greedy verify tokens (reads 138 MiB once).
     void lm_head_shortlist_batch(id<MTLBuffer> x, uint32_t xts, uint32_t L, id<MTLBuffer> scores, id<MTLBuffer> part,
                                  id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok) {
+        static const bool no_q2_tc = getenv("INK_NO_Q2_TC") != nullptr;
         const uint32_t rows = (uint32_t)m->lm_head.rows();
         const uint32_t cols = (uint32_t)m->lm_head.cols();
-        const uint32_t tg_rows = L <= 4 ? 16u : 8u;
-        const uint32_t nparts = ((rows + 15u) / 16u * 16u) / tg_rows;
+        const bool use_tc = m->has_neural_accel && L >= 4 && !no_q2_tc;
         uint32_t sp[4] = {rows, cols, L, xts};
-        use(L <= 4 ? @"lm_head_q2_screen_b_4" : L <= 8 ? @"lm_head_q2_screen_b_8" : @"lm_head_q2_screen_b_16");
+        uint32_t nparts;
+        if (use_tc) {
+            nparts = (rows + 63u) / 64u;
+            use(L <= 8 ? @"lm_head_q2_tc_b_8" : @"lm_head_q2_tc_b_16");
+        } else {
+            const uint32_t tg_rows = L <= 4 ? 16u : 8u;
+            nparts = ((rows + 15u) / 16u * 16u) / tg_rows;
+            use(L <= 4 ? @"lm_head_q2_screen_b_4" : L <= 8 ? @"lm_head_q2_screen_b_8" : @"lm_head_q2_screen_b_16");
+        }
         buf(m->lm_q2_buf, 0, 0); b(x, 1); b(scores, 2); buf(part, 0, 3); bytes(sp, sizeof sp, 4);
         tgs(nparts, 128);
         // Run per-token max/filter/plan/exact-cand/argmax across L tokens concurrently per stage on MTL4.
@@ -2380,8 +2407,8 @@ static void record_profile(ink_session *s, const Profiler &prof) {
     s->prof_total += s->gpu_seconds;
 }
 
-static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off = 0);
-static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path = nullptr);
+static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off = 0, id<MTLBuffer> feat_override = nil);
+static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path = nullptr, id<MTLBuffer> feat_override = nil);
 
 static void flush_pending_dspark(Enc &E, ink_session *s) {
     if (!s->pending_d_inject) return;
@@ -2530,14 +2557,103 @@ static void ensure_lora_scratch(ink_session *s, bool need_gu) {
     if (changed) refresh_res4(s);
 }
 
-int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
+struct SampP {
+    uint32_t nrows, row_stride, L, top_k;
+    float inv_t, top_p, min_p_cut;
+    uint32_t do_sample, seed_lo, seed_hi, pos_base, purpose, out_off, law_off, ratio_mode, nd;
+};
+
+static bool ensure_samp_bufs(ink_session *s, char *err, size_t errlen) {
+    if (s->samp_out) return true;
+    ink_model *m = s->m;
+    s->samp_law       = pbuf(m, (size_t)MAXB * 8u);                // 32 B/row
+    s->d_samp_law     = pbuf(m, (size_t)DBLOCK * 8u);              // 32 B/row
+    s->samp_part      = pbuf(m, (size_t)MAXB * 64u * 4u);          // float4[MAXB][64]
+    s->samp_hist_cnt  = pbuf(m, (size_t)MAXB * 64u * 256u);        // 1 MiB
+    s->samp_hist_mass = pbuf(m, (size_t)MAXB * 64u * 256u);        // 1 MiB
+    s->samp_cand_d    = pbuf(m, (size_t)MAXB * 2048u);             // 128 KiB
+    s->samp_cand_id   = pbuf(m, (size_t)MAXB * 2048u);             // 128 KiB
+    s->samp_cand_cnt  = pbuf(m, (size_t)MAXB);                     // 64 B
+    s->samp_out       = buf(m, (size_t)MAXB * 4u);                 // Shared output packet
+    if (!s->samp_law || !s->d_samp_law || !s->samp_part || !s->samp_hist_cnt || !s->samp_hist_mass ||
+        !s->samp_cand_d || !s->samp_cand_id || !s->samp_cand_cnt || !s->samp_out) {
+        if (err && errlen) snprintf(err, errlen, "OOM allocating GPU sampling buffers");
+        return false;
+    }
+    refresh_res4(s);
+    return true;
+}
+
+static SampP make_samp_p(const ink_sample_cfg *cfg, uint32_t row_stride, uint32_t L, uint32_t pos_base,
+                         uint32_t purpose, uint32_t law_off, uint32_t out_off, bool do_sample,
+                         uint32_t ratio_mode = 0, uint32_t nd = 0) {
+    SampP p{};
+    p.nrows = VOCAB_REAL;
+    p.row_stride = row_stride;
+    p.L = L;
+    p.top_k = cfg->top_k > 0 ? (uint32_t)cfg->top_k : 0u;
+    float temp = cfg->temperature > 1e-6f ? cfg->temperature : 1e-6f;
+    p.inv_t = 1.0f / temp;
+    p.top_p = (cfg->top_p > 0.0f && cfg->top_p < 1.0f) ? cfg->top_p : 1.0f;
+    p.min_p_cut = (cfg->min_p > 0.0f && cfg->min_p < 1.0f) ? -logf(cfg->min_p) : 1e30f;
+    p.do_sample = do_sample ? 1u : 0u;
+    p.seed_lo = (uint32_t)(cfg->seed & 0xFFFFFFFFull);
+    p.seed_hi = (uint32_t)(cfg->seed >> 32);
+    p.pos_base = pos_base;
+    p.purpose = purpose;
+    p.out_off = out_off;
+    p.law_off = law_off;
+    p.ratio_mode = ratio_mode;
+    p.nd = nd;
+    return p;
+}
+
+static void encode_samp_laws(Enc &E, ink_session *s, id<MTLBuffer> logits, size_t logits_off_floats,
+                             uint32_t row_stride, uint32_t L, id<MTLBuffer> dst_law, uint32_t law_off,
+                             const ink_sample_cfg *cfg, uint32_t pos_base, uint32_t purpose,
+                             id<MTLBuffer> out_tok, uint32_t out_off, bool do_sample) {
+    SampP p = make_samp_p(cfg, row_stride, L, pos_base, purpose, law_off, out_off, do_sample);
+    E.use(@"samp_max_part");
+    E.b(logits, 0, logits_off_floats); E.b(s->samp_part, 1); E.p(p, 2);
+    E.tgs2(64, L, 256);
+    E.use(@"samp_max_reduce");
+    E.b(s->samp_part, 0); E.b(dst_law, 1); E.p(p, 2);
+    E.tgs2(1, L, 64);
+    const bool trunc = (p.top_k > 0u) || (p.top_p < 1.0f);
+    if (trunc) {
+        E.use(@"samp_hist_part");
+        E.b(logits, 0, logits_off_floats); E.b(dst_law, 1); E.b(s->samp_hist_cnt, 2); E.b(s->samp_hist_mass, 3); E.p(p, 4);
+        E.tgs2(64, L, 256);
+        E.use(@"samp_hist_cut");
+        E.b(s->samp_hist_cnt, 0); E.b(s->samp_hist_mass, 1); E.b(dst_law, 2); E.b(s->samp_cand_cnt, 3); E.p(p, 4);
+        E.tgs2(1, L, 256);
+        E.use(@"samp_gather_part");
+        E.b(logits, 0, logits_off_floats); E.b(dst_law, 1); E.b(s->samp_cand_cnt, 2);
+        E.b(s->samp_cand_d, 3); E.b(s->samp_cand_id, 4); E.p(p, 5);
+        E.tgs2(64, L, 256);
+        E.use(@"samp_gather_cut");
+        E.b(dst_law, 0); E.b(s->samp_cand_cnt, 1); E.b(s->samp_cand_d, 2); E.b(s->samp_cand_id, 3);
+        E.b(out_tok, 4); E.p(p, 5);
+        E.tgs2(1, L, 1024);
+    }
+    E.use(@"samp_z_race_part");
+    E.b(logits, 0, logits_off_floats); E.b(dst_law, 1); E.b(s->samp_part, 2); E.p(p, 3);
+    E.tgs2(64, L, 256);
+    E.use(@"samp_z_race_reduce");
+    E.b(s->samp_part, 0); E.b(dst_law, 1); E.b(out_tok, 2); E.p(p, 3);
+    E.tgs2(1, L, 64);
+}
+
+static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp_cfg, int32_t *out_tok,
+                       char *err, size_t errlen) {
     ink_model *m = s->m;
     if (token < 0 || token >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", token); return -1; }
     if (s->pos >= s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     if (!ensure_kv_cap(s, (uint32_t)s->pos + 1u, 1u, err, errlen)) return -1;
+    if (samp_cfg && !ensure_samp_bufs(s, err, errlen)) return -1;
     static const bool force_shortlist = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist = (s->greedy_only || force_shortlist) && !m->streaming && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist = !samp_cfg && (s->greedy_only || force_shortlist) && !m->streaming && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
@@ -2829,10 +2945,13 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         if (use_shortlist && m->lm_q2_buf) {
             E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->b_z, s->argmax_tok);
         } else {
-            uint32_t nparts = E.lm_head_decode(s->y, 0, s->logits, s->lm_part, s->greedy_only ? 4u : 1u);
+            uint32_t nparts = E.lm_head_decode(s->y, 0, s->logits, s->lm_part, (!samp_cfg && s->greedy_only) ? 4u : 1u);
             E.use(@"lm_argmax");
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(1, 1024);
+        }
+        if (samp_cfg) {
+            encode_samp_laws(E, s, s->logits, 0, INK_VOCAB, 1, s->samp_law, 0, samp_cfg, pos + 1u, 10u, s->samp_out, 0, true);
         }
         if (s->dr) { dspark_tap(E, s, s->y, H, 3, 1); dspark_inject(E, s, 1, pos); }
 
@@ -2840,6 +2959,45 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
         s->gpu_seconds = gpu_total;
         s->pos++;
         s->tok_hist.push_back(token);
+        if (samp_cfg && out_tok) *out_tok = ((const int32_t *)s->samp_out.contents)[0];
+    }
+    return 0;
+}
+
+int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
+    return decode_impl(s, token, nullptr, nullptr, err, errlen);
+}
+
+int ink_decode_sample(ink_session *s, int32_t token, const ink_sample_cfg *cfg, int32_t *out_tok,
+                      char *err, size_t errlen) {
+    if (!cfg || !out_tok) { snprintf(err, errlen, "null sample cfg or out_tok"); return -1; }
+    return decode_impl(s, token, cfg, out_tok, err, errlen);
+}
+
+int ink_sample_last(ink_session *s, const ink_sample_cfg *cfg, int32_t *out_tok, char *err, size_t errlen) {
+    if (!s || !cfg || !out_tok) { snprintf(err, errlen, "null session/cfg/out_tok"); return -1; }
+    if (!ensure_samp_bufs(s, err, errlen)) return -1;
+    ink_model *m = s->m;
+    @autoreleasepool {
+        static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        const bool use_mtl4 = m->has_mtl4 && !profiling;
+        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
+        Enc E{m, nil, cb, nullptr};
+        if (use_mtl4) E.begin_mtl4(s);
+        else E.e = [cb computeCommandEncoder];
+        encode_samp_laws(E, s, s->logits, 0, INK_VOCAB, 1, s->samp_law, 0, cfg, (uint32_t)s->pos, 10u, s->samp_out, 0, true);
+        if (use_mtl4) {
+            if (!E.commit_mtl4(nullptr, err, errlen)) return -1;
+        } else {
+            [E.e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err, errlen, "GPU error in ink_sample_last");
+                return -1;
+            }
+        }
+        *out_tok = ((const int32_t *)s->samp_out.contents)[0];
     }
     return 0;
 }
@@ -2848,7 +3006,9 @@ int ink_decode(ink_session *s, int32_t token, char *err, size_t errlen) {
 
 // Runs up to MAXB tokens through the model in one pass, starting at the session position.
 // When `parent != nullptr`, tokens form a rooted tree (`parent[0] == -1`, `0 <= parent[t] < t`).
-static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *parent, int n, char *err, size_t errlen) {
+static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *parent, int n,
+                        const ink_sample_cfg *samp_cfg, int ratio_mode, int32_t *out_accepted, int32_t *out_next_tok,
+                        char *err, size_t errlen) {
     ink_model *m = s->m;
     if (n < 1 || n > MAXB) { snprintf(err, errlen, "batch of %d tokens (1..%d)", n, MAXB); return -1; }
     if (s->pos + n > s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
@@ -2871,9 +3031,14 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         }
     }
     if (!ensure_kv_cap(s, (uint32_t)(s->pos + n), (uint32_t)n, err, errlen)) return -1;
+    if (samp_cfg && !ensure_samp_bufs(s, err, errlen)) return -1;
+    if (samp_cfg && ratio_mode && (!s->dr || !s->d_lg)) {
+        snprintf(err, errlen, "ratio_mode verification requires an attached drafter");
+        return -1;
+    }
     static const bool force_shortlist_b = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_b = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist_b = n <= MAXB && (s->greedy_only || force_shortlist_b) && !m->streaming && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist_b = !samp_cfg && n <= MAXB && (s->greedy_only || force_shortlist_b) && !m->streaming && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist_b && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
@@ -3246,19 +3411,36 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
                 pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                 pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
-                pr.ep = s->greedy_only ? 4u : 1u; pr.L = L;
+                pr.ep = (!samp_cfg && s->greedy_only) ? 4u : 1u; pr.L = L;
                 pr.xts[0] = S4; pr.yts = INK_VOCAB;
                 E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
                 W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
                 E.tgs(nparts, 128);
             } else {
                 const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
-                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, s->greedy_only ? 4u : 1u,
+                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, (!samp_cfg && s->greedy_only) ? 4u : 1u,
                      nullptr, 0, nil, 0, nil, s->lm_part);
             }
             E.use(@"lm_argmax");
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(L, 1024);
+        }
+        if (samp_cfg) {
+            encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 20u, s->samp_out, 0, false);
+            SampP vp = make_samp_p(samp_cfg, INK_VOCAB, L, pos + 1u, 20u, 0, 0, false, ratio_mode ? 1u : 0u, L - 1u);
+            id<MTLBuffer> d_lg_b = (ratio_mode && s->d_lg) ? s->d_lg : s->b_logits;
+            id<MTLBuffer> d_lw_b = (ratio_mode && s->d_samp_law) ? s->d_samp_law : s->samp_law;
+            E.use(@"samp_decide_accept");
+            E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
+            E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.p(vp, 6);
+            E.tgs(1, 32);
+            E.use(@"samp_residual_part");
+            E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
+            E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.b(s->samp_part, 6); E.p(vp, 7);
+            E.tgs(64, 256);
+            E.use(@"samp_residual_reduce");
+            E.b(s->samp_part, 0); E.b(s->samp_out, 1);
+            E.tgs(1, 64);
         }
         if (s->dr) {
             dspark_tap(E, s, s->b_y, S4, 3, L);
@@ -3273,17 +3455,29 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             s->pos += n;
             s->tok_hist.insert(s->tok_hist.end(), tokens, tokens + n);
         }
+        if (samp_cfg) {
+            const int32_t *res = (const int32_t *)s->samp_out.contents;
+            if (out_accepted) *out_accepted = res[0];
+            if (out_next_tok) *out_next_tok = res[1];
+        }
     }
     return 0;
 }
 
 int ink_forward(ink_session *s, const int32_t *tokens, int n, char *err, size_t errlen) {
-    return forward_impl(s, tokens, nullptr, n, err, errlen);
+    return forward_impl(s, tokens, nullptr, n, nullptr, 0, nullptr, nullptr, err, errlen);
+}
+
+int ink_forward_verify_sample(ink_session *s, const int32_t *tokens, int n, const ink_sample_cfg *cfg,
+                              int ratio_mode, int32_t *out_accepted, int32_t *out_next_tok,
+                              char *err, size_t errlen) {
+    if (!cfg || !out_accepted || !out_next_tok) { snprintf(err, errlen, "null verify_sample args"); return -1; }
+    return forward_impl(s, tokens, nullptr, n, cfg, ratio_mode, out_accepted, out_next_tok, err, errlen);
 }
 
 int ink_forward_tree(ink_session *s, const int32_t *tokens, const int32_t *parent, int n, char *err, size_t errlen) {
     if (!parent) { snprintf(err, errlen, "ink_forward_tree requires parent array"); return -1; }
-    return forward_impl(s, tokens, parent, n, err, errlen);
+    return forward_impl(s, tokens, parent, n, nullptr, 0, nullptr, nullptr, err, errlen);
 }
 
 const float *ink_batch_logits(const ink_session *s) { return (const float *)s->b_logits.contents; }
@@ -3887,7 +4081,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
 int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *lens, int n,
                       char *err, size_t errlen) {
     if (n < 1 || n > MAXB) { snprintf(err, errlen, "forward batch of %d sessions (1..%d)", n, MAXB); return -1; }
-    if (n == 1) return forward_impl(sessions[0], tokens, nullptr, lens[0], err, errlen);
+    if (n == 1) return forward_impl(sessions[0], tokens, nullptr, lens[0], nullptr, 0, nullptr, nullptr, err, errlen);
     ink_session *s = sessions[0];
     ink_model *m = s->m;
     int offs[MAXB] = {0}, total_L = 0;
@@ -4686,28 +4880,42 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
 
             const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
-            QkvpParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
-                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
-            E.use(k_kv(@"pf_qkv_post", s->kv_fmt));
-            W0(0); E.b(s->p_proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->p_qn, 5); E.b(s->p_rel, 6); E.p(qp, 7);
-            grid2(136, L, 32);
-            conv_save(s->p_proj, P_K, P_END, KV_DIM, cs, cs_base, false);
-            conv_save(s->p_proj, P_V, P_END, KV_DIM, cs, cs_base + 3 * KV_DIM, false);
-
-            const uint32_t L_pad = ((L + 63u) / 64u) * 64u;
-            AttpParams ap{pos, L, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, L_pad};
             const int pfm = pf_mode(m);
             const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr;
             NSString *attn_base = attn_v1 ? @"pf_attn" : (pfm == 2 ? @"pf_attn2_fast" : pfm == 0 ? @"pf_attn2_f32" : @"pf_attn2");
-            E.use(k_kv(attn_base, s->kv_fmt));
-            E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3); E.b(s->p_proj, 4); E.b(s->p_o, 5); E.p(ap, 6);
-            if (!attn_v1 && pfm == 2) {
-                E.b(s->p_qh, 7);
-                grid2(N_HEAD, (L + 63) / 64, 256);
-            } else if (attn_v1) {
-                grid2(N_HEAD, (L + 7) / 8, 32);
-            } else {
-                grid2(N_HEAD, (L + 31) / 32, 128);
+            // Sub-slice QKV post + attention at PB (512) tokens so the sliding KV ring (WINDOW + PB = 1536)
+            // never aliases and transient p_rel (48 MiB) / p_qh (3 MiB) stay capped even for wide chunks (1024-2048).
+            for (uint32_t t0 = 0; t0 < L; t0 += (uint32_t)PB) {
+                const uint32_t sl = std::min<uint32_t>((uint32_t)PB, L - t0);
+                const uint32_t spos = pos + t0;
+                const size_t proj_off = (size_t)t0 * P_END;
+                const size_t o_off = (size_t)t0 * 3072;
+                QkvpParams qp{spos, global ? 1u : 0u, (uint32_t)RING, sl, global ? dconv : sconv, kv_stride,
+                              l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
+                E.use(k_kv(@"pf_qkv_post", s->kv_fmt));
+                W0(0); E.b(s->p_proj, 1, proj_off); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4);
+                E.b(s->p_qn, 5); E.b(s->p_rel, 6); E.p(qp, 7);
+                grid2(136, sl, 32);
+                {
+                    uint32_t pk[4] = {sl, KV_DIM, P_END, 0};
+                    E.use(@"pf_conv_save"); E.b(s->p_proj, 0, proj_off + P_K); E.b(cs, 1, cs_base); E.bytes(pk, sizeof pk, 2);
+                    E.grid1(KV_DIM, 256, false);
+                    E.use(@"pf_conv_save"); E.b(s->p_proj, 0, proj_off + P_V); E.b(cs, 1, cs_base + 3 * KV_DIM); E.bytes(pk, sizeof pk, 2);
+                    E.grid1(KV_DIM, 256, false);
+                }
+                const uint32_t L_pad = ((sl + 63u) / 64u) * 64u;
+                AttpParams ap{spos, sl, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, L_pad};
+                E.use(k_kv(attn_base, s->kv_fmt));
+                E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3);
+                E.b(s->p_proj, 4, proj_off); E.b(s->p_o, 5, o_off); E.p(ap, 6);
+                if (!attn_v1 && pfm == 2) {
+                    E.b(s->p_qh, 7);
+                    grid2(N_HEAD, (sl + 63) / 64, 256);
+                } else if (attn_v1) {
+                    grid2(N_HEAD, (sl + 7) / 8, 32);
+                } else {
+                    grid2(N_HEAD, (sl + 31) / 32, 128);
+                }
             }
             static const int pf_stop = getenv("INK_DEBUG_PF_STOP") ? atoi(getenv("INK_DEBUG_PF_STOP")) : -1;   // debugging
             if ((int)vi == pf_stop) break;
@@ -4812,10 +5020,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             conv_post(s->p_m, cs, s_f, l.ffn_post_conv, s->p_resid, s->p_hb[nh], false);
             conv_save(s->p_m, 0, H, H, cs, s_f);
             cur = nh;
-            if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L);
+            id<MTLBuffer> dfeat = (s->dr && L > (uint32_t)PB) ? s->p_dfeat : s->d_feat;
+            if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L, 0, dfeat);
             visits_in_cb++;
-            if (!E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
-                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+            const int max_vis = (!m->has_neural_accel && L >= 512) ? 6 : (L >= 1024 ? 8 : 0);
+            if (!E.prof && vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned &&
+                ((split_k > 0 && !kicked_run && visits_in_cb >= split_k) || (max_vis > 0 && visits_in_cb >= max_vis)))
                 kick_cb();
         }
 
@@ -4839,7 +5049,11 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(1, 1024);
         }
-        if (s->dr) { dspark_tap(E, s, s->p_y, S4, 3, L); dspark_inject(E, s, L, pos); }
+        if (s->dr) {
+            id<MTLBuffer> dfeat = (L > (uint32_t)PB) ? s->p_dfeat : s->d_feat;
+            dspark_tap(E, s, s->p_y, S4, 3, L, 0, dfeat);
+            dspark_inject(E, s, L, pos, nullptr, dfeat);
+        }
         if (!flush_cb(UINT64_MAX)) return -1;
         s->gpu_seconds = gpu_total;
         if (all_logits) memcpy(all_logits, s->p_logits.contents, (size_t)n * INK_VOCAB * sizeof(float));
@@ -4857,8 +5071,20 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
         if (tokens[i] < 0 || tokens[i] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[i]); return -1; }
     if (!ensure_kv_cap(s, (uint32_t)(s->pos + n), 1u, err, errlen)) return -1;
     // Validation passes default to 64 tokens (INK_PREFILL_CHUNK overrides, up to PB).
+    // Prompt prefill uses wider chunks on resident mode (amortizing MoE/dense weight reads 2-4x) while
+    // sub-slicing attention at PB=512 so RING=1536 and p_rel/p_qh stay bounded. INK_PF_CHUNK overrides.
     static const int vchunk = getenv("INK_PREFILL_CHUNK") ? std::max(1, std::min(PB, atoi(getenv("INK_PREFILL_CHUNK")))) : 64;
-    const int chunk = all_logits ? vchunk : PB;
+    static const int env_pf_chunk = getenv("INK_PF_CHUNK") ? std::max(64, std::min(4096, atoi(getenv("INK_PF_CHUNK")))) : 0;
+    int pf_chunk = PB;
+    if (!all_logits) {
+        if (env_pf_chunk > 0) pf_chunk = env_pf_chunk;
+        else if (!s->m->streaming) {
+            const uint64_t ws = s->m->dev.recommendedMaxWorkingSetSize;
+            const int pfm = pf_mode(s->m);
+            pf_chunk = (ws >= (20ULL << 30) && pfm != 1) ? 2048 : ws >= (10ULL << 30) ? 1024 : PB;
+        }
+    }
+    const int chunk = all_logits ? vchunk : pf_chunk;
     ensure_prefill_scratch(s, (size_t)std::min(n, chunk));
     if (all_logits && !s->p_logits) s->p_logits = buf(s->m, (size_t)vchunk * INK_VOCAB);
     double gpu = 0;
@@ -5028,6 +5254,10 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     s->d_conf = buf(m, DBLOCK);
     s->d_tpart = pbuf(m, 2 * 12 * DPARTS); s->d_topk = pbuf(m, 2 * 8);
     s->d_tnodes = buf(m, 32 * 8); s->d_front = buf(m, 8);
+    s->d_cand_meta = pbuf(m, (size_t)DBLOCK * 8u);
+    s->d_cand_raw  = pbuf(m, (size_t)DBLOCK * 4096u);
+    s->d_cand_rows = pbuf(m, (size_t)DBLOCK * 2048u);
+    s->d_cand_base = pbuf(m, (size_t)DBLOCK * 2048u);
     if (!ensure_kv_cap(s, std::max<uint32_t>(s->kv_cap, 1u), DBLOCK, err, errlen)) return -1;
     refresh_res4(s);
     return 0;
@@ -5046,6 +5276,9 @@ struct DTreeNodeH { int32_t tok, parent; uint32_t depth, rank, st_slot; float co
 struct DFrontH { uint32_t n_active, n_nodes, active_idx[4]; };
 struct DjtreeParams { uint64_t w1_off; uint32_t step, out_st_base; };
 struct Dw2tParams { uint64_t b_off; uint32_t nrows, dparts; };
+struct DcandParams { uint64_t w_off, b_off; uint32_t cols, row_bytes; };
+struct Dw2tcParams { uint32_t step_idx, dparts; };
+struct Dw2cParams { uint32_t step_idx, write_logits; };
 struct DtexpParams { uint32_t step, out_st_base, keep_k, b_next; };
 
 // Segmented Q8_0 matmul for DSpark over L tokens: mvs_b_4 for L < 4 (bandwidth-bound), small-M
@@ -5094,46 +5327,57 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
 }
 }  // namespace
 
-static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off) {
+static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off, id<MTLBuffer> feat_override) {
     uint32_t p[2] = {ts, j};
     E.use(@"d_tap");
-    E.b(x, 0, x_off); E.b(s->d_feat, 1); E.bytes(p, sizeof p, 2);
+    E.b(x, 0, x_off); E.b(feat_override ? feat_override : s->d_feat, 1); E.bytes(p, sizeof p, 2);
     E.tgs3((H + 255) / 256, L, 1, 256, j == 3);
 }
 
 // Context for positions pos..pos+L-1 from the tapped features: f_rnn, and K/V in every draft layer.
 // When `path != nullptr`, gathers tapped features from feat[path[0..L-1]] (for accepted tree paths).
-static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path) {
+static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path, id<MTLBuffer> feat_override) {
     ink_drafter *d = s->dr;
-    DmixParams mp{};
-    for (int j = 0; j < 3; j++) { mp.mix_off[j] = d->L[j].ctx_mix.off(); mp.norm_off[j] = d->L[j].ctx_norm.off(); }
-    mp.mix_off[3] = d->mix.off(); mp.norm_off[3] = d->mix_norm.off();
-    mp.pos = pos; mp.ring = DRING;
-    if (path) {
-        mp.use_path = 1u;
-        for (uint32_t k = 0; k < L; k++) mp.path[k] = path[k];
+    id<MTLBuffer> feat = feat_override ? feat_override : s->d_feat;
+    for (uint32_t t0 = 0; t0 < L; t0 += (uint32_t)PB) {
+        const uint32_t sl = std::min<uint32_t>((uint32_t)PB, L - t0);
+        const uint32_t spos = pos + t0;
+        DmixParams mp{};
+        for (int j = 0; j < 3; j++) { mp.mix_off[j] = d->L[j].ctx_mix.off(); mp.norm_off[j] = d->L[j].ctx_norm.off(); }
+        mp.mix_off[3] = d->mix.off(); mp.norm_off[3] = d->mix_norm.off();
+        mp.pos = spos; mp.ring = DRING;
+        if (path) {
+            mp.use_path = 1u;
+            for (uint32_t k = 0; k < sl; k++) mp.path[k] = path[k];
+        }
+        E.use(@"d_ctxmix");
+        E.b(feat, 0, (size_t)t0 * 4 * H); E.b(s->d_ctx, 1); E.b(s->d_frnn, 2); E.buf(d->w, 0, 3); E.p(mp, 4);
+        E.tgs3(4, sl, 1, 192);
+        id<MTLBuffer> x[3] = {s->d_ctx, s->d_ctx, s->d_ctx};
+        const size_t xo[3] = {0, (size_t)H, (size_t)2 * H};
+        const uint32_t xts[3] = {4 * H, 4 * H, 4 * H};
+        dmm(E, d->w, {{&d->L[0].k_ctx, 0, 0}, {&d->L[0].v_ctx, 0, 1024}, {&d->L[1].k_ctx, 1, 2048}, {&d->L[1].v_ctx, 1, 3072},
+                      {&d->L[2].k_ctx, 2, 4096}, {&d->L[2].v_ctx, 2, 5120}}, x, xo, xts, s->d_kvp, 6144, sl);
+        DkvcParams kp{{d->L[0].k_ctx_norm.off(), d->L[1].k_ctx_norm.off(), d->L[2].k_ctx_norm.off()}, spos, DRING, s->d_slots, 6144};
+        E.use(@"d_kctx_post");
+        E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp, 4);
+        E.tgs3(8, 3, sl, 128);
     }
-    E.use(@"d_ctxmix");
-    E.b(s->d_feat, 0); E.b(s->d_ctx, 1); E.b(s->d_frnn, 2); E.buf(d->w, 0, 3); E.p(mp, 4);
-    E.tgs3(4, L, 1, 192);
-    id<MTLBuffer> x[3] = {s->d_ctx, s->d_ctx, s->d_ctx};
-    const size_t xo[3] = {0, (size_t)H, (size_t)2 * H};
-    const uint32_t xts[3] = {4 * H, 4 * H, 4 * H};
-    dmm(E, d->w, {{&d->L[0].k_ctx, 0, 0}, {&d->L[0].v_ctx, 0, 1024}, {&d->L[1].k_ctx, 1, 2048}, {&d->L[1].v_ctx, 1, 3072},
-                  {&d->L[2].k_ctx, 2, 4096}, {&d->L[2].v_ctx, 2, 5120}}, x, xo, xts, s->d_kvp, 6144, L);
-    DkvcParams kp{{d->L[0].k_ctx_norm.off(), d->L[1].k_ctx_norm.off(), d->L[2].k_ctx_norm.off()}, pos, DRING, s->d_slots, 6144};
-    E.use(@"d_kctx_post");
-    E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp, 4);
-    E.tgs3(8, 3, L, 128);
 }
 
-int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, float *logits, char *err, size_t errlen) {
+static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cfg *samp_cfg,
+                      int32_t *out, float *conf, float *logits, char *err, size_t errlen) {
     ink_drafter *d = s->dr;
     ink_model *m = s->m;
     if (!d) { snprintf(err, errlen, "no drafter attached"); return -1; }
     if (s->pos < 1) { snprintf(err, errlen, "drafting needs at least one committed token"); return -1; }
     if (s->pos + (int)DBLOCK > (int)s->d_slots) { snprintf(err, errlen, "context full"); return -1; }
     if (anchor < 0 || anchor >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", anchor); return -1; }
+    if (samp_cfg && !ensure_samp_bufs(s, err, errlen)) return -1;
+    static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
+    const bool ok_lm_d = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    const bool use_d_shortlist = !no_d_shortlist && !logits && !d->use_q8_w2 && !m->streaming && ok_lm_d;
+    if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
     n = std::max(1, std::min(n, (int)DBLOCK - 1));
     @autoreleasepool {
         const uint32_t pos = (uint32_t)s->pos;
@@ -5215,9 +5459,39 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             E.b(s->d_hid, 1); E.b(s->d_frnn, 2); E.b(s->d_jconst, 3); E.p(jpp, 4);
             E.tgs(256, 32, false);
         }
-        // the target's lm_head on draft rows 1..n (no softcap: the head's correction is added first)
+        // the target's lm_head on draft rows 1..n (2-stage exact shortlist when enabled & full logits not requested)
+        const bool d_short = use_d_shortlist && m->lm_q2_buf != nil;
         {
-            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+            if (d_short) {
+                const uint32_t rows = (uint32_t)m->lm_head.rows();
+                const uint32_t nparts = (rows + 63u) / 64u;
+                uint32_t sp[4] = {rows, (uint32_t)m->lm_head.cols(), (uint32_t)n, (uint32_t)H};
+                uint64_t boff = d->w2_b.off();
+                E.use((!m->has_neural_accel && n <= 8) ? @"d_q2_tc_screen_m8" : @"d_q2_tc_screen");
+                E.buf(m->lm_q2_buf, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                E.b(s->d_base, 3); E.b(s->lm_part, 4); E.bytes(sp, sizeof sp, 5); E.p(boff, 6);
+                E.tgs(nparts, 128);
+                E.use(@"d_q2_max");
+                E.b(s->lm_part, 0); E.b(s->d_cand_meta, 1); E.p(nparts, 2);
+                E.tgs2(1, (uint32_t)n, 1024);
+                E.use(@"d_q2_filter");
+                E.b(s->d_base, 0); E.b(s->d_cand_meta, 1); E.b(s->d_cand_raw, 2);
+                E.tgs2((VOCAB_REAL + 1023u) / 1024u, (uint32_t)n, 256);
+                E.use(@"d_q2_plan");
+                E.b(s->d_cand_meta, 0);
+                E.tgs2(1, (uint32_t)n, 32);
+                DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
+                E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
+                E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
+                E.tgs2(512, (uint32_t)n, 128);
+                if (samp_cfg) {
+                    uint32_t nf = (uint32_t)n * VOCAB_REAL;
+                    E.use(@"d_fill_neginf");
+                    E.b(s->d_lg, 0); E.p(nf, 1);
+                    E.grid1((nf + 3u) >> 2, 256);
+                }
+            } else if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
                 if (n >= 4) {
                     PsegParams pr{};
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
@@ -5253,17 +5527,33 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             E.b(s->d_st, 2, (size_t)256 * ((i - 1) & 1)); E.b(s->d_st, 3, (size_t)256 * (i & 1)); E.b(s->d_lat, 4);
             E.b(s->d_jconst, 5); E.b(s->d_tok, 6); E.p(jp, 7);
             E.tgs(256, 32);
-            Dw2Params wp{d->w2_b.off(), (uint32_t)VOCAB_REAL, logits ? 1u : 0u};
-            E.use(d->use_q8_w2 ? @"d_w2_q8" : @"d_w2_q4");
-            E.buf(d->use_q8_w2 ? d->w2_q8 : d->w2_q4, 0, 0);
-            E.buf(d->w, 0, 1);
-            E.b(s->d_lat, 2); E.b(s->d_base, 3, (size_t)(i - 1) * INK_VOCAB); E.b(s->d_lg, 4, (size_t)(i - 1) * VOCAB_REAL);
-            E.b(s->d_part, 5); E.p(wp, 6);
-            E.tgs(DPARTS, 256);
-            uint32_t ap[2] = {DPARTS, (uint32_t)i};
-            E.use(@"d_argmax");
-            E.b(s->d_part, 0); E.b(s->d_tok, 1); E.bytes(ap, sizeof ap, 2); E.b(s->d_conf, 3);
-            E.tgs(1, 1024);
+            if (d_short) {
+                Dw2cParams wcp{(uint32_t)(i - 1), samp_cfg ? 1u : 0u};
+                E.use(@"d_w2_q4_cand");
+                E.buf(d->w2_q4, 0, 0);
+                E.b(s->d_cand_meta, 1); E.b(s->d_cand_rows, 2); E.b(s->d_cand_base, 3);
+                E.b(s->d_lat, 4); E.b(s->d_lg, 5, (size_t)(i - 1) * VOCAB_REAL);
+                E.b(s->d_part, 6); E.p(wcp, 7);
+                E.tgs(32, 256);
+            } else {
+                Dw2Params wp{d->w2_b.off(), (uint32_t)VOCAB_REAL, (logits || samp_cfg) ? 1u : 0u};
+                E.use(d->use_q8_w2 ? @"d_w2_q8" : @"d_w2_q4");
+                E.buf(d->use_q8_w2 ? d->w2_q8 : d->w2_q4, 0, 0);
+                E.buf(d->w, 0, 1);
+                E.b(s->d_lat, 2); E.b(s->d_base, 3, (size_t)(i - 1) * INK_VOCAB); E.b(s->d_lg, 4, (size_t)(i - 1) * VOCAB_REAL);
+                E.b(s->d_part, 5); E.p(wp, 6);
+                E.tgs(DPARTS, 256);
+            }
+            if (samp_cfg) {
+                encode_samp_laws(E, s, s->d_lg, (size_t)(i - 1) * VOCAB_REAL, VOCAB_REAL, 1,
+                                 s->d_samp_law, (uint32_t)(i - 1), samp_cfg, pos + (uint32_t)i, 30u,
+                                 s->d_tok, (uint32_t)i, true);
+            } else {
+                uint32_t ap[2] = {d_short ? 32u : (uint32_t)DPARTS, (uint32_t)i};
+                E.use(@"d_argmax");
+                E.b(s->d_part, 0); E.b(s->d_tok, 1); E.bytes(ap, sizeof ap, 2); E.b(s->d_conf, 3);
+                E.tgs(1, 1024);
+            }
         }
         if (use_mtl4) {
             double gsec = 0.0;
@@ -5281,10 +5571,20 @@ int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, 
             if (E.prof) record_profile(s, prof);
         }
         memcpy(out, (const int32_t *)s->d_tok.contents + 1, n * sizeof(int32_t));
-        if (conf) memcpy(conf, (const float *)s->d_conf.contents + 1, n * sizeof(float));
+        if (conf && !samp_cfg) memcpy(conf, (const float *)s->d_conf.contents + 1, n * sizeof(float));
         if (logits) memcpy(logits, s->d_lg.contents, (size_t)n * VOCAB_REAL * sizeof(float));
     }
     return n;
+}
+
+int ink_draft(ink_session *s, int32_t anchor, int n, int32_t *out, float *conf, float *logits, char *err, size_t errlen) {
+    return draft_impl(s, anchor, n, nullptr, out, conf, logits, err, errlen);
+}
+
+int ink_draft_sample(ink_session *s, int32_t anchor, int n, const ink_sample_cfg *cfg,
+                     int32_t *out_tok, char *err, size_t errlen) {
+    if (!cfg || !out_tok) { snprintf(err, errlen, "null draft_sample args"); return -1; }
+    return draft_impl(s, anchor, n, cfg, out_tok, nullptr, nullptr, err, errlen);
 }
 
 int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node *out, int max_out, char *err, size_t errlen) {
@@ -5295,6 +5595,10 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
     if (s->pos < 1) { snprintf(err, errlen, "drafting needs at least one committed token"); return -1; }
     if (s->pos + (int)DBLOCK > (int)s->d_slots) { snprintf(err, errlen, "context full"); return -1; }
     if (anchor < 0 || anchor >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", anchor); return -1; }
+    static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
+    const bool ok_lm_d = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    const bool use_d_shortlist = !no_d_shortlist && !m->streaming && ok_lm_d;
+    if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
     const int D = std::max(1, std::min(max_depth, (int)DBLOCK - 1));
     @autoreleasepool {
         const uint32_t pos = (uint32_t)s->pos;
@@ -5378,9 +5682,33 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
             E.b(s->d_hid, 1); E.b(s->d_frnn, 2); E.b(s->d_jconst, 3); E.p(jpp, 4);
             E.tgs(256, 32, false);
         }
-        // target lm_head only on rows 1..D
+        // target lm_head only on rows 1..D (2-stage exact shortlist: 138 MiB 2-bit screen -> exact Q6_K/Q8_0 + w2_q4 on <=2048 cands)
+        const bool d_short = use_d_shortlist && m->lm_q2_buf != nil;
         {
-            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+            if (d_short) {
+                const uint32_t rows = (uint32_t)m->lm_head.rows();
+                const uint32_t nparts = (rows + 63u) / 64u;
+                uint32_t sp[4] = {rows, (uint32_t)m->lm_head.cols(), (uint32_t)D, (uint32_t)H};
+                uint64_t boff = d->w2_b.off();
+                E.use((!m->has_neural_accel && D <= 8) ? @"d_q2_tc_screen_m8" : @"d_q2_tc_screen");
+                E.buf(m->lm_q2_buf, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                E.b(s->d_base, 3); E.b(s->lm_part, 4); E.bytes(sp, sizeof sp, 5); E.p(boff, 6);
+                E.tgs(nparts, 128);
+                E.use(@"d_q2_max");
+                E.b(s->lm_part, 0); E.b(s->d_cand_meta, 1); E.p(nparts, 2);
+                E.tgs2(1, (uint32_t)D, 1024);
+                E.use(@"d_q2_filter");
+                E.b(s->d_base, 0); E.b(s->d_cand_meta, 1); E.b(s->d_cand_raw, 2);
+                E.tgs2((VOCAB_REAL + 1023u) / 1024u, (uint32_t)D, 256);
+                E.use(@"d_q2_plan");
+                E.b(s->d_cand_meta, 0);
+                E.tgs2(1, (uint32_t)D, 32);
+                DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
+                E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
+                E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
+                E.tgs2(512, (uint32_t)D, 128);
+            } else if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
                 if (D >= 4) {
                     PsegParams pr{};
                     pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
@@ -5424,15 +5752,24 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
             E.b(s->d_st, 2); E.b(s->d_lat, 3); E.b(s->d_jconst, 4); E.b(s->d_tnodes, 5); E.b(s->d_front, 6); E.p(jp, 7);
             E.tgs3(256, B, 1, 32);
 
-            Dw2tParams wp{d->w2_b.off(), (uint32_t)VOCAB_REAL, (uint32_t)DPARTS};
-            E.use(B == 2 ? @"d_w2_q4_tree2" : @"d_w2_q4_tree1");
-            E.buf(d->w2_q4, 0, 0);
-            E.buf(d->w, 0, 1);
-            E.b(s->d_lat, 2); E.b(s->d_base, 3, (size_t)(step - 1) * INK_VOCAB);
-            E.b(s->d_tpart, 4); E.b(s->d_front, 5); E.p(wp, 6);
-            E.tgs(DPARTS, 256);
+            uint32_t dp = d_short ? 32u : (uint32_t)DPARTS;
+            if (d_short) {
+                Dw2tcParams wcp{(uint32_t)(step - 1), dp};
+                E.use(B == 2 ? @"d_w2_q4_tree_cand2" : @"d_w2_q4_tree_cand1");
+                E.buf(d->w2_q4, 0, 0);
+                E.b(s->d_cand_meta, 1); E.b(s->d_cand_rows, 2); E.b(s->d_cand_base, 3);
+                E.b(s->d_lat, 4); E.b(s->d_tpart, 5); E.b(s->d_front, 6); E.p(wcp, 7);
+                E.tgs(dp, 256);
+            } else {
+                Dw2tParams wp{d->w2_b.off(), (uint32_t)VOCAB_REAL, dp};
+                E.use(B == 2 ? @"d_w2_q4_tree2" : @"d_w2_q4_tree1");
+                E.buf(d->w2_q4, 0, 0);
+                E.buf(d->w, 0, 1);
+                E.b(s->d_lat, 2); E.b(s->d_base, 3, (size_t)(step - 1) * INK_VOCAB);
+                E.b(s->d_tpart, 4); E.b(s->d_front, 5); E.p(wp, 6);
+                E.tgs(dp, 256);
+            }
 
-            uint32_t dp = (uint32_t)DPARTS;
             E.use(@"d_topk_reduce");
             E.b(s->d_tpart, 0); E.b(s->d_topk, 1); E.b(s->d_front, 2); E.p(dp, 3);
             E.tgs(B, 128);
