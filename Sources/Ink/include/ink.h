@@ -231,6 +231,12 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
 // Reports physical memory footprint and (when streaming is active) expert cache hit rate and SSD I/O bytes.
 size_t ink_memory_report(const ink_model *model, char *out, size_t outlen);
 
+// Prefill `tokens[0..n-1]` through the target model and extract the 4 drafter-tapped hidden states
+// (visits 4, 22, 40 + final out_norm -> [n][9216] FP16 in `out_taps_f16`). If `out_argmax != NULL`,
+// also writes the target model's exact greedy next-token ID for each position into `out_argmax[0..n-1]`.
+int ink_extract_taps(ink_session *s, const int32_t *tokens, int n,
+                     uint16_t *out_taps_f16, int32_t *out_argmax, char *err, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif

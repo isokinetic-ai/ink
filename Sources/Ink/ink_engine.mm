@@ -304,6 +304,7 @@ struct ink_session {
     id<MTLBuffer> d_d2_dyn, d_d2_live_K, d_d2_live_V, d_d2_gate, d_d2_cids, d_d2_cval; // DFlash 2 scratch (~110 KB)
     id<MTLBuffer> d_xh = nil; // [3][16][9216] half scratch for register-direct drafter matmul2d (864 KB)
     id<MTLBuffer> d_xs = nil; // [3][288][8] float per-32-group input sums for factored Q4 drafter matmul (27 KB)
+    id<MTLBuffer> tap_out = nil; // transient Shared [n][4*H] float buffer for ink_extract_taps
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
     id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
@@ -5298,8 +5299,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             conv_post(s->p_m, cs, s_f, l.ffn_post_conv, s->p_resid, s->p_hb[nh], false);
             conv_save(s->p_m, 0, H, H, cs, s_f);
             cur = nh;
-            id<MTLBuffer> dfeat = (s->dr && L > (uint32_t)PB) ? s->p_dfeat : s->d_feat;
-            if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L, 0, dfeat);
+            id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((s->dr && L > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
+            if ((s->dr || s->tap_out) && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L, 0, dfeat);
             visits_in_cb++;
             const int max_vis = (!m->has_neural_accel && L >= 512) ? 6 : (L >= 1024 ? 8 : 0);
             if (!E.prof && vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned &&
@@ -5327,10 +5328,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
             E.tgs(1, 1024);
         }
-        if (s->dr) {
-            id<MTLBuffer> dfeat = (L > (uint32_t)PB) ? s->p_dfeat : s->d_feat;
+        if (s->dr || s->tap_out) {
+            id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((L > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
             dspark_tap(E, s, s->p_y, S4, 3, L, 0, dfeat);
-            dspark_inject(E, s, L, pos, nullptr, dfeat);
+            if (s->dr) dspark_inject(E, s, L, pos, nullptr, dfeat);
         }
         if (!flush_cb(UINT64_MAX)) return -1;
         s->gpu_seconds = gpu_total;
@@ -5340,6 +5341,52 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         s->last_L = 0;
     }
     return 0;
+}
+
+int ink_extract_taps(ink_session *s, const int32_t *tokens, int n,
+                     uint16_t *out_taps_f16, int32_t *out_argmax, char *err, size_t errlen) {
+    if (!s || !tokens || n < 1 || !out_taps_f16) {
+        snprintf(err, errlen, "invalid ink_extract_taps arguments");
+        return -1;
+    }
+    @autoreleasepool {
+        ink_session_reset(s);
+        ink_drafter *saved_dr = s->dr;
+        s->dr = nullptr; // do not waste GPU work injecting into a drafter during tap extraction
+        s->tap_out = buf(s->m, (size_t)n * 4u * H);
+        if (!s->tap_out) {
+            s->dr = saved_dr;
+            snprintf(err, errlen, "cannot allocate tap_out buffer (%d tokens)", n);
+            return -1;
+        }
+        std::vector<float> logits;
+        if (out_argmax) logits.resize((size_t)n * INK_VOCAB);
+        int rc = ink_prefill(s, tokens, n, out_argmax ? logits.data() : nullptr, err, errlen);
+        if (rc == 0) {
+            const float *src = (const float *)s->tap_out.contents;
+            const size_t total = (size_t)n * 4u * H;
+            for (size_t i = 0; i < total; i++) {
+                _Float16 h = (_Float16)src[i];
+                uint16_t bits;
+                memcpy(&bits, &h, 2);
+                out_taps_f16[i] = bits;
+            }
+            if (out_argmax) {
+                for (int t = 0; t < n; t++) {
+                    const float *row = logits.data() + (size_t)t * INK_VOCAB;
+                    float best = -INFINITY;
+                    int32_t bi = 0;
+                    for (int32_t v = 0; v < VOCAB_REAL; v++) {
+                        if (row[v] > best) { best = row[v]; bi = v; }
+                    }
+                    out_argmax[t] = bi;
+                }
+            }
+        }
+        s->tap_out = nil;
+        s->dr = saved_dr;
+        return rc;
+    }
 }
 
 int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits, char *err, size_t errlen) {

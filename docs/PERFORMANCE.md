@@ -116,6 +116,13 @@ Auto-detected via `--dflash` / `--dspark` (fixed **22.3 MiB** sliding-window dra
   - Total Metal 4 drafting time drops to **`1.81 ms/draft`** (`q4`, **−36%** vs Phase 19's `2.83 ms/draft`), `q6` `136 → 122 ms`, `q8` `147 → 134 ms`.
   - End-to-end `ink-server` (`.inkx --dense q4`, ~343 MiB RSS): `IQ2_M` `code_T0` ABBA **`180.7 → 187.1 tok/s (+3.5%)`**; `Q4_K` **`code_T0` `138.6 tok/s` (`4.73 t/p`, +70% over Plain)**, `code_T08_p95` **`126.6 tok/s` (`5.00 t/p`)**, `math_T0` **`120.7 tok/s` (`4.12 t/p`, +52% over Plain)**.
 
+### Phase 22: Quant-Aware DFlash 2 Fine-Tuning & Q4 QAT Pipeline (M5 Max, MLX)
+
+- **Pipeline (`ink-tool tokenize` + `ink-tool taps` + `tools/gen_dflash2_data.py` + `tools/train_dflash2.py`):** Extracts exact 4-layer target hidden taps (`[n, 9216]` FP16) at **`813 tok/s`** (`IQ2_M` `INKX2 --dense q6`) and runs **KL-Anchored Speculative Distillation** in pure Apple Silicon MLX (`~1.1–1.9 steps/s`, 100% Step-0 parity vs Metal `ink-tool draft`), reconstructing the quantized target's exact 200K-vocab soft distribution directly from tap 3 (`97.79%` exact argmax match) and optimizing Total Variation (`1 - sum min(P_target, Q_stu)`) anchored to the frozen BF16 base drafter.
+- **Measured on 54 train / 10 val on-policy `IQ2_M` rollouts (23.7K train tokens, 160 steps in ~95–135 s):**
+  - Held-out `val.tapsbin`: BF16 FT `4.645 → 4.680 tok/pass` (`top16: 85.1% → 85.2%`); Q4 STE QAT `top16: 84.6% → 85.0%` (closing 80% of the Q4-vs-BF16 unary gap) and `4.603 → 4.608 tok/pass`.
+  - Unseen 7-workload `IQ2_M` `ink-server` ABBA (`.inkx --dense q4`, ~343 MiB RSS): `IQ2M-QAT` lifted `code_T0` **`4.49 → 4.79 t/p` (`155.6 → 169.4 tok/s`, +8.9%)**, `json_T0` **`2.08 → 2.23 t/p` (+7%)**, `rewrite_T0` **`2.21 → 2.43 t/p` (+10%)**, and 7-workload ABBA mean **`131.33 → 133.41 tok/s` (+1.6%)**; `IQ2M-FT` (`--dense q8`) lifted 7-workload average acceptance **`3.50 → 3.59 t/p`**.
+
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 
 `ink pack MODEL.gguf [--dense q8|q6|q4]` (or `./tools/download-models.sh --pack [--dense q8|q6|q4]`) writes an `INKX0002` sidecar (`MODEL.gguf.inkx`, auto-detected by `ink` and `ink-server` via zero-copy `mmap`, leaving the `.gguf` untouched). Adaptive Tree DSpark runs automatically when `--dspark` is passed (disable with `INK_NO_TREE=1`).

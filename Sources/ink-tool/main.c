@@ -29,7 +29,9 @@ static int usage(void) {
                     "       ink-tool bench MODEL.gguf [--n 64] [--fill N] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
                     "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|off]\n"
                     "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
-                    "       ink-tool draft MODEL.gguf --dspark|--dflash D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
+                    "       ink-tool draft MODEL.gguf --dspark|--dflash D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n"
+                    "       ink-tool taps MODEL.gguf --in seqs.bin --out taps.bin [--ctx N] [--dense q8|q6|q4|off] [--argmax]\n"
+                    "       ink-tool tokenize MODEL.gguf --in texts.bin --out seqs.bin\n");
     return 2;
 }
 
@@ -52,17 +54,19 @@ static void top5(const float *logits, int *ids, float *lp) {
 int main(int argc, char **argv) {
     if (argc < 3) return usage();
     const char *cmd = argv[1], *path = argv[2];
-    const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL, *lora_path = NULL, *index_dir = NULL;
+    const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL, *in_path = NULL, *lora_path = NULL, *index_dir = NULL;
     const char *save_cache = NULL, *load_cache = NULL;
     float lora_scale = 1.0f;
-    int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0;
+    int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0, want_argmax = 0;
     int idx_cap = 262144, idx_max_files = 2000;
     int arg0 = 3;
     if (!strcmp(cmd, "index") && argc >= 4 && argv[3][0] != '-') { index_dir = argv[3]; arg0 = 4; }
     for (int i = arg0; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i + 1 < argc) tokens_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--in") && i + 1 < argc) in_path = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
+        else if (!strcmp(argv[i], "--argmax")) want_argmax = 1;
         else if (!strcmp(argv[i], "--cap") && i + 1 < argc) idx_cap = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-files") && i + 1 < argc) idx_max_files = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dense") && i + 1 < argc) {
@@ -121,10 +125,90 @@ int main(int argc, char **argv) {
         ink_tokenizer_free(tok);
         return 0;
     }
+    if (!strcmp(cmd, "tokenize")) {
+        if (!in_path || !out_path) return usage();
+        ink_tokenizer *tok = ink_tokenizer_open(path, err, sizeof err);
+        if (!tok) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        FILE *fi = fopen(in_path, "rb");
+        if (!fi) { fprintf(stderr, "ink: cannot open %s\n", in_path); ink_tokenizer_free(tok); return 1; }
+        uint32_t n_seqs = 0;
+        if (fread(&n_seqs, 4, 1, fi) != 1) { fclose(fi); ink_tokenizer_free(tok); return 1; }
+        FILE *fo = fopen(out_path, "wb");
+        if (!fo) { fprintf(stderr, "ink: cannot create %s\n", out_path); fclose(fi); ink_tokenizer_free(tok); return 1; }
+        fwrite(&n_seqs, 4, 1, fo);
+        size_t tot = 0;
+        for (uint32_t si = 0; si < n_seqs; si++) {
+            uint32_t blen = 0;
+            if (fread(&blen, 4, 1, fi) != 1) { fprintf(stderr, "ink: truncated %s\n", in_path); fclose(fi); fclose(fo); ink_tokenizer_free(tok); return 1; }
+            char *buf = (char *)malloc(blen + 1);
+            if (blen && fread(buf, 1, blen, fi) != blen) { free(buf); fclose(fi); fclose(fo); ink_tokenizer_free(tok); return 1; }
+            buf[blen] = '\0';
+            int need = ink_tokenize(tok, buf, blen, 1, NULL, 0);
+            int32_t *ids = (int32_t *)malloc((size_t)(need > 0 ? need : 1) * sizeof(int32_t));
+            int got = need > 0 ? ink_tokenize(tok, buf, blen, 1, ids, need) : 0;
+            uint32_t ugot = (uint32_t)got;
+            fwrite(&ugot, 4, 1, fo);
+            if (got > 0) fwrite(ids, sizeof(int32_t), (size_t)got, fo);
+            tot += (size_t)got;
+            free(ids); free(buf);
+        }
+        fprintf(stderr, "tokenized %u seqs (%zu tokens) -> %s in %.2fs\n", n_seqs, tot, out_path, now() - t0);
+        fclose(fi); fclose(fo); ink_tokenizer_free(tok);
+        return 0;
+    }
     ink_model_opts mopts = { dense_bits, auto_pack, NULL };
     ink_model *m = ink_model_open_ex(path, &mopts, err, sizeof err);
     if (!m) { fprintf(stderr, "ink: %s\n", err); return 1; }
     fprintf(stderr, "opened in %.2fs\n", now() - t0);
+    if (!strcmp(cmd, "taps")) {
+        if (!in_path || !out_path) { ink_model_close(m); return usage(); }
+        FILE *fi = fopen(in_path, "rb");
+        if (!fi) { fprintf(stderr, "ink: cannot open %s\n", in_path); ink_model_close(m); return 1; }
+        uint32_t n_seqs = 0;
+        if (fread(&n_seqs, 4, 1, fi) != 1 || n_seqs == 0) {
+            fprintf(stderr, "ink: invalid seqs file %s\n", in_path); fclose(fi); ink_model_close(m); return 1;
+        }
+        FILE *fo = fopen(out_path, "wb");
+        if (!fo) { fprintf(stderr, "ink: cannot create %s\n", out_path); fclose(fi); ink_model_close(m); return 1; }
+        const char magic[8] = {'I','N','K','T','0','0','0','1'};
+        uint32_t has_am = want_argmax ? 1u : 0u;
+        fwrite(magic, 1, 8, fo);
+        fwrite(&n_seqs, 4, 1, fo);
+        fwrite(&has_am, 4, 1, fo);
+        ink_session *s = ink_session_new(m, ctx, err, sizeof err);
+        if (!s) { fprintf(stderr, "ink: %s\n", err); fclose(fi); fclose(fo); ink_model_close(m); return 1; }
+        double ts0 = now();
+        size_t tot_toks = 0;
+        for (uint32_t si = 0; si < n_seqs; si++) {
+            uint32_t slen = 0;
+            if (fread(&slen, 4, 1, fi) != 1 || slen == 0 || (int)slen > ctx) {
+                fprintf(stderr, "ink: bad seq %u length %u (ctx=%d)\n", si, slen, ctx);
+                ink_session_free(s); fclose(fi); fclose(fo); ink_model_close(m); return 1;
+            }
+            int32_t *stoks = (int32_t *)malloc((size_t)slen * sizeof(int32_t));
+            if (fread(stoks, sizeof(int32_t), slen, fi) != slen) {
+                fprintf(stderr, "ink: truncated seq %u\n", si);
+                free(stoks); ink_session_free(s); fclose(fi); fclose(fo); ink_model_close(m); return 1;
+            }
+            uint16_t *taps = (uint16_t *)malloc((size_t)slen * 9216u * sizeof(uint16_t));
+            int32_t *am = want_argmax ? (int32_t *)malloc((size_t)slen * sizeof(int32_t)) : NULL;
+            if (ink_extract_taps(s, stoks, (int)slen, taps, am, err, sizeof err) != 0) {
+                fprintf(stderr, "ink: extract_taps failed on seq %u: %s\n", si, err);
+                free(am); free(taps); free(stoks); ink_session_free(s); fclose(fi); fclose(fo); ink_model_close(m); return 1;
+            }
+            fwrite(&slen, 4, 1, fo);
+            fwrite(stoks, sizeof(int32_t), slen, fo);
+            if (am) fwrite(am, sizeof(int32_t), slen, fo);
+            fwrite(taps, sizeof(uint16_t), (size_t)slen * 9216u, fo);
+            tot_toks += slen;
+            free(am); free(taps); free(stoks);
+        }
+        double dt = now() - ts0;
+        fprintf(stderr, "extracted %u seqs (%zu tokens, argmax=%d) -> %s in %.2fs (%.0f tok/s)\n",
+                n_seqs, tot_toks, want_argmax, out_path, dt, tot_toks / dt);
+        ink_session_free(s); fclose(fi); fclose(fo); ink_model_close(m);
+        return 0;
+    }
     ink_lora *lora = NULL;
     if (lora_path) {
         double lt0 = now();
