@@ -21,8 +21,9 @@ Targets:
   iq2_m      Inkling-2-Mini-AD-IQ2_M.gguf            (8.67 GB, recommended default)
   q4_k       Inkling-2-Mini-AD-Q4_K.gguf             (16.53 GB, higher precision)
   dspark     dspark-Inkling-2-Mini-Q8_0.gguf         (0.50 GB, stock DSpark drafter)
-  dflash2    Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf  (0.54 GB, DFlash 2 drafter, higher acceptance)
-  dflash2_q4 Inkling-2-Mini-DFlash2-Draft-Q4_K_M.gguf (0.30 GB, compact DFlash 2 drafter)
+  dflash2    Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf  (0.54 GB, DFlash 2 drafter, highest precision)
+  dflash2_q6 Inkling-2-Mini-DFlash2-Draft-Q6_K.gguf  (0.42 GB, compact Q6_K DFlash 2 drafter)
+  dflash2_q4 Inkling-2-Mini-DFlash2-Draft-Q4_K_M.gguf (0.30 GB, smallest raw DFlash 2 drafter)
   all        All models above (iq2_m, q4_k, dspark, dflash2)
 
 Options:
@@ -56,6 +57,9 @@ file_meta() {
     dflash2)
       echo "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf|537695136|fb1401ea63549d7f669d2b7a676ef364b09b6866464478d9303e333631a7b168|${DFLASH2_BASE_URL}"
       ;;
+    dflash2_q6)
+      echo "Inkling-2-Mini-DFlash2-Draft-Q6_K.gguf|417965472|ed06e27519972d512e4cf508c967b725f2bdff3040add50237fdee118a38f448|${DFLASH2_BASE_URL}"
+      ;;
     dflash2_q4)
       echo "Inkling-2-Mini-DFlash2-Draft-Q4_K_M.gguf|299939232|204ea9aaaabee11331eaa7069aa4a422155f0d3284c2baa7cca5630ac2ebe100|${DFLASH2_BASE_URL}"
       ;;
@@ -88,7 +92,7 @@ verify_sha256() {
 
 list_models() {
   local key name size sha base gb
-  for key in iq2_m q4_k dspark dflash2 dflash2_q4; do
+  for key in iq2_m q4_k dspark dflash2 dflash2_q6 dflash2_q4; do
     IFS='|' read -r name size sha base <<< "$(file_meta "$key")"
     gb="$(awk -v s="$size" 'BEGIN { printf "%.2f", s / 1000000000 }')"
     printf "%-10s %-40s %6s GB  %s/%s\n" "$key" "$name" "$gb" "$base" "$name"
@@ -97,7 +101,7 @@ list_models() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    iq2_m|q4_k|dspark|dflash2|dflash2_q4)
+    iq2_m|q4_k|dspark|dflash2|dflash2_q6|dflash2_q4)
       TARGETS+=("$1")
       shift
       ;;
@@ -220,8 +224,8 @@ if [[ $PACK -eq 1 ]]; then
   fi
 
   for key in "${UNIQUE_TARGETS[@]}"; do
-    [[ "$key" == "dspark" ]] && continue
-    IFS='|' read -r name _ _ <<< "$(file_meta "$key")"
+    [[ "$key" == "dflash2_q4" ]] && continue
+    IFS='|' read -r name _ _ _ <<< "$(file_meta "$key")"
     src="${DIR}/${name}"
     inkx="${src}.inkx"
     inkx_part="${inkx}.part"

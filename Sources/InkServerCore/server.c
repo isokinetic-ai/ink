@@ -38,7 +38,7 @@ static lora_entry g_loras[16];
 static int g_n_loras = 0, g_default_lora = -1;
 static ink_tokenizer *g_tok;
 static ink_vocab_idx *g_vidx;
-static int g_ctx = 32768, g_vocab, g_spec = 0, g_slots = 4;
+static int g_ctx = 32768, g_vocab, g_spec = 0, g_slots = 4, g_dflash2 = 0;
 static char g_name_buf[128] = "inkling-2-mini";
 static const char *g_name = g_name_buf;
 static char g_effort_buf[64] = "";
@@ -67,7 +67,7 @@ static spec_cal_t g_cal;
 static void spec_cal_init(const ink_model *m) {
     static const float kM5[17] = {
         0.f, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f,
-        2.25f, 2.65f, 3.05f, 3.45f, 3.85f, 4.25f, 4.65f, 5.05f
+        2.10f, 2.35f, 2.60f, 2.85f, 3.10f, 3.35f, 3.60f, 3.85f
     };
     static const float kM4[17] = {
         0.f, 0.00f, 0.47f, 0.84f, 1.21f, 1.70f, 2.18f, 2.63f, 3.08f,
@@ -1165,10 +1165,12 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 nd = sf_nd;
                 from_lookup = 1;
                 is_tree_step = sf_tree;
-            } else if (a->cooldown == 0 && pos + 8 <= g_ctx && use_tree) {
+            } else if (a->cooldown == 0 && pos + 2 <= g_ctx && use_tree) {
                 int ch = a->cur_ch;
-                int want_d = a->backoff >= 2 ? 4 : ((int)ceilf(a->ch_depth[ch]) + 2);
-                if (want_d < 3) want_d = 3;
+                int want_d = g_dflash2
+                    ? (a->backoff >= 2 ? 6 : ((int)ceilf(a->ch_depth[ch]) + 4))
+                    : (a->backoff >= 2 ? 4 : ((int)ceilf(a->ch_depth[ch]) + 2));
+                if (want_d < (g_dflash2 ? 4 : 3)) want_d = g_dflash2 ? 4 : 3;
                 if (want_d > max_draft) want_d = max_draft;
                 if (want_d < 1) want_d = 1;
                 ink_tree_node pool[32];
@@ -1190,8 +1192,11 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 int pool_to_sel[32];
                 for (int i = 0; i < nn; i++) pool_to_sel[i] = -1;
                 pool_to_sel[0] = 0;
-                int max_m = 1 + (max_draft < nn - 1 ? max_draft : nn - 1);
-                if (max_m > 8) max_m = 8;
+                int max_m = g_dflash2
+                    ? (nn < 16 ? nn : 16)
+                    : (1 + (max_draft < nn - 1 ? max_draft : nn - 1));
+                if (!g_dflash2 && max_m > 8) max_m = 8;
+                if (pos + max_m > g_ctx) max_m = g_ctx - pos;
                 float gain = 0.f, best_gain = 0.f, best_rate = 1.0f;
                 int best_m = 1, cur_m = 1;
                 for (int k = 1; k < max_m; k++) {
@@ -1225,7 +1230,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 } else if (full_rate >= 1.06f) {
                     a->backoff = 0;
                 }
-            } else if (a->cooldown == 0 && pos + 8 <= g_ctx && use_gpu_stoch) {
+            } else if (a->cooldown == 0 && pos + 2 <= g_ctx && use_gpu_stoch) {
                 // Pre-draft depth selection from per-channel empirical acceptance rate (DepthByYield style)
                 int ch = a->cur_ch;
                 float acc_p = a->ch_acc[ch];
@@ -1256,10 +1261,10 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                     g_cal.draft_ms_ema = 0.7 * g_cal.draft_ms_ema + 0.3 * dr_ms;
                     used_dspark_ratio = is_probe ? 2 : 1;
                 }
-            } else if (a->cooldown == 0 && pos + 8 <= g_ctx) {
+            } else if (a->cooldown == 0 && pos + 2 <= g_ctx) {
                 int ch = a->cur_ch;
                 if (a->backoff >= 2 && want > 4) want = 4;
-                float conf[8];
+                float conf[16];
                 double dt0 = now_s();
                 nd = ink_draft(a->s, a->next, want, batch + 1, conf, NULL, err, sizeof err);
                 if (nd < 0) { slot_retire(a, -1, err); return; }
@@ -2425,12 +2430,11 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     }
 
     int spec = cfg->spec;
-    if (cfg->dspark_path && spec == 0) spec = 7;
-    else if ((cfg->suffix || cfg->n_seed_dirs > 0 || cfg->suffix_file) && spec == 0) spec = 12;
+    if ((cfg->suffix || cfg->n_seed_dirs > 0 || cfg->suffix_file) && !cfg->dspark_path && spec == 0) spec = 12;
     if (spec < 0) spec = 0;
-    if (cfg->dspark_path && spec > 7) spec = 7;
-    if (!cfg->dspark_path && spec > 15) spec = 15;
+    if (spec > 15) spec = 15;
     g_spec = spec;
+    g_dflash2 = 0;
 
     kvcache_opts kvo = {
         g_slots, g_ctx, cfg->checkpoints >= 0 ? cfg->checkpoints : 4,
@@ -2470,6 +2474,9 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
         g_drafter = ink_drafter_open(g_model, cfg->dspark_path, eb, el);
         if (!g_drafter) goto fail;
         kvo.drafter = g_drafter;
+        g_dflash2 = !strcmp(ink_drafter_kind(g_drafter), "dflash2");
+        if (g_spec == 0) g_spec = 7;
+        else if (g_spec > 7) g_spec = 7;
     }
     for (int i = 0; i < cfg->n_lora_specs && g_n_loras < 16; i++) {
         const char *arg = cfg->lora_specs[i];

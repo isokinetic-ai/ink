@@ -888,5 +888,39 @@ Added native support for **DFlash 2** (`incoai/Inkling-2-Mini-DFlash2`, GGUFs fr
 - Stochastic `min(1, p/q)` ratio sampling verified deterministic per seed and statistically matched Plain GPU (`TV = 0.000` over 120 seeds).
 - Memory checkpoints, 4-slot concurrent GPU cross-clone (`source=cross` in `2–3 ms`), and `.inkkv` v4 save/load (`21/33` identical draft trajectory) all verified exact.
 
+### Phase 20: Splash-Inspired DFlash 2 Kernels, Mixed-Precision `INKD0001` Sidecars, and Best-First Priority Trees
+
+Studied `incoai/splash` (the Metal reference engine where DFlash 2 originated) and ported its three highest-impact drafter optimizations into `ink`:
+
+1. **Zero-barrier register-direct Metal 4 MPP drafter matmul (`d_rp_reg8_{q8,q6,q4}`, `d_f32_to_f16`):**
+   - Repacks drafter backbone matrices (`47` matrices for DFlash 2, `27` for DSpark) into contiguous 32-row `[r32][st][8]` tiles of `q8_step4` / `q6_step4` / `q4_step4` (with 3-iteration L2-refit group-32 affine `Q4_1` and fast `uchar4` nibble unpacking).
+   - Runs 8-SG Split-K (`256` threads/TG) `matmul2d(16, 32, 16)` reading `device half *` inputs directly (converted once via `d_f32_to_f16` into `s->d_xh`), decoding weights straight into cooperative tensor registers with **zero barriers inside the K-loop** and **1 single reduction barrier** at the end.
+   - Cuts DFlash 2 `Q8_0` drafting time by **−16% to −20%** under Metal 4 (`2.92 → 2.33 ms/draft`), `q4` repacked backbone by **−22% to −48%** vs scalar `mvs_b_q4_rp_8` (`2.50 ms/draft`, `1.33 ms/draft` backbone matmuls), and stock DSpark `--dense q4` drafting by **−22%** (`2.09 → 1.63 ms/draft`).
+2. **Mixed-precision `INKD0001` drafter sidecars (`ink-tool pack DRAFTER.gguf --dense q8|q6|q4`):**
+   - Root-caused raw `Q4_K_M` GGUF's acceptance drop (`3.30` vs `4.61 tok/pass` on `code_T0`) to quantizing the tiny-read `selector_predecessor` and `selector_successor` codebooks (`16` rows = 4 KB read per draft).
+   - `ink-tool pack` now auto-detects `dflash` GGUFs (`Q8_0` or `Q6_K`, DFlash 2 or DSpark) and packs ONLY the backbone matrices into a `DRAFTER.gguf.inkx` (`INKD0001`) sidecar in `0.14–0.34 s` (`233.6 MiB` for `--dense q4`, `303.7 MiB` for `--dense q6`, `393 MiB` for `--dense q8`), leaving `selector_predecessor` / `selector_successor` untouched at full `Q8_0`/`Q6_K` precision in the `.gguf`.
+   - Auto-loaded via zero-copy `mmap` in `ink_drafter_open` (bypassable via `INK_DRAFT_DENSE=off`, or on-the-fly in-memory override via `INK_DRAFT_DENSE=q8|q6|q4`). Because backbone pages in the `.gguf` are never touched, total resident drafter RSS drops to **~319 MiB** (`Q6_K + --dense q4`) or **~343 MiB** (`Q8_0 + --dense q4`) while recovering full **`Q8_0`-level acceptance** (`4.50` vs `4.51 tok/pass` average on `Q4_K`, `4.61–5.00 tok/pass` on `IQ2_M` code) and cutting backbone memory bandwidth by **41%**.
+   - Added `dflash2_q6` (`Inkling-2-Mini-DFlash2-Draft-Q6_K.gguf`, 418 MB, SHA-256 verified) to `tools/download-models.sh` and enabled `--pack` for `dflash2`, `dflash2_q6`, and `dspark`.
+3. **Splash-style best-first priority tree (`d2_select_tree`) & 16-node DFlash 2 verify trees (`server.c`, `ink_engine.mm`):**
+   - Replaced DSpark's fixed `{4, 2, 2, 2, 1, 1, 1}` schedule in `d2_select_tree` with on-demand best-first priority-queue expansion (up to 32 candidate nodes in parent-before-child descending `cum_q` order, top-4 branching per expanded node, zero wasted dot products on unexpanded leaves).
+   - Unlocked `max_m = 16` tree verification for DFlash 2 in `server.c` and `ink_generate` (matching `ink_forward_tree`'s `MAXB = 16` capacity) and calibrated the `kM5[9..16]` prior slope, lifting 7-workload `IQ2_M` average throughput by **+6.1%** (`145.0 → 153.8 tok/s`) and 3-workload `Q4_K` average by **+7.9% to +10.6%** (`113.1 → 124.4 tok/s`).
+
+**Measured on M5 Max (`ink-server`, 350 generated tokens/workload, `INK_KV=q8`):**
+
+| Target & Config | Sidecar + Selector RSS | Avg tok/s (avg t/p) | `code_T0` | `code_T08_p95` | `math_T0` |
+|---|---:|---:|---:|---:|---:|
+| `IQ2_M` DFlash 2 `Q8_0` raw (`INKD` off) | 513 MiB | **153.8** (`3.42 t/p`, 7-wl) | 189.7 (`4.73`) | 181.7 (`5.00`) | 164.7 (`3.76`) |
+| `IQ2_M` DFlash 2 `Q8_0` + `.inkx --dense q8` (ABBA) | ~502 MiB | **+4.4% vs raw** (`189.1` vs `181.1` `code_T0`) | **194.9** (`4.73`) | 163.5 (`5.38`) | **165.9** (`3.85`) |
+| `IQ2_M` DFlash 2 `Q6_K` + `.inkx --dense q6` | ~389 MiB | — | **192.1** (`4.73`) | 168.2 (`4.12`) | **172.8** (`4.12`) |
+| `IQ2_M` DFlash 2 `Q8_0` + `.inkx --dense q4` (ABBA) | **~343 MiB** | **+1.2% vs raw** (`183.3` vs `181.1` `code_T0`) | **186.7** (`4.55`) | 157.1 (`4.55`) | 162.8 (`3.89`) |
+| `IQ2_M` DFlash 2 `Q6_K` + `.inkx --dense q4` | **~319 MiB** | — | 180.3 (`4.61`) | 159.0 (`5.00`) | 140.5 (`3.72`) |
+| `Q4_K` DFlash 2 `Q8_0` raw | 513 MiB | 122.0 (`4.61 t/p`, 3-wl) | 127.3 (`4.38`) | 127.7 (`5.65`) | 110.9 (`3.80`) |
+| `Q4_K` DFlash 2 `Q8_0` + `.inkx --dense q8` | ~502 MiB | **124.4** (`4.77 t/p`, 3-wl) | 128.7 (`4.38`) | **132.1** (`6.03`) | 112.4 (`3.89`) |
+| `Q4_K` DFlash 2 `Q8_0` + `.inkx --dense q4` | **~343 MiB** | **121.3** (`4.62 t/p`, 3-wl) | **133.0** (`4.73`) | 116.2 (`5.00`) | **114.7** (`4.12`) |
+
+**Verification:**
+- Exact greedy parity verified (`Q4_K Plain == DFlash 2 .inkx q4` 997/997 chars; `IQ2_M Plain == DFlash 2 Q8_0 (16-node tree)` 947/947 + 926/926 chars; `.inkkv` v4 save/load 40/40 tokens exact with packed `.inkx`).
+- 4-slot concurrent greedy + stochastic requests with checkpoints/clones and >2048 sliding-window wraparound verified clean on `ink-server` with packed `INKD0001` `.inkx` sidecar.
+
 ### Roadmap status
-All 19 engine and server optimization phases are complete and verified on Apple M5 Max (macOS 27.2 / Metal 4.1) and Apple M4 (macOS 27.2.1 / Metal 4.1): M5 Max up to **128.4 tok/s wall / 132.3 tok/s GPU** greedy decode on `IQ2_M` `INKX2 --dense q6` with 2-bit shortlist `lm_head` (**114.7 tok/s** GPU stochastic plain, **174.8–210.1 tok/s** greedy / **157.7–177.4 tok/s** stochastic with **DFlash 2**, **122.9–128.6 tok/s** on `Q4_K` with DFlash 2, **144.5 tok/s** `--suffix`, **296 tok/s** Batch-8 / **320 tok/s** Batch-16 GPU, **2,073–2,527 tok/s** fast / **952–1,327 tok/s** exact prefill); base 10-core Apple M4 up to **35.3 tok/s wall / 35.7 tok/s GPU** greedy decode on `INKX2 --dense q6` + shortlist (**36.2 / 36.6 tok/s** `--dense q4`, **30.6 tok/s** at 32K `--kv-sparse 32`, **57.8 tok/s** `--suffix`, **54.3 tok/s** `--dspark`, **68.2 tok/s** batch-8, **63.0–65.6 agg tok/s** concurrent `ink-server`, **38.2 agg tok/s** at `INK_RAM_MB=6144 --slots 4`, and **220+ tok/s** exact FP32 prefill).
+All 20 engine and server optimization phases are complete and verified on Apple M5 Max (macOS 27.2 / Metal 4.1) and Apple M4 (macOS 27.2.1 / Metal 4.1): M5 Max up to **128.4 tok/s wall / 132.3 tok/s GPU** greedy decode on `IQ2_M` `INKX2 --dense q6` with 2-bit shortlist `lm_head` (**114.7 tok/s** GPU stochastic plain, **186.7–217.8 tok/s** greedy / **163.5–181.7 tok/s** stochastic with **DFlash 2 + `INKD0001` + best-first 16-node tree**, **124.4–133.1 tok/s** on `Q4_K` with DFlash 2, **144.5 tok/s** `--suffix`, **296 tok/s** Batch-8 / **320 tok/s** Batch-16 GPU, **2,073–2,527 tok/s** fast / **952–1,327 tok/s** exact prefill); base 10-core Apple M4 up to **35.3 tok/s wall / 35.7 tok/s GPU** greedy decode on `INKX2 --dense q6` + shortlist (**36.2 / 36.6 tok/s** `--dense q4`, **30.6 tok/s** at 32K `--kv-sparse 32`, **57.8 tok/s** `--suffix`, **54.3 tok/s** `--dspark`, **68.2 tok/s** batch-8, **63.0–65.6 agg tok/s** concurrent `ink-server`, **38.2 agg tok/s** at `INK_RAM_MB=6144 --slots 4`, and **220+ tok/s** exact FP32 prefill).

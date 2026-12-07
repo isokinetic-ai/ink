@@ -91,6 +91,18 @@ struct Inkx2Header {
     uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw)
     uint32_t pad;
 };
+// Drafter kernel-order repacked sidecar (.inkx): contiguous [r32][st][8] backbone matrices (q8/q6/q4_step4).
+// Selector codebooks and norms stay in the source GGUF so packing --dense q4 preserves Q8_0/Q6_K selector accuracy.
+struct InkdHeader {
+    char magic[8];                // "INKD0001"
+    uint64_t gguf_size;
+    uint32_t kind;                // 1 = DSpark (27 mats), 2 = DFlash 2 (47 mats)
+    uint32_t dense_fmt;           // 0 = Q8, 1 = Q6, 2 = Q4_1
+    uint32_t tile32;              // 1 = [r32][st][8] contiguous layout for d_rp_reg8
+    uint32_t n_mats;
+    uint64_t mat_off[64];
+    uint64_t mat_bytes[64];
+};
 constexpr uint64_t INKX_ALIGN = 16384;
 inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
@@ -290,6 +302,7 @@ struct ink_session {
     id<MTLBuffer> d_tpart, d_topk, d_tnodes, d_front;
     id<MTLBuffer> d_cand_meta, d_cand_raw, d_cand_rows, d_cand_base; // DSpark / DFlash 2 shortlist scratch (224 KB)
     id<MTLBuffer> d_d2_dyn, d_d2_live_K, d_d2_live_V, d_d2_gate, d_d2_cids, d_d2_cval; // DFlash 2 scratch (~110 KB)
+    id<MTLBuffer> d_xh = nil; // [3][16][9216] half scratch for register-direct drafter matmul2d (864 KB)
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
     id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
@@ -323,6 +336,11 @@ struct ink_drafter {
     gguf_file f;
     bool is_dflash2 = false;
     id<MTLBuffer> w;
+    id<MTLBuffer> rp_buf = nil; // optional repacked dense backbone (q8_step4 / q6_step4 / q4_step4)
+    void *rp_mmap = nullptr;    // mmap backing for INKD0001 sidecar (if loaded from .inkx)
+    size_t rp_mmap_len = 0;
+    uint32_t rp_fmt = 0;        // 0 = Q8, 1 = Q6, 2 = Q4_1
+    bool rp_tile32 = false;     // true = [r32][st][8] contiguous layout for d_rp_reg8
     id<MTLBuffer> w2_q4;       // markov_w2 quantized from BF16 to 16B-aligned Q4_0 at open (28.8 MB)
     id<MTLBuffer> w2_q8;       // optional Q8_0 fallback (INK_DSPARK_W2_Q8=1)
     id<MTLBuffer> joint_small; // contiguous 768 x 512 BF16 [state | w1[prev]] slice of joint_proj (0.78 MB)
@@ -1134,12 +1152,13 @@ uint64_t repacked_expert_bytes(uint32_t qtype, bool down) {
     return (uint64_t)(H / 2) * sizeof(q5_unit2_h);
 }
 
-void repack_q8_0(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols) {
+void repack_q8_0(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols, bool tile32 = false) {
     const uint64_t rb = (cols / 32) * 34, nst = cols / 256, nr4 = rows / 4;
     q8_step4_h *out = (q8_step4_h *)dst;
     for (uint64_t r4 = 0; r4 < nr4; r4++) {
         for (uint64_t st = 0; st < nst; st++) {
-            q8_step4_h &tl = out[r4 * nst + st];
+            uint64_t ti = tile32 ? (((r4 >> 3) * nst + st) * 8u + (r4 & 7u)) : (r4 * nst + st);
+            q8_step4_h &tl = out[ti];
             for (uint64_t r = 0; r < 4; r++) {
                 for (uint64_t b = 0; b < 8; b++) {
                     const uint8_t *bk = src + (r4 * 4 + r) * rb + (st * 8 + b) * 34;
@@ -1152,12 +1171,13 @@ void repack_q8_0(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols)
     }
 }
 
-void repack_q8_to_q6(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols) {
+void repack_q8_to_q6(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols, bool tile32 = false) {
     const uint64_t rb = (cols / 32) * 34, nst = cols / 256, nr4 = rows / 4;
     q6_step4_h *out = (q6_step4_h *)dst;
     for (uint64_t r4 = 0; r4 < nr4; r4++) {
         for (uint64_t st = 0; st < nst; st++) {
-            q6_step4_h &tl = out[r4 * nst + st];
+            uint64_t ti = tile32 ? (((r4 >> 3) * nst + st) * 8u + (r4 & 7u)) : (r4 * nst + st);
+            q6_step4_h &tl = out[ti];
             for (uint64_t r = 0; r < 4; r++) {
                 for (uint64_t b = 0; b < 8; b++) {
                     const uint8_t *bk = src + (r4 * 4 + r) * rb + (st * 8 + b) * 34;
@@ -1199,12 +1219,13 @@ void repack_q8_to_q6(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t c
     }
 }
 
-void repack_q8_to_q4(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols) {
+void repack_q8_to_q4(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols, bool tile32 = false) {
     const uint64_t rb = (cols / 32) * 34, nst = cols / 256, nr4 = rows / 4;
     q4_step4_h *out = (q4_step4_h *)dst;
     for (uint64_t r4 = 0; r4 < nr4; r4++) {
         for (uint64_t st = 0; st < nst; st++) {
-            q4_step4_h &tl = out[r4 * nst + st];
+            uint64_t ti = tile32 ? (((r4 >> 3) * nst + st) * 8u + (r4 & 7u)) : (r4 * nst + st);
+            q4_step4_h &tl = out[ti];
             for (uint64_t r = 0; r < 4; r++) {
                 for (uint64_t b = 0; b < 8; b++) {
                     const uint8_t *bk = src + (r4 * 4 + r) * rb + (st * 8 + b) * 34;
@@ -1249,6 +1270,128 @@ void repack_q8_to_q4(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t c
                 }
             }
         }
+    }
+}
+
+static void dequant_q6k_256(const uint8_t *bk, float out[256]) {
+    const uint8_t *ql = bk;
+    const uint8_t *qh = bk + 128;
+    const int8_t *sc = (const int8_t *)(bk + 192);
+    _Float16 dh; memcpy(&dh, bk + 208, 2);
+    float d = (float)dh;
+    for (int n = 0; n < 2; n++) {
+        for (int l = 0; l < 32; l++) {
+            int is = l / 16;
+            int q1 = (int)((ql[n * 64 + l] & 0xFu) | (((qh[n * 32 + l] >> 0) & 3u) << 4)) - 32;
+            int q2 = (int)((ql[n * 64 + 32 + l] & 0xFu) | (((qh[n * 32 + l] >> 2) & 3u) << 4)) - 32;
+            int q3 = (int)((ql[n * 64 + l] >> 4) | (((qh[n * 32 + l] >> 4) & 3u) << 4)) - 32;
+            int q4 = (int)((ql[n * 64 + 32 + l] >> 4) | (((qh[n * 32 + l] >> 6) & 3u) << 4)) - 32;
+            out[n * 128 + l +  0] = d * (float)sc[n * 8 + is + 0] * (float)q1;
+            out[n * 128 + l + 32] = d * (float)sc[n * 8 + is + 2] * (float)q2;
+            out[n * 128 + l + 64] = d * (float)sc[n * 8 + is + 4] * (float)q3;
+            out[n * 128 + l + 96] = d * (float)sc[n * 8 + is + 6] * (float)q4;
+        }
+    }
+}
+
+static void repack_q6k_to_dense(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols, uint32_t dense_fmt, bool tile32) {
+    const uint64_t nst = cols / 256, nr4 = rows / 4, rb = nst * 210;
+    for (uint64_t r4 = 0; r4 < nr4; r4++) {
+        for (uint64_t st = 0; st < nst; st++) {
+            uint64_t ti = tile32 ? (((r4 >> 3) * nst + st) * 8u + (r4 & 7u)) : (r4 * nst + st);
+            for (uint64_t r = 0; r < 4; r++) {
+                float w256[256];
+                dequant_q6k_256(src + (r4 * 4 + r) * rb + st * 210, w256);
+                for (uint64_t b = 0; b < 8; b++) {
+                    const float *w = w256 + b * 32;
+                    if (dense_fmt == 0) {
+                        q8_step4_h &tl = ((q8_step4_h *)dst)[ti];
+                        float amax = 0.f;
+                        for (int i = 0; i < 32; i++) { float a = fabsf(w[i]); if (a > amax) amax = a; }
+                        _Float16 dh = (_Float16)(amax / 127.f);
+                        tl.d[r][b] = dh;
+                        float inv = (float)dh > 0.f ? 1.f / (float)dh : 0.f;
+                        for (uint64_t part = 0; part < 4; part++) {
+                            for (int k = 0; k < 8; k++) {
+                                int v = (int)lrintf(w[part * 8 + k] * inv);
+                                if (v < -127) v = -127; else if (v > 127) v = 127;
+                                tl.q[r][b * 4 + part][k] = (int8_t)v;
+                            }
+                        }
+                    } else if (dense_fmt == 1) {
+                        q6_step4_h &tl = ((q6_step4_h *)dst)[ti];
+                        float amax = 0.f;
+                        for (int i = 0; i < 32; i++) { float a = fabsf(w[i]); if (a > amax) amax = a; }
+                        float d = amax / 31.f;
+                        for (int it = 0; it < 2; it++) {
+                            float inv = d > 0.f ? 1.f / d : 0.f, num = 0.f, den = 0.f;
+                            for (int i = 0; i < 32; i++) {
+                                int v = (int)lrintf(w[i] * inv);
+                                if (v < -31) v = -31; else if (v > 31) v = 31;
+                                num += (float)v * w[i]; den += (float)(v * v);
+                            }
+                            if (den > 0.f) d = num / den;
+                        }
+                        _Float16 dh = (_Float16)d;
+                        tl.d[r][b] = dh;
+                        float inv = (float)dh > 0.f ? 1.f / (float)dh : 0.f;
+                        for (uint64_t part = 0; part < 4; part++) {
+                            uint32_t ql = 0; uint16_t qh = 0;
+                            for (int k = 0; k < 8; k++) {
+                                int v = (int)lrintf(w[part * 8 + k] * inv);
+                                if (v < -31) v = -31; else if (v > 31) v = 31;
+                                uint32_t u = (uint32_t)(v + 32);
+                                ql |= (u & 0xFu) << (4 * k);
+                                qh |= (uint16_t)(((u >> 4) & 3u) << (2 * k));
+                            }
+                            tl.qlo[r][b * 4 + part] = ql;
+                            tl.qhi[r][b * 4 + part] = qh;
+                        }
+                    } else {
+                        q4_step4_h &tl = ((q4_step4_h *)dst)[ti];
+                        float wmin = 1e30f, wmax = -1e30f;
+                        for (int i = 0; i < 32; i++) { if (w[i] < wmin) wmin = w[i]; if (w[i] > wmax) wmax = w[i]; }
+                        float mn = wmin, d = (wmax - wmin) / 15.f;
+                        for (int it = 0; it < 3; it++) {
+                            float inv = d > 0.f ? 1.f / d : 0.f, sq = 0.f, sw = 0.f;
+                            int q[32];
+                            for (int i = 0; i < 32; i++) {
+                                int v = (int)lrintf((w[i] - mn) * inv);
+                                if (v < 0) v = 0; else if (v > 15) v = 15;
+                                q[i] = v; sq += (float)v; sw += w[i];
+                            }
+                            float qm = sq * (1.f / 32.f), wm = sw * (1.f / 32.f), num = 0.f, den = 0.f;
+                            for (int i = 0; i < 32; i++) { float dq = (float)q[i] - qm; num += dq * (w[i] - wm); den += dq * dq; }
+                            if (den > 0.f) { d = num / den; mn = wm - d * qm; }
+                        }
+                        _Float16 dh = (_Float16)d, mh = (_Float16)mn;
+                        tl.d[r][b] = dh; tl.m[r][b] = mh;
+                        float sc = (float)dh, m0 = (float)mh, inv = sc > 0.f ? 1.f / sc : 0.f;
+                        for (uint64_t part = 0; part < 4; part++) {
+                            uint32_t qp = 0;
+                            for (int k = 0; k < 8; k++) {
+                                int v = (int)lrintf((w[part * 8 + k] - m0) * inv);
+                                if (v < 0) v = 0; else if (v > 15) v = 15;
+                                qp |= (uint32_t)v << (4 * k);
+                            }
+                            tl.q[r][b * 4 + part] = qp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void repack_dense_any(uint32_t src_type, const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols, uint32_t dense_fmt, bool tile32) {
+    if (src_type == GGUF_TYPE_Q6_K) {
+        repack_q6k_to_dense(src, dst, rows, cols, dense_fmt, tile32);
+    } else if (dense_fmt == 1) {
+        repack_q8_to_q6(src, dst, rows, cols, tile32);
+    } else if (dense_fmt == 2) {
+        repack_q8_to_q4(src, dst, rows, cols, tile32);
+    } else {
+        repack_q8_0(src, dst, rows, cols, tile32);
     }
 }
 
@@ -1398,6 +1541,107 @@ static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, 
     return true;
 }
 
+static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char *out_path,
+                                uint32_t dense_fmt, char *err, size_t errlen) {
+    const gguf_kv *bc = gguf_find_kv(f, "dflash.block_count");
+    const gguf_kv *bs = gguf_find_kv(f, "dflash.block_size");
+    const bool is_dflash2 = gguf_find(f, "selector_hidden.weight") != nullptr;
+    if (is_dflash2) {
+        if (!bc || bc->v.u != 5 || !bs || bs->v.u != DBLOCK) {
+            snprintf(err, errlen, "unexpected DFlash 2 drafter shape"); return -1;
+        }
+    } else {
+        if (!bc || bc->v.u != 3 || !bs || bs->v.u != DBLOCK) {
+            snprintf(err, errlen, "unexpected DSpark drafter shape"); return -1;
+        }
+    }
+    std::vector<const gguf_tensor *> mats;
+    auto push = [&](const char *name) -> bool {
+        const gguf_tensor *t = gguf_find(f, name);
+        if (!t) { snprintf(err, errlen, "Drafter pack: missing tensor %s", name); return false; }
+        if (t->type != GGUF_TYPE_Q8_0 && t->type != GGUF_TYPE_Q6_K) {
+            snprintf(err, errlen, "Drafter pack: %s must be Q8_0 or Q6_K (got type %u)", name, t->type);
+            return false;
+        }
+        if ((t->ne[1] % 32u) != 0u || (t->ne[0] % 256u) != 0u) {
+            snprintf(err, errlen, "Drafter pack: %s shape (%llu x %llu) not aligned to 32x256",
+                     name, (unsigned long long)t->ne[1], (unsigned long long)t->ne[0]);
+            return false;
+        }
+        mats.push_back(t);
+        return true;
+    };
+    char nm[96];
+    if (is_dflash2) {
+        if (!push("fc.weight") || !push("selector_hidden.weight")) return -1;
+        const char *lns[9] = {"attn_conv_proj", "attn_q", "attn_k", "attn_v", "attn_output",
+                              "ffn_conv_proj", "ffn_gate", "ffn_up", "ffn_down"};
+        for (int i = 0; i < 5; i++) {
+            for (const char *ln : lns) {
+                snprintf(nm, sizeof nm, "blk.%d.%s.weight", i, ln);
+                if (!push(nm)) return -1;
+            }
+        }
+    } else {
+        const char *lns[9] = {"attn_q", "attn_k", "attn_v", "attn_output",
+                              "attn_k_ctx", "attn_v_ctx", "ffn_gate", "ffn_up", "ffn_down"};
+        for (int i = 0; i < 3; i++) {
+            for (const char *ln : lns) {
+                snprintf(nm, sizeof nm, "blk.%d.%s.weight", i, ln);
+                if (!push(nm)) return -1;
+            }
+        }
+    }
+    InkdHeader hdr{};
+    memcpy(hdr.magic, "INKD0001", 8);
+    hdr.gguf_size = f->size;
+    hdr.kind = is_dflash2 ? 2u : 1u;
+    hdr.dense_fmt = dense_fmt;
+    hdr.tile32 = 1u;
+    hdr.n_mats = (uint32_t)mats.size();
+    const uint64_t tbytes = dense_tile_bytes(dense_fmt);
+    uint64_t cur = INKX_ALIGN;
+    for (size_t i = 0; i < mats.size(); i++) {
+        uint64_t bytes = (mats[i]->ne[1] / 4u) * (mats[i]->ne[0] / 256u) * tbytes;
+        cur = align_up(cur, 64);
+        hdr.mat_off[i] = cur;
+        hdr.mat_bytes[i] = bytes;
+        cur += bytes;
+    }
+    std::string dst_path = out_path ? std::string(out_path) : (std::string(gguf_path) + ".inkx");
+    std::string tmp_path = dst_path + ".tmp." + std::to_string((long long)getpid());
+    int ofd = open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (ofd < 0) { snprintf(err, errlen, "cannot create %s", tmp_path.c_str()); return -1; }
+    fcntl(ofd, F_NOCACHE, 1);
+    auto fail = [&](const char *msg) {
+        snprintf(err, errlen, "%s", msg);
+        close(ofd); unlink(tmp_path.c_str());
+        return -1;
+    };
+    std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
+    memcpy(hbuf.data(), &hdr, sizeof hdr);
+    if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) return fail("drafter sidecar header write failed");
+    std::vector<uint8_t> payload((size_t)(cur - INKX_ALIGN), 0);
+    uint8_t *pbase = payload.data();
+    const uint8_t *fbase = f->base;
+    const InkdHeader *hp = &hdr;
+    const auto *mp = mats.data();
+    dispatch_apply(mats.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+        const gguf_tensor *t = mp[idx];
+        const uint8_t *src = fbase + t->offset;
+        uint8_t *dst = pbase + (hp->mat_off[idx] - INKX_ALIGN);
+        repack_dense_any(t->type, src, dst, t->ne[1], t->ne[0], dense_fmt, true);
+    });
+    if (!pwrite_all(ofd, payload.data(), payload.size(), INKX_ALIGN)) return fail("drafter sidecar payload write failed");
+    close(ofd);
+    if (rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+        unlink(tmp_path.c_str());
+        snprintf(err, errlen, "cannot rename %s -> %s", tmp_path.c_str(), dst_path.c_str());
+        return -1;
+    }
+    return 0;
+}
+
 int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen) {
     uint32_t dense_fmt = 0;
     if (dense_bits == 8) dense_fmt = 0;
@@ -1406,6 +1650,12 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
     else { snprintf(err, errlen, "unsupported --dense %d (expected 8, 6, or 4)", dense_bits); return -1; }
     ink_model *m = new ink_model();
     if (gguf_open(&m->f, gguf_path, err, errlen) != 0) { delete m; return -1; }
+    const gguf_kv *arch = gguf_find_kv(&m->f, "general.architecture");
+    if (arch && arch->type == 8 && arch->str_len == 6 && memcmp(arch->str, "dflash", 6) == 0) {
+        int rc = pack_drafter_sidecar(&m->f, gguf_path, out_path, dense_fmt, err, errlen);
+        gguf_close(&m->f); delete m;
+        return rc;
+    }
     if (!load_layout(m, err, errlen)) { gguf_close(&m->f); delete m; return -1; }
     std::string dst_path = out_path ? std::string(out_path) : (std::string(gguf_path) + ".inkx");
     std::string tmp_path = dst_path + ".tmp." + std::to_string((long long)getpid());
@@ -1595,7 +1845,7 @@ static void refresh_res4(ink_session *s) {
         add(s->samp_hist_cnt); add(s->samp_hist_mass);
         add(s->samp_cand_d); add(s->samp_cand_id); add(s->samp_cand_cnt); add(s->samp_out);
         if (s->dr) {
-            add(s->dr->w); add(s->dr->w2_q4); add(s->dr->w2_q8); add(s->dr->joint_small);
+            add(s->dr->w); add(s->dr->rp_buf); add(s->dr->w2_q4); add(s->dr->w2_q8); add(s->dr->joint_small);
             add(s->d_feat); add(s->d_ctx); add(s->d_kvp); add(s->d_K); add(s->d_V); add(s->d_frnn);
             add(s->d_h); add(s->d_a); add(s->d_qkv); add(s->d_q); add(s->d_o); add(s->d_y);
             add(s->d_gu); add(s->d_act); add(s->d_hid); add(s->d_base); add(s->d_jconst);
@@ -1603,7 +1853,7 @@ static void refresh_res4(ink_session *s) {
             add(s->d_tpart); add(s->d_topk); add(s->d_tnodes); add(s->d_front);
             add(s->d_cand_meta); add(s->d_cand_raw); add(s->d_cand_rows); add(s->d_cand_base);
             add(s->d_d2_dyn); add(s->d_d2_live_K); add(s->d_d2_live_V);
-            add(s->d_d2_gate); add(s->d_d2_cids); add(s->d_d2_cval);
+            add(s->d_d2_gate); add(s->d_d2_cids); add(s->d_d2_cval); add(s->d_xh);
         }
         [rs commit];
         [rs requestResidency];
@@ -5130,6 +5380,103 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
 
 // ------------------------------------------------------------------ DSpark drafter
 
+static std::vector<T *> collect_drafter_backbone_mats(ink_drafter *d) {
+    std::vector<T *> mats;
+    if (d->is_dflash2) {
+        mats.push_back(&d->d2_fc);
+        mats.push_back(&d->d2_sel_hid);
+        for (int i = 0; i < 5; i++) {
+            D2Layer &l = d->L2[i];
+            mats.push_back(&l.attn_conv_proj); mats.push_back(&l.q); mats.push_back(&l.k); mats.push_back(&l.v);
+            mats.push_back(&l.out); mats.push_back(&l.ffn_conv_proj);
+            mats.push_back(&l.gate); mats.push_back(&l.up); mats.push_back(&l.down);
+        }
+    } else {
+        for (int i = 0; i < 3; i++) {
+            DLayer &l = d->L[i];
+            mats.push_back(&l.q); mats.push_back(&l.k); mats.push_back(&l.v); mats.push_back(&l.out);
+            mats.push_back(&l.k_ctx); mats.push_back(&l.v_ctx);
+            mats.push_back(&l.gate); mats.push_back(&l.up); mats.push_back(&l.down);
+        }
+    }
+    return mats;
+}
+
+static void init_drafter_repack(ink_drafter *d, const char *path) {
+    const char *dd = getenv("INK_DRAFT_DENSE");
+    if (dd && !strcmp(dd, "off")) return;
+    if (![d->m->lib newFunctionWithName:@"d_rp_reg8_q4"]) return; // requires Metal 4 MPP
+    std::vector<T *> mats = collect_drafter_backbone_mats(d);
+    // 1) If INK_DRAFT_DENSE is not explicitly overriding, try zero-copy mmap of <path>.inkx (INKD0001).
+    if (!dd) {
+        std::string sc_path = std::string(path) + ".inkx";
+        int sfd = open(sc_path.c_str(), O_RDONLY);
+        if (sfd >= 0) {
+            struct stat st{};
+            InkdHeader hdr{};
+            if (fstat(sfd, &st) == 0 && (uint64_t)st.st_size > INKX_ALIGN &&
+                pread_all(sfd, &hdr, sizeof hdr, 0) &&
+                memcmp(hdr.magic, "INKD0001", 8) == 0 &&
+                hdr.gguf_size == d->f.size &&
+                hdr.kind == (d->is_dflash2 ? 2u : 1u) &&
+                hdr.tile32 == 1u &&
+                hdr.dense_fmt <= 2u &&
+                hdr.n_mats == mats.size()) {
+                bool bounds_ok = true;
+                for (size_t i = 0; i < mats.size(); i++) {
+                    if (hdr.mat_off[i] + hdr.mat_bytes[i] > (uint64_t)st.st_size) { bounds_ok = false; break; }
+                }
+                if (bounds_ok) {
+                    size_t page = (size_t)getpagesize();
+                    size_t mlen = ((size_t)st.st_size + page - 1) / page * page;
+                    void *base = mmap(nullptr, mlen, PROT_READ, MAP_PRIVATE, sfd, 0);
+                    if (base != MAP_FAILED) {
+                        id<MTLBuffer> mb = [d->m->dev newBufferWithBytesNoCopy:base length:mlen
+                                                                      options:MTLResourceStorageModeShared deallocator:nil];
+                        if (mb) {
+                            d->rp_mmap = base;
+                            d->rp_mmap_len = mlen;
+                            d->rp_buf = mb;
+                            d->rp_fmt = hdr.dense_fmt;
+                            d->rp_tile32 = true;
+                            for (size_t i = 0; i < mats.size(); i++) mats[i]->rp_off = hdr.mat_off[i];
+                            close(sfd);
+                            return;
+                        }
+                        munmap(base, mlen);
+                    }
+                }
+            }
+            close(sfd);
+        }
+        return;
+    }
+    // 2) On-the-fly in-memory repack via INK_DRAFT_DENSE=q8|q6|q4.
+    uint32_t dense_fmt = !strcmp(dd, "q4") || !strcmp(dd, "4") ? 2u : (!strcmp(dd, "q6") || !strcmp(dd, "6") ? 1u : 0u);
+    const bool tile32 = !(getenv("INK_RP_MVS") != nullptr);
+    for (T *t : mats) {
+        if ((t->t->type != GGUF_TYPE_Q8_0 && t->t->type != GGUF_TYPE_Q6_K) || (tile32 && (t->rows() % 32u != 0u))) return;
+    }
+    const uint64_t tb = dense_tile_bytes(dense_fmt);
+    uint64_t total = 0;
+    for (T *t : mats) {
+        t->rp_off = total;
+        total += (t->rows() / 4u) * (t->cols() / 256u) * tb;
+    }
+    d->rp_buf = [d->m->dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+    if (!d->rp_buf) { for (T *t : mats) t->rp_off = UINT64_MAX; return; }
+    uint8_t *dst_base = (uint8_t *)d->rp_buf.contents;
+    const uint8_t *src_base = d->f.base;
+    dispatch_apply(mats.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+        const T *t = mats[idx];
+        const uint8_t *src = src_base + t->file_off();
+        uint8_t *dst = dst_base + t->rp_off;
+        repack_dense_any(t->t->type, src, dst, t->rows(), t->cols(), dense_fmt, tile32);
+    });
+    d->rp_fmt = dense_fmt;
+    d->rp_tile32 = tile32;
+}
+
 ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t errlen) {
     @autoreleasepool {
         ink_drafter *d = new ink_drafter();
@@ -5228,6 +5575,7 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
             size_t len = (d->f.size + page - 1) / page * page;
             d->w = [m->dev newBufferWithBytesNoCopy:(void *)d->f.base length:len options:MTLResourceStorageModeShared deallocator:nil];
             if (!d->w) { snprintf(err, errlen, "cannot wrap the DFlash 2 file as a Metal buffer"); return fail(); }
+            init_drafter_repack(d, path);
             return d;
         }
         if (!bc || bc->v.u != 3 || !bs || bs->v.u != DBLOCK) { snprintf(err, errlen, "unexpected DSpark shape"); return fail(); }
@@ -5327,6 +5675,7 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
                 }
             }
         }
+        init_drafter_repack(d, path);
         return d;
     }
 }
@@ -5340,6 +5689,8 @@ void ink_drafter_close(ink_drafter *d) {
     d->joint_small = nil;
     d->w2_q4 = nil;
     d->w2_q8 = nil;
+    d->rp_buf = nil;
+    if (d->rp_mmap) { munmap(d->rp_mmap, d->rp_mmap_len); d->rp_mmap = nullptr; d->rp_mmap_len = 0; }
     d->w = nil;
     gguf_close(&d->f);
     delete d;
@@ -5365,6 +5716,7 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     s->d_cand_raw  = pbuf(m, (size_t)DBLOCK * 4096u);
     s->d_cand_rows = pbuf(m, (size_t)DBLOCK * 2048u);
     s->d_cand_base = pbuf(m, (size_t)DBLOCK * 2048u);
+    s->d_xh = pbuf(m, (size_t)3u * 8u * 9216u);
     if (d->is_dflash2) {
         s->d_d2_dyn    = pbuf(m, (size_t)DBLOCK * 576u);
         s->d_d2_live_K = pbuf(m, (size_t)DBLOCK * 1024u);
@@ -5407,9 +5759,68 @@ struct D2SelParams {
     uint64_t seed; uint32_t base_pos, salt;
 };
 
+struct F32ToF16Params { uint32_t cols, xts, L, pad; };
+
 // Segmented matmul for DSpark / DFlash 2 over L tokens, supporting Q8_0, Q4_K, and Q6_K (including mixed segments).
 void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer> const x[3], const size_t xoff[3],
-         const uint32_t xts[3], id<MTLBuffer> y, uint32_t yts, uint32_t L) {
+         const uint32_t xts[3], id<MTLBuffer> y, uint32_t yts, uint32_t L,
+         id<MTLBuffer> rp = nil, uint32_t rp_fmt = 0, bool rp_tile32 = false, id<MTLBuffer> d_xh = nil) {
+    if (rp && L <= (uint32_t)MAXB) {
+        bool all_rp = true;
+        for (const DSeg &d : segs) if (d.t->rp_off == UINT64_MAX) { all_rp = false; break; }
+        if (all_rp) {
+            if (rp_tile32 && d_xh) {
+                PsegParams pr{};
+                uint32_t row = 0, cols = 0, in_mask = 0;
+                for (const DSeg &d : segs) {
+                    pr.seg[pr.nseg++] = Seg{row, (uint32_t)d.t->rows(), d.in, d.out_off, d.t->rp_off};
+                    row += ((uint32_t)d.t->rows() + 31u) / 32u * 32u;
+                    cols = (uint32_t)d.t->cols();
+                    in_mask |= 1u << d.in;
+                }
+                uint32_t last_k = 0;
+                for (uint32_t k = 0; k < 3; k++) if (in_mask & (1u << k)) last_k = k;
+                for (uint32_t k = 0; k < 3; k++) {
+                    if (!(in_mask & (1u << k))) continue;
+                    F32ToF16Params fp{cols, xts[k], L, 0u};
+                    E.use(@"d_f32_to_f16");
+                    E.b(x[k], 0, xoff[k]);
+                    E.buf(d_xh, (size_t)k * 16u * cols * 2u, 1);
+                    E.p(fp, 2);
+                    E.tgs2((cols + 255u) / 256u, 16u, 256u, k == last_k);
+                }
+                pr.ntok = L; pr.cols = cols; pr.yts = yts; pr.ep = 0;
+                for (int k = 0; k < 3; k++) pr.xts[k] = cols;
+                static const bool use_nsg4 = getenv("INK_RP_REG") && !strcmp(getenv("INK_RP_REG"), "4");
+                NSString *kn = use_nsg4
+                    ? (rp_fmt == 1 ? @"d_rp_reg4_q6" : (rp_fmt == 2 ? @"d_rp_reg4_q4" : @"d_rp_reg4_q8"))
+                    : (rp_fmt == 1 ? @"d_rp_reg8_q6" : (rp_fmt == 2 ? @"d_rp_reg8_q4" : @"d_rp_reg8_q8"));
+                E.use(kn);
+                E.buf(rp, 0, 0);
+                for (uint32_t k = 0; k < 3; k++)
+                    E.buf(d_xh, (in_mask & (1u << k)) ? (size_t)k * 16u * cols * 2u : 0u, 1 + (int)k);
+                E.b(y, 4); E.p(pr, 5);
+                E.tgs2(row / 32u, 1u, use_nsg4 ? 128u : 256u);
+                return;
+            }
+            const uint32_t align = L <= 4u ? 16u : 8u;
+            MvsbParams pr{};
+            uint32_t row = 0, cols = 0;
+            for (const DSeg &d : segs) {
+                pr.seg[pr.nseg++] = Seg{row, (uint32_t)d.t->rows(), d.in, d.out_off, d.t->rp_off};
+                row += ((uint32_t)d.t->rows() + align - 1u) / align * align;
+                cols = (uint32_t)d.t->cols();
+            }
+            pr.cols = cols; pr.total_rows = row; pr.ep = 0; pr.L = L; pr.yts = yts;
+            for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
+            E.use(k_mvs_b_rp(rp_fmt, L));
+            E.buf(rp, 0, 0);
+            for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+            E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(y, 7); E.p(pr, 8); E.b(y, 9); E.buf(W, 0, 10);
+            E.tgs(row / align, 128);
+            return;
+        }
+    }
     const uint32_t types[3] = {GGUF_TYPE_Q8_0, GGUF_TYPE_Q4_K, GGUF_TYPE_Q6_K};
     for (uint32_t qt : types) {
         uint32_t raw_rows = 0;
@@ -5489,6 +5900,11 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
         }
     }
 }
+void dmm(Enc &E, const ink_session *s, std::initializer_list<DSeg> segs, id<MTLBuffer> const x[3], const size_t xoff[3],
+         const uint32_t xts[3], id<MTLBuffer> y, uint32_t yts, uint32_t L) {
+    const ink_drafter *d = s->dr;
+    dmm(E, d->w, segs, x, xoff, xts, y, yts, L, d->rp_buf, d->rp_fmt, d->rp_tile32, s->d_xh);
+}
 }  // namespace
 
 static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off, id<MTLBuffer> feat_override) {
@@ -5526,12 +5942,12 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
                 const uint32_t xfts[3] = {4u * H, 4u * H, 4u * H};
                 // dmm writes directly to y at offset 0; when path != nullptr write to d_kvp then norm into d_ctx[inp_g_off]
                 if (path) {
-                    dmm(E, d->w, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_kvp, H, sl);
+                    dmm(E, s, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_kvp, H, sl);
                     E.use(@"d_norm");
                     E.b(s->d_kvp, 0); E.b(s->d_ctx, 1, inp_g_off); E.buf(d->w, d->d2_enc_norm.off(), 2);
                     E.tgs(sl, 192);
                 } else {
-                    dmm(E, d->w, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_ctx, H, sl);
+                    dmm(E, s, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_ctx, H, sl);
                     E.use(@"d_norm");
                     E.b(s->d_ctx, 0); E.b(s->d_ctx, 1); E.buf(d->w, d->d2_enc_norm.off(), 2);
                     E.tgs(sl, 192);
@@ -5541,7 +5957,7 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
             id<MTLBuffer> xg[3] = {s->d_ctx, nil, nil};
             const size_t xgo[3] = {inp_g_off, 0, 0};
             const uint32_t xgts[3] = {H, H, H};
-            dmm(E, d->w, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
+            dmm(E, s, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
                           {&d->L2[1].k, 0, 2048}, {&d->L2[1].v, 0, 3072},
                           {&d->L2[2].k, 0, 4096}, {&d->L2[2].v, 0, 5120}}, xg, xgo, xgts, s->d_kvp, 6144, sl);
             D2KvcParams kp0{{d->L2[0].k_norm.off(), d->L2[1].k_norm.off(), d->L2[2].k_norm.off()},
@@ -5550,7 +5966,7 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
             E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp0, 4);
             E.tgs3(8, 3, sl, 128);
 
-            dmm(E, d->w, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
+            dmm(E, s, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
                           {&d->L2[4].k, 0, 2048}, {&d->L2[4].v, 0, 3072}}, xg, xgo, xgts, s->d_kvp, 4096, sl);
             D2KvcParams kp1{{d->L2[3].k_norm.off(), d->L2[4].k_norm.off(), 0ull},
                             spos, DRING, 3u, 4096u, d->d2_rope_theta, 0u};
@@ -5577,7 +5993,7 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
         id<MTLBuffer> x[3] = {s->d_ctx, s->d_ctx, s->d_ctx};
         const size_t xo[3] = {0, (size_t)H, (size_t)2 * H};
         const uint32_t xts[3] = {4 * H, 4 * H, 4 * H};
-        dmm(E, d->w, {{&d->L[0].k_ctx, 0, 0}, {&d->L[0].v_ctx, 0, 1024}, {&d->L[1].k_ctx, 1, 2048}, {&d->L[1].v_ctx, 1, 3072},
+        dmm(E, s, {{&d->L[0].k_ctx, 0, 0}, {&d->L[0].v_ctx, 0, 1024}, {&d->L[1].k_ctx, 1, 2048}, {&d->L[1].v_ctx, 1, 3072},
                       {&d->L[2].k_ctx, 2, 4096}, {&d->L[2].v_ctx, 2, 5120}}, x, xo, xts, s->d_kvp, 6144, sl);
         DkvcParams kp{{d->L[0].k_ctx_norm.off(), d->L[1].k_ctx_norm.off(), d->L[2].k_ctx_norm.off()}, spos, DRING, s->d_slots, 6144};
         E.use(@"d_kctx_post");
@@ -5613,7 +6029,7 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
         // Attention block: norm -> conv_proj -> conv(side 0) -> qkv -> qk_post -> attn -> out -> conv(side 1) -> add
         norm(s->d_h, s->d_a, l.attn_norm);
         id<MTLBuffer> xa[3] = {s->d_a, nil, nil};
-        dmm(E, d->w, {{&l.attn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
+        dmm(E, s, {{&l.attn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
         {
             D2ConvParams cp{l.attn_conv_base.off(), 0u, DBLOCK};
             E.use(@"d2_conv");
@@ -5621,7 +6037,7 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
             E.tgs2((H + 255u) / 256u, DBLOCK, 256);
         }
         id<MTLBuffer> xy[3] = {s->d_y, nil, nil};
-        dmm(E, d->w, {{&l.q, 0, 0}, {&l.k, 0, 4096}, {&l.v, 0, 5120}}, xy, z3, ts1, s->d_qkv, 6144, DBLOCK);
+        dmm(E, s, {{&l.q, 0, 0}, {&l.k, 0, 4096}, {&l.v, 0, 5120}}, xy, z3, ts1, s->d_qkv, 6144, DBLOCK);
         {
             D2QkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, d->d2_rope_theta};
             E.use(@"d2_qk_post");
@@ -5643,7 +6059,7 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
         {
             id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
             const uint32_t ts4[3] = {4096, 4096, 4096};
-            dmm(E, d->w, {{&l.out, 0, 0}}, xo, z3, ts4, s->d_a, H, DBLOCK);
+            dmm(E, s, {{&l.out, 0, 0}}, xo, z3, ts4, s->d_a, H, DBLOCK);
         }
         {
             D2ConvParams cp{l.attn_conv_base.off(), 1u, DBLOCK};
@@ -5654,21 +6070,21 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
 
         // FFN block: norm -> conv_proj -> conv(side 0) -> gate/up -> swiglu -> down -> conv(side 1, fused += h)
         norm(s->d_h, s->d_a, l.ffn_norm);
-        dmm(E, d->w, {{&l.ffn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
+        dmm(E, s, {{&l.ffn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
         {
             D2ConvParams cp{l.ffn_conv_base.off(), 0u, DBLOCK};
             E.use(@"d2_conv");
             E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_y, 3); E.p(cp, 4);
             E.tgs2((H + 255u) / 256u, DBLOCK, 256);
         }
-        dmm(E, d->w, {{&l.gate, 0, 0}, {&l.up, 0, 6912}}, xy, z3, ts1, s->d_gu, 13824, DBLOCK);
+        dmm(E, s, {{&l.gate, 0, 0}, {&l.up, 0, 6912}}, xy, z3, ts1, s->d_gu, 13824, DBLOCK);
         E.use(@"d2_swiglu");
         E.b(s->d_gu, 0); E.b(s->d_act, 1);
         E.tgs2((1728u + 255u) / 256u, DBLOCK, 256);
         {
             id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
             const uint32_t ts6[3] = {6912, 6912, 6912};
-            dmm(E, d->w, {{&l.down, 0, 0}}, xf, z3, ts6, s->d_a, H, DBLOCK);
+            dmm(E, s, {{&l.down, 0, 0}}, xf, z3, ts6, s->d_a, H, DBLOCK);
         }
         {
             D2ConvParams cp{l.ffn_conv_base.off(), 1u, DBLOCK};
@@ -5683,7 +6099,7 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
     {
         id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
         const size_t xho[3] = {(size_t)H, 0, 0};
-        dmm(E, d->w, {{&d->d2_sel_hid, 0, 0}}, xh, xho, ts1, s->d_d2_gate, 256, (uint32_t)n);
+        dmm(E, s, {{&d->d2_sel_hid, 0, 0}}, xh, xho, ts1, s->d_d2_gate, 256, (uint32_t)n);
     }
 
     // Target lm_head on rows 1..n (no w2_b, no pre-softcap) -> exact top-16 candidates per row
@@ -5848,7 +6264,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
             const DLayer &l = d->L[li];
             norm(s->d_h, s->d_a, l.attn_norm);
             id<MTLBuffer> xa[3] = {s->d_a, nil, nil};
-            dmm(E, d->w, {{&l.q, 0, 0}, {&l.k, 0, 3072}, {&l.v, 0, 4096}}, xa, z3, ts1, s->d_qkv, 5120, DBLOCK);
+            dmm(E, s, {{&l.q, 0, 0}, {&l.k, 0, 3072}, {&l.v, 0, 4096}}, xa, z3, ts1, s->d_qkv, 5120, DBLOCK);
             DqkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, li, DRING, s->d_slots};
             E.use(@"d_qk_post");
             E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_K, 2); E.b(s->d_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
@@ -5868,16 +6284,16 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
             }
             id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
             const uint32_t ts3[3] = {3072, 3072, 3072};
-            dmm(E, d->w, {{&l.out, 0, 0}}, xo, z3, ts3, s->d_y, H, DBLOCK);
+            dmm(E, s, {{&l.out, 0, 0}}, xo, z3, ts3, s->d_y, H, DBLOCK);
             add();
             norm(s->d_h, s->d_a, l.ffn_norm);
-            dmm(E, d->w, {{&l.gate, 0, 0}, {&l.up, 0, 9216}}, xa, z3, ts1, s->d_gu, 18432, DBLOCK);
+            dmm(E, s, {{&l.gate, 0, 0}, {&l.up, 0, 9216}}, xa, z3, ts1, s->d_gu, 18432, DBLOCK);
             E.use(@"d_swiglu");
             E.b(s->d_gu, 0); E.b(s->d_act, 1);
             E.tgs2(9216 / 1024, DBLOCK, 256);
             id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
             const uint32_t ts9[3] = {9216, 9216, 9216};
-            dmm(E, d->w, {{&l.down, 0, 0}}, xf, z3, ts9, s->d_y, H, DBLOCK);
+            dmm(E, s, {{&l.down, 0, 0}}, xf, z3, ts9, s->d_y, H, DBLOCK);
             add();
         }
         norm(s->d_h, s->d_hid, d->out_norm);
@@ -6109,7 +6525,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
             const DLayer &l = d->L[li];
             norm(s->d_h, s->d_a, l.attn_norm);
             id<MTLBuffer> xa[3] = {s->d_a, nil, nil};
-            dmm(E, d->w, {{&l.q, 0, 0}, {&l.k, 0, 3072}, {&l.v, 0, 4096}}, xa, z3, ts1, s->d_qkv, 5120, DBLOCK);
+            dmm(E, s, {{&l.q, 0, 0}, {&l.k, 0, 3072}, {&l.v, 0, 4096}}, xa, z3, ts1, s->d_qkv, 5120, DBLOCK);
             DqkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, li, DRING, s->d_slots};
             E.use(@"d_qk_post");
             E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_K, 2); E.b(s->d_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
@@ -6129,16 +6545,16 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
             }
             id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
             const uint32_t ts3[3] = {3072, 3072, 3072};
-            dmm(E, d->w, {{&l.out, 0, 0}}, xo, z3, ts3, s->d_y, H, DBLOCK);
+            dmm(E, s, {{&l.out, 0, 0}}, xo, z3, ts3, s->d_y, H, DBLOCK);
             add();
             norm(s->d_h, s->d_a, l.ffn_norm);
-            dmm(E, d->w, {{&l.gate, 0, 0}, {&l.up, 0, 9216}}, xa, z3, ts1, s->d_gu, 18432, DBLOCK);
+            dmm(E, s, {{&l.gate, 0, 0}, {&l.up, 0, 9216}}, xa, z3, ts1, s->d_gu, 18432, DBLOCK);
             E.use(@"d_swiglu");
             E.b(s->d_gu, 0); E.b(s->d_act, 1);
             E.tgs2(9216 / 1024, DBLOCK, 256);
             id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
             const uint32_t ts9[3] = {9216, 9216, 9216};
-            dmm(E, d->w, {{&l.down, 0, 0}}, xf, z3, ts9, s->d_y, H, DBLOCK);
+            dmm(E, s, {{&l.down, 0, 0}}, xf, z3, ts9, s->d_y, H, DBLOCK);
             add();
         }
         norm(s->d_h, s->d_hid, d->out_norm);
@@ -6969,7 +7385,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
     if (has_na) {
         static const float kM5[MAXB + 1] = {
             0.f, 0.00f, 0.31f, 0.56f, 0.80f, 1.05f, 1.34f, 1.45f, 1.86f,
-            2.25f, 2.65f, 3.05f, 3.45f, 3.85f, 4.25f, 4.65f, 5.05f
+            2.10f, 2.35f, 2.60f, 2.85f, 3.10f, 3.35f, 3.60f, 3.85f
         };
         memcpy(extra, kM5, sizeof extra);
     } else {
@@ -7069,11 +7485,13 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
                         cal_q[i] = cal_q[pool[i].parent] * pc;
                     }
                     // Greedily add highest-q connected nodes to find the globally optimal rooted tree of size M <= 1+spec_k.
-                    int sel_pool[DBLOCK];
+                    int sel_pool[MAXB];
                     int pool_to_sel[32];
                     for (int i = 0; i < nn; i++) pool_to_sel[i] = -1;
                     sel_pool[0] = 0; pool_to_sel[0] = 0;
-                    int max_m = std::min((int)DBLOCK, 1 + std::min(spec_k, nn - 1));
+                    int max_m = s->dr->is_dflash2
+                        ? std::min((int)MAXB, std::min(nn, s->max_ctx - s->pos))
+                        : std::min((int)DBLOCK, 1 + std::min(spec_k, nn - 1));
                     float gain = 0.f, best_gain = 0.f, best_rate = 1.0f;
                     int best_m = 1, cur_m = 1;
                     for (int k = 1; k < max_m; k++) {

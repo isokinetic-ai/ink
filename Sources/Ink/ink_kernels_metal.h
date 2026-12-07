@@ -6146,6 +6146,134 @@ kernel void d_q4k_tc(device const char *W [[buffer(0)]], device const float *x0 
     }
 }
 
+// Convert L rows of float x[L, xts] to contiguous 16-row half xh[16, cols] (zero-padded for r >= L).
+struct F32ToF16Params { uint cols, xts, L, pad; };
+kernel void d_f32_to_f16(device const float *x [[buffer(0)]], device half *xh [[buffer(1)]],
+                         constant F32ToF16Params &p [[buffer(2)]],
+                         uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint r = tgp.y;
+    uint c = tgp.x * 256u + tid;
+    if (c < p.cols) {
+        xh[r * p.cols + c] = (r < p.L) ? half(x[r * p.xts + c]) : half(0.h);
+    }
+}
+
+// Splash-style zero-barrier register-direct matmul2d(16, 32, 16) on contiguous [r32][st][8] repacked tiles:
+// Reads device half x directly (zero threadgroup X staging, ZERO barriers in the K-loop, 1 barrier at end).
+// FMT: 0 = q8_step4, 1 = q6_step4, 2 = q4_step4. NSG: 4 or 8 simdgroups along K.
+inline ushort2 d_reg_coord(uint lane) {
+    return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u, ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
+}
+
+template <uint FMT, uint NSG>
+kernel void d_rp_reg_t(device const char *Rp [[buffer(0)]], device const half *x0 [[buffer(1)]],
+                       device const half *x1 [[buffer(2)]], device const half *x2 [[buffer(3)]],
+                       device float *y [[buffer(4)]], constant PSEG &p [[buffer(5)]],
+                       uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint RM = 16u, RN = 32u, RK = 16u;
+    threadgroup float parts[NSG][RM * RN];
+    uint row_tg = tgp.x * RN, tok0 = tgp.y * RM;
+    uint k = 0u;
+    while (k + 1u < p.nseg && row_tg >= p.seg[k + 1u].row0) k++;
+    SEG s = p.seg[k];
+    uint local0 = row_tg - s.row0;
+    uint nvalid = local0 < s.rows ? min(RN, s.rows - local0) : 0u;
+    if (nvalid == 0u) return;
+    uint nt = tok0 < p.ntok ? min(RM, p.ntok - tok0) : 0u;
+    if (nt == 0u) return;
+    device half *xh = const_cast<device half *>(s.in == 0u ? x0 : s.in == 1u ? x1 : x2);
+    uint nst = p.cols >> 8;
+
+    constexpr auto desc = matmul2d_descriptor(RM, RN, RK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using LtT = tensor<device half, extents<int, RK, RM>, tensor_inline>;
+    using RtT = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    RtT first  = op.template get_right_input_cooperative_tensor<half, half, float>();
+    RtT second = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto sums  = op.template get_destination_cooperative_tensor<LtT, RtT, float>();
+    #pragma unroll
+    for (ushort i = 0; i < sums.get_capacity(); ++i) sums[i] = 0.f;
+
+    const ushort2 coord = d_reg_coord(lane);
+    const uint sub0 = coord.y >> 2;         // 0 or 1
+    const uint rr = coord.y & 3u;
+    const uint psub = coord.x >> 3;         // 0 or 1 (part within 16-weight half)
+    const uint hi4 = (coord.x >> 2) & 1u;   // 0 (weights 0..3) or 1 (weights 4..7)
+    const ulong r32_base = ulong(local0 >> 5) * nst * 8u + sub0;
+    const array<int, 2> xstrides{1, int(p.cols)};
+    const uint ng = p.cols >> 5;
+
+    for (uint g = sg; g < ng; g += NSG) {
+        uint st = g >> 3;
+        uint b = (NSG == 8u) ? sg : (g & 7u);
+        uint p0 = b * 4u + psub, p1 = p0 + 2u;
+        ulong st_base = r32_base + ulong(st) * 8u;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            half4 lo = half4(0.h), hi = half4(0.h);
+            if (coord.y + 8u * j < nvalid) {
+                ulong ti = st_base + 2u * j;
+                if constexpr (FMT == 0u) {
+                    device const q8_step4 &tl = ((device const q8_step4 *)(Rp + s.w_off))[ti];
+                    half d = tl.d[rr][b];
+                    uint2 q0 = tl.q[rr][p0], q1 = tl.q[rr][p1];
+                    lo = half4(as_type<char4>(hi4 ? q0.y : q0.x)) * d;
+                    hi = half4(as_type<char4>(hi4 ? q1.y : q1.x)) * d;
+                } else if constexpr (FMT == 1u) {
+                    device const q6_step4 &tl = ((device const q6_step4 *)(Rp + s.w_off))[ti];
+                    half d = tl.d[rr][b];
+                    uint ql0 = tl.qlo[rr][p0] >> (hi4 * 16u), ql1 = tl.qlo[rr][p1] >> (hi4 * 16u);
+                    uint qh0 = uint(tl.qhi[rr][p0]) >> (hi4 * 8u), qh1 = uint(tl.qhi[rr][p1]) >> (hi4 * 8u);
+                    lo = half4(int4(((ql0 >> 0) & 15u) | (((qh0 >> 0) & 3u) << 4),
+                                    ((ql0 >> 4) & 15u) | (((qh0 >> 2) & 3u) << 4),
+                                    ((ql0 >> 8) & 15u) | (((qh0 >> 4) & 3u) << 4),
+                                    ((ql0 >> 12) & 15u) | (((qh0 >> 6) & 3u) << 4)) - 32) * d;
+                    hi = half4(int4(((ql1 >> 0) & 15u) | (((qh1 >> 0) & 3u) << 4),
+                                    ((ql1 >> 4) & 15u) | (((qh1 >> 2) & 3u) << 4),
+                                    ((ql1 >> 8) & 15u) | (((qh1 >> 4) & 3u) << 4),
+                                    ((ql1 >> 12) & 15u) | (((qh1 >> 6) & 3u) << 4)) - 32) * d;
+                } else {
+                    device const q4_step4 &tl = ((device const q4_step4 *)(Rp + s.w_off))[ti];
+                    half d = tl.d[rr][b], mn = tl.m[rr][b];
+                    uchar4 b0 = as_type<uchar4>(tl.q[rr][p0]), b1 = as_type<uchar4>(tl.q[rr][p1]);
+                    uchar2 c0 = hi4 ? b0.zw : b0.xy, c1 = hi4 ? b1.zw : b1.xy;
+                    lo = fma(half4(c0.x & 15u, c0.x >> 4, c0.y & 15u, c0.y >> 4), d, mn);
+                    hi = fma(half4(c1.x & 15u, c1.x >> 4, c1.y & 15u, c1.y >> 4), d, mn);
+                }
+            }
+            #pragma unroll
+            for (uint i = 0u; i < 4u; i++) { first[4u * j + i] = lo[i]; second[4u * j + i] = hi[i]; }
+        }
+        uint k0 = g * 32u;
+        LtT tX0(xh + k0, extents<int, RK, RM>(), xstrides);
+        op.run(tX0, first, sums);
+        LtT tX1(xh + k0 + 16u, extents<int, RK, RM>(), xstrides);
+        op.run(tX1, second, sums);
+    }
+
+    auto tC = tensor<threadgroup float, extents<int32_t, RN, RM>, tensor_inline>(parts[sg], extents<int32_t, RN, RM>());
+    sums.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tot_el = nt * RN;
+    for (uint i = tid; i < tot_el; i += NSG * 32u) {
+        uint t = i >> 5, r = i & 31u;
+        if (r < nvalid) {
+            float tot = 0.f;
+            #pragma unroll
+            for (uint sgi = 0u; sgi < NSG; sgi++) tot += parts[sgi][i];
+            y[(tok0 + t) * p.yts + s.out_off + local0 + r] = tot;
+        }
+    }
+}
+template [[host_name("d_rp_reg4_q8")]] kernel void d_rp_reg_t<0, 4>(device const char *, device const half *, device const half *, device const half *, device float *, constant PSEG &, uint2, uint, uint, uint);
+template [[host_name("d_rp_reg4_q6")]] kernel void d_rp_reg_t<1, 4>(device const char *, device const half *, device const half *, device const half *, device float *, constant PSEG &, uint2, uint, uint, uint);
+template [[host_name("d_rp_reg4_q4")]] kernel void d_rp_reg_t<2, 4>(device const char *, device const half *, device const half *, device const half *, device float *, constant PSEG &, uint2, uint, uint, uint);
+template [[host_name("d_rp_reg8_q8")]] kernel void d_rp_reg_t<0, 8>(device const char *, device const half *, device const half *, device const half *, device float *, constant PSEG &, uint2, uint, uint, uint);
+template [[host_name("d_rp_reg8_q6")]] kernel void d_rp_reg_t<1, 8>(device const char *, device const half *, device const half *, device const half *, device float *, constant PSEG &, uint2, uint, uint, uint);
+template [[host_name("d_rp_reg8_q4")]] kernel void d_rp_reg_t<2, 8>(device const char *, device const half *, device const half *, device const half *, device float *, constant PSEG &, uint2, uint, uint, uint);
+
 // Small-M tensor-unit Q6_K matmul for DSpark target lm_head (L = 4..16), DK = 64.
 template <uint DM>
 kernel void d_q6_tc_t(device const char *W [[buffer(0)]], device const float *x0 [[buffer(1)]],
@@ -8697,97 +8825,107 @@ kernel void d2_select_chain(device const char *W [[buffer(0)]], device const flo
     }
 }
 
-// DFlash 2 adaptive tree expansion directly over top-16 candidates: grid (1), 512 threads (16 SGs).
-// Uses the exact same DTreeNode / DFront layout and branching schedule as DSpark ink_draft_tree.
+// DFlash 2 Splash-style best-first priority tree expansion over top-16 candidates (depth 1..15, up to 32 nodes).
+// Grid (1), 512 threads (16 SGs): evaluates all 16 candidates of the popped node in parallel, pushes top-4
+// children by cum_q into a threadgroup priority queue, and emits nodes in parent-before-child best-first order.
 kernel void d2_select_tree(device const char *W [[buffer(0)]], device const float *gate [[buffer(1)]],
                            device const uint *cids [[buffer(2)]], device const float *cval [[buffer(3)]],
                            device DTreeNode *nodes [[buffer(4)]], device DFront *front [[buffer(5)]],
                            constant D2SelP &p [[buffer(6)]],
                            uint tid [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint k_sched[7] = {4u, 2u, 2u, 2u, 1u, 1u, 1u};
-    constexpr uint b_sched[7] = {2u, 2u, 1u, 1u, 1u, 1u, 0u};
-    threadgroup float scores[2][16];
-    threadgroup uint n_act_sh;
-    threadgroup uint act_tok[2];
-    threadgroup uint act_idx[2];
+    threadgroup float  scores[16];
+    threadgroup float  pq_cumq[128];
+    threadgroup float  pq_conf[128];
+    threadgroup uint   pq_tok[128];
+    threadgroup ushort pq_par[128];
+    threadgroup uchar  pq_pos[128];
+    threadgroup uchar  pq_rank[128];
+    threadgroup uint   sh_cur_node, sh_cur_tok, sh_cur_pos, sh_pq_sz, sh_n_nodes, sh_done;
+    threadgroup float  sh_cur_cumq;
+
     if (tid == 0u) {
-        n_act_sh = front->n_active;
-        for (uint b = 0u; b < n_act_sh; b++) {
-            act_idx[b] = front->active_idx[b];
-            act_tok[b] = uint(nodes[act_idx[b]].tok);
-        }
+        sh_cur_node = 0u;
+        sh_cur_tok  = uint(nodes[0].tok);
+        sh_cur_pos  = 0u;
+        sh_cur_cumq = 1.f;
+        sh_pq_sz    = 0u;
+        sh_n_nodes  = 1u;
+        sh_done     = 0u;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint pos = 0u; pos < p.n; pos++) {
-        uint n_act = n_act_sh;
-        if (n_act == 0u) break;
-        uint cid = cids[pos * 16u + sg];
-        float uval = cval[pos * 16u + sg];
-        for (uint b = 0u; b < n_act; b++) {
+
+    for (uint iter = 0u; iter < 31u; iter++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sh_done) break;
+        uint cur_pos = sh_cur_pos;
+        bool can_exp = cur_pos < p.n;
+        if (can_exp) {
+            uint cur_tok = sh_cur_tok;
+            uint cid = cids[cur_pos * 16u + sg];
+            float uval = cval[cur_pos * 16u + sg];
             float sc = -INFINITY;
             if (isfinite(uval)) {
-                float d = d2_rank256_dot(W, p.prev_off, p.succ_off, act_tok[b], cid, gate + ulong(pos) * 256u, p.sel_type, lane);
+                float d = d2_rank256_dot(W, p.prev_off, p.succ_off, cur_tok, cid, gate + ulong(cur_pos) * 256u, p.sel_type, lane);
                 float raw = uval + d;
                 sc = (p.softcap_post && p.softcap > 0.f) ? (p.softcap * tanh(raw / p.softcap)) : raw;
             }
-            if (lane == 0u) scores[b][sg] = sc;
+            if (lane == 0u) scores[sg] = sc;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
-            uint keep_k = k_sched[pos];
-            uint b_next = (pos + 1u < p.n) ? b_sched[pos] : 0u;
-            uint cand_node[8];
-            float cand_q[8];
-            uint nc = 0u;
-            for (uint b = 0u; b < n_act; b++) {
-                uint pidx = act_idx[b];
-                float pq = nodes[pidx].cum_q;
-                float mx = scores[b][0];
-                for (uint k = 1u; k < 16u; k++) mx = max(mx, scores[b][k]);
+            if (can_exp) {
+                float mx = scores[0];
+                for (uint k = 1u; k < 16u; k++) mx = max(mx, scores[k]);
                 float sum = 0.f;
-                for (uint k = 0u; k < 16u; k++) if (isfinite(scores[b][k])) sum += exp(scores[b][k] - mx);
+                for (uint k = 0u; k < 16u; k++) if (isfinite(scores[k])) sum += exp(scores[k] - mx);
                 float inv_sum = 1.f / max(sum, 1e-30f);
                 uint used_mask = 0u;
-                for (uint r = 0u; r < keep_k; r++) {
+                for (uint r = 0u; r < 4u; r++) {
                     float bs = -INFINITY;
                     uint bk = 16u;
                     for (uint k = 0u; k < 16u; k++) {
                         if (used_mask & (1u << k)) continue;
-                        if (scores[b][k] > bs) { bs = scores[b][k]; bk = k; }
+                        if (scores[k] > bs) { bs = scores[k]; bk = k; }
                     }
                     if (bk >= 16u) break;
                     used_mask |= (1u << bk);
                     float pr = exp(bs - mx) * inv_sum;
-                    float cq = pq * pr;
-                    uint nidx = front->n_nodes;
-                    if (nidx >= 32u) break;
-                    front->n_nodes = nidx + 1u;
-                    nodes[nidx] = DTreeNode{int(cids[pos * 16u + bk]), int(pidx), pos + 1u, r, 0u, pr, cq, 0u};
-                    if (nc < 8u) { cand_node[nc] = nidx; cand_q[nc] = cq; nc++; }
+                    float cq = sh_cur_cumq * pr;
+                    if (r > 0u && cq < 0.01f) break;
+                    if (sh_pq_sz < 128u) {
+                        uint pi = sh_pq_sz++;
+                        pq_cumq[pi] = cq;
+                        pq_conf[pi] = pr;
+                        pq_tok[pi]  = cids[cur_pos * 16u + bk];
+                        pq_par[pi]  = ushort(sh_cur_node);
+                        pq_pos[pi]  = uchar(cur_pos);
+                        pq_rank[pi] = uchar(r);
+                    }
                 }
             }
-            // Select up to b_next highest-cum_q children as next frontier
-            uint na = 0u;
-            uint used_c = 0u;
-            for (uint j = 0u; j < b_next && j < nc; j++) {
-                float bq = -1.f; uint bi = 0u;
-                for (uint c = 0u; c < nc; c++) {
-                    if (used_c & (1u << c)) continue;
-                    if (cand_q[c] > bq) { bq = cand_q[c]; bi = c; }
-                }
-                used_c |= (1u << bi);
-                if (j > 0u && bq < 0.08f) break;
-                front->active_idx[na] = cand_node[bi];
-                act_idx[na] = cand_node[bi];
-                act_tok[na] = uint(nodes[cand_node[bi]].tok);
-                na++;
+            float bq = -1.f;
+            int bi = -1;
+            uint psz = sh_pq_sz;
+            for (uint i = 0u; i < psz; i++) {
+                if (pq_cumq[i] > bq) { bq = pq_cumq[i]; bi = int(i); }
             }
-            front->n_active = na;
-            n_act_sh = na;
+            if (bi < 0 || bq <= 0.f) {
+                sh_done = 1u;
+            } else {
+                pq_cumq[bi] = -1.f;
+                uint nidx = sh_n_nodes;
+                uint npos = uint(pq_pos[bi]) + 1u;
+                nodes[nidx] = DTreeNode{int(pq_tok[bi]), int(pq_par[bi]), npos, uint(pq_rank[bi]), 0u, pq_conf[bi], bq, 0u};
+                sh_n_nodes  = nidx + 1u;
+                sh_cur_node = nidx;
+                sh_cur_tok  = pq_tok[bi];
+                sh_cur_pos  = npos;
+                sh_cur_cumq = bq;
+                if (sh_n_nodes >= 32u) sh_done = 1u;
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (tid == 0u) front->n_nodes = sh_n_nodes;
 }
 
 )INKMETAL"

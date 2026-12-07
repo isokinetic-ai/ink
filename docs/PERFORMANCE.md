@@ -89,8 +89,25 @@ Auto-detected via `--dflash` / `--dspark` (fixed **22.3 MiB** sliding-window dra
 | `Q4_K` `code_T08_p95` (stoch) | 74.0 tok/s | 97.9 (`2.99 t/p`) | **128.6 (`5.56 t/p`, +31%)** | 114.6 (`4.79 t/p`) |
 | `Q4_K` `math_T0` (greedy) | 79.4 tok/s | 92.8 (`2.41 t/p`) | **109.1 (`3.76 t/p`, +18%)** | 102.7 (`3.65 t/p`) |
 
-- **200-token coding `ink-tool generate` (`IQ2_M` `INKX2 --dense q6`, greedy):** DSpark `164.0 tok/s GPU (3.57 t/p)` → **DFlash 2 `Q8_0` `210.1 tok/s GPU (5.71 t/p)`** / **DFlash 2 `Q4_K_M` `208.4 tok/s GPU (5.41–5.71 t/p)`**.
-- **Choosing `Q8_0` vs `Q4_K_M`:** `DFlash 2 Q8_0` (513 MB) delivers the highest acceptance (`3.5–5.7 tok/pass`) and fastest speeds across nearly all workloads, cutting target-model forward passes by **30–40%** over stock DSpark (the biggest lever on heavier targets like `Q4_K` and bandwidth-limited M1–M4 Macs). `DFlash 2 Q4_K_M` (286 MB) cuts drafter RAM by **44%** and backbone bandwidth by **46%** for tighter-memory machines.
+- **200-token coding `ink-tool generate` (`IQ2_M` `INKX2 --dense q6`, greedy):** DSpark `164.0 tok/s GPU (3.57 t/p)` → **DFlash 2 `Q8_0` `210.1–217.4 tok/s GPU (5.71 t/p)`** / **DFlash 2 `Q6_K` `217.8 tok/s GPU (5.88 t/p)`**.
+
+### Phase 20: Splash-Inspired Zero-Barrier Drafter Kernels, Mixed-Precision `INKD0001` Sidecars, & Best-First 16-Node Trees (M5 Max, macOS 27.2)
+
+- **Zero-barrier register-direct `d_rp_reg8_{q8,q6,q4}` (`INKD0001` sidecar via `ink-tool pack DRAFTER.gguf --dense q8|q6|q4`):** Packs the drafter backbone into contiguous `[r32][st][8]` tiles (`0.14–0.34 s`) while leaving `selector_predecessor` / `selector_successor` unquantized (`Q8_0`/`Q6_K`) in the `.gguf` (auto-loaded via zero-copy `mmap`, zero backbone `.gguf` pages touched). Cuts Metal 4 DFlash 2 `Q8_0` drafting time to **2.33 ms/draft (−20%)**, `q4` backbone to **2.50 ms/draft (−41% bandwidth)**, and DSpark `--dense q4` to **1.63 ms/draft (−22%)**.
+- **Best-first priority tree (`d2_select_tree`) & 16-node DFlash 2 verification:** Replaces DSpark's fixed `{4,2,2,2,1,1,1}` schedule with on-demand best-first expansion (up to 32 candidates, 16-node verify batches), lifting 7-workload `IQ2_M` average from `145.0 → 153.8 tok/s (+6.1%)` and 3-workload `Q4_K` average from `113.1 → 124.4 tok/s (+10.0%)`.
+- **Choosing a DFlash 2 setup:**
+  - **Best speed & acceptance (high-RAM / M5 Max):** `DFlash 2 Q8_0` + `ink-tool pack ... --dense q8` (**~502 MiB** RSS; ABBA `+4.4%` over raw `Q8_0` on `IQ2_M code_T0` at **194.9 tok/s**, **124.4 tok/s avg / 132.1 tok/s `code_T08_p95` (`6.03 t/p`)** on `Q4_K`) or `DFlash 2 Q6_K` + `--dense q6` (**~389 MiB** RSS; **192.1 tok/s** `code_T0`, **172.8 tok/s** `math_T0`).
+  - **Best low-RAM / M1–M4 bandwidth efficiency:** `DFlash 2 Q8_0` or `Q6_K` + `ink-tool pack ... --dense q4` (**~319–343 MiB** RSS, **−41% backbone bandwidth**, **3-iter L2-refit group-32 `Q4_1` backbone + exact `Q8_0`/`Q6_K` selector** — recovers full `Q8_0`-level acceptance: **4.62 tok/pass / 133.0 tok/s `code_T0` / 114.7 tok/s `math_T0`** on `Q4_K` and **180.3–186.7 tok/s** `code_T0` on `IQ2_M`, beating raw `Q4_K_M` GGUF's `3.30 t/p` by **+38%**!).
+
+| Target & DFlash 2 Config (350 tok/wl, `ink-server`, `INK_KV=q8`) | Resident RSS | `code_T0` | `code_T08_p95` | `math_T0` |
+|---|---:|---:|---:|---:|
+| `IQ2_M` `Q8_0` raw (`best-first 16-node tree`) | 513 MiB | 189.7 (`4.73 t/p`) | **181.7 (`5.00 t/p`)** | 164.7 (`3.76 t/p`) |
+| `IQ2_M` `Q8_0` + `.inkx --dense q8` (`d_rp_reg8_q8`) | ~502 MiB | **194.9 (`4.73 t/p`)** | 163.5 (`5.38 t/p`) | 165.9 (`3.85 t/p`) |
+| `IQ2_M` `Q6_K` + `.inkx --dense q6` (`d_rp_reg8_q6`) | ~389 MiB | 192.1 (`4.73 t/p`) | 168.2 (`4.12 t/p`) | **172.8 (`4.12 t/p`)** |
+| `IQ2_M` `Q8_0` + `.inkx --dense q4` (`d_rp_reg8_q4`) | ~343 MiB | 186.7 (`4.55 t/p`) | 157.1 (`4.55 t/p`) | 162.8 (`3.89 t/p`) |
+| `IQ2_M` `Q6_K` + `.inkx --dense q4` (`d_rp_reg8_q4`) | **~319 MiB** | 180.3 (`4.61 t/p`) | 159.0 (`5.00 t/p`) | 140.5 (`3.72 t/p`) |
+| `Q4_K` `Q8_0` + `.inkx --dense q8` (`d_rp_reg8_q8`) | ~502 MiB | 128.7 (`4.38 t/p`) | **132.1 (`6.03 t/p`)** | 112.4 (`3.89 t/p`) |
+| `Q4_K` `Q8_0` + `.inkx --dense q4` (`d_rp_reg8_q4`) | **~343 MiB** | **133.0 (`4.73 t/p`)** | 116.2 (`5.00 t/p`) | **114.7 (`4.12 t/p`)** |
 
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 
