@@ -74,6 +74,24 @@ With Metal 4 native command encoding (`MTL4CommandQueue` + dual `MTL4CommandAllo
   - **16K:** `fast` `1,531 → 1,699 tok/s` (**+11.0%**), `exact` `737 → 755 tok/s` (**+2.4%**).
 - **Incremental global KV resize (`ensure_kv_cap`):** resizes one global visit at a time, cutting peak memory overhead during context growth by **8×**.
 
+### Phase 19: DFlash 2 Drafter (`Q8_0` / `Q6_K` / `Q4_K_M`) & Hybrid Drafter Kernels (M5 Max, macOS 27.2)
+
+Auto-detected via `--dflash` / `--dspark` (fixed **22.3 MiB** sliding-window draft KV regardless of context length; reuses the 2-stage target `lm_head` shortlist; hybrid `mvs_b_8` + `d_q8_tc_n32` + `d_q4k_tc` cuts DFlash 2 `Q8_0` draft time to **2.83 ms/draft** and stock DSpark by **−13.4%**). Measured end-to-end on `ink-server` (350 generated tokens/workload, `INK_KV=q8`):
+
+| Target & Workload | Plain | DSpark `Q8_0` (481 MB) | DFlash 2 `Q8_0` (513 MB) | DFlash 2 `Q4_K_M` (286 MB) |
+|---|---:|---:|---:|---:|
+| `IQ2_M` `code_T0` (greedy) | 115.3 tok/s | 142.2 (`3.10 t/p`) | **174.8 (`4.61 t/p`, +23% vs DSpark)** | 157.8 (`3.30 t/p`) |
+| `IQ2_M` `code_T08_p95` (stoch) | 110.4 tok/s | 143.4 (`3.72 t/p`) | **157.7 (`4.86 t/p`)** | **177.4 (`5.65 t/p`)** |
+| `IQ2_M` `math_T0` (greedy) | 112.0 tok/s | 129.8 (`3.04 t/p`) | **139.7 (`3.50 t/p`, +8%)** | 131.1 (`3.24 t/p`) |
+| `IQ2_M` `prose_T08_p95` (stoch) | 107.5 tok/s | 98.1 (`1.33 t/p`) | **108.2 (`2.55 t/p`, +10%)** | 95.6 (`1.33 t/p`) |
+| `IQ2_M` `rewrite_T0` (greedy) | 109.1 tok/s | 113.3 (`1.64 t/p`) | **124.4 (`2.29 t/p`, +10%)** | 119.1 (`2.06 t/p`) |
+| `Q4_K` `code_T0` (greedy) | 81.3 tok/s | 106.3 (`2.63 t/p`) | **122.9 (`4.27 t/p`, +16%)** | 112.2 (`3.27 t/p`) |
+| `Q4_K` `code_T08_p95` (stoch) | 74.0 tok/s | 97.9 (`2.99 t/p`) | **128.6 (`5.56 t/p`, +31%)** | 114.6 (`4.79 t/p`) |
+| `Q4_K` `math_T0` (greedy) | 79.4 tok/s | 92.8 (`2.41 t/p`) | **109.1 (`3.76 t/p`, +18%)** | 102.7 (`3.65 t/p`) |
+
+- **200-token coding `ink-tool generate` (`IQ2_M` `INKX2 --dense q6`, greedy):** DSpark `164.0 tok/s GPU (3.57 t/p)` → **DFlash 2 `Q8_0` `210.1 tok/s GPU (5.71 t/p)`** / **DFlash 2 `Q4_K_M` `208.4 tok/s GPU (5.41–5.71 t/p)`**.
+- **Choosing `Q8_0` vs `Q4_K_M`:** `DFlash 2 Q8_0` (513 MB) delivers the highest acceptance (`3.5–5.7 tok/pass`) and fastest speeds across nearly all workloads, cutting target-model forward passes by **30–40%** over stock DSpark (the biggest lever on heavier targets like `Q4_K` and bandwidth-limited M1–M4 Macs). `DFlash 2 Q4_K_M` (286 MB) cuts drafter RAM by **44%** and backbone bandwidth by **46%** for tighter-memory machines.
+
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 
 `ink pack MODEL.gguf [--dense q8|q6|q4]` (or `./tools/download-models.sh --pack [--dense q8|q6|q4]`) writes an `INKX0002` sidecar (`MODEL.gguf.inkx`, auto-detected by `ink` and `ink-server` via zero-copy `mmap`, leaving the `.gguf` untouched). Adaptive Tree DSpark runs automatically when `--dspark` is passed (disable with `INK_NO_TREE=1`).

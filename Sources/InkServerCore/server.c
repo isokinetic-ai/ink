@@ -2560,8 +2560,9 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     srv->accept_started = 1;
 
     char specd[128] = "";
-    if (g_drafter && g_suffix) snprintf(specd, sizeof specd, ", suffix+dspark spec=%d", g_spec);
-    else if (g_drafter) snprintf(specd, sizeof specd, ", dspark spec=%d", g_spec);
+    const char *dk = g_drafter ? ink_drafter_kind(g_drafter) : "";
+    if (g_drafter && g_suffix) snprintf(specd, sizeof specd, ", suffix+%s spec=%d", dk, g_spec);
+    else if (g_drafter) snprintf(specd, sizeof specd, ", %s spec=%d", dk, g_spec);
     else if (g_spec > 0 && g_suffix) snprintf(specd, sizeof specd, ", suffix spec=%d", g_spec);
     else if (g_spec > 0) snprintf(specd, sizeof specd, ", lookup spec=%d", g_spec);
     if (suffix_loaded > 0) {
@@ -2638,7 +2639,7 @@ void ink_server_stop(ink_server *srv) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
-                    "                  [--dspark DSPARK.gguf] [--suffix] [--seed-dir DIR] [--suffix-file FILE] [--spec K]\n"
+                    "                  [--dspark|--dflash DRAFTER.gguf] [--suffix] [--seed-dir DIR] [--suffix-file FILE] [--spec K]\n"
                     "                  [--dense q8|q6|q4|off] [--auto-pack] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
@@ -2658,7 +2659,7 @@ int ink_server_cli_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) cfg.ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--slots") && i + 1 < argc) cfg.slots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) cfg.name = argv[++i];
-        else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) cfg.dspark_path = argv[++i];
+        else if ((!strcmp(argv[i], "--dspark") || !strcmp(argv[i], "--dflash") || !strcmp(argv[i], "--drafter")) && i + 1 < argc) cfg.dspark_path = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc && n_lora_args < 16) lora_args[n_lora_args++] = argv[++i];
         else if (!strcmp(argv[i], "--seed-dir") && i + 1 < argc && n_seed_dirs < 16) {
             seed_dirs[n_seed_dirs++] = argv[++i];

@@ -155,11 +155,12 @@ int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out,
 // to max_tokens of them into tokens_out (for prefix matching in servers).
 int ink_session_tokens(const ink_session *s, int32_t *tokens_out, int max_tokens);
 
-// DSpark drafter (a separate GGUF, e.g. dspark-Inkling-2-Mini-Q8_0.gguf). It shares the model's
-// token embedding and lm_head, and needs the target's hidden states for every committed position,
-// so it is attached to a session at position 0; every forward path then also feeds the drafter.
+// Speculative drafter (DSpark or DFlash 2 GGUF, auto-detected at open; supports Q8_0, Q6_K, and Q4_K_M
+// for DFlash 2). Shares the model's token embedding and lm_head, and needs the target's hidden states for
+// every committed position, so it is attached to a session at position 0.
 typedef struct ink_drafter ink_drafter;
 ink_drafter *ink_drafter_open(ink_model *model, const char *path, char *err, size_t errlen);
+const char *ink_drafter_kind(const ink_drafter *d);
 void ink_drafter_close(ink_drafter *d);
 int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t errlen);
 // Drafts up to 7 tokens following `anchor`, the token at the session position (not yet fed to

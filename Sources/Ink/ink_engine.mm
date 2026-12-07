@@ -198,6 +198,10 @@ struct Visit { int layer, pass; };
 constexpr int DTAP0 = 4, DTAP1 = 22, DTAP2 = 40;    // visit indices whose *output* is tapped (= input of 5, 23, 41)
 constexpr uint32_t DRING = 2048, DBLOCK = 8, DPARTS = (VOCAB_REAL + 63) / 64;
 struct DLayer { T attn_norm, q, k, v, out, k_ctx, v_ctx, q_norm, k_norm, k_ctx_norm, ctx_mix, ctx_norm, ffn_norm, gate, up, down; };
+struct D2Layer {
+    T attn_norm, attn_conv_base, attn_conv_proj, q, k, v, q_norm, k_norm, out;
+    T ffn_norm, ffn_conv_base, ffn_conv_proj, gate, up, down;
+};
 
 }  // namespace
 
@@ -284,7 +288,8 @@ struct ink_session {
     id<MTLBuffer> d_feat, d_ctx, d_kvp, d_K, d_V, d_frnn;
     id<MTLBuffer> d_h, d_a, d_qkv, d_q, d_o, d_y, d_gu, d_act, d_hid, d_base, d_jconst, d_st, d_lat, d_lg, d_part, d_tok, d_conf;
     id<MTLBuffer> d_tpart, d_topk, d_tnodes, d_front;
-    id<MTLBuffer> d_cand_meta, d_cand_raw, d_cand_rows, d_cand_base; // DSpark 2-stage shortlist scratch (224 KB)
+    id<MTLBuffer> d_cand_meta, d_cand_raw, d_cand_rows, d_cand_base; // DSpark / DFlash 2 shortlist scratch (224 KB)
+    id<MTLBuffer> d_d2_dyn, d_d2_live_K, d_d2_live_V, d_d2_gate, d_d2_cids, d_d2_cval; // DFlash 2 scratch (~110 KB)
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
     id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
@@ -316,6 +321,7 @@ struct ink_session {
 struct ink_drafter {
     ink_model *m;
     gguf_file f;
+    bool is_dflash2 = false;
     id<MTLBuffer> w;
     id<MTLBuffer> w2_q4;       // markov_w2 quantized from BF16 to 16B-aligned Q4_0 at open (28.8 MB)
     id<MTLBuffer> w2_q8;       // optional Q8_0 fallback (INK_DSPARK_W2_Q8=1)
@@ -323,6 +329,14 @@ struct ink_drafter {
     bool use_q8_w2 = false;
     DLayer L[3];
     T tok_norm, mask, out_norm, mix, mix_norm, joint_w, joint_b, w1, w2, w2_b;
+    // DFlash 2 (5 sliding-window layers, two-tap dynamic conv, rank-256 top-16 candidate path selector)
+    D2Layer L2[5];
+    T d2_fc, d2_enc_norm, d2_sel_hid, d2_sel_prev, d2_sel_next;
+    uint32_t d2_mask_tok = 200056;
+    uint32_t d2_sel_type = 0;  // 0 = Q8_0, 1 = Q4_K, 2 = Q6_K
+    bool d2_softcap_post = true;
+    float d2_softcap = 30.f;
+    float d2_rope_theta = 10000.f;
 };
 
 struct ink_lora {
@@ -1588,6 +1602,8 @@ static void refresh_res4(ink_session *s) {
             add(s->d_st); add(s->d_lat); add(s->d_lg); add(s->d_part); add(s->d_tok); add(s->d_conf);
             add(s->d_tpart); add(s->d_topk); add(s->d_tnodes); add(s->d_front);
             add(s->d_cand_meta); add(s->d_cand_raw); add(s->d_cand_rows); add(s->d_cand_base);
+            add(s->d_d2_dyn); add(s->d_d2_live_K); add(s->d_d2_live_V);
+            add(s->d_d2_gate); add(s->d_d2_cids); add(s->d_d2_cval);
         }
         [rs commit];
         [rs requestResidency];
@@ -1598,7 +1614,7 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
     ink_model *m = s->m;
     const uint32_t max_cap = (uint32_t)align_up((uint64_t)s->max_ctx, 1024u);
     const bool need_kv = needed_end > s->kv_cap;
-    const bool need_d = s->dr != nullptr && (needed_end + DBLOCK + MAXB > s->d_slots);
+    const bool need_d = s->dr != nullptr && (s->dr->is_dflash2 ? (!s->d_K || !s->d_V) : (needed_end + DBLOCK + MAXB > s->d_slots));
     const uint32_t eff_end = std::max<uint32_t>(needed_end, s->kv_cap);
     const uint32_t want_ch = std::max<uint32_t>({
         (eff_end + ATT_CHUNK_GLOBAL - 1u) / ATT_CHUNK_GLOBAL + 2u,
@@ -1665,33 +1681,44 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
         }
 
         if (need_d) {
-            uint32_t want_d = needed_end + DBLOCK + MAXB;
-            uint32_t target = s->d_slots == 0
-                ? std::max<uint32_t>(s->kv_cap + DBLOCK + MAXB, want_d)
-                : std::max<uint32_t>(s->d_slots * 2u, want_d);
-            uint32_t new_slots = (uint32_t)align_up(target, 1024u);
-            const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
-            id<MTLBuffer> newDK = pbuf(m, (size_t)(2 * DRING + new_slots) * DKV_SLOT_FLOATS);
-            id<MTLBuffer> newDV = pbuf(m, (size_t)(2 * DRING + new_slots) * DKV_SLOT_FLOATS);
-            if (!newDK || !newDV) {
-                if (err && errlen) snprintf(err, errlen, "cannot grow DSpark KV cache to %u tokens", new_slots);
-                return false;
+            if (s->dr->is_dflash2) {
+                // DFlash 2: all 5 layers are 2048-slot sliding rings (fixed 22.3 MiB, never needs growth)
+                s->d_K = pbuf(m, (size_t)(5u * DRING) * DKV_SLOT_FLOATS);
+                s->d_V = pbuf(m, (size_t)(5u * DRING) * DKV_SLOT_FLOATS);
+                if (!s->d_K || !s->d_V) {
+                    if (err && errlen) snprintf(err, errlen, "cannot allocate DFlash 2 KV cache");
+                    return false;
+                }
+                s->d_slots = (uint32_t)s->max_ctx + DBLOCK + MAXB;
+            } else {
+                uint32_t want_d = needed_end + DBLOCK + MAXB;
+                uint32_t target = s->d_slots == 0
+                    ? std::max<uint32_t>(s->kv_cap + DBLOCK + MAXB, want_d)
+                    : std::max<uint32_t>(s->d_slots * 2u, want_d);
+                uint32_t new_slots = (uint32_t)align_up(target, 1024u);
+                const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
+                id<MTLBuffer> newDK = pbuf(m, (size_t)(2 * DRING + new_slots) * DKV_SLOT_FLOATS);
+                id<MTLBuffer> newDV = pbuf(m, (size_t)(2 * DRING + new_slots) * DKV_SLOT_FLOATS);
+                if (!newDK || !newDV) {
+                    if (err && errlen) snprintf(err, errlen, "cannot grow DSpark KV cache to %u tokens", new_slots);
+                    return false;
+                }
+                if (s->pos > 0 && s->d_K && s->d_V) {
+                    id<MTLBlitCommandEncoder> be = get_blit();
+                    const size_t ring_bytes = (size_t)DRING * d_row_bytes;
+                    const size_t g_bytes = (size_t)s->pos * d_row_bytes;
+                    const size_t old_l2 = (size_t)(DRING + s->d_slots) * d_row_bytes;
+                    const size_t new_l2 = (size_t)(DRING + new_slots) * d_row_bytes;
+                    [be copyFromBuffer:s->d_K sourceOffset:0 toBuffer:newDK destinationOffset:0 size:ring_bytes];
+                    [be copyFromBuffer:s->d_V sourceOffset:0 toBuffer:newDV destinationOffset:0 size:ring_bytes];
+                    [be copyFromBuffer:s->d_K sourceOffset:ring_bytes toBuffer:newDK destinationOffset:ring_bytes size:g_bytes];
+                    [be copyFromBuffer:s->d_V sourceOffset:ring_bytes toBuffer:newDV destinationOffset:ring_bytes size:g_bytes];
+                    [be copyFromBuffer:s->d_K sourceOffset:old_l2 toBuffer:newDK destinationOffset:new_l2 size:ring_bytes];
+                    [be copyFromBuffer:s->d_V sourceOffset:old_l2 toBuffer:newDV destinationOffset:new_l2 size:ring_bytes];
+                    [be endEncoding]; [blit_cb commit]; [blit_cb waitUntilCompleted]; blit = nil; blit_cb = nil;
+                }
+                s->d_K = newDK; s->d_V = newDV; s->d_slots = new_slots;
             }
-            if (s->pos > 0 && s->d_K && s->d_V) {
-                id<MTLBlitCommandEncoder> be = get_blit();
-                const size_t ring_bytes = (size_t)DRING * d_row_bytes;
-                const size_t g_bytes = (size_t)s->pos * d_row_bytes;
-                const size_t old_l2 = (size_t)(DRING + s->d_slots) * d_row_bytes;
-                const size_t new_l2 = (size_t)(DRING + new_slots) * d_row_bytes;
-                [be copyFromBuffer:s->d_K sourceOffset:0 toBuffer:newDK destinationOffset:0 size:ring_bytes];
-                [be copyFromBuffer:s->d_V sourceOffset:0 toBuffer:newDV destinationOffset:0 size:ring_bytes];
-                [be copyFromBuffer:s->d_K sourceOffset:ring_bytes toBuffer:newDK destinationOffset:ring_bytes size:g_bytes];
-                [be copyFromBuffer:s->d_V sourceOffset:ring_bytes toBuffer:newDV destinationOffset:ring_bytes size:g_bytes];
-                [be copyFromBuffer:s->d_K sourceOffset:old_l2 toBuffer:newDK destinationOffset:new_l2 size:ring_bytes];
-                [be copyFromBuffer:s->d_V sourceOffset:old_l2 toBuffer:newDV destinationOffset:new_l2 size:ring_bytes];
-                [be endEncoding]; [blit_cb commit]; [blit_cb waitUntilCompleted]; blit = nil; blit_cb = nil;
-            }
-            s->d_K = newDK; s->d_V = newDV; s->d_slots = new_slots;
         }
 
         if (need_att) {
@@ -5115,12 +5142,12 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
             return fail();
         }
         const gguf_kv *bc = gguf_find_kv(&d->f, "dflash.block_count"), *bs = gguf_find_kv(&d->f, "dflash.block_size");
-        if (!bc || bc->v.u != 3 || !bs || bs->v.u != DBLOCK) { snprintf(err, errlen, "unexpected DSpark shape"); return fail(); }
+        const bool is_d2 = gguf_find(&d->f, "selector_hidden.weight") != nullptr;
         auto want = [&](T &dst, const char *name, uint32_t type, uint64_t ne0, uint64_t ne1) {
             const gguf_tensor *t = gguf_find(&d->f, name);
-            if (!t) { snprintf(err, errlen, "DSpark: missing tensor %s", name); return false; }
+            if (!t) { snprintf(err, errlen, "Drafter: missing tensor %s", name); return false; }
             if (t->type != type || t->ne[0] != ne0 || (ne1 && t->ne[1] != ne1)) {
-                snprintf(err, errlen, "DSpark: %s has unexpected type or shape", name);
+                snprintf(err, errlen, "Drafter: %s has unexpected type or shape", name);
                 return false;
             }
             dst.t = t;
@@ -5128,6 +5155,82 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
             return true;
         };
         const uint32_t Q8 = GGUF_TYPE_Q8_0, F32 = GGUF_TYPE_F32, BF = GGUF_TYPE_BF16;
+        if (is_d2) {
+            d->is_dflash2 = true;
+            if (!bc || bc->v.u != 5 || !bs || bs->v.u != DBLOCK) {
+                snprintf(err, errlen, "unexpected DFlash 2 shape (expected 5 layers, block_size 8)");
+                return fail();
+            }
+            if (const gguf_kv *mk = gguf_find_kv(&d->f, "tokenizer.ggml.mask_token_id")) d->d2_mask_tok = (uint32_t)mk->v.u;
+            if (const gguf_kv *rt = gguf_find_kv(&d->f, "dflash.rope.freq_base")) d->d2_rope_theta = rt->v.f;
+            if (const gguf_kv *sc = gguf_find_kv(&d->f, "dflash.final_logit_softcapping")) d->d2_softcap = sc->v.f;
+            if (const gguf_kv *sp = gguf_find_kv(&d->f, "dflash.selector_softcap_after_correction")) d->d2_softcap_post = sp->v.u != 0;
+            auto want_q = [&](T &dst, const char *name, uint64_t ne0, uint64_t ne1) {
+                const gguf_tensor *t = gguf_find(&d->f, name);
+                if (!t) { snprintf(err, errlen, "Drafter: missing tensor %s", name); return false; }
+                bool ok_t = (t->type == GGUF_TYPE_Q8_0 || t->type == GGUF_TYPE_Q4_K || t->type == GGUF_TYPE_Q6_K);
+                if (!ok_t || t->ne[0] != ne0 || (ne1 && t->ne[1] != ne1)) {
+                    snprintf(err, errlen, "Drafter: %s has unexpected type or shape", name);
+                    return false;
+                }
+                dst.t = t;
+                dst.res_off = t->offset;
+                return true;
+            };
+            bool ok = want(d->tok_norm, "token_embd_norm.weight", F32, H, 0) &&
+                      want(d->out_norm, "output_norm.weight", F32, H, 0) &&
+                      want_q(d->d2_fc, "fc.weight", 4 * H, H) &&
+                      want(d->d2_enc_norm, "enc.output_norm.weight", F32, H, 0) &&
+                      want_q(d->d2_sel_hid, "selector_hidden.weight", H, 256) &&
+                      want_q(d->d2_sel_prev, "selector_predecessor.weight", 256, VOCAB_REAL) &&
+                      want_q(d->d2_sel_next, "selector_successor.weight", 256, VOCAB_REAL);
+            if (ok) {
+                if (d->d2_sel_prev.t->type != d->d2_sel_next.t->type) {
+                    snprintf(err, errlen, "DFlash 2 selector predecessor/successor types must match");
+                    return fail();
+                }
+                uint32_t st = d->d2_sel_prev.t->type;
+                d->d2_sel_type = (st == GGUF_TYPE_Q4_K) ? 1u : (st == GGUF_TYPE_Q6_K) ? 2u : 0u;
+            }
+            char n[96];
+            for (int i = 0; i < 5 && ok; i++) {
+                D2Layer &l = d->L2[i];
+                auto W = [&](T &dst, const char *nm, uint32_t type, uint64_t ne0, uint64_t ne1) {
+                    snprintf(n, sizeof n, "blk.%d.%s.weight", i, nm);
+                    return want(dst, n, type, ne0, ne1);
+                };
+                auto Wq = [&](T &dst, const char *nm, uint64_t ne0, uint64_t ne1) {
+                    snprintf(n, sizeof n, "blk.%d.%s.weight", i, nm);
+                    return want_q(dst, n, ne0, ne1);
+                };
+                auto Wnb = [&](T &dst, const char *nm, uint32_t type, uint64_t ne0, uint64_t ne1) {
+                    snprintf(n, sizeof n, "blk.%d.%s", i, nm);
+                    return want(dst, n, type, ne0, ne1);
+                };
+                ok = W(l.attn_norm, "attn_norm", F32, H, 0) &&
+                     Wnb(l.attn_conv_base, "attn_conv_base", F32, H, 2) &&
+                     Wq(l.attn_conv_proj, "attn_conv_proj", H, 576) &&
+                     Wq(l.q, "attn_q", H, 4096) &&
+                     Wq(l.k, "attn_k", H, KV_DIM) &&
+                     Wq(l.v, "attn_v", H, KV_DIM) &&
+                     W(l.q_norm, "attn_q_norm", F32, HEAD_DIM, 0) &&
+                     W(l.k_norm, "attn_k_norm", F32, HEAD_DIM, 0) &&
+                     Wq(l.out, "attn_output", 4096, H) &&
+                     W(l.ffn_norm, "ffn_norm", F32, H, 0) &&
+                     Wnb(l.ffn_conv_base, "ffn_conv_base", F32, H, 2) &&
+                     Wq(l.ffn_conv_proj, "ffn_conv_proj", H, 576) &&
+                     Wq(l.gate, "ffn_gate", H, 6912) &&
+                     Wq(l.up, "ffn_up", H, 6912) &&
+                     Wq(l.down, "ffn_down", 6912, H);
+            }
+            if (!ok) return fail();
+            size_t page = (size_t)getpagesize();
+            size_t len = (d->f.size + page - 1) / page * page;
+            d->w = [m->dev newBufferWithBytesNoCopy:(void *)d->f.base length:len options:MTLResourceStorageModeShared deallocator:nil];
+            if (!d->w) { snprintf(err, errlen, "cannot wrap the DFlash 2 file as a Metal buffer"); return fail(); }
+            return d;
+        }
+        if (!bc || bc->v.u != 3 || !bs || bs->v.u != DBLOCK) { snprintf(err, errlen, "unexpected DSpark shape"); return fail(); }
         bool ok = want(d->tok_norm, "token_embd_norm.weight", F32, H, 0) && want(d->mask, "mask_embd.weight", BF, H, DBLOCK - 1) &&
                   want(d->out_norm, "output_norm.weight", F32, H, 0) && want(d->mix, "markov_ctx_mix.weight", F32, 4, 0) &&
                   want(d->mix_norm, "markov_ctx_norm.weight", F32, H, 0) && want(d->joint_w, "joint_proj.weight", BF, 5120, 768) &&
@@ -5228,6 +5331,10 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
     }
 }
 
+const char *ink_drafter_kind(const ink_drafter *d) {
+    return !d ? "" : (d->is_dflash2 ? "dflash2" : "dspark");
+}
+
 void ink_drafter_close(ink_drafter *d) {
     if (!d) return;
     d->joint_small = nil;
@@ -5246,8 +5353,8 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     ink_model *m = s->m;
     s->d_feat = pbuf(m, (size_t)PB * 4 * H); s->d_ctx = pbuf(m, (size_t)PB * 4 * H); s->d_kvp = pbuf(m, (size_t)PB * 6144);
     s->d_frnn = pbuf(m, (size_t)DRING * H);
-    s->d_h = pbuf(m, DBLOCK * H); s->d_a = pbuf(m, DBLOCK * H); s->d_qkv = pbuf(m, DBLOCK * 5120); s->d_q = pbuf(m, DBLOCK * 3072);
-    s->d_o = pbuf(m, DBLOCK * 3072); s->d_y = pbuf(m, DBLOCK * H); s->d_gu = pbuf(m, DBLOCK * 18432); s->d_act = pbuf(m, DBLOCK * 9216);
+    s->d_h = pbuf(m, DBLOCK * H); s->d_a = pbuf(m, DBLOCK * H); s->d_qkv = pbuf(m, DBLOCK * 6144); s->d_q = pbuf(m, DBLOCK * 4096);
+    s->d_o = pbuf(m, DBLOCK * 4096); s->d_y = pbuf(m, DBLOCK * H); s->d_gu = pbuf(m, DBLOCK * 18432); s->d_act = pbuf(m, DBLOCK * 9216);
     s->d_hid = pbuf(m, DBLOCK * H); s->d_base = pbuf(m, (size_t)DBLOCK * INK_VOCAB); s->d_jconst = pbuf(m, DBLOCK * 768);
     s->d_st = buf(m, 12 * 256); s->d_lat = pbuf(m, 2 * 256);
     s->d_lg = buf(m, (size_t)(DBLOCK - 1) * VOCAB_REAL); s->d_part = pbuf(m, 4 * DPARTS); s->d_tok = buf(m, DBLOCK);
@@ -5258,6 +5365,14 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     s->d_cand_raw  = pbuf(m, (size_t)DBLOCK * 4096u);
     s->d_cand_rows = pbuf(m, (size_t)DBLOCK * 2048u);
     s->d_cand_base = pbuf(m, (size_t)DBLOCK * 2048u);
+    if (d->is_dflash2) {
+        s->d_d2_dyn    = pbuf(m, (size_t)DBLOCK * 576u);
+        s->d_d2_live_K = pbuf(m, (size_t)DBLOCK * 1024u);
+        s->d_d2_live_V = pbuf(m, (size_t)DBLOCK * 1024u);
+        s->d_d2_gate   = pbuf(m, (size_t)DBLOCK * 256u);
+        s->d_d2_cids   = pbuf(m, (size_t)DBLOCK * 16u);
+        s->d_d2_cval   = pbuf(m, (size_t)DBLOCK * 16u);
+    }
     if (!ensure_kv_cap(s, std::max<uint32_t>(s->kv_cap, 1u), DBLOCK, err, errlen)) return -1;
     refresh_res4(s);
     return 0;
@@ -5280,49 +5395,98 @@ struct DcandParams { uint64_t w_off, b_off; uint32_t cols, row_bytes; };
 struct Dw2tcParams { uint32_t step_idx, dparts; };
 struct Dw2cParams { uint32_t step_idx, write_logits; };
 struct DtexpParams { uint32_t step, out_st_base, keep_k, b_next; };
+struct D2GatherParams { uint32_t L, path[16]; };
+struct D2KvcParams { uint64_t knorm_off[3]; uint32_t pos, ring, layer0, kvts; float theta; uint32_t pad; };
+struct D2ConvParams { uint64_t base_off; uint32_t side, D; };
+struct D2QkpParams { uint64_t qnorm_off, knorm_off; uint32_t pos; float theta; };
+struct D2AttParams { uint32_t pos, lo_min, layer, ring, chunk, nchunks, D, pad; };
+struct D2SelParams {
+    uint64_t prev_off, succ_off;
+    uint32_t n, softcap_post; float softcap;
+    uint32_t stoch; float inv_t; uint32_t sel_type;
+    uint64_t seed; uint32_t base_pos, salt;
+};
 
-// Segmented Q8_0 matmul for DSpark over L tokens: mvs_b_4 for L < 4 (bandwidth-bound), small-M
-// tensor-unit d_q8_tc for L = 4..16, and pf_q8_fast beyond (drafter output is verified losslessly).
+// Segmented matmul for DSpark / DFlash 2 over L tokens, supporting Q8_0, Q4_K, and Q6_K (including mixed segments).
 void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer> const x[3], const size_t xoff[3],
          const uint32_t xts[3], id<MTLBuffer> y, uint32_t yts, uint32_t L) {
-    const bool use_tc = L >= 4;
-    const uint32_t align = use_tc ? 64 : 16;
-    Seg sg[8]; uint32_t nseg = 0, row = 0, cols = 0; uint64_t rb = 0;
-    for (const DSeg &d : segs) {
-        sg[nseg++] = Seg{row, (uint32_t)d.t->rows(), d.in, d.out_off, d.t->off()};
-        row += ((uint32_t)d.t->rows() + align - 1) / align * align;
-        cols = (uint32_t)d.t->cols(); rb = d.t->row_bytes();
-    }
-    if (L > (uint32_t)MAXB) {
-        PsegParams pr{};
-        pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
-        for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
-        memcpy(pr.seg, sg, sizeof sg);
-        E.use(@"pf_q8_fast");
-        E.buf(W, 0, 0);
-        for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
-        E.b(y, 4); E.p(pr, 5);
-        E.tgs2(row / 64, (L + 31) / 32, 128);
-    } else if (use_tc) {
-        PsegParams pr{};
-        pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
-        for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
-        memcpy(pr.seg, sg, sizeof sg);
-        E.use((!E.m->has_neural_accel && L <= 8) ? @"d_q8_tc_m8" : @"d_q8_tc");
-        E.buf(W, 0, 0);
-        for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
-        E.b(y, 4); E.p(pr, 5);
-        E.tgs(row / 64, 128);
-    } else {
-        MvsbParams pr{};
-        pr.nseg = nseg; pr.cols = cols; pr.total_rows = row; pr.ep = 0; pr.row_bytes = rb; pr.L = L; pr.yts = yts;
-        for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
-        memcpy(pr.seg, sg, sizeof sg);
-        E.use(@"mvs_b_4");
-        E.buf(W, 0, 0);
-        for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
-        E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(y, 7); E.p(pr, 8); E.b(y, 9);
-        E.tgs(row / 16, 128);
+    const uint32_t types[3] = {GGUF_TYPE_Q8_0, GGUF_TYPE_Q4_K, GGUF_TYPE_Q6_K};
+    for (uint32_t qt : types) {
+        uint32_t raw_rows = 0;
+        for (const DSeg &d : segs) if (d.t->t->type == qt) raw_rows += (uint32_t)d.t->rows();
+        if (raw_rows == 0) continue;
+        const bool is_q8 = (qt == GGUF_TYPE_Q8_0);
+        const bool is_q4k = (qt == GGUF_TYPE_Q4_K);
+        const bool use_q4k_tc = is_q4k && L >= 4;
+        const bool use_tc_n32 = is_q8 && L >= 4 && L <= 8 && raw_rows > 2304u;
+        const bool use_mvs8 = is_q8 && L >= 4 && L <= 8 && !use_tc_n32;
+        const bool use_tc = is_q8 && L > 8 && L <= (uint32_t)MAXB;
+        const uint32_t align = (is_q8 && L > 8) ? 64u : ((use_q4k_tc || use_tc_n32) ? 32u : ((use_mvs8 || !is_q8) ? 8u : 16u));
+        Seg sg[8]; uint32_t nseg = 0, row = 0, cols = 0; uint64_t rb = 0;
+        for (const DSeg &d : segs) {
+            if (d.t->t->type != qt) continue;
+            sg[nseg++] = Seg{row, (uint32_t)d.t->rows(), d.in, d.out_off, d.t->off()};
+            row += ((uint32_t)d.t->rows() + align - 1u) / align * align;
+            cols = (uint32_t)d.t->cols(); rb = d.t->row_bytes();
+        }
+        if (use_q4k_tc || use_tc_n32) {
+            PsegParams pr{};
+            pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
+            for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
+            memcpy(pr.seg, sg, sizeof sg);
+            E.use(use_q4k_tc ? @"d_q4k_tc" : @"d_q8_tc_n32");
+            E.buf(W, 0, 0);
+            for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+            E.b(y, 4); E.p(pr, 5);
+            E.tgs2(row / 32u, (L + 7u) / 8u, 128);
+        } else if (is_q8) {
+            if (L > (uint32_t)MAXB) {
+                PsegParams pr{};
+                pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
+                for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
+                memcpy(pr.seg, sg, sizeof sg);
+                E.use(@"pf_q8_fast");
+                E.buf(W, 0, 0);
+                for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+                E.b(y, 4); E.p(pr, 5);
+                E.tgs2(row / 64, (L + 31) / 32, 128);
+            } else if (use_tc) {
+                PsegParams pr{};
+                pr.ntok = L; pr.cols = cols; pr.row_bytes = rb; pr.yts = yts; pr.nseg = nseg; pr.ep = 0;
+                for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
+                memcpy(pr.seg, sg, sizeof sg);
+                E.use(@"d_q8_tc");
+                E.buf(W, 0, 0);
+                for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+                E.b(y, 4); E.p(pr, 5);
+                E.tgs(row / 64, 128);
+            } else {
+                MvsbParams pr{};
+                pr.nseg = nseg; pr.cols = cols; pr.total_rows = row; pr.ep = 0; pr.row_bytes = rb; pr.L = L; pr.yts = yts;
+                for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
+                memcpy(pr.seg, sg, sizeof sg);
+                E.use(use_mvs8 ? @"mvs_b_8" : @"mvs_b_4");
+                E.buf(W, 0, 0);
+                for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
+                E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(y, 7); E.p(pr, 8); E.b(y, 9);
+                E.tgs(row / (use_mvs8 ? 8u : 16u), 128);
+            }
+        } else {
+            NSString *kn = (qt == GGUF_TYPE_Q4_K) ? @"mvs_b_q4k_8" : @"mvs_b_q6k_8";
+            for (uint32_t tok0 = 0; tok0 < L; tok0 += 8u) {
+                uint32_t chunk = std::min<uint32_t>(8u, L - tok0);
+                MvsbParams pr{};
+                pr.nseg = nseg; pr.cols = cols; pr.total_rows = row; pr.ep = 0; pr.row_bytes = rb; pr.L = chunk; pr.yts = yts;
+                for (int k = 0; k < 3; k++) pr.xts[k] = xts[k];
+                memcpy(pr.seg, sg, sizeof sg);
+                E.use(kn);
+                E.buf(W, 0, 0);
+                for (int k = 0; k < 3; k++) E.b(x[k] ? x[k] : y, 1 + k, x[k] ? (xoff[k] + (size_t)tok0 * xts[k]) : 0);
+                E.b(y, 4, (size_t)tok0 * yts);
+                E.p(pr, 5);
+                E.tgs(row / 8u, 128);
+            }
+        }
     }
 }
 }  // namespace
@@ -5339,6 +5503,63 @@ static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uin
 static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path, id<MTLBuffer> feat_override) {
     ink_drafter *d = s->dr;
     id<MTLBuffer> feat = feat_override ? feat_override : s->d_feat;
+    if (d->is_dflash2) {
+        id<MTLBuffer> src_feat = feat;
+        size_t inp_g_off = 0;
+        if (path) {
+            D2GatherParams gp{};
+            gp.L = L;
+            for (uint32_t k = 0; k < L; k++) gp.path[k] = path[k];
+            E.use(@"d2_gather_feat");
+            E.b(feat, 0); E.b(s->d_ctx, 1); E.p(gp, 2);
+            E.tgs2((4u * H + 255u) / 256u, L, 256);
+            src_feat = s->d_ctx;
+            inp_g_off = (size_t)MAXB * 4u * H; // disjoint tail of d_ctx (capacity PB * 4 * H)
+        }
+        for (uint32_t t0 = 0; t0 < L; t0 += (uint32_t)PB) {
+            const uint32_t sl = std::min<uint32_t>((uint32_t)PB, L - t0);
+            const uint32_t spos = pos + t0;
+            // 1) inp_g = RMSNorm(fc(feat), enc.output_norm) into d_ctx[inp_g_off..]
+            {
+                id<MTLBuffer> xf[3] = {src_feat, nil, nil};
+                const size_t xfo[3] = {(size_t)t0 * 4u * H, 0, 0};
+                const uint32_t xfts[3] = {4u * H, 4u * H, 4u * H};
+                // dmm writes directly to y at offset 0; when path != nullptr write to d_kvp then norm into d_ctx[inp_g_off]
+                if (path) {
+                    dmm(E, d->w, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_kvp, H, sl);
+                    E.use(@"d_norm");
+                    E.b(s->d_kvp, 0); E.b(s->d_ctx, 1, inp_g_off); E.buf(d->w, d->d2_enc_norm.off(), 2);
+                    E.tgs(sl, 192);
+                } else {
+                    dmm(E, d->w, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_ctx, H, sl);
+                    E.use(@"d_norm");
+                    E.b(s->d_ctx, 0); E.b(s->d_ctx, 1); E.buf(d->w, d->d2_enc_norm.off(), 2);
+                    E.tgs(sl, 192);
+                }
+            }
+            // 2) Project K/V for all 5 layers from inp_g (layers 0..2 then 3..4) and store into 5x2048 rings
+            id<MTLBuffer> xg[3] = {s->d_ctx, nil, nil};
+            const size_t xgo[3] = {inp_g_off, 0, 0};
+            const uint32_t xgts[3] = {H, H, H};
+            dmm(E, d->w, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
+                          {&d->L2[1].k, 0, 2048}, {&d->L2[1].v, 0, 3072},
+                          {&d->L2[2].k, 0, 4096}, {&d->L2[2].v, 0, 5120}}, xg, xgo, xgts, s->d_kvp, 6144, sl);
+            D2KvcParams kp0{{d->L2[0].k_norm.off(), d->L2[1].k_norm.off(), d->L2[2].k_norm.off()},
+                            spos, DRING, 0u, 6144u, d->d2_rope_theta, 0u};
+            E.use(@"d2_kctx_post");
+            E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp0, 4);
+            E.tgs3(8, 3, sl, 128);
+
+            dmm(E, d->w, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
+                          {&d->L2[4].k, 0, 2048}, {&d->L2[4].v, 0, 3072}}, xg, xgo, xgts, s->d_kvp, 4096, sl);
+            D2KvcParams kp1{{d->L2[3].k_norm.off(), d->L2[4].k_norm.off(), 0ull},
+                            spos, DRING, 3u, 4096u, d->d2_rope_theta, 0u};
+            E.use(@"d2_kctx_post");
+            E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp1, 4);
+            E.tgs3(8, 2, sl, 128);
+        }
+        return;
+    }
     for (uint32_t t0 = 0; t0 < L; t0 += (uint32_t)PB) {
         const uint32_t sl = std::min<uint32_t>((uint32_t)PB, L - t0);
         const uint32_t spos = pos + t0;
@@ -5365,13 +5586,174 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
     }
 }
 
+// Shared DFlash 2 forward backbone + target lm_head + top-16 candidate extraction for draft rows 1..n.
+static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n, bool use_d_shortlist) {
+    ink_drafter *d = s->dr;
+    ink_model *m = s->m;
+    auto DW = [&](const T &t, int idx) { E.buf(d->w, t.off(), idx); };
+    auto norm = [&](id<MTLBuffer> x, id<MTLBuffer> o, const T &w) {
+        E.use(@"d_norm"); E.b(x, 0); E.b(o, 1); DW(w, 2); E.tgs(DBLOCK, 192);
+    };
+    auto add = [&]() { E.use(@"d_add"); E.b(s->d_h, 0); E.b(s->d_y, 1); E.grid1(DBLOCK * H); };
+    const uint32_t ts1[3] = {H, H, H};
+    const size_t z3[3] = {0, 0, 0};
+
+    // Embed [anchor, MASK, ..., MASK] with target embd + DFlash 2 token_embd_norm.
+    E.use(k_embed(m->embd.t->type, true));
+    E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+    E.tgs(DBLOCK, 192);
+
+    const uint32_t lo_min = pos >= 2047u ? pos - 2047u : 0u;
+    const uint32_t n_ctx = pos - lo_min;
+    const uint32_t dchunk = 256u;
+    const uint32_t dnch = std::max<uint32_t>(1u, (n_ctx + dchunk - 1u) / dchunk);
+
+    for (uint32_t li = 0; li < 5; li++) {
+        const D2Layer &l = d->L2[li];
+        // Attention block: norm -> conv_proj -> conv(side 0) -> qkv -> qk_post -> attn -> out -> conv(side 1) -> add
+        norm(s->d_h, s->d_a, l.attn_norm);
+        id<MTLBuffer> xa[3] = {s->d_a, nil, nil};
+        dmm(E, d->w, {{&l.attn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
+        {
+            D2ConvParams cp{l.attn_conv_base.off(), 0u, DBLOCK};
+            E.use(@"d2_conv");
+            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_y, 3); E.p(cp, 4);
+            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+        }
+        id<MTLBuffer> xy[3] = {s->d_y, nil, nil};
+        dmm(E, d->w, {{&l.q, 0, 0}, {&l.k, 0, 4096}, {&l.v, 0, 5120}}, xy, z3, ts1, s->d_qkv, 6144, DBLOCK);
+        {
+            D2QkpParams qp{l.q_norm.off(), l.k_norm.off(), pos, d->d2_rope_theta};
+            E.use(@"d2_qk_post");
+            E.b(s->d_qkv, 0); E.b(s->d_q, 1); E.b(s->d_d2_live_K, 2); E.b(s->d_d2_live_V, 3); E.buf(d->w, 0, 4); E.p(qp, 5);
+            E.tgs2(32u + 8u, DBLOCK, 128);
+        }
+        {
+            D2AttParams ap{pos, lo_min, li, DRING, dchunk, dnch, DBLOCK, 0u};
+            E.use(@"d2_attn_split");
+            E.b(s->d_q, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.b(s->d_d2_live_K, 3); E.b(s->d_d2_live_V, 4);
+            E.b(s->b_att, 5); E.b(s->d_o, 6); E.p(ap, 7);
+            E.tgs3(8, dnch, DBLOCK, 128);
+            if (dnch > 1u) {
+                E.use(@"d2_attn_combine");
+                E.b(s->b_att, 0); E.b(s->d_o, 1); E.p(ap, 2);
+                E.tgs2(32, DBLOCK, 32);
+            }
+        }
+        {
+            id<MTLBuffer> xo[3] = {s->d_o, nil, nil};
+            const uint32_t ts4[3] = {4096, 4096, 4096};
+            dmm(E, d->w, {{&l.out, 0, 0}}, xo, z3, ts4, s->d_a, H, DBLOCK);
+        }
+        {
+            D2ConvParams cp{l.attn_conv_base.off(), 1u, DBLOCK};
+            E.use(@"d2_conv");
+            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3); E.p(cp, 4);
+            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+        }
+
+        // FFN block: norm -> conv_proj -> conv(side 0) -> gate/up -> swiglu -> down -> conv(side 1, fused += h)
+        norm(s->d_h, s->d_a, l.ffn_norm);
+        dmm(E, d->w, {{&l.ffn_conv_proj, 0, 0}}, xa, z3, ts1, s->d_d2_dyn, 576, DBLOCK);
+        {
+            D2ConvParams cp{l.ffn_conv_base.off(), 0u, DBLOCK};
+            E.use(@"d2_conv");
+            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_y, 3); E.p(cp, 4);
+            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+        }
+        dmm(E, d->w, {{&l.gate, 0, 0}, {&l.up, 0, 6912}}, xy, z3, ts1, s->d_gu, 13824, DBLOCK);
+        E.use(@"d2_swiglu");
+        E.b(s->d_gu, 0); E.b(s->d_act, 1);
+        E.tgs2((1728u + 255u) / 256u, DBLOCK, 256);
+        {
+            id<MTLBuffer> xf[3] = {s->d_act, nil, nil};
+            const uint32_t ts6[3] = {6912, 6912, 6912};
+            dmm(E, d->w, {{&l.down, 0, 0}}, xf, z3, ts6, s->d_a, H, DBLOCK);
+        }
+        {
+            D2ConvParams cp{l.ffn_conv_base.off(), 1u, DBLOCK};
+            E.use(@"d2_conv");
+            E.b(s->d_a, 0); E.b(s->d_d2_dyn, 1); E.buf(d->w, 0, 2); E.b(s->d_h, 3); E.p(cp, 4);
+            E.tgs2((H + 255u) / 256u, DBLOCK, 256);
+        }
+    }
+    norm(s->d_h, s->d_hid, d->out_norm);
+
+    // Selector hidden projection gate[0..n-1] = selector_hidden(d_hid[1..n])
+    {
+        id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
+        const size_t xho[3] = {(size_t)H, 0, 0};
+        dmm(E, d->w, {{&d->d2_sel_hid, 0, 0}}, xh, xho, ts1, s->d_d2_gate, 256, (uint32_t)n);
+    }
+
+    // Target lm_head on rows 1..n (no w2_b, no pre-softcap) -> exact top-16 candidates per row
+    const bool d_short = use_d_shortlist && m->lm_q2_buf != nil;
+    if (d_short) {
+        const uint32_t rows = (uint32_t)m->lm_head.rows();
+        const uint32_t nparts = (rows + 63u) / 64u;
+        uint32_t sp[4] = {rows, (uint32_t)m->lm_head.cols(), (uint32_t)n, (uint32_t)H};
+        uint64_t no_bias = 0ull;
+        E.use((!m->has_neural_accel && n <= 8) ? @"d_q2_tc_screen_m8" : @"d_q2_tc_screen");
+        E.buf(m->lm_q2_buf, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+        E.b(s->d_base, 3); E.b(s->lm_part, 4); E.bytes(sp, sizeof sp, 5); E.p(no_bias, 6);
+        E.tgs(nparts, 128);
+        E.use(@"d_q2_max");
+        E.b(s->lm_part, 0); E.b(s->d_cand_meta, 1); E.p(nparts, 2);
+        E.tgs2(1, (uint32_t)n, 1024);
+        E.use(@"d_q2_filter");
+        E.b(s->d_base, 0); E.b(s->d_cand_meta, 1); E.b(s->d_cand_raw, 2);
+        E.tgs2((VOCAB_REAL + 1023u) / 1024u, (uint32_t)n, 256);
+        E.use(@"d_q2_plan");
+        E.b(s->d_cand_meta, 0);
+        E.tgs2(1, (uint32_t)n, 32);
+        DcandParams cp{m->lm_head.off(), 0ull, (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
+        E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
+        E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+        E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
+        E.tgs2(512, (uint32_t)n, 128);
+        E.use(@"d2_topk16_cand");
+        E.b(s->d_cand_meta, 0); E.b(s->d_cand_rows, 1); E.b(s->d_cand_base, 2); E.b(s->d_d2_cids, 3); E.b(s->d_d2_cval, 4);
+        E.tgs2(1, (uint32_t)n, 256);
+    } else {
+        if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+            if (n >= 4) {
+                PsegParams pr{};
+                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                pr.ntok = (uint32_t)n; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
+                E.use((!m->has_neural_accel && n <= 8) ? @"d_q6_tc_m8" : @"d_q6_tc");
+                E.buf(m->weights, 0, 0);
+                E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
+                E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
+            } else {
+                MvsbParams pr{};
+                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
+                pr.ep = 0; pr.L = (uint32_t)n; pr.xts[0] = H; pr.yts = INK_VOCAB;
+                E.use(@"lm_head_q6_K_b_4");
+                E.buf(m->weights, 0, 0);
+                E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.p(pr, 4);
+                E.tgs(pr.total_rows / 16, 128);
+            }
+        } else {
+            id<MTLBuffer> xh[3] = {s->d_hid, nil, nil};
+            const size_t xo[3] = {(size_t)H, 0, 0};
+            dmm(E, m->weights, {{&m->lm_head, 0, 0}}, xh, xo, ts1, s->d_base, INK_VOCAB, (uint32_t)n);
+        }
+        E.use(@"d2_topk16_full");
+        E.b(s->d_base, 0); E.b(s->d_d2_cids, 1); E.b(s->d_d2_cval, 2);
+        E.tgs2(1, (uint32_t)n, 1024);
+    }
+}
+
 static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cfg *samp_cfg,
                       int32_t *out, float *conf, float *logits, char *err, size_t errlen) {
     ink_drafter *d = s->dr;
     ink_model *m = s->m;
     if (!d) { snprintf(err, errlen, "no drafter attached"); return -1; }
     if (s->pos < 1) { snprintf(err, errlen, "drafting needs at least one committed token"); return -1; }
-    if (s->pos + (int)DBLOCK > (int)s->d_slots) { snprintf(err, errlen, "context full"); return -1; }
+    if (!d->is_dflash2 && s->pos + (int)DBLOCK > (int)s->d_slots) { snprintf(err, errlen, "context full"); return -1; }
     if (anchor < 0 || anchor >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", anchor); return -1; }
     if (samp_cfg && !ensure_samp_bufs(s, err, errlen)) return -1;
     static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
@@ -5382,6 +5764,9 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
     @autoreleasepool {
         const uint32_t pos = (uint32_t)s->pos;
         ((int32_t *)s->d_tok.contents)[0] = anchor;
+        if (d->is_dflash2) {
+            for (uint32_t k = 1; k < DBLOCK; k++) ((int32_t *)s->d_tok.contents)[k] = (int32_t)d->d2_mask_tok;
+        }
         memset(s->d_st.contents, 0, 256 * 4);
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         const bool use_mtl4 = m->has_mtl4 && !profiling;
@@ -5398,6 +5783,51 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
             E.e = [cb computeCommandEncoder];
         }
         flush_pending_dspark(E, s);
+        if (d->is_dflash2) {
+            encode_dflash2_backbone(E, s, pos, n, use_d_shortlist);
+            if (samp_cfg || logits) {
+                uint32_t nf = (uint32_t)n * VOCAB_REAL;
+                E.use(@"d_fill_neginf");
+                E.b(s->d_lg, 0); E.p(nf, 1);
+                E.grid1((nf + 3u) >> 2, 256);
+            }
+            D2SelParams sp{};
+            sp.prev_off = d->d2_sel_prev.off();
+            sp.succ_off = d->d2_sel_next.off();
+            sp.n = (uint32_t)n;
+            sp.softcap_post = d->d2_softcap_post ? 1u : 0u;
+            sp.softcap = d->d2_softcap;
+            sp.stoch = samp_cfg ? 1u : 0u;
+            sp.inv_t = samp_cfg ? (1.0f / std::max(samp_cfg->temperature, 1e-5f)) : 1.0f;
+            sp.sel_type = d->d2_sel_type;
+            sp.seed = samp_cfg ? samp_cfg->seed : 0ull;
+            sp.base_pos = pos;
+            sp.salt = 30u;
+            E.use(@"d2_select_chain");
+            E.buf(d->w, 0, 0); E.b(s->d_d2_gate, 1); E.b(s->d_d2_cids, 2); E.b(s->d_d2_cval, 3);
+            E.b(s->d_tok, 4); E.b(s->d_conf, 5); E.b(s->d_lg, 6);
+            E.b(samp_cfg ? s->d_samp_law : s->d_conf, 7); E.p(sp, 8);
+            E.tgs(1, 512);
+            if (use_mtl4) {
+                double gsec = 0.0;
+                if (!E.commit_mtl4(&gsec, err, errlen)) return -1;
+                s->gpu_seconds = gsec;
+            } else {
+                [E.e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                    return -1;
+                }
+                s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+                if (E.prof) record_profile(s, prof);
+            }
+            memcpy(out, (const int32_t *)s->d_tok.contents + 1, n * sizeof(int32_t));
+            if (conf && !samp_cfg) memcpy(conf, (const float *)s->d_conf.contents + 1, n * sizeof(float));
+            if (logits) memcpy(logits, s->d_lg.contents, (size_t)n * VOCAB_REAL * sizeof(float));
+            return n;
+        }
         auto DW = [&](const T &t, int idx) { E.buf(d->w, t.off(), idx); };
         auto norm = [&](id<MTLBuffer> x, id<MTLBuffer> o, const T &w) {
             E.use(@"d_norm"); E.b(x, 0); E.b(o, 1); DW(w, 2); E.tgs(DBLOCK, 192);
@@ -5591,9 +6021,9 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
     ink_drafter *d = s->dr;
     ink_model *m = s->m;
     if (!d) { snprintf(err, errlen, "no drafter attached"); return -1; }
-    if (d->use_q8_w2) { snprintf(err, errlen, "ink_draft_tree requires Q4 markov_w2"); return -1; }
+    if (!d->is_dflash2 && d->use_q8_w2) { snprintf(err, errlen, "ink_draft_tree requires Q4 markov_w2"); return -1; }
     if (s->pos < 1) { snprintf(err, errlen, "drafting needs at least one committed token"); return -1; }
-    if (s->pos + (int)DBLOCK > (int)s->d_slots) { snprintf(err, errlen, "context full"); return -1; }
+    if (!d->is_dflash2 && s->pos + (int)DBLOCK > (int)s->d_slots) { snprintf(err, errlen, "context full"); return -1; }
     if (anchor < 0 || anchor >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", anchor); return -1; }
     static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
     const bool ok_lm_d = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
@@ -5603,6 +6033,9 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
     @autoreleasepool {
         const uint32_t pos = (uint32_t)s->pos;
         ((int32_t *)s->d_tok.contents)[0] = anchor;
+        if (d->is_dflash2) {
+            for (uint32_t k = 1; k < DBLOCK; k++) ((int32_t *)s->d_tok.contents)[k] = (int32_t)d->d2_mask_tok;
+        }
         memset(s->d_st.contents, 0, 256 * 4);
         DTreeNodeH *hnodes = (DTreeNodeH *)s->d_tnodes.contents;
         hnodes[0] = DTreeNodeH{anchor, -1, 0u, 0u, 0u, 1.f, 1.f, 0u};
@@ -5623,6 +6056,40 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
             E.e = [cb computeCommandEncoder];
         }
         flush_pending_dspark(E, s);
+        if (d->is_dflash2) {
+            encode_dflash2_backbone(E, s, pos, D, use_d_shortlist);
+            D2SelParams sp{};
+            sp.prev_off = d->d2_sel_prev.off();
+            sp.succ_off = d->d2_sel_next.off();
+            sp.n = (uint32_t)D;
+            sp.softcap_post = d->d2_softcap_post ? 1u : 0u;
+            sp.softcap = d->d2_softcap;
+            sp.sel_type = d->d2_sel_type;
+            E.use(@"d2_select_tree");
+            E.buf(d->w, 0, 0); E.b(s->d_d2_gate, 1); E.b(s->d_d2_cids, 2); E.b(s->d_d2_cval, 3);
+            E.b(s->d_tnodes, 4); E.b(s->d_front, 5); E.p(sp, 6);
+            E.tgs(1, 512);
+            if (use_mtl4) {
+                double gsec = 0.0;
+                if (!E.commit_mtl4(&gsec, err, errlen)) return -1;
+                s->gpu_seconds = gsec;
+            } else {
+                [E.e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                    return -1;
+                }
+                s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+                if (E.prof) record_profile(s, prof);
+            }
+            const uint32_t nn = std::min<uint32_t>(hfront->n_nodes, (uint32_t)std::min(max_out, 32));
+            for (uint32_t i = 0; i < nn; i++) {
+                out[i] = ink_tree_node{hnodes[i].tok, hnodes[i].parent, hnodes[i].depth, hnodes[i].rank, hnodes[i].conf, hnodes[i].cum_q};
+            }
+            return (int)nn;
+        }
         auto DW = [&](const T &t, int idx) { E.buf(d->w, t.off(), idx); };
         auto norm = [&](id<MTLBuffer> x, id<MTLBuffer> o, const T &w) {
             E.use(@"d_norm"); E.b(x, 0); E.b(o, 1); DW(w, 2); E.tgs(DBLOCK, 192);
@@ -5811,6 +6278,7 @@ struct ink_checkpoint {
     int kv_fmt = 0;
     uint32_t slide_slots = 0;
     bool has_drafter = false;
+    bool d_is_dflash2 = false;
     uint32_t d_slide_slots = 0;
     int32_t last_argmax = 0;
     std::vector<int32_t> tokens;
@@ -5859,6 +6327,7 @@ ink_checkpoint *ink_session_checkpoint(ink_session *s, char *err, size_t errlen)
         cp->kv_fmt = s->kv_fmt;
         cp->slide_slots = (uint32_t)std::min<int>(s->pos, RING);
         cp->has_drafter = s->dr != nullptr;
+        cp->d_is_dflash2 = s->dr != nullptr && s->dr->is_dflash2;
         cp->d_slide_slots = cp->has_drafter ? (uint32_t)std::min<int>(s->pos, (int)DRING) : 0u;
         cp->tokens = s->tok_hist;
         cp->last_argmax = ((const int32_t *)s->argmax_tok.contents)[0];
@@ -5900,16 +6369,27 @@ ink_checkpoint *ink_session_checkpoint(ink_session *s, char *err, size_t errlen)
         if (cp->has_drafter && cp->pos > 0) {
             const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
             const size_t copy_bytes = (size_t)cp->d_slide_slots * d_row_bytes;
-            cp->d_slide_K = pbuf(m, (size_t)2u * cp->d_slide_slots * DKV_SLOT_FLOATS);
-            cp->d_slide_V = pbuf(m, (size_t)2u * cp->d_slide_slots * DKV_SLOT_FLOATS);
-            cp->d_frnn_row = pbuf(m, H);
-            const size_t l2_off = (size_t)(DRING + s->d_slots) * d_row_bytes;
-            [blit copyFromBuffer:s->d_K sourceOffset:0 toBuffer:cp->d_slide_K destinationOffset:0 size:copy_bytes];
-            [blit copyFromBuffer:s->d_V sourceOffset:0 toBuffer:cp->d_slide_V destinationOffset:0 size:copy_bytes];
-            [blit copyFromBuffer:s->d_K sourceOffset:l2_off toBuffer:cp->d_slide_K destinationOffset:copy_bytes size:copy_bytes];
-            [blit copyFromBuffer:s->d_V sourceOffset:l2_off toBuffer:cp->d_slide_V destinationOffset:copy_bytes size:copy_bytes];
-            const size_t frnn_off = (size_t)((cp->pos - 1) % DRING) * H * 4u;
-            [blit copyFromBuffer:s->d_frnn sourceOffset:frnn_off toBuffer:cp->d_frnn_row destinationOffset:0 size:(size_t)H * 4u];
+            if (cp->d_is_dflash2) {
+                cp->d_slide_K = pbuf(m, (size_t)5u * cp->d_slide_slots * DKV_SLOT_FLOATS);
+                cp->d_slide_V = pbuf(m, (size_t)5u * cp->d_slide_slots * DKV_SLOT_FLOATS);
+                for (size_t li = 0; li < 5u; li++) {
+                    const size_t src_off = li * (size_t)DRING * d_row_bytes;
+                    const size_t dst_off = li * copy_bytes;
+                    [blit copyFromBuffer:s->d_K sourceOffset:src_off toBuffer:cp->d_slide_K destinationOffset:dst_off size:copy_bytes];
+                    [blit copyFromBuffer:s->d_V sourceOffset:src_off toBuffer:cp->d_slide_V destinationOffset:dst_off size:copy_bytes];
+                }
+            } else {
+                cp->d_slide_K = pbuf(m, (size_t)2u * cp->d_slide_slots * DKV_SLOT_FLOATS);
+                cp->d_slide_V = pbuf(m, (size_t)2u * cp->d_slide_slots * DKV_SLOT_FLOATS);
+                cp->d_frnn_row = pbuf(m, H);
+                const size_t l2_off = (size_t)(DRING + s->d_slots) * d_row_bytes;
+                [blit copyFromBuffer:s->d_K sourceOffset:0 toBuffer:cp->d_slide_K destinationOffset:0 size:copy_bytes];
+                [blit copyFromBuffer:s->d_V sourceOffset:0 toBuffer:cp->d_slide_V destinationOffset:0 size:copy_bytes];
+                [blit copyFromBuffer:s->d_K sourceOffset:l2_off toBuffer:cp->d_slide_K destinationOffset:copy_bytes size:copy_bytes];
+                [blit copyFromBuffer:s->d_V sourceOffset:l2_off toBuffer:cp->d_slide_V destinationOffset:copy_bytes size:copy_bytes];
+                const size_t frnn_off = (size_t)((cp->pos - 1) % DRING) * H * 4u;
+                [blit copyFromBuffer:s->d_frnn sourceOffset:frnn_off toBuffer:cp->d_frnn_row destinationOffset:0 size:(size_t)H * 4u];
+            }
         }
         [blit endEncoding];
         [cb commit];
@@ -5930,7 +6410,8 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
         snprintf(err, errlen, "checkpoint does not belong to an active session epoch");
         return -1;
     }
-    if (cp->kv_fmt != s->kv_fmt || cp->has_drafter != (s->dr != nullptr)) {
+    if (cp->kv_fmt != s->kv_fmt || cp->has_drafter != (s->dr != nullptr) ||
+        (cp->has_drafter && cp->d_is_dflash2 != s->dr->is_dflash2)) {
         snprintf(err, errlen, "checkpoint format/drafter mismatch");
         return -1;
     }
@@ -5990,19 +6471,28 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
         if (cp->has_drafter && cp->pos > 0) {
             const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
             const size_t copy_bytes = (size_t)cp->d_slide_slots * d_row_bytes;
-            const size_t l2_off = (size_t)(DRING + s->d_slots) * d_row_bytes;
-            [blit copyFromBuffer:cp->d_slide_K sourceOffset:0 toBuffer:s->d_K destinationOffset:0 size:copy_bytes];
-            [blit copyFromBuffer:cp->d_slide_V sourceOffset:0 toBuffer:s->d_V destinationOffset:0 size:copy_bytes];
-            [blit copyFromBuffer:cp->d_slide_K sourceOffset:copy_bytes toBuffer:s->d_K destinationOffset:l2_off size:copy_bytes];
-            [blit copyFromBuffer:cp->d_slide_V sourceOffset:copy_bytes toBuffer:s->d_V destinationOffset:l2_off size:copy_bytes];
-            if (cross_session) {
-                const size_t l1_off = (size_t)DRING * d_row_bytes;
-                const size_t d_glob_bytes = (size_t)cp->pos * d_row_bytes;
-                [blit copyFromBuffer:src->d_K sourceOffset:l1_off toBuffer:s->d_K destinationOffset:l1_off size:d_glob_bytes];
-                [blit copyFromBuffer:src->d_V sourceOffset:l1_off toBuffer:s->d_V destinationOffset:l1_off size:d_glob_bytes];
+            if (cp->d_is_dflash2) {
+                for (size_t li = 0; li < 5u; li++) {
+                    const size_t src_off = li * copy_bytes;
+                    const size_t dst_off = li * (size_t)DRING * d_row_bytes;
+                    [blit copyFromBuffer:cp->d_slide_K sourceOffset:src_off toBuffer:s->d_K destinationOffset:dst_off size:copy_bytes];
+                    [blit copyFromBuffer:cp->d_slide_V sourceOffset:src_off toBuffer:s->d_V destinationOffset:dst_off size:copy_bytes];
+                }
+            } else {
+                const size_t l2_off = (size_t)(DRING + s->d_slots) * d_row_bytes;
+                [blit copyFromBuffer:cp->d_slide_K sourceOffset:0 toBuffer:s->d_K destinationOffset:0 size:copy_bytes];
+                [blit copyFromBuffer:cp->d_slide_V sourceOffset:0 toBuffer:s->d_V destinationOffset:0 size:copy_bytes];
+                [blit copyFromBuffer:cp->d_slide_K sourceOffset:copy_bytes toBuffer:s->d_K destinationOffset:l2_off size:copy_bytes];
+                [blit copyFromBuffer:cp->d_slide_V sourceOffset:copy_bytes toBuffer:s->d_V destinationOffset:l2_off size:copy_bytes];
+                if (cross_session) {
+                    const size_t l1_off = (size_t)DRING * d_row_bytes;
+                    const size_t d_glob_bytes = (size_t)cp->pos * d_row_bytes;
+                    [blit copyFromBuffer:src->d_K sourceOffset:l1_off toBuffer:s->d_K destinationOffset:l1_off size:d_glob_bytes];
+                    [blit copyFromBuffer:src->d_V sourceOffset:l1_off toBuffer:s->d_V destinationOffset:l1_off size:d_glob_bytes];
+                }
+                const size_t frnn_off = (size_t)((cp->pos - 1) % DRING) * H * 4u;
+                [blit copyFromBuffer:cp->d_frnn_row sourceOffset:0 toBuffer:s->d_frnn destinationOffset:frnn_off size:(size_t)H * 4u];
             }
-            const size_t frnn_off = (size_t)((cp->pos - 1) % DRING) * H * 4u;
-            [blit copyFromBuffer:cp->d_frnn_row sourceOffset:0 toBuffer:s->d_frnn destinationOffset:frnn_off size:(size_t)H * 4u];
         }
         [blit endEncoding];
         [cb commit];
@@ -6060,7 +6550,7 @@ int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, in
         hdr.pos = (uint32_t)s->pos;
         hdr.n_tokens = n_tok;
         hdr.slide_slots = slide_slots;
-        hdr.has_drafter = has_dr ? 1u : 0u;
+        hdr.has_drafter = !has_dr ? 0u : (s->dr->is_dflash2 ? 2u : 1u);
         hdr.d_slide_slots = d_slide;
         hdr.last_argmax = ((const int32_t *)s->argmax_tok.contents)[0];
         hdr.has_logits = 1u;
@@ -6080,9 +6570,14 @@ int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, in
         cur += align_up((uint64_t)n_global * 2ull * global_buf_bytes, INKX_ALIGN);
         hdr.off_drafter = cur;
         if (has_dr) {
-            const uint64_t d_one_bytes = (2ull * d_slide + (uint64_t)s->pos) * d_row_bytes;
-            cur += INKX_ALIGN;   // frnn_row (H*4) padded to 16 KB
-            cur += align_up(2ull * d_one_bytes, INKX_ALIGN);
+            if (s->dr->is_dflash2) {
+                const uint64_t d_one_bytes = 5ull * (uint64_t)d_slide * d_row_bytes;
+                cur += align_up(2ull * d_one_bytes, INKX_ALIGN);
+            } else {
+                const uint64_t d_one_bytes = (2ull * d_slide + (uint64_t)s->pos) * d_row_bytes;
+                cur += INKX_ALIGN;   // frnn_row (H*4) padded to 16 KB
+                cur += align_up(2ull * d_one_bytes, INKX_ALIGN);
+            }
         }
         hdr.total_bytes = cur;
 
@@ -6164,21 +6659,33 @@ int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, in
         }
 
         if (has_dr) {
-            const uint64_t frnn_off = (uint64_t)((s->pos - 1) % DRING) * H * 4ull;
-            if (!dump_slice(s->d_frnn, frnn_off, (uint64_t)H * 4ull, hdr.off_drafter)) return fail("failed writing DSpark frnn");
-            foff = hdr.off_drafter + INKX_ALIGN;
-            const uint64_t d_slide_bytes = (uint64_t)d_slide * d_row_bytes;
-            const uint64_t d_glob_bytes = (uint64_t)s->pos * d_row_bytes;
-            const uint64_t l1_off = (uint64_t)DRING * d_row_bytes;
-            const uint64_t l2_off = (uint64_t)(DRING + s->d_slots) * d_row_bytes;
-            for (int is_v = 0; is_v < 2; is_v++) {
-                id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
-                if (!dump_slice(b, 0, d_slide_bytes, foff)) return fail("failed writing DSpark L0 KV");
-                foff += d_slide_bytes;
-                if (!dump_slice(b, l1_off, d_glob_bytes, foff)) return fail("failed writing DSpark L1 KV");
-                foff += d_glob_bytes;
-                if (!dump_slice(b, l2_off, d_slide_bytes, foff)) return fail("failed writing DSpark L2 KV");
-                foff += d_slide_bytes;
+            if (s->dr->is_dflash2) {
+                foff = hdr.off_drafter;
+                const uint64_t d_slide_bytes = (uint64_t)d_slide * d_row_bytes;
+                for (int is_v = 0; is_v < 2; is_v++) {
+                    id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
+                    for (uint64_t li = 0; li < 5ull; li++) {
+                        if (!dump_slice(b, li * (uint64_t)DRING * d_row_bytes, d_slide_bytes, foff)) return fail("failed writing DFlash 2 KV");
+                        foff += d_slide_bytes;
+                    }
+                }
+            } else {
+                const uint64_t frnn_off = (uint64_t)((s->pos - 1) % DRING) * H * 4ull;
+                if (!dump_slice(s->d_frnn, frnn_off, (uint64_t)H * 4ull, hdr.off_drafter)) return fail("failed writing DSpark frnn");
+                foff = hdr.off_drafter + INKX_ALIGN;
+                const uint64_t d_slide_bytes = (uint64_t)d_slide * d_row_bytes;
+                const uint64_t d_glob_bytes = (uint64_t)s->pos * d_row_bytes;
+                const uint64_t l1_off = (uint64_t)DRING * d_row_bytes;
+                const uint64_t l2_off = (uint64_t)(DRING + s->d_slots) * d_row_bytes;
+                for (int is_v = 0; is_v < 2; is_v++) {
+                    id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
+                    if (!dump_slice(b, 0, d_slide_bytes, foff)) return fail("failed writing DSpark L0 KV");
+                    foff += d_slide_bytes;
+                    if (!dump_slice(b, l1_off, d_glob_bytes, foff)) return fail("failed writing DSpark L1 KV");
+                    foff += d_glob_bytes;
+                    if (!dump_slice(b, l2_off, d_slide_bytes, foff)) return fail("failed writing DSpark L2 KV");
+                    foff += d_slide_bytes;
+                }
             }
         }
 
@@ -6249,8 +6756,9 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
     if ((uint64_t)st.st_size != hdr.total_bytes) {
         close(fd); snprintf(err, errlen, "%s: truncated cache file", path); return -1;
     }
-    if (s->dr && !hdr.has_drafter) {
-        close(fd); snprintf(err, errlen, "%s: cache has no DSpark state (re-save with drafter or detach drafter)", path); return -1;
+    const uint32_t want_dr = !s->dr ? 0u : (s->dr->is_dflash2 ? 2u : 1u);
+    if (s->dr && hdr.has_drafter != want_dr) {
+        close(fd); snprintf(err, errlen, "%s: cache drafter type (%u) does not match session (%u)", path, hdr.has_drafter, want_dr); return -1;
     }
 
     std::vector<int32_t> toks(hdr.n_tokens);
@@ -6343,22 +6851,33 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
         }
 
         if (s->dr && hdr.has_drafter) {
-            const uint64_t frnn_off = (uint64_t)((hdr.pos - 1u) % DRING) * H * 4ull;
-            if (!enqueue_io(s->d_frnn, frnn_off, (uint64_t)H * 4ull, hdr.off_drafter)) return -1;
-            foff = hdr.off_drafter + INKX_ALIGN;
             const uint64_t d_row_bytes = DKV_SLOT_FLOATS * 4ull;
             const uint64_t d_slide_bytes = (uint64_t)hdr.d_slide_slots * d_row_bytes;
-            const uint64_t d_glob_bytes = (uint64_t)hdr.pos * d_row_bytes;
-            const uint64_t l1_off = (uint64_t)DRING * d_row_bytes;
-            const uint64_t l2_off = (uint64_t)(DRING + s->d_slots) * d_row_bytes;
-            for (int is_v = 0; is_v < 2; is_v++) {
-                id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
-                if (!enqueue_io(b, 0, d_slide_bytes, foff)) return -1;
-                foff += d_slide_bytes;
-                if (!enqueue_io(b, l1_off, d_glob_bytes, foff)) return -1;
-                foff += d_glob_bytes;
-                if (!enqueue_io(b, l2_off, d_slide_bytes, foff)) return -1;
-                foff += d_slide_bytes;
+            if (s->dr->is_dflash2) {
+                foff = hdr.off_drafter;
+                for (int is_v = 0; is_v < 2; is_v++) {
+                    id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
+                    for (uint64_t li = 0; li < 5ull; li++) {
+                        if (!enqueue_io(b, li * (uint64_t)DRING * d_row_bytes, d_slide_bytes, foff)) return -1;
+                        foff += d_slide_bytes;
+                    }
+                }
+            } else {
+                const uint64_t frnn_off = (uint64_t)((hdr.pos - 1u) % DRING) * H * 4ull;
+                if (!enqueue_io(s->d_frnn, frnn_off, (uint64_t)H * 4ull, hdr.off_drafter)) return -1;
+                foff = hdr.off_drafter + INKX_ALIGN;
+                const uint64_t d_glob_bytes = (uint64_t)hdr.pos * d_row_bytes;
+                const uint64_t l1_off = (uint64_t)DRING * d_row_bytes;
+                const uint64_t l2_off = (uint64_t)(DRING + s->d_slots) * d_row_bytes;
+                for (int is_v = 0; is_v < 2; is_v++) {
+                    id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
+                    if (!enqueue_io(b, 0, d_slide_bytes, foff)) return -1;
+                    foff += d_slide_bytes;
+                    if (!enqueue_io(b, l1_off, d_glob_bytes, foff)) return -1;
+                    foff += d_glob_bytes;
+                    if (!enqueue_io(b, l2_off, d_slide_bytes, foff)) return -1;
+                    foff += d_slide_bytes;
+                }
             }
         }
 

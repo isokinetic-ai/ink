@@ -28,8 +28,8 @@ static int usage(void) {
                     "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off]\n"
                     "       ink-tool bench MODEL.gguf [--n 64] [--fill N] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
                     "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|off]\n"
-                    "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
-                    "       ink-tool draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
+                    "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool draft MODEL.gguf --dspark|--dflash D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n");
     return 2;
 }
 
@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--suffix")) { if (spec == 0) spec = 12; }
         else if (!strcmp(argv[i], "--prefill")) prefill = 1;
-        else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) dspark = argv[++i];
+        else if ((!strcmp(argv[i], "--dspark") || !strcmp(argv[i], "--dflash") || !strcmp(argv[i], "--drafter")) && i + 1 < argc) dspark = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora_path = argv[++i];
         else if (!strcmp(argv[i], "--lora-scale") && i + 1 < argc) lora_scale = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--start") && i + 1 < argc) start = atoi(argv[++i]);
