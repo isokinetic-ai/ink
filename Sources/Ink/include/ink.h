@@ -97,6 +97,10 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen);
 // `0 <= parent[i] < i` for `i >= 1`). Each node attends to the prefix plus its ancestors and runs
 // short convs along its ancestor chain (bitwise identical to plain decode along every path).
 int ink_forward_tree(ink_session *s, const int32_t *tokens, const int32_t *parent, int n, char *err, size_t errlen);
+// Tree-structured batched forward + fused GPU stochastic sampling across all n tree nodes in the same CB:
+// writes the exact target-sampled next token for each node 0..n-1 into out_toks[0..n-1] with zero CPU logit readback.
+int ink_forward_tree_sample(ink_session *s, const int32_t *tokens, const int32_t *parent, int n,
+                            const ink_sample_cfg *cfg, int32_t *out_toks, char *err, size_t errlen);
 // Commit an accepted root-to-node path `path[0..n_keep-1]` (`path[0] == 0`, strictly increasing)
 // from the last ink_forward_tree pass, compacting KV/conv/DSpark state onto pos..pos+n_keep-1.
 int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err, size_t errlen);

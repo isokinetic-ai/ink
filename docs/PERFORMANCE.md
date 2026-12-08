@@ -123,6 +123,15 @@ Auto-detected via `--dflash` / `--dspark` (fixed **22.3 MiB** sliding-window dra
   - Held-out `val.tapsbin`: BF16 FT `4.645 → 4.680 tok/pass` (`top16: 85.1% → 85.2%`); Q4 STE QAT `top16: 84.6% → 85.0%` (closing 80% of the Q4-vs-BF16 unary gap) and `4.603 → 4.608 tok/pass`.
   - Unseen 7-workload `IQ2_M` `ink-server` ABBA (`.inkx --dense q4`, ~343 MiB RSS): `IQ2M-QAT` lifted `code_T0` **`4.49 → 4.79 t/p` (`155.6 → 169.4 tok/s`, +8.9%)**, `json_T0` **`2.08 → 2.23 t/p` (+7%)**, `rewrite_T0` **`2.21 → 2.43 t/p` (+10%)**, and 7-workload ABBA mean **`131.33 → 133.41 tok/s` (+1.6%)**; `IQ2M-FT` (`--dense q8`) lifted 7-workload average acceptance **`3.50 → 3.59 t/p`**.
 
+### Phase 23: Target Batched `mvs_b_tf`, Non-M5 `d_rp_sg`, & Speculative Pipelining (M5 Max, macOS 27.2)
+
+- **Target batched factored-scale `matmul2d(16, 32, 32)` (`mvs_b_tf_{q8,q6,q4}`, `L = 4..16`, zero sidecar change):**
+  - **Batch-16 GPU (`IQ2_M` `INKX2 --dense q6` + shortlist):** `49.31 → 41.19 ms/pass` (**`388.5 tok/s` GPU, +19.7%, −8.12 ms/pass**).
+  - **Batch-8 GPU:** `26.75 → 24.33 ms/pass` (**`328.9 tok/s` GPU, +10.0%**). **Batch-4 GPU:** `16.38 → 16.13 ms/pass` (**`247.9 tok/s`**).
+  - **8-slot concurrent `ink-server` (128 tok/stream):** `189.4 → 204.2 agg tok/s` (**+7.8%**, `25.5 tok/s/stream`).
+  - **7-workload `IQ2_M` DFlash 2 `ink-server` ABBA (`.inkx --dense q4`, incl. fused `d2_ingest` + zero-memcpy rollback):** `149.09 → 151.94 tok/s` (greedy 4-wl `151.07 → 154.26 tok/s`, `code_T0` up to **`200.9 tok/s`**; stochastic 3-wl `146.45 → 148.85 tok/s`).
+- **Universal `simdgroup_half8x8` DFlash 2 kernel (`d_rp_sg_{q8,q6,q4}`):** brings native `INKD0001` `.inkx` sidecars + Phase 21 fused producers (41 fewer dispatches/draft) to M1–M4 and Mac Neo (A18 Pro), verified 64/64 exact parity across `q4`/`q6`/`q8`.
+
 ### Kernel-order repacking (`ink pack [--dense q8|q6|q4]`) & Adaptive Tree DSpark (M5 Max, Phase 12 baseline)
 
 `ink pack MODEL.gguf [--dense q8|q6|q4]` (or `./tools/download-models.sh --pack [--dense q8|q6|q4]`) writes an `INKX0002` sidecar (`MODEL.gguf.inkx`, auto-detected by `ink` and `ink-server` via zero-copy `mmap`, leaving the `.gguf` untouched). Adaptive Tree DSpark runs automatically when `--dspark` is passed (disable with `INK_NO_TREE=1`).

@@ -278,6 +278,7 @@ struct ink_session {
     // batched forward (up to MAXB tokens): per-token rows, conv history per visit for rollback
     id<MTLBuffer> b_tokens, b_hb[4], b_slots, b_mixed, b_msgs, b_xin, b_low, b_proj, b_qn, b_rel, b_o, b_resid, b_y;
     id<MTLBuffer> b_router, b_ids, b_wts, b_counts, b_lists, b_active, b_act, b_z, b_logits, b_rinv, b_att;
+    id<MTLBuffer> b_xh = nil, b_xs = nil;      // batched dense half activations [3][16][3072] + 32-group sums [3][96][16]
     id<MTLBuffer> lm_part, argmax_tok;         // GPU-side argmax partials & output tokens [MAXB]
     bool greedy_only = false;                  // skip softcap + logit writes inside ink_generate
     id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
@@ -286,7 +287,7 @@ struct ink_session {
     id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh, p_dfeat;
     size_t p_cap = 0;
     int last_L = 0, last_pos = 0;
-    bool last_is_tree = false;
+    bool last_is_tree = false, last_sampled_gpu = false;
     int pending_rb_keep = 0, pending_rb_L = 0; // deferred GPU-side conv rollback
     uint32_t pending_rb_hidx[3] = {0, 0, 0};
     bool pending_kv_compact = false;
@@ -1834,6 +1835,7 @@ static void refresh_res4(ink_session *s) {
         for (int k = 0; k < 4; k++) add(s->b_hb[k]);
         add(s->b_slots); add(s->b_mixed); add(s->b_msgs); add(s->b_xin); add(s->b_low);
         add(s->b_proj); add(s->b_qn); add(s->b_rel); add(s->b_o); add(s->b_resid); add(s->b_y);
+        add(s->b_xh); add(s->b_xs);
         add(s->b_router); add(s->b_ids); add(s->b_wts); add(s->b_counts); add(s->b_lists);
         add(s->b_active); add(s->b_act); add(s->b_z); add(s->b_logits); add(s->b_rinv); add(s->b_att);
         add(s->lm_part); add(s->argmax_tok); add(s->conv_buf); add(s->hist_buf); add(s->debug);
@@ -2010,6 +2012,8 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->b_ids = buf(m, B * 8); s->b_wts = pbuf(m, B * 8); s->b_counts = pbuf(m, 128); s->b_lists = pbuf(m, 128 * 128);
     s->b_active = buf(m, 129); s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
     s->b_logits = buf(m, B * INK_VOCAB); s->b_rinv = pbuf(m, B * 16);
+    s->b_xh = pbuf(m, (3u * B * 3072u) / 2u);   // 3 x 16 x 3072 halfs (288 KiB)
+    s->b_xs = pbuf(m, 3u * 96u * B);            // 3 x 96 x 16 floats (18 KiB)
     s->lm_part = pbuf(m, B * ((INK_VOCAB + 7) / 8) * 2);
     s->argmax_tok = buf(m, B);
     // Alias decode scratch onto batched scratch (decode and batched never run concurrently).
@@ -3406,6 +3410,64 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             pr.yts = yts;
             if (is_tree) { pr.is_tree = 1u; memcpy(pr.anc, t_anc, sizeof t_anc); }
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
+            static const int tf_min_l = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 4;
+            if (use_rp && m->has_neural_accel && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
+                // Deduplicate up to 3 input slots and convert to half + per-32-group sum concurrently.
+                uint32_t slot_map[3] = {0, 0, 0};
+                bool used_in[3] = {false, false, false};
+                for (auto &sg : segs) used_in[sg.second.first] = true;
+                uint32_t n_prep = 0;
+                uint32_t cols = pr.cols;
+                const bool old_bar = E.auto_barrier;
+                E.auto_barrier = false;
+                for (uint32_t k = 0; k < 3; k++) {
+                    if (!used_in[k] || !x[k].b) continue;
+                    int dup = -1;
+                    for (uint32_t j = 0; j < k; j++) {
+                        if (used_in[j] && x[j].b == x[k].b && x[j].off == x[k].off && x[j].ts == x[k].ts) { dup = (int)slot_map[j]; break; }
+                    }
+                    if (dup >= 0) { slot_map[k] = (uint32_t)dup; continue; }
+                    slot_map[k] = n_prep;
+                    uint32_t pp[4] = {cols, L, x[k].ts, 0u};
+                    E.use(@"mvsb_prep_xh");
+                    E.b(x[k].b, 0, x[k].off);
+                    E.buf(s->b_xh, (size_t)n_prep * 16u * 3072u * 2u, 1);
+                    E.b(s->b_xs, 2, (size_t)n_prep * 96u * 16u);
+                    E.bytes(pp, sizeof pp, 3);
+                    E.tgs2(cols / 32u, L, 32, false);
+                    n_prep++;
+                }
+                E.auto_barrier = old_bar;
+                if (old_bar) E.barrier();
+
+                PsegParams tp{};
+                tp.ntok = L; tp.cols = cols; tp.yts = (ep == 0) ? yts : H;
+                uint32_t row32 = 0;
+                for (auto &sg : segs) {
+                    const T &tt = *sg.first;
+                    tp.seg[tp.nseg++] = Seg{row32, (uint32_t)tt.rows(), slot_map[sg.second.first], sg.second.second, tt.rp_off};
+                    row32 += ((uint32_t)tt.rows() + 31u) / 32u * 32u;
+                }
+                id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
+                E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                E.buf(m->dense_repack_buf, 0, 0);
+                for (uint32_t k = 0; k < 3; k++) {
+                    uint32_t sk = k < n_prep ? k : 0u;
+                    E.buf(s->b_xh, (size_t)sk * 16u * 3072u * 2u, 1 + k);
+                    E.b(s->b_xs, 6 + k, (size_t)sk * 96u * 16u);
+                }
+                E.b(dst_y, 4); E.p(tp, 5);
+                E.tgs2(row32 / 32u, 1, 256);
+                if (ep == 2 || ep == 3) {
+                    CpbParams cp{conv->off(), scale, ep == 3 ? 0u : 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
+                    if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
+                    E.use(@"conv_post_b");
+                    E.b(s->b_y, 0); E.b(state, 1, soff); E.b(resid, 2); E.b(yout, 3); W0(4); E.b(hist, 5, hoff); E.p(cp, 6);
+                    E.grid1(H);
+                }
+                return;
+            }
             if (use_rp) {
                 E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
                 E.buf(m->dense_repack_buf, 0, 0);
@@ -3705,21 +3767,25 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             E.tgs(L, 1024);
         }
         if (samp_cfg) {
-            encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 20u, s->samp_out, 0, false);
-            SampP vp = make_samp_p(samp_cfg, INK_VOCAB, L, pos + 1u, 20u, 0, 0, false, ratio_mode ? 1u : 0u, L - 1u);
-            id<MTLBuffer> d_lg_b = (ratio_mode && s->d_lg) ? s->d_lg : s->b_logits;
-            id<MTLBuffer> d_lw_b = (ratio_mode && s->d_samp_law) ? s->d_samp_law : s->samp_law;
-            E.use(@"samp_decide_accept");
-            E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
-            E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.p(vp, 6);
-            E.tgs(1, 32);
-            E.use(@"samp_residual_part");
-            E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
-            E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.b(s->samp_part, 6); E.p(vp, 7);
-            E.tgs(64, 256);
-            E.use(@"samp_residual_reduce");
-            E.b(s->samp_part, 0); E.b(s->samp_out, 1);
-            E.tgs(1, 64);
+            if (is_tree) {
+                encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 30u, s->samp_out, 0, true);
+            } else {
+                encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 20u, s->samp_out, 0, false);
+                SampP vp = make_samp_p(samp_cfg, INK_VOCAB, L, pos + 1u, 20u, 0, 0, false, ratio_mode ? 1u : 0u, L - 1u);
+                id<MTLBuffer> d_lg_b = (ratio_mode && s->d_lg) ? s->d_lg : s->b_logits;
+                id<MTLBuffer> d_lw_b = (ratio_mode && s->d_samp_law) ? s->d_samp_law : s->samp_law;
+                E.use(@"samp_decide_accept");
+                E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
+                E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.p(vp, 6);
+                E.tgs(1, 32);
+                E.use(@"samp_residual_part");
+                E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
+                E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.b(s->samp_part, 6); E.p(vp, 7);
+                E.tgs(64, 256);
+                E.use(@"samp_residual_reduce");
+                E.b(s->samp_part, 0); E.b(s->samp_out, 1);
+                E.tgs(1, 64);
+            }
         }
         if (s->dr) {
             dspark_tap(E, s, s->b_y, S4, 3, L);
@@ -3730,14 +3796,19 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         s->last_pos = s->pos;
         s->last_L = n;
         s->last_is_tree = is_tree;
+        s->last_sampled_gpu = (samp_cfg != nullptr);
         if (!is_tree) {
             s->pos += n;
             s->tok_hist.insert(s->tok_hist.end(), tokens, tokens + n);
         }
         if (samp_cfg) {
             const int32_t *res = (const int32_t *)s->samp_out.contents;
-            if (out_accepted) *out_accepted = res[0];
-            if (out_next_tok) *out_next_tok = res[1];
+            if (is_tree) {
+                if (out_next_tok) memcpy(out_next_tok, res, (size_t)n * sizeof(int32_t));
+            } else {
+                if (out_accepted) *out_accepted = res[0];
+                if (out_next_tok) *out_next_tok = res[1];
+            }
         }
     }
     return 0;
@@ -3759,6 +3830,12 @@ int ink_forward_tree(ink_session *s, const int32_t *tokens, const int32_t *paren
     return forward_impl(s, tokens, parent, n, nullptr, 0, nullptr, nullptr, err, errlen);
 }
 
+int ink_forward_tree_sample(ink_session *s, const int32_t *tokens, const int32_t *parent, int n,
+                            const ink_sample_cfg *cfg, int32_t *out_toks, char *err, size_t errlen) {
+    if (!parent || !cfg || !out_toks) { snprintf(err, errlen, "null tree_sample args"); return -1; }
+    return forward_impl(s, tokens, parent, n, cfg, 0, nullptr, out_toks, err, errlen);
+}
+
 const float *ink_batch_logits(const ink_session *s) { return (const float *)s->b_logits.contents; }
 
 // Keeps the first `keep` tokens of the last ink_forward batch: rewinds the position and defers
@@ -3768,7 +3845,7 @@ int ink_rollback(ink_session *s, int keep, char *err, size_t errlen) {
     int32_t *am = (int32_t *)s->argmax_tok.contents;
     am[0] = am[keep - 1];
     // s->logits aliases s->b_logits[0], so sync the last kept token's logits after caller finishes reading b_logits.
-    if (!s->greedy_only && keep > 1)
+    if (!s->greedy_only && !s->last_sampled_gpu && keep > 1)
         memcpy(s->logits.contents, (const float *)s->b_logits.contents + (size_t)(keep - 1) * INK_VOCAB,
                (size_t)INK_VOCAB * sizeof(float));
     if (keep == s->last_L) return 0;
@@ -3803,7 +3880,7 @@ int ink_rollback_tree(ink_session *s, const int32_t *path, int n_keep, char *err
     int last_idx = path[n_keep - 1];
     int32_t *am = (int32_t *)s->argmax_tok.contents;
     am[0] = am[last_idx];
-    if (!s->greedy_only && last_idx > 0)
+    if (!s->greedy_only && !s->last_sampled_gpu && last_idx > 0)
         memcpy(s->logits.contents, (const float *)s->b_logits.contents + (size_t)last_idx * INK_VOCAB,
                (size_t)INK_VOCAB * sizeof(float));
     // Conv rollback: restore state to the last 3 tokens along the accepted path (always deferred since tree didn't mutate state).
@@ -3942,6 +4019,57 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
+            static const int tf_min_l = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 4;
+            if (use_rp && m->has_neural_accel && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
+                // Deduplicate up to 3 input slots and convert to half + per-32-group sum concurrently.
+                uint32_t slot_map[3] = {0, 0, 0};
+                bool used_in[3] = {false, false, false};
+                for (auto &sg : segs) used_in[sg.second.first] = true;
+                uint32_t n_prep = 0;
+                uint32_t cols = pr.cols;
+                const bool old_bar = E.auto_barrier;
+                E.auto_barrier = false;
+                for (uint32_t k = 0; k < 3; k++) {
+                    if (!used_in[k] || !x[k].b) continue;
+                    int dup = -1;
+                    for (uint32_t j = 0; j < k; j++) {
+                        if (used_in[j] && x[j].b == x[k].b && x[j].off == x[k].off && x[j].ts == x[k].ts) { dup = (int)slot_map[j]; break; }
+                    }
+                    if (dup >= 0) { slot_map[k] = (uint32_t)dup; continue; }
+                    slot_map[k] = n_prep;
+                    uint32_t pp[4] = {cols, L, x[k].ts, 0u};
+                    E.use(@"mvsb_prep_xh");
+                    E.b(x[k].b, 0, x[k].off);
+                    E.buf(s->b_xh, (size_t)n_prep * 16u * 3072u * 2u, 1);
+                    E.b(s->b_xs, 2, (size_t)n_prep * 96u * 16u);
+                    E.bytes(pp, sizeof pp, 3);
+                    E.tgs2(cols / 32u, L, 32, false);
+                    n_prep++;
+                }
+                E.auto_barrier = old_bar;
+                if (old_bar) E.barrier();
+
+                PsegParams tp{};
+                tp.ntok = L; tp.cols = cols; tp.yts = (ep == 0) ? yts : H;
+                uint32_t row32 = 0;
+                for (auto &sg : segs) {
+                    const T &tt = *sg.first;
+                    tp.seg[tp.nseg++] = Seg{row32, (uint32_t)tt.rows(), slot_map[sg.second.first], sg.second.second, tt.rp_off};
+                    row32 += ((uint32_t)tt.rows() + 31u) / 32u * 32u;
+                }
+                id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
+                E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                E.buf(m->dense_repack_buf, 0, 0);
+                for (uint32_t k = 0; k < 3; k++) {
+                    uint32_t sk = k < n_prep ? k : 0u;
+                    E.buf(s->b_xh, (size_t)sk * 16u * 3072u * 2u, 1 + k);
+                    E.b(s->b_xs, 6 + k, (size_t)sk * 96u * 16u);
+                }
+                E.b(dst_y, 4); E.p(tp, 5);
+                E.tgs2(row32 / 32u, 1, 256);
+                return;
+            }
             if (use_rp) {
                 E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
                 E.buf(m->dense_repack_buf, 0, 0);
@@ -4471,6 +4599,57 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
+            static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
+            static const int tf_min_l = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 4;
+            if (use_rp && m->has_neural_accel && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
+                // Deduplicate up to 3 input slots and convert to half + per-32-group sum concurrently.
+                uint32_t slot_map[3] = {0, 0, 0};
+                bool used_in[3] = {false, false, false};
+                for (auto &sg : segs) used_in[sg.second.first] = true;
+                uint32_t n_prep = 0;
+                uint32_t cols = pr.cols;
+                const bool old_bar = E.auto_barrier;
+                E.auto_barrier = false;
+                for (uint32_t k = 0; k < 3; k++) {
+                    if (!used_in[k] || !x[k].b) continue;
+                    int dup = -1;
+                    for (uint32_t j = 0; j < k; j++) {
+                        if (used_in[j] && x[j].b == x[k].b && x[j].off == x[k].off && x[j].ts == x[k].ts) { dup = (int)slot_map[j]; break; }
+                    }
+                    if (dup >= 0) { slot_map[k] = (uint32_t)dup; continue; }
+                    slot_map[k] = n_prep;
+                    uint32_t pp[4] = {cols, L, x[k].ts, 0u};
+                    E.use(@"mvsb_prep_xh");
+                    E.b(x[k].b, 0, x[k].off);
+                    E.buf(s->b_xh, (size_t)n_prep * 16u * 3072u * 2u, 1);
+                    E.b(s->b_xs, 2, (size_t)n_prep * 96u * 16u);
+                    E.bytes(pp, sizeof pp, 3);
+                    E.tgs2(cols / 32u, L, 32, false);
+                    n_prep++;
+                }
+                E.auto_barrier = old_bar;
+                if (old_bar) E.barrier();
+
+                PsegParams tp{};
+                tp.ntok = L; tp.cols = cols; tp.yts = (ep == 0) ? yts : H;
+                uint32_t row32 = 0;
+                for (auto &sg : segs) {
+                    const T &tt = *sg.first;
+                    tp.seg[tp.nseg++] = Seg{row32, (uint32_t)tt.rows(), slot_map[sg.second.first], sg.second.second, tt.rp_off};
+                    row32 += ((uint32_t)tt.rows() + 31u) / 32u * 32u;
+                }
+                id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
+                E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                E.buf(m->dense_repack_buf, 0, 0);
+                for (uint32_t k = 0; k < 3; k++) {
+                    uint32_t sk = k < n_prep ? k : 0u;
+                    E.buf(s->b_xh, (size_t)sk * 16u * 3072u * 2u, 1 + k);
+                    E.b(s->b_xs, 6 + k, (size_t)sk * 96u * 16u);
+                }
+                E.b(dst_y, 4); E.p(tp, 5);
+                E.tgs2(row32 / 32u, 1, 256);
+                return;
+            }
             if (use_rp) {
                 E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
                 E.buf(m->dense_repack_buf, 0, 0);
@@ -5836,9 +6015,13 @@ static void dmm_pre(Enc &E, const ink_session *s, std::initializer_list<DSeg> se
     pr.ntok = L; pr.cols = cols; pr.yts = yts; pr.ep = 0;
     for (int k = 0; k < 3; k++) pr.xts[k] = cols;
     const int tfm = rp_tf_mode();
-    NSString *kn = (tfm == 8)
-        ? (d->rp_fmt == 1 ? @"d_rp_tf8_q6" : (d->rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"))
-        : (d->rp_fmt == 1 ? @"d_rp_tf4_q6" : (d->rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"));
+    static const bool force_sg = getenv("INK_RP_SG") != nullptr;
+    const bool use_sg = force_sg || !E.m->has_neural_accel;
+    NSString *kn = use_sg
+        ? (d->rp_fmt == 1 ? @"d_rp_sg_q6" : (d->rp_fmt == 2 ? @"d_rp_sg_q4" : @"d_rp_sg_q8"))
+        : ((tfm == 8)
+            ? (d->rp_fmt == 1 ? @"d_rp_tf8_q6" : (d->rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"))
+            : (d->rp_fmt == 1 ? @"d_rp_tf4_q6" : (d->rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8")));
     E.use(kn);
     E.buf(d->rp_buf, 0, 0);
     for (int k = 0; k < 3; k++) {
@@ -5846,7 +6029,7 @@ static void dmm_pre(Enc &E, const ink_session *s, std::initializer_list<DSeg> se
         E.buf(s->d_xs, 0, 6 + k);
     }
     E.b(y, 4); E.p(pr, 5);
-    E.tgs2(row / 32u, 1u, 256u);
+    E.tgs2(row / 32u, 1u, use_sg ? 128u : 256u);
 }
 
 // Segmented matmul for DSpark / DFlash 2 over L tokens, supporting Q8_0, Q4_K, and Q6_K (including mixed segments).
@@ -5872,9 +6055,13 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
                 for (uint32_t k = 0; k < 3; k++) if (in_mask & (1u << k)) last_k = k;
                 if (tf_mode != 0 && d_xs) {
                     const uint32_t ng = cols >> 5;
-                    NSString *kn = (tf_mode == 4)
-                        ? (rp_fmt == 1 ? @"d_rp_tf4_q6" : (rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"))
-                        : (rp_fmt == 1 ? @"d_rp_tf8_q6" : (rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"));
+                    static const bool force_sg = getenv("INK_RP_SG") != nullptr;
+                    const bool use_sg = force_sg || !E.m->has_neural_accel;
+                    NSString *kn = use_sg
+                        ? (rp_fmt == 1 ? @"d_rp_sg_q6" : (rp_fmt == 2 ? @"d_rp_sg_q4" : @"d_rp_sg_q8"))
+                        : ((tf_mode == 4)
+                            ? (rp_fmt == 1 ? @"d_rp_tf4_q6" : (rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"))
+                            : (rp_fmt == 1 ? @"d_rp_tf8_q6" : (rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8")));
                     for (uint32_t tok0 = 0; tok0 < L; tok0 += 8u) {
                         uint32_t chunk = std::min(8u, L - tok0);
                         for (uint32_t k = 0; k < 3; k++) {
@@ -5896,7 +6083,7 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
                             E.buf(d_xs, (in_mask & (1u << k)) ? (size_t)k * ng * 8u * 4u : 0u, 6 + (int)k);
                         }
                         E.b(y, 4, (size_t)tok0 * yts); E.p(pr, 5);
-                        E.tgs2(row / 32u, 1u, 256u);
+                        E.tgs2(row / 32u, 1u, use_sg ? 128u : 256u);
                     }
                     return;
                 }
@@ -6056,44 +6243,64 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
         for (uint32_t t0 = 0; t0 < L; t0 += (uint32_t)PB) {
             const uint32_t sl = std::min<uint32_t>((uint32_t)PB, L - t0);
             const uint32_t spos = pos + t0;
-            // 1) inp_g = RMSNorm(fc(feat), enc.output_norm) into d_ctx[inp_g_off..]
+            const bool fused_kv = (sl <= 8u && d->rp_buf && d->rp_tile32 && s->d_xh && s->d_xs && rp_tf_mode() != 0 && !getenv("INK_D2_NO_FUSE"));
+            // 1) inp_g = RMSNorm(fc(feat), enc.output_norm) into d_ctx[inp_g_off..] (+ d_xh/d_xs when fused_kv)
             {
                 id<MTLBuffer> xf[3] = {src_feat, nil, nil};
                 const size_t xfo[3] = {(size_t)t0 * 4u * H, 0, 0};
                 const uint32_t xfts[3] = {4u * H, 4u * H, 4u * H};
-                // dmm writes directly to y at offset 0; when path != nullptr write to d_kvp then norm into d_ctx[inp_g_off]
-                if (path) {
-                    dmm(E, s, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_kvp, H, sl);
-                    E.use(@"d_norm");
-                    E.b(s->d_kvp, 0); E.b(s->d_ctx, 1, inp_g_off); E.buf(d->w, d->d2_enc_norm.off(), 2);
-                    E.tgs(sl, 192);
+                id<MTLBuffer> fc_out = path ? s->d_kvp : s->d_ctx;
+                dmm(E, s, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, fc_out, H, sl);
+                if (fused_kv) {
+                    E.use(@"d_norm_xh");
+                    E.b(fc_out, 0); E.b(s->d_ctx, 1, inp_g_off); E.buf(d->w, d->d2_enc_norm.off(), 2);
+                    E.b(s->d_xh, 3); E.b(s->d_xs, 4);
+                    E.tgs(sl, 256);
                 } else {
-                    dmm(E, s, {{&d->d2_fc, 0, 0}}, xf, xfo, xfts, s->d_ctx, H, sl);
                     E.use(@"d_norm");
-                    E.b(s->d_ctx, 0); E.b(s->d_ctx, 1); E.buf(d->w, d->d2_enc_norm.off(), 2);
+                    E.b(fc_out, 0); E.b(s->d_ctx, 1, inp_g_off); E.buf(d->w, d->d2_enc_norm.off(), 2);
                     E.tgs(sl, 192);
                 }
             }
             // 2) Project K/V for all 5 layers from inp_g (layers 0..2 then 3..4) and store into 5x2048 rings
-            id<MTLBuffer> xg[3] = {s->d_ctx, nil, nil};
-            const size_t xgo[3] = {inp_g_off, 0, 0};
-            const uint32_t xgts[3] = {H, H, H};
-            dmm(E, s, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
-                          {&d->L2[1].k, 0, 2048}, {&d->L2[1].v, 0, 3072},
-                          {&d->L2[2].k, 0, 4096}, {&d->L2[2].v, 0, 5120}}, xg, xgo, xgts, s->d_kvp, 6144, sl);
-            D2KvcParams kp0{{d->L2[0].k_norm.off(), d->L2[1].k_norm.off(), d->L2[2].k_norm.off()},
-                            spos, DRING, 0u, 6144u, d->d2_rope_theta, 0u};
-            E.use(@"d2_kctx_post");
-            E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp0, 4);
-            E.tgs3(8, 3, sl, 128);
+            if (fused_kv) {
+                dmm_pre(E, s, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
+                               {&d->L2[1].k, 0, 2048}, {&d->L2[1].v, 0, 3072},
+                               {&d->L2[2].k, 0, 4096}, {&d->L2[2].v, 0, 5120}}, s->d_kvp, 6144, sl);
+                D2KvcParams kp0{{d->L2[0].k_norm.off(), d->L2[1].k_norm.off(), d->L2[2].k_norm.off()},
+                                spos, DRING, 0u, 6144u, d->d2_rope_theta, 0u};
+                E.use(@"d2_kctx_post");
+                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp0, 4);
+                E.tgs3(8, 3, sl, 128);
 
-            dmm(E, s, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
-                          {&d->L2[4].k, 0, 2048}, {&d->L2[4].v, 0, 3072}}, xg, xgo, xgts, s->d_kvp, 4096, sl);
-            D2KvcParams kp1{{d->L2[3].k_norm.off(), d->L2[4].k_norm.off(), 0ull},
-                            spos, DRING, 3u, 4096u, d->d2_rope_theta, 0u};
-            E.use(@"d2_kctx_post");
-            E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp1, 4);
-            E.tgs3(8, 2, sl, 128);
+                dmm_pre(E, s, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
+                               {&d->L2[4].k, 0, 2048}, {&d->L2[4].v, 0, 3072}}, s->d_kvp, 4096, sl);
+                D2KvcParams kp1{{d->L2[3].k_norm.off(), d->L2[4].k_norm.off(), 0ull},
+                                spos, DRING, 3u, 4096u, d->d2_rope_theta, 0u};
+                E.use(@"d2_kctx_post");
+                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp1, 4);
+                E.tgs3(8, 2, sl, 128);
+            } else {
+                id<MTLBuffer> xg[3] = {s->d_ctx, nil, nil};
+                const size_t xgo[3] = {inp_g_off, 0, 0};
+                const uint32_t xgts[3] = {H, H, H};
+                dmm(E, s, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
+                              {&d->L2[1].k, 0, 2048}, {&d->L2[1].v, 0, 3072},
+                              {&d->L2[2].k, 0, 4096}, {&d->L2[2].v, 0, 5120}}, xg, xgo, xgts, s->d_kvp, 6144, sl);
+                D2KvcParams kp0{{d->L2[0].k_norm.off(), d->L2[1].k_norm.off(), d->L2[2].k_norm.off()},
+                                spos, DRING, 0u, 6144u, d->d2_rope_theta, 0u};
+                E.use(@"d2_kctx_post");
+                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp0, 4);
+                E.tgs3(8, 3, sl, 128);
+
+                dmm(E, s, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
+                              {&d->L2[4].k, 0, 2048}, {&d->L2[4].v, 0, 3072}}, xg, xgo, xgts, s->d_kvp, 4096, sl);
+                D2KvcParams kp1{{d->L2[3].k_norm.off(), d->L2[4].k_norm.off(), 0ull},
+                                spos, DRING, 3u, 4096u, d->d2_rope_theta, 0u};
+                E.use(@"d2_kctx_post");
+                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp1, 4);
+                E.tgs3(8, 2, sl, 128);
+            }
         }
         return;
     }

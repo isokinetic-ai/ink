@@ -1133,9 +1133,9 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     batch[0] = a->next;
     t_par[0] = -1;
     int nd = 0, from_lookup = 0, is_tree_step = 0;
-    const int allow_tree = j->sp.temperature <= 0.f && !j->gram && !getenv("INK_NO_TREE");
-    const int use_tree = g_drafter && allow_tree;
     const int use_gpu_stoch = is_gpu_stoch(j);
+    const int allow_tree = (j->sp.temperature <= 0.f || (use_gpu_stoch && getenv("INK_STOCH_TREE") != NULL)) && !j->gram && !getenv("INK_NO_TREE");
+    const int use_tree = g_drafter && allow_tree;
     const ink_sample_cfg scfg = use_gpu_stoch ? make_gpu_samp_cfg(j) : (ink_sample_cfg){0};
     const int use_suffix = !getenv("INK_NO_SUFFIX");
     int used_dspark_ratio = 0;
@@ -1391,7 +1391,10 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     }
 
     double ft0 = now_s();
-    int frc = is_tree_step ? ink_forward_tree(a->s, batch, t_par, 1 + nd, err, sizeof err)
+    int32_t tree_samp[16];
+    const int use_gpu_tree = is_tree_step && use_gpu_stoch;
+    int frc = use_gpu_tree ? ink_forward_tree_sample(a->s, batch, t_par, 1 + nd, &scfg, tree_samp, err, sizeof err)
+            : is_tree_step ? ink_forward_tree(a->s, batch, t_par, 1 + nd, err, sizeof err)
                            : ink_forward(a->s, batch, 1 + nd, err, sizeof err);
     if (frc) { slot_retire(a, -1, err); return; }
     double ft_ms = (now_s() - ft0) * 1e3;
@@ -1404,15 +1407,15 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     j->st.passes++;
     j->st.drafted += nd;
 
-    const float *bl = ink_batch_logits(a->s);
-    const int32_t *ba = ink_batch_argmax(a->s);
+    const float *bl = use_gpu_tree ? NULL : ink_batch_logits(a->s);
+    const int32_t *ba = use_gpu_tree ? tree_samp : ink_batch_argmax(a->s);
     int acc = 0, stopped = 0;
     int32_t pred = 0;
     if (is_tree_step) {
         int32_t path[16];
         path[0] = 0;
         int n_keep = 1, cur_node = 0;
-        pred = sample_or_accept(bl, &j->sp, a->gen, a->n_gen, -1, NULL, ba[0], NULL);
+        pred = use_gpu_tree ? tree_samp[0] : sample_or_accept(bl, &j->sp, a->gen, a->n_gen, -1, NULL, ba[0], NULL);
         for (;;) {
             int matched = -1;
             for (int c = 1; c <= nd; c++) {
@@ -1434,7 +1437,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             path[n_keep++] = matched;
             cur_node = matched;
             if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
-            pred = sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[cur_node], NULL);
+            pred = use_gpu_tree ? tree_samp[cur_node] : sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[cur_node], NULL);
         }
         j->st.accepted += acc;
         if (from_lookup) slot_observe_suffix(a, nd, acc);
