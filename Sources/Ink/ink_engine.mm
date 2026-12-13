@@ -3,11 +3,14 @@
 // are addressed by offset.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
 
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <math.h>
+#include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +19,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gguf.h"
@@ -25,6 +31,39 @@
 #if !__has_feature(objc_arc)
 #error "ink_engine.mm must be compiled with ARC (-fobjc-arc)"
 #endif
+
+@protocol InkAneClient <NSObject>
++ (id)sharedConnection;
+- (BOOL)compiledModelExistsFor:(id)model;
+- (BOOL)compileModel:(id)model options:(NSDictionary *)options qos:(unsigned int)qos error:(NSError **)error;
+- (BOOL)loadModel:(id)model options:(NSDictionary *)options qos:(unsigned int)qos error:(NSError **)error;
+- (BOOL)unloadModel:(id)model options:(NSDictionary *)options qos:(unsigned int)qos error:(NSError **)error;
+- (BOOL)evaluateWithModel:(id)model options:(NSDictionary *)options request:(id)request qos:(unsigned int)qos error:(NSError **)error;
+- (void)purgeCompiledModel:(id)model;
+@end
+@protocol InkAneModel <NSObject>
++ (id)modelAtURL:(NSURL *)url key:(NSString *)key;
+- (NSDictionary *)modelAttributes;
+@end
+@protocol InkAneSurface <NSObject>
++ (id)objectWithIOSurface:(IOSurfaceRef)surface;
+@end
+@protocol InkAneWaitEvent <NSObject>
++ (id)waitEventWithValue:(uint64_t)value sharedEvent:(id)event eventType:(uint64_t)type;
+@end
+@protocol InkAneSignalEvent <NSObject>
++ (id)signalEventWithValue:(uint64_t)value symbolIndex:(uint32_t)idx eventType:(int64_t)type sharedEvent:(id)event;
+@end
+@protocol InkAneSharedEvents <NSObject>
++ (id)sharedEventsWithSignalEvents:(NSArray *)signals waitEvents:(NSArray *)waits;
+@end
+@protocol InkAneRequest <NSObject>
++ (id)requestWithInputs:(NSArray *)inputs inputIndices:(NSArray *)inputIndices
+                outputs:(NSArray *)outputs outputIndices:(NSArray *)outputIndices
+          weightsBuffer:(id)weightsBuffer perfStats:(id)perfStats
+         procedureIndex:(NSNumber *)procedureIndex sharedEvents:(id)sharedEvents transactionHandle:(id)transactionHandle;
+- (void)setCompletionHandler:(void (^)(BOOL, NSError *))handler;
+@end
 
 static const char *kKernelSource =
 #include "ink_kernels_metal.h"
@@ -217,6 +256,225 @@ struct D2Layer {
 
 }  // namespace
 
+// Persistent 4-thread F_NOCACHE pread pool for zero-bloat direct-to-Shared-MTLBuffer expert streaming.
+struct SsdPool {
+    struct Piece { int fd; uint8_t *dst; uint64_t off; size_t len; };
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::vector<Piece> pieces;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<size_t> remaining{0};
+    std::atomic<size_t> active_workers{0};
+    std::atomic<bool> failed{false};
+    std::atomic<uint64_t> done_val{0};
+    bool stop = false;
+    bool busy = false;
+    uint64_t gen = 0;
+    id<MTLSharedEvent> signal_ev = nil;
+    uint64_t signal_val = 0;
+    std::atomic<uint32_t> *spin_rel = nullptr;
+    id<MTLSharedEvent> wait_gpu_ev = nil;
+    uint64_t wait_gpu_val = 0;
+    std::atomic<bool> gpu_ready{true};
+    double batch_t0 = 0.0;
+    double total_io_s = 0.0;
+    uint64_t total_batches = 0;
+
+    static double mono_s() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return ts.tv_sec + ts.tv_nsec * 1e-9;
+    }
+
+    explicit SsdPool(int nthreads = 4) {
+        workers.reserve((size_t)nthreads);
+        for (int t = 0; t < nthreads; t++) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+    }
+    ~SsdPool() {
+        wait_idle();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto &w : workers) if (w.joinable()) w.join();
+    }
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return !busy; });
+    }
+    void wait_val(uint64_t v) {
+        if (v == 0 || done_val.load(std::memory_order_acquire) >= v) return;
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return !busy || done_val.load(std::memory_order_acquire) >= v; });
+    }
+    void submit(std::vector<Piece> &&job, id<MTLSharedEvent> sig_ev, uint64_t sig_val,
+                id<MTLSharedEvent> wgpu_ev, uint64_t wgpu_val, std::atomic<uint32_t> *spin_ptr = nullptr) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return !busy; });
+        pieces = std::move(job);
+        next_idx.store(0, std::memory_order_relaxed);
+        remaining.store(pieces.size(), std::memory_order_relaxed);
+        active_workers.store(workers.size(), std::memory_order_relaxed);
+        failed.store(false, std::memory_order_relaxed);
+        signal_ev = sig_ev;
+        signal_val = sig_val;
+        spin_rel = spin_ptr;
+        wait_gpu_ev = wgpu_ev;
+        wait_gpu_val = wgpu_val;
+        gpu_ready.store(!(wgpu_ev && wgpu_val > 0 && wgpu_ev.signaledValue < wgpu_val), std::memory_order_release);
+        busy = true;
+        batch_t0 = mono_s();
+        total_batches++;
+        gen++;
+        lk.unlock();
+        cv_work.notify_all();
+    }
+    void worker_loop() {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&]() { return stop || (busy && gen != seen_gen); });
+                if (stop) return;
+                seen_gen = gen;
+            }
+            if (!gpu_ready.load(std::memory_order_acquire)) {
+                while (wait_gpu_ev && wait_gpu_ev.signaledValue < wait_gpu_val) usleep(50);
+                gpu_ready.store(true, std::memory_order_release);
+            }
+            const size_t n = pieces.size();
+            for (;;) {
+                size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (k >= n) break;
+                const Piece &p = pieces[k];
+                uint8_t *dst = p.dst;
+                uint64_t off = p.off;
+                size_t rem = p.len;
+                while (rem > 0) {
+                    ssize_t r = pread(p.fd, dst, rem, (off_t)off);
+                    if (r <= 0) { failed.store(true, std::memory_order_relaxed); break; }
+                    dst += r; off += (uint64_t)r; rem -= (size_t)r;
+                }
+                if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (signal_ev && signal_val > 0) signal_ev.signaledValue = signal_val;
+                    if (spin_rel && signal_val > 0) spin_rel->store((uint32_t)signal_val, std::memory_order_release);
+                    done_val.store(signal_val, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        total_io_s += mono_s() - batch_t0;
+                    }
+                    cv_done.notify_all();
+                }
+            }
+            if (active_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    busy = false;
+                }
+                cv_done.notify_all();
+            }
+        }
+    }
+};
+
+// O(1) scan-resistant Adaptive Replacement Cache (ARC: T1/T2 + ghost lists B1/B2) per expert cache pool.
+struct ArcPool {
+    struct DList { int32_t head = -1, tail = -1; uint32_t count = 0; };
+    uint32_t cap = 0, target_t1 = 0;
+    std::vector<uint8_t> s_list, s_scan, g_list;
+    std::vector<uint16_t> s_key, g_key;
+    std::vector<int32_t> s_prev, s_next, g_prev, g_next;
+    std::vector<uint32_t> free_slots, free_ghosts;
+    int32_t ghost_of[N_LAYERS * 128];
+    DList t1, t2, b1, b2;
+
+    void init(uint32_t slots) {
+        cap = slots; target_t1 = 0;
+        t1 = t2 = b1 = b2 = DList{};
+        s_list.assign(slots, 0); s_scan.assign(slots, 0); s_key.assign(slots, 0xFFFFu);
+        s_prev.assign(slots, -1); s_next.assign(slots, -1);
+        g_list.assign(slots, 0); g_key.assign(slots, 0xFFFFu);
+        g_prev.assign(slots, -1); g_next.assign(slots, -1);
+        free_slots.resize(slots);
+        free_ghosts.resize(slots);
+        for (uint32_t i = 0; i < slots; i++) { free_slots[i] = slots - 1u - i; free_ghosts[i] = slots - 1u - i; }
+        for (int i = 0; i < N_LAYERS * 128; i++) ghost_of[i] = -1;
+    }
+    static void unlink(DList &L, std::vector<int32_t> &pr, std::vector<int32_t> &nx, int32_t n) {
+        int32_t p = pr[n], q = nx[n];
+        if (p >= 0) nx[p] = q; else L.head = q;
+        if (q >= 0) pr[q] = p; else L.tail = p;
+        pr[n] = nx[n] = -1;
+        L.count--;
+    }
+    static void append(DList &L, std::vector<int32_t> &pr, std::vector<int32_t> &nx, int32_t n) {
+        pr[n] = L.tail; nx[n] = -1;
+        if (L.tail >= 0) nx[L.tail] = n; else L.head = n;
+        L.tail = n;
+        L.count++;
+    }
+    static void prepend(DList &L, std::vector<int32_t> &pr, std::vector<int32_t> &nx, int32_t n) {
+        pr[n] = -1; nx[n] = L.head;
+        if (L.head >= 0) pr[L.head] = n; else L.tail = n;
+        L.head = n;
+        L.count++;
+    }
+    void drop_ghost(int32_t g) {
+        uint8_t wl = g_list[g];
+        if (wl == 1) unlink(b1, g_prev, g_next, g);
+        else if (wl == 2) unlink(b2, g_prev, g_next, g);
+        if (g_key[g] < N_LAYERS * 128) ghost_of[g_key[g]] = -1;
+        g_list[g] = 0; g_key[g] = 0xFFFFu;
+        free_ghosts.push_back((uint32_t)g);
+    }
+    void add_ghost(uint16_t key, uint8_t wl) {
+        if (cap == 0 || key >= N_LAYERS * 128) return;
+        if (ghost_of[key] >= 0) drop_ghost(ghost_of[key]);
+        if (free_ghosts.empty()) {
+            DList &victim_list = (wl == 1) ? (b1.count ? b1 : b2) : (b2.count ? b2 : b1);
+            if (victim_list.head >= 0) drop_ghost(victim_list.head);
+        }
+        if (free_ghosts.empty()) return;
+        uint32_t g = free_ghosts.back(); free_ghosts.pop_back();
+        g_list[g] = wl; g_key[g] = key; ghost_of[key] = (int32_t)g;
+        append(wl == 1 ? b1 : b2, g_prev, g_next, (int32_t)g);
+    }
+    void touch(uint32_t slot, bool is_scan) {
+        if (is_scan || slot >= cap) return;
+        uint8_t cur = s_list[slot];
+        if (cur == 1) unlink(t1, s_prev, s_next, (int32_t)slot);
+        else if (cur == 2) unlink(t2, s_prev, s_next, (int32_t)slot);
+        else return;
+        s_list[slot] = 2; s_scan[slot] = 0;
+        append(t2, s_prev, s_next, (int32_t)slot);
+    }
+    void remove_slot(uint32_t slot, bool record_ghost) {
+        uint8_t cur = s_list[slot];
+        uint16_t k = s_key[slot];
+        uint8_t sc = s_scan[slot];
+        if (cur == 1) unlink(t1, s_prev, s_next, (int32_t)slot);
+        else if (cur == 2) unlink(t2, s_prev, s_next, (int32_t)slot);
+        if (record_ghost && !sc && k < N_LAYERS * 128 && (cur == 1 || cur == 2)) add_ghost(k, cur);
+        s_list[slot] = 0; s_scan[slot] = 0; s_key[slot] = 0xFFFFu;
+    }
+    void insert_slot(uint32_t slot, uint16_t key, bool to_t2, bool is_scan) {
+        s_key[slot] = key;
+        s_scan[slot] = is_scan ? 1u : 0u;
+        if (to_t2) {
+            s_list[slot] = 2;
+            append(t2, s_prev, s_next, (int32_t)slot);
+        } else {
+            s_list[slot] = 1;
+            if (is_scan) prepend(t1, s_prev, s_next, (int32_t)slot);
+            else append(t1, s_prev, s_next, (int32_t)slot);
+        }
+    }
+};
+
 struct ink_model {
     gguf_file f;
     uint64_t model_hash = 0;
@@ -246,15 +504,36 @@ struct ink_model {
     size_t repack_size = 0;
     id<MTLBuffer> repack_buf = nil;
     id<MTLBuffer> dense_repack_buf = nil;
+    id<MTLBuffer> pinned_moe_buf = nil;  // pinned MoE experts in streaming mode (separate from weights to stay <= maxBufferLength)
     id<MTLBuffer> lm_q2_buf = nil;      // optional 2-bit/blk32 lm_head shortlist screen (138 MiB, lazy-built for greedy)
+    int embd_fd = -1;                   // cached-I/O fd for on-demand token_embd & lm_head candidate streaming
+    int lm_nocache_fd = -1;             // F_NOCACHE fd for chunked full lm_head streaming (eval / stochastic)
+    bool stream_embd = false;           // true: token_embd omitted from weights and staged per pass
+    bool stream_lm_head = false;        // true: lm_head omitted from weights; shortlist evals candidates via pread
+    uint64_t embd_file_off = 0, embd_row_bytes = 0, pinned_moe_bytes = 0;
+    uint64_t lm_head_file_off = 0, lm_head_row_bytes = 0;
     id<MTLIOFileHandle> io_file = nil;
     id<MTLIOCommandQueue> io_queue = nil;
+    int io_fd = -1;                     // F_NOCACHE fd for SsdPool 4-thread pread streaming
+    SsdPool *ssd_pool = nullptr;
+    id<MTLComputePipelineState> spin_pso = nil; // 1-thread GPU keep-awake spin kernel (prevents DVFS clock drops on SSD wait)
+    id<MTLBuffer> spin_buf = nil;       // Shared 256B release counter + diagnostics for spin_pso
+    ArcPool arc[2];
+    int cache_policy = 2;               // 0 = lru, 1 = lfu, 2 = arc (default)
     id<MTLBuffer> cache_buf = nil;
+    id<MTLBuffer> cache_buf_lg = nil;   // optional 2nd pool for larger experts (e.g. IQ4_NL vs Q2_0) to avoid 35% slot waste
+    id<MTLBuffer> gpu_slot_of = nil;    // [N_LAYERS][128] int32 GPU mirror of local pool slot for zero-sync speculative streaming
     id<MTLSharedEvent> io_ev = nil;
     id<MTLSharedEvent> gpu_ev = nil;
     uint64_t io_ev_val = 0, gpu_ev_val = 0;
-    uint64_t dn_off = 0, slot_stride = 0, resident_bytes = 0;
+    uint64_t dn_off = 0, slot_stride = 0, resident_bytes = 0, cache_bytes_total = 0;
     uint32_t cache_slots = 0, n_pinned_layers = N_LAYERS;
+    bool dual_cache = false;
+    uint8_t layer_pool[N_LAYERS] = {0};
+    uint64_t pool_stride[2] = {0, 0};
+    uint32_t pool_base[2] = {0, 0}, pool_slots[2] = {0, 0};
+    id<MTLBuffer> cache_buf_for(int layer) const { return (dual_cache && layer_pool[layer]) ? cache_buf_lg : cache_buf; }
+    uint64_t cache_stride_for(int layer) const { return dual_cache ? pool_stride[layer_pool[layer]] : slot_stride; }
     uint64_t sidecar_layer_off[N_LAYERS] = {0}, sidecar_stride[N_LAYERS] = {0}, sidecar_blob[N_LAYERS] = {0};
     struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; uint64_t gpu_done; };
     int32_t slot_of[N_LAYERS][128];
@@ -263,6 +542,20 @@ struct ink_model {
     uint64_t lru_clock = 0, pin_gen = 0, freq_ops = 0;
     uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0;
 };
+
+struct AneWSeg { uint64_t w_off; uint32_t row0; uint32_t rows; };
+struct AneQuantWP {
+    AneWSeg seg[8];
+    uint32_t nseg;
+    uint32_t cols;
+    uint32_t w_stride_h;
+    uint32_t pad0;
+    uint32_t total_rows;
+    uint32_t pad1;
+};
+struct AneQuantXP { uint32_t L; uint32_t N; uint32_t K; uint32_t x_ts; uint32_t x_stride_h; uint32_t pad; };
+struct AneScatterP { uint32_t M; uint32_t L; uint32_t y_stride_h; uint32_t y_ts; uint32_t mode; uint32_t pad; };
+struct AneDenseCtx;
 
 struct ink_session {
     ink_model *m;
@@ -279,13 +572,20 @@ struct ink_session {
     id<MTLBuffer> b_tokens, b_hb[4], b_slots, b_mixed, b_msgs, b_xin, b_low, b_proj, b_qn, b_rel, b_o, b_resid, b_y;
     id<MTLBuffer> b_router, b_ids, b_wts, b_counts, b_lists, b_active, b_act, b_z, b_logits, b_rinv, b_att;
     id<MTLBuffer> b_xh = nil, b_xs = nil;      // batched dense half activations [3][16][3072] + 32-group sums [3][96][16]
+    id<MTLBuffer> embd_tmp = nil, embd_seq = nil; // on-demand streamed token_embd staging + [0..cap-1] indices
+    uint32_t embd_tmp_cap = 0;
+    id<MTLBuffer> spec_grids = nil, spec_miss = nil, spec_hits = nil; // zero-sync speculative streaming scratch
+    id<MTLBuffer> spec_hit_active = nil, spec_miss_active = nil;      // hit-overlap active expert lists [129]
     id<MTLBuffer> lm_part, argmax_tok;         // GPU-side argmax partials & output tokens [MAXB]
+    id<MTLBuffer> lm_cand_buf = nil, lm_x_shared = nil; // Shared shortlist candidates + hidden rows for streamed lm_head
+    std::vector<uint8_t> lm_row_scratch;       // host scratch for streamed lm_head candidate rows
     bool greedy_only = false;                  // skip softcap + logit writes inside ink_generate
     id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
     // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
     id<MTLBuffer> p_tokens, p_hb[4], p_slots, p_mixed, p_msgs, p_xin, p_low, p_proj, p_qn, p_rel, p_o, p_a, p_resid, p_y;
     id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh, p_dfeat;
     size_t p_cap = 0;
+    AneDenseCtx *ane = nullptr;                // transient ANE dense prefill context (released after ink_prefill)
     int last_L = 0, last_pos = 0;
     bool last_is_tree = false, last_sampled_gpu = false;
     int pending_rb_keep = 0, pending_rb_L = 0; // deferred GPU-side conv rollback
@@ -473,12 +773,13 @@ static NSString *pf_gemm(const ink_model *m, NSString *name) {
     return name;
 }
 
-static int select_kv_fmt() {
+static int select_kv_fmt(bool prefer_q4 = false) {
     const char *v = getenv("INK_KV");
     if (v && !strcmp(v, "f32")) return KV_F32;
     if (v && !strcmp(v, "f16")) return KV_F16;
+    if (v && !strcmp(v, "q8")) return KV_Q8;
     if (v && !strcmp(v, "q4")) return KV_Q4;
-    return KV_Q8;
+    return prefer_q4 ? KV_Q4 : KV_Q8;
 }
 static NSString *k_kv(NSString *base, int fmt) {
     if (fmt == KV_F32) return base;
@@ -518,11 +819,14 @@ static NSString *k_gate_up_b(uint32_t type, bool rp = false) {
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
 static NSString *k_gate_up_pf(const ink_model *m, uint32_t type, bool rp = false) {
-    if (rp && type == GGUF_TYPE_IQ2_XXS) {
-        int mode = pf_mode(m);
-        if (mode == 2) return @"pf_gate_up_iq2_xxs_rp_fast";
-        if (mode == 1) return @"pf_gate_up_iq2_xxs_rp";
-        return @"pf_gate_up_iq2_xxs_rp_f32";
+    if (rp) {
+        if (type == GGUF_TYPE_IQ2_XXS) {
+            int mode = pf_mode(m);
+            if (mode == 2) return @"pf_gate_up_iq2_xxs_rp_fast";
+            if (mode == 1) return @"pf_gate_up_iq2_xxs_rp";
+            return @"pf_gate_up_iq2_xxs_rp_f32";
+        }
+        return pf_gemm(m, @"pf_gate_up_q4_K_rp");
     }
     return pf_gemm(m, type == GGUF_TYPE_IQ2_XXS ? @"pf_gate_up_iq2_xxs" : @"pf_gate_up");
 }
@@ -546,7 +850,12 @@ static NSString *k_down_b(uint32_t type, bool rp = false) {
     if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b";
     return @"moe_down_b";
 }
-static NSString *k_down_pf(const ink_model *m, uint32_t type) {
+static NSString *k_down_pf(const ink_model *m, uint32_t type, bool rp = false) {
+    if (rp) {
+        if (type == GGUF_TYPE_Q2_0) return pf_gemm(m, @"pf_down_q2_0_rp");
+        if (type == GGUF_TYPE_IQ4_NL) return pf_gemm(m, @"pf_down_iq4_nl_rp");
+        return pf_gemm(m, @"pf_down_q5_0_rp");
+    }
     if (type == GGUF_TYPE_Q2_0) return pf_gemm(m, @"pf_down_q2_0");
     if (type == GGUF_TYPE_IQ4_NL) return pf_gemm(m, @"pf_down_iq4_nl");
     return pf_gemm(m, @"pf_down");
@@ -597,8 +906,11 @@ static void init_mtl4(ink_model *m) {
         if (m->weights) [rset addAllocation:m->weights];
         if (m->dense_repack_buf) [rset addAllocation:m->dense_repack_buf];
         if (m->repack_buf) [rset addAllocation:m->repack_buf];
+        if (m->pinned_moe_buf) [rset addAllocation:m->pinned_moe_buf];
         if (m->lm_q2_buf) [rset addAllocation:m->lm_q2_buf];
         if (m->cache_buf) [rset addAllocation:m->cache_buf];
+        if (m->cache_buf_lg) [rset addAllocation:m->cache_buf_lg];
+        if (m->gpu_slot_of) [rset addAllocation:m->gpu_slot_of];
         [rset commit];
         [q4 addResidencySet:rset];
         m->q4 = q4; m->alloc4[0] = al0; m->alloc4[1] = al1; m->cb4[0] = cb0; m->cb4[1] = cb1;
@@ -632,15 +944,23 @@ static bool pwrite_all(int fd, const void *src, size_t len, uint64_t off) {
     return true;
 }
 
-static void collect_dense_tensors(ink_model *m, std::vector<T *> &out) {
+static void collect_dense_tensors(ink_model *m, std::vector<T *> &out, bool skip_embd = false,
+                                  bool skip_repack_dense = false, bool skip_lm_head = false) {
     auto add = [&](T &x) { if (x.t) out.push_back(&x); };
-    add(m->embd); add(m->embd_norm); add(m->out_res_query); add(m->out_norm); add(m->lm_head);
+    auto add_d = [&](T &x) {
+        if (!x.t) return;
+        if (skip_repack_dense && x.t->type == GGUF_TYPE_Q8_0) return;
+        out.push_back(&x);
+    };
+    if (!skip_embd) add(m->embd);
+    add(m->embd_norm); add(m->out_res_query); add(m->out_norm);
+    if (!skip_lm_head) add(m->lm_head);
     for (int i = 0; i < N_LAYERS; i++) {
         Layer &l = m->L[i];
         add(l.attn_res_query); add(l.attn_norm); add(l.q_inp_norm); add(l.k_inp_norm); add(l.v_inp_norm);
-        add(l.q); add(l.k); add(l.v); add(l.rel); add(l.gate); add(l.sink);
-        add(l.k_conv); add(l.v_conv); add(l.k_conv_proj); add(l.v_conv_proj);
-        add(l.q_clip); add(l.rel_clip); add(l.rel_bias); add(l.out); add(l.attn_post_conv);
+        add_d(l.q); add_d(l.k); add_d(l.v); add_d(l.rel); add_d(l.gate); add_d(l.sink);
+        add(l.k_conv); add(l.v_conv); add_d(l.k_conv_proj); add_d(l.v_conv_proj);
+        add(l.q_clip); add(l.rel_clip); add(l.rel_bias); add_d(l.out); add(l.attn_post_conv);
         add(l.ffn_res_query); add(l.ffn_norm); add(l.router); add(l.router_bias); add(l.ffn_post_conv);
         add(l.loop_msg_query);
         for (int c = 0; c < 4; c++) { add(l.ctrl_down[c]); add(l.ctrl_gain[c]); add(l.ctrl_forget[c]); }
@@ -649,87 +969,295 @@ static void collect_dense_tensors(ink_model *m, std::vector<T *> &out) {
 
 static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt);
 static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, size_t errlen);
+static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off);
 
-static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, uint64_t extra_dense_ram, char *err, size_t errlen) {
+static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, int dense_bits,
+                            const char *sc_opt, bool no_sidecar, bool auto_pack, char *err, size_t errlen) {
+    // Probe optional sidecar (.inkx): supports INKX0002 (repacked dense + 16 KB-aligned repacked MoE)
+    // and legacy INKX0001 (16 KB-aligned raw MoE).
+    std::string sc_path = (sc_opt && sc_opt[0]) ? std::string(sc_opt) : (std::string(path) + ".inkx");
+    bool has_inkx2 = false, has_inkx1 = false;
+    Inkx2Header hdr2{};
+    InkxHeader hdr1{};
+    auto probe_sidecar = [&]() {
+        has_inkx2 = has_inkx1 = false;
+        if (no_sidecar) return;
+        int sfd = open(sc_path.c_str(), O_RDONLY);
+        if (sfd < 0) return;
+        if (pread_all(sfd, &hdr2, sizeof hdr2, 0) &&
+            memcmp(hdr2.magic, "INKX0002", 8) == 0 && hdr2.gguf_size == m->f.size) {
+            has_inkx2 = true;
+        } else if (pread_all(sfd, &hdr1, sizeof hdr1, 0) &&
+                   memcmp(hdr1.magic, "INKX0001", 8) == 0 && hdr1.gguf_size == m->f.size) {
+            has_inkx1 = true;
+        }
+        close(sfd);
+    };
+    probe_sidecar();
+    if (auto_pack && !no_sidecar) {
+        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+        bool matched = has_inkx2 && (dense_bits == 0 || (hdr2.dense_fmt <= 2 ? hdr2.dense_fmt : 0u) == wfmt);
+        if (!matched) {
+            int pack_bits = dense_bits > 0 ? dense_bits : 8;
+            if (ink_pack_sidecar_ex(path, sc_path.c_str(), pack_bits, err, errlen) != 0) return false;
+            probe_sidecar();
+        }
+    }
+
+    // Decide whether repacked dense attention replaces raw Q8_0 dense tensors in m->weights.
+    bool use_repack_dense = false;
+    bool dense_from_inkx2 = false;
+    uint32_t rp_dense_fmt = 0;
+    if (has_inkx2 && dense_bits >= 0) {
+        uint32_t hfmt = hdr2.dense_fmt <= 2 ? hdr2.dense_fmt : 0u;
+        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+        use_repack_dense = true;
+        if (dense_bits == 0 || hfmt == wfmt) { rp_dense_fmt = hfmt; dense_from_inkx2 = true; }
+        else { rp_dense_fmt = wfmt; dense_from_inkx2 = false; }
+    } else if (dense_bits > 0) {
+        use_repack_dense = true;
+        rp_dense_fmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+    }
+    const bool use_stream_embd = (getenv("INK_NO_STREAM_EMBD") == nullptr);
+    const bool ok_lm_stream = (m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0) &&
+                              ((size_t)m->lm_head.rows() % 4 == 0) && ((size_t)m->lm_head.cols() % 256 == 0);
+    const bool use_stream_lm = ok_lm_stream && !getenv("INK_NO_STREAM_LM") && !getenv("INK_NO_LM_SHORTLIST");
+
     std::vector<T *> res;
-    collect_dense_tensors(m, res);
-    uint64_t dense_bytes = extra_dense_ram;
-    for (T *tp : res) dense_bytes = align_up(dense_bytes + tp->t->size, 64);
+    collect_dense_tensors(m, res, use_stream_embd, use_repack_dense, use_stream_lm);
+    uint64_t dense_weights_bytes = 0;
+    for (T *tp : res) dense_weights_bytes = align_up(dense_weights_bytes + tp->t->size, 64);
+    dense_weights_bytes = align_up(dense_weights_bytes, 4096);
+    uint64_t dense_rp_bytes = use_repack_dense ? dense_repack_total_bytes(m, rp_dense_fmt) : 0;
+    uint64_t dense_bytes = dense_weights_bytes + dense_rp_bytes;
 
     uint64_t gu_max = 0, dn_max = 0;
     uint64_t layer_exp_bytes[N_LAYERS];
+    uint64_t layer_pinned_stride[N_LAYERS];
+    uint64_t layer_pinned_dn_off[N_LAYERS];
+    uint64_t layer_dn_bytes[N_LAYERS];
     for (int i = 0; i < N_LAYERS; i++) {
-        uint64_t gu = m->L[i].gate_up.row_bytes() * m->L[i].gate_up.rows();
-        uint64_t dn = m->L[i].down.row_bytes() * m->L[i].down.rows();
+        uint64_t gu = has_inkx2 ? hdr2.gu_bytes[i] : (m->L[i].gate_up.row_bytes() * m->L[i].gate_up.rows());
+        uint64_t dn = has_inkx2 ? hdr2.dn_bytes[i] : (m->L[i].down.row_bytes() * m->L[i].down.rows());
+        layer_dn_bytes[i] = dn;
         gu_max = std::max(gu_max, gu);
         dn_max = std::max(dn_max, dn);
-        layer_exp_bytes[i] = m->L[i].gate_up.t->size + m->L[i].down.t->size;
+        if (has_inkx2) {
+            layer_pinned_dn_off[i] = align_up(gu, 64);
+            layer_pinned_stride[i] = align_up(layer_pinned_dn_off[i] + dn, 64);
+            layer_exp_bytes[i] = 128ull * layer_pinned_stride[i];
+        } else {
+            layer_pinned_dn_off[i] = 0;
+            layer_pinned_stride[i] = 0;
+            layer_exp_bytes[i] = align_up(m->L[i].gate_up.t->size, 64) + align_up(m->L[i].down.t->size, 64);
+        }
     }
-    m->dn_off = align_up(gu_max, 4096);
+    m->dn_off = has_inkx2 ? hdr2.dn_off : align_up(gu_max, 4096);
     m->slot_stride = align_up(m->dn_off + dn_max, 4096);
     const uint64_t min_cache = 128ull * m->slot_stride;
+    const uint64_t max_buf = (uint64_t)m->dev.maxBufferLength;
+    const uint64_t max_pinned_moe_buf = max_buf > (32ull << 20) ? (max_buf - (32ull << 20)) : max_buf;
 
     // Decide per-layer pinning: always prioritize core loop (6..17, 3 visits/tok = 75% of MoE work),
-    // then smaller prelude/coda layers if RAM budget permits.
+    // sorted smallest-first so tight RAM budgets maximize pinned core visits, then smaller outer layers.
     for (int i = 0; i < N_LAYERS; i++) m->L[i].pinned = false;
     uint64_t cache_budget = 0;
     if (cache_mb > 0) {
-        for (int i = LOOP_START; i < LOOP_END; i++) m->L[i].pinned = true;
+        uint64_t pb = 0;
+        std::vector<int> core;
+        for (int i = LOOP_START; i < LOOP_END; i++) core.push_back(i);
+        std::stable_sort(core.begin(), core.end(), [&](int a, int b) { return layer_exp_bytes[a] < layer_exp_bytes[b]; });
+        for (int i : core) {
+            if (pb + layer_exp_bytes[i] <= max_pinned_moe_buf) { m->L[i].pinned = true; pb += layer_exp_bytes[i]; }
+        }
         cache_budget = std::max<uint64_t>((uint64_t)cache_mb << 20, min_cache);
     } else {
         const uint64_t budget = (uint64_t)ram_mb << 20;
-        const uint64_t kv_headroom = 384ull << 20;
+        const bool want_lm_sl = !getenv("INK_NO_LM_SHORTLIST") &&
+            (m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0);
+        const uint64_t sl_reserve = want_lm_sl ? (144ull << 20) : 0ull;
+        const uint64_t kv_headroom = ((ram_mb <= 2560) ? (224ull << 20) : (ram_mb <= 5400) ? (256ull << 20) : (384ull << 20)) + sl_reserve;
         uint64_t avail = budget > dense_bytes + kv_headroom ? budget - dense_bytes - kv_headroom : min_cache;
         uint64_t total_exp = 0;
         for (int i = 0; i < N_LAYERS; i++) total_exp += layer_exp_bytes[i];
-        if (avail >= total_exp) {
+        if (avail >= total_exp && m->f.size <= max_buf) {
             for (int i = 0; i < N_LAYERS; i++) m->L[i].pinned = true;
-            return true;   // everything fits in RAM, fall back to zero-copy mmap
+            return true;   // everything fits in RAM and within maxBufferLength, fall back to zero-copy mmap
         }
         std::vector<int> order;
         for (int i = LOOP_START; i < LOOP_END; i++) order.push_back(i);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return layer_exp_bytes[a] < layer_exp_bytes[b]; });
         std::vector<int> outer;
         for (int i = 0; i < LOOP_START; i++) outer.push_back(i);
         for (int i = LOOP_END; i < N_LAYERS; i++) outer.push_back(i);
         std::stable_sort(outer.begin(), outer.end(), [&](int a, int b) { return layer_exp_bytes[a] < layer_exp_bytes[b]; });
         order.insert(order.end(), outer.begin(), outer.end());
 
-        // Keep at least min_cache (128 slots) for streamed layers, and once core is pinned leave ~1 GB
-        // (or 40% of remaining outer bytes) for the LRU cache before pinning additional outer layers.
+        // Keep at least min_cache (128 slots) for streamed layers, and once core is pinned leave ~1.5 GB
+        // for the LRU cache before pinning additional outer layers. Also stay within maxBufferLength.
+        // On tight-RAM Macs (<= 4600 MiB, e.g. 8 GB MacBook Neo), a unified LFU+LRU cache with zero-sync
+        // speculative streaming outperforms whole-layer pinning (5x faster open, 40% less SSD I/O, >95% hit rate).
+        const int max_pin_env = getenv("INK_MAX_PIN") ? atoi(getenv("INK_MAX_PIN"))
+                                : ((ram_mb <= 4600 && !getenv("INK_NO_SPEC_STREAM")) ? 0 : -1);
+        int n_pinned_so_far = 0;
         uint64_t pinned_bytes = 0;
         for (int idx = 0; idx < (int)order.size(); idx++) {
+            if (max_pin_env >= 0 && n_pinned_so_far >= max_pin_env) break;
             int i = order[idx];
             bool is_core = i >= LOOP_START && i < LOOP_END;
             uint64_t reserve = is_core ? min_cache : std::max<uint64_t>(min_cache, 1536ull << 20);
-            if (pinned_bytes + layer_exp_bytes[i] + reserve <= avail) {
+            if (pinned_bytes + layer_exp_bytes[i] + reserve <= avail &&
+                pinned_bytes + layer_exp_bytes[i] <= max_pinned_moe_buf) {
                 m->L[i].pinned = true;
                 pinned_bytes += layer_exp_bytes[i];
+                n_pinned_so_far++;
             }
         }
         cache_budget = avail > pinned_bytes ? std::max<uint64_t>(avail - pinned_bytes, min_cache) : min_cache;
+        cache_budget = std::min<uint64_t>(cache_budget, max_pinned_moe_buf);
     }
 
     uint32_t n_streamed = 0;
-    for (int i = 0; i < N_LAYERS; i++) {
-        if (m->L[i].pinned) { res.push_back(&m->L[i].gate_up); res.push_back(&m->L[i].down); }
-        else n_streamed++;
-    }
-    if (n_streamed == 0) return true;
+    for (int i = 0; i < N_LAYERS; i++) if (!m->L[i].pinned) n_streamed++;
+    if (n_streamed == 0 && m->f.size <= max_buf) return true;
     m->n_pinned_layers = N_LAYERS - n_streamed;
     m->streaming = true;
-    m->cache_slots = (uint32_t)std::min<uint64_t>(std::max<uint64_t>(128, cache_budget / m->slot_stride),
-                                                  (uint64_t)n_streamed * 128);
+    // Check if streamed layers have significantly different expert sizes (e.g. IQ2_M: Q2_0 2.03 MiB vs IQ4_NL 2.74 MiB).
+    // Splitting into two tightly sized cache pools adds ~29% more cached experts in the exact same RAM.
+    uint64_t min_ss = UINT64_MAX, max_ss = 0;
+    uint64_t layer_ss[N_LAYERS] = {0};
+    for (int i = 0; i < N_LAYERS; i++) {
+        if (m->L[i].pinned) continue;
+        layer_ss[i] = align_up(m->dn_off + layer_dn_bytes[i], 4096);
+        min_ss = std::min(min_ss, layer_ss[i]);
+        max_ss = std::max(max_ss, layer_ss[i]);
+    }
+    if (n_streamed > 0 && min_ss < UINT64_MAX && max_ss > min_ss + (min_ss >> 3)) {
+        m->dual_cache = true;
+        m->pool_stride[0] = min_ss;
+        m->pool_stride[1] = max_ss;
+        uint32_t n_l[2] = {0, 0}, n_vis[2] = {0, 0};
+        for (int i = 0; i < N_LAYERS; i++) {
+            if (m->L[i].pinned) continue;
+            uint8_t p = (layer_ss[i] <= min_ss) ? 0u : 1u;
+            m->layer_pool[i] = p;
+            n_l[p]++;
+        }
+        for (const auto &v : m->schedule) if (!m->L[v.layer].pinned) n_vis[m->layer_pool[v.layer]]++;
+        double w0 = (double)n_vis[0] * sqrt((double)min_ss);
+        double w1 = (double)n_vis[1] * sqrt((double)max_ss);
+        double frac0 = (w0 + w1 > 0.0) ? (w0 / (w0 + w1)) : 0.5;
+        uint64_t b0 = (uint64_t)((double)cache_budget * frac0);
+        uint64_t min0 = 128ull * min_ss, min1 = 128ull * max_ss;
+        if (b0 < min0) b0 = min0;
+        uint64_t b1 = cache_budget > b0 ? cache_budget - b0 : min1;
+        if (b1 < min1) { b1 = min1; b0 = cache_budget > b1 ? std::max(cache_budget - b1, min0) : min0; }
+        uint32_t s0 = (uint32_t)std::min<uint64_t>(b0 / min_ss, (uint64_t)n_l[0] * 128ull);
+        uint32_t s1 = (uint32_t)std::min<uint64_t>(b1 / max_ss, (uint64_t)n_l[1] * 128ull);
+        // Reallocate any capped surplus to the other pool.
+        uint64_t used = (uint64_t)s0 * min_ss + (uint64_t)s1 * max_ss;
+        if (used < cache_budget) {
+            uint64_t rem = cache_budget - used;
+            uint32_t add0 = (uint32_t)std::min<uint64_t>(rem / min_ss, (uint64_t)n_l[0] * 128ull - s0);
+            s0 += add0; rem -= (uint64_t)add0 * min_ss;
+            uint32_t add1 = (uint32_t)std::min<uint64_t>(rem / max_ss, (uint64_t)n_l[1] * 128ull - s1);
+            s1 += add1;
+        }
+        m->pool_slots[0] = std::max<uint32_t>(128u, s0);
+        m->pool_slots[1] = std::max<uint32_t>(128u, s1);
+        m->pool_base[0] = 0;
+        m->pool_base[1] = m->pool_slots[0];
+        m->cache_slots = m->pool_slots[0] + m->pool_slots[1];
+        m->cache_bytes_total = (uint64_t)m->pool_slots[0] * min_ss + (uint64_t)m->pool_slots[1] * max_ss;
+    } else {
+        m->dual_cache = false;
+        m->cache_slots = n_streamed > 0
+            ? (uint32_t)std::min<uint64_t>(std::max<uint64_t>(128, cache_budget / m->slot_stride),
+                                           (uint64_t)n_streamed * 128)
+            : 0u;
+        m->pool_base[0] = 0; m->pool_slots[0] = m->cache_slots; m->pool_stride[0] = m->slot_stride;
+        m->cache_bytes_total = (uint64_t)m->cache_slots * m->slot_stride;
+    }
 
-    // Pack dense + pinned expert tensors into one compact MTLBuffer using F_NOCACHE pread, then munmap GGUF.
+    // 1. Open separate cached-I/O fd for on-demand token_embd / lm_head candidate streaming before F_NOCACHE on m->f.fd.
+    if (use_stream_embd || use_stream_lm) {
+        m->embd_fd = open(path, O_RDONLY);
+        if (m->embd_fd >= 0) {
+            if (use_stream_embd) {
+                m->stream_embd = true;
+                m->embd_file_off = m->embd.file_off();
+                m->embd_row_bytes = m->embd.row_bytes();
+            }
+            if (use_stream_lm) {
+                m->stream_lm_head = true;
+                m->lm_head_file_off = m->lm_head.file_off();
+                m->lm_head_row_bytes = m->lm_head.row_bytes();
+                m->lm_nocache_fd = open(path, O_RDONLY);
+                if (m->lm_nocache_fd >= 0) fcntl(m->lm_nocache_fd, F_NOCACHE, 1);
+            }
+        } else {
+            if (use_stream_embd) res.push_back(&m->embd);
+            if (use_stream_lm) res.push_back(&m->lm_head);
+        }
+    }
+
+    // 2. Build dense_repack_buf (before munmap(m->f.base) if repacking on the fly, or read directly from INKX0002).
+    if (use_repack_dense) {
+        if (dense_from_inkx2) {
+            int sfd = open(sc_path.c_str(), O_RDONLY);
+            if (sfd < 0) { snprintf(err, errlen, "cannot open %s", sc_path.c_str()); return false; }
+            fcntl(sfd, F_NOCACHE, 1);
+            uint64_t cur = 0;
+            for (int i = 0; i < N_LAYERS; i++) {
+                Layer &l = m->L[i];
+                T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+                for (int d = 0; d < 9; d++) {
+                    if (!dptrs[d]->t || hdr2.dense_bytes[i][d] == 0) continue;
+                    cur = align_up(cur, 64);
+                    dptrs[d]->rp_off = cur;
+                    cur += hdr2.dense_bytes[i][d];
+                }
+            }
+            uint64_t total = align_up(cur, 4096);
+            id<MTLBuffer> dbuf = [m->dev newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
+            if (!dbuf) { close(sfd); snprintf(err, errlen, "cannot allocate %.2f GB repacked dense buffer", total / 1e9); return false; }
+            uint8_t *dst = (uint8_t *)dbuf.contents;
+            for (int i = 0; i < N_LAYERS; i++) {
+                Layer &l = m->L[i];
+                T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+                for (int d = 0; d < 9; d++) {
+                    if (!dptrs[d]->t || hdr2.dense_bytes[i][d] == 0) continue;
+                    if (!pread_all(sfd, dst + dptrs[d]->rp_off, (size_t)hdr2.dense_bytes[i][d], hdr2.dense_off[i][d])) {
+                        close(sfd); snprintf(err, errlen, "pread failed reading dense %d/%d from inkx2", i, d); return false;
+                    }
+                }
+            }
+            close(sfd);
+            m->dense_repack_buf = dbuf;
+            m->has_repack_dense = true;
+            m->dense_in_ram = false;
+            m->repack_dense_fmt = rp_dense_fmt;
+            dense_rp_bytes = total;
+        } else {
+            // Repack directly from mmapped GGUF (m->f.base) before munmap.
+            m->streaming = false;
+            bool ok = repack_dense_in_memory(m, rp_dense_fmt, err, errlen);
+            m->streaming = true;
+            if (!ok) return false;
+            dense_rp_bytes = (uint64_t)m->dense_repack_buf.length;
+        }
+    }
+
+    // 3. Pack non-MoE dense tensors into m->weights (always small, <= 1.3 GiB) via F_NOCACHE pread.
     uint64_t cur_off = 0;
     for (T *tp : res) {
         cur_off = align_up(cur_off, 64);
         tp->res_off = cur_off;
         cur_off += tp->t->size;
     }
-    m->resident_bytes = align_up(cur_off, 4096);
-    m->weights = [m->dev newBufferWithLength:(NSUInteger)m->resident_bytes options:MTLResourceStorageModeShared];
-    if (!m->weights) { snprintf(err, errlen, "cannot allocate %.2f GB resident buffer", m->resident_bytes / 1e9); return false; }
+    uint64_t w_bytes = align_up(cur_off, 4096);
+    m->weights = [m->dev newBufferWithLength:(NSUInteger)w_bytes options:MTLResourceStorageModeShared];
+    if (!m->weights) { snprintf(err, errlen, "cannot allocate %.2f GB dense buffer", w_bytes / 1e9); return false; }
     fcntl(m->f.fd, F_NOCACHE, 1);
     uint8_t *dst = (uint8_t *)m->weights.contents;
     for (T *tp : res) {
@@ -738,60 +1266,193 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             return false;
         }
     }
+
+    // 4. Pack pinned MoE layers into a separate m->pinned_moe_buf (stays <= maxBufferLength even on 8 GB Neo).
+    uint64_t pm_off = 0;
+    for (int i = 0; i < N_LAYERS; i++) {
+        if (!m->L[i].pinned) continue;
+        Layer &l = m->L[i];
+        if (has_inkx2) {
+            pm_off = align_up(pm_off, 64);
+            l.gate_up.rp_off = pm_off;
+            l.down.rp_off = pm_off + layer_pinned_dn_off[i];
+            l.rp_exp_stride = layer_pinned_stride[i];
+            pm_off += layer_exp_bytes[i];
+        } else {
+            pm_off = align_up(pm_off, 64);
+            l.gate_up.res_off = pm_off;
+            pm_off += l.gate_up.t->size;
+            pm_off = align_up(pm_off, 64);
+            l.down.res_off = pm_off;
+            pm_off += l.down.t->size;
+        }
+    }
+    m->pinned_moe_bytes = align_up(pm_off, 4096);
+    if (m->pinned_moe_bytes > 0) {
+        m->pinned_moe_buf = [m->dev newBufferWithLength:(NSUInteger)m->pinned_moe_bytes options:MTLResourceStorageModeShared];
+        if (!m->pinned_moe_buf) {
+            snprintf(err, errlen, "cannot allocate %.2f GB pinned MoE buffer", m->pinned_moe_bytes / 1e9);
+            return false;
+        }
+        uint8_t *pdst = (uint8_t *)m->pinned_moe_buf.contents;
+        if (has_inkx2) {
+            int sfd = open(sc_path.c_str(), O_RDONLY);
+            if (sfd < 0) { snprintf(err, errlen, "cannot open %s", sc_path.c_str()); return false; }
+            fcntl(sfd, F_NOCACHE, 1);
+            std::vector<uint8_t> tmp_layer;
+            for (int i = 0; i < N_LAYERS; i++) {
+                if (!m->L[i].pinned) continue;
+                const uint64_t lbytes = 128ull * hdr2.expert_stride[i];
+                tmp_layer.resize((size_t)lbytes);
+                if (!pread_all(sfd, tmp_layer.data(), (size_t)lbytes, hdr2.layer_off[i])) {
+                    close(sfd); snprintf(err, errlen, "pread failed for inkx2 layer %d", i); return false;
+                }
+                const uint8_t *lsrc = tmp_layer.data();
+                uint8_t *ldst = pdst + m->L[i].gate_up.rp_off;
+                const uint64_t gu_b = hdr2.gu_bytes[i], dn_b = hdr2.dn_bytes[i];
+                const uint64_t s_stride = hdr2.expert_stride[i], s_dnoff = hdr2.dn_off;
+                const uint64_t d_stride = layer_pinned_stride[i], d_dnoff = layer_pinned_dn_off[i];
+                for (uint64_t e = 0; e < 128; e++) {
+                    memcpy(ldst + e * d_stride, lsrc + e * s_stride, (size_t)gu_b);
+                    memcpy(ldst + e * d_stride + d_dnoff, lsrc + e * s_stride + s_dnoff, (size_t)dn_b);
+                }
+            }
+            close(sfd);
+            m->has_repack_moe = true;
+        } else {
+            for (int i = 0; i < N_LAYERS; i++) {
+                if (!m->L[i].pinned) continue;
+                Layer &l = m->L[i];
+                if (!pread_all(m->f.fd, pdst + l.gate_up.res_off, (size_t)l.gate_up.t->size, l.gate_up.t->offset) ||
+                    !pread_all(m->f.fd, pdst + l.down.res_off, (size_t)l.down.t->size, l.down.t->offset)) {
+                    snprintf(err, errlen, "pread failed for pinned layer %d", i);
+                    return false;
+                }
+            }
+        }
+    }
+    m->resident_bytes = w_bytes + dense_rp_bytes + m->pinned_moe_bytes;
+    if (m->stream_lm_head) {
+        build_lm_q2_from_fd(m, m->f.fd, m->lm_head_file_off);
+        if (m->lm_q2_buf) m->resident_bytes += (uint64_t)m->lm_q2_buf.length;
+    }
     if (m->f.base) { munmap((void *)m->f.base, m->f.size); m->f.base = nullptr; }
     if (m->f.fd > 0) { close(m->f.fd); m->f.fd = -1; }
 
-    // Check for optional 16 KB-aligned contiguous sidecar (INK_SIDECAR or MODEL.gguf.inkx) unless INK_NO_SIDECAR=1.
+    // 5. Set up MTLIO streaming for unpinned outer layers (single 16 KB-aligned read from INKX0002/INKX0001).
     std::string io_path(path);
-    if (!getenv("INK_NO_SIDECAR")) {
-        const char *sc_env = getenv("INK_SIDECAR");
-        std::string sc_path = (sc_env && sc_env[0]) ? std::string(sc_env) : (io_path + ".inkx");
-        int sfd = open(sc_path.c_str(), O_RDONLY);
-        if (sfd >= 0) {
-            InkxHeader hdr{};
-            if (pread_all(sfd, &hdr, sizeof hdr, 0) && memcmp(hdr.magic, "INKX0001", 8) == 0 &&
-                hdr.gguf_size == m->f.size && hdr.dn_off == m->dn_off) {
-                m->has_sidecar = true;
-                for (int i = 0; i < N_LAYERS; i++) {
-                    m->sidecar_blob[i] = hdr.blob_bytes[i];
-                    m->sidecar_layer_off[i] = hdr.layer_off[i];
-                    m->sidecar_stride[i] = hdr.expert_stride[i];
-                }
-                io_path = sc_path;
-            }
-            close(sfd);
+    if (has_inkx2) {
+        m->has_sidecar = true;
+        m->has_repack_moe = true;
+        for (int i = 0; i < N_LAYERS; i++) {
+            m->sidecar_blob[i] = hdr2.blob_bytes[i];
+            m->sidecar_layer_off[i] = hdr2.layer_off[i];
+            m->sidecar_stride[i] = hdr2.expert_stride[i];
         }
+        io_path = sc_path;
+    } else if (has_inkx1 && hdr1.dn_off == m->dn_off) {
+        m->has_sidecar = true;
+        for (int i = 0; i < N_LAYERS; i++) {
+            m->sidecar_blob[i] = hdr1.blob_bytes[i];
+            m->sidecar_layer_off[i] = hdr1.layer_off[i];
+            m->sidecar_stride[i] = hdr1.expert_stride[i];
+        }
+        io_path = sc_path;
     }
 
-    NSError *e = nil;
-    NSURL *url = [NSURL fileURLWithPath:@(io_path.c_str())];
-    m->io_file = [m->dev newIOFileHandleWithURL:url error:&e];
-    if (!m->io_file) { snprintf(err, errlen, "MTLIOFileHandle failed: %s", e.localizedDescription.UTF8String); return false; }
-    MTLIOCommandQueueDescriptor *qd = [MTLIOCommandQueueDescriptor new];
-    qd.type = MTLIOCommandQueueTypeConcurrent;
-    qd.priority = MTLIOPriorityHigh;
-    m->io_queue = [m->dev newIOCommandQueueWithDescriptor:qd error:&e];
-    if (!m->io_queue) { snprintf(err, errlen, "MTLIOCommandQueue failed: %s", e.localizedDescription.UTF8String); return false; }
-    m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->cache_slots * m->slot_stride)
-                                      options:MTLResourceStorageModePrivate];
-    if (!m->cache_buf) { snprintf(err, errlen, "cannot allocate %.2f GB expert cache", (m->cache_slots * m->slot_stride) / 1e9); return false; }
+    const bool use_mtlio = getenv("INK_USE_MTLIO") != nullptr;
+    if (use_mtlio) {
+        NSError *e = nil;
+        NSURL *url = [NSURL fileURLWithPath:@(io_path.c_str())];
+        m->io_file = [m->dev newIOFileHandleWithURL:url error:&e];
+        if (!m->io_file) { snprintf(err, errlen, "MTLIOFileHandle failed: %s", e.localizedDescription.UTF8String); return false; }
+        MTLIOCommandQueueDescriptor *qd = [MTLIOCommandQueueDescriptor new];
+        qd.type = MTLIOCommandQueueTypeConcurrent;
+        qd.priority = MTLIOPriorityHigh;
+        m->io_queue = [m->dev newIOCommandQueueWithDescriptor:qd error:&e];
+        if (!m->io_queue) { snprintf(err, errlen, "MTLIOCommandQueue failed: %s", e.localizedDescription.UTF8String); return false; }
+    } else {
+        m->io_fd = open(io_path.c_str(), O_RDONLY);
+        if (m->io_fd < 0) { snprintf(err, errlen, "cannot open %s for pread streaming", io_path.c_str()); return false; }
+        fcntl(m->io_fd, F_NOCACHE, 1);
+        const int nthr = getenv("INK_IO_THREADS") ? std::max(1, std::min(8, atoi(getenv("INK_IO_THREADS")))) : 4;
+        m->ssd_pool = new SsdPool(nthr);
+        if (!getenv("INK_NO_GPU_AWAKE")) {
+            static NSString *kSpinSrc =
+                @"#pragma METAL internals : enable\n"
+                 "#include <metal_stdlib>\n"
+                 "using namespace metal;\n"
+                 "constexpr constant thread_scope kSysScope = static_cast<thread_scope>(3);\n"
+                 "kernel void gpu_awake_wait(volatile coherent(system) device const uint *rel [[buffer(0)]],\n"
+                 "                           constant uint2 &p [[buffer(1)]], device uint *seen [[buffer(2)]]) {\n"
+                 "  for (uint n = 0; n < p.y; ++n) {\n"
+                 "    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, kSysScope);\n"
+                 "    if (as_type<int>(rel[0] - p.x) >= 0) { seen[1] = n; seen[0] = p.x; return; }\n"
+                 "  }\n"
+                 "}\n";
+            NSError *se = nil;
+            MTLCompileOptions *opts = [MTLCompileOptions new];
+            id<MTLLibrary> slib = [m->dev newLibraryWithSource:kSpinSrc options:opts error:&se];
+            id<MTLFunction> sfn = slib ? [slib newFunctionWithName:@"gpu_awake_wait"] : nil;
+            if (sfn) m->spin_pso = [m->dev newComputePipelineStateWithFunction:sfn error:&se];
+            if (m->spin_pso) {
+                m->spin_buf = [m->dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+                if (m->spin_buf) memset(m->spin_buf.contents, 0, 256);
+            }
+        }
+    }
+    const MTLResourceOptions cache_opts = use_mtlio ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+    if (m->cache_slots > 0) {
+        if (m->dual_cache) {
+            m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->pool_slots[0] * m->pool_stride[0])
+                                              options:cache_opts];
+            m->cache_buf_lg = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->pool_slots[1] * m->pool_stride[1])
+                                                 options:cache_opts];
+            if (!m->cache_buf || !m->cache_buf_lg) {
+                snprintf(err, errlen, "cannot allocate %.2f GB dual expert cache", m->cache_bytes_total / 1e9);
+                return false;
+            }
+        } else {
+            m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->cache_slots * m->slot_stride)
+                                              options:cache_opts];
+            if (!m->cache_buf) { snprintf(err, errlen, "cannot allocate %.2f GB expert cache", (m->cache_slots * m->slot_stride) / 1e9); return false; }
+        }
+    }
     m->io_ev = [m->dev newSharedEvent];
     m->gpu_ev = [m->dev newSharedEvent];
+    m->gpu_slot_of = [m->dev newBufferWithLength:(NSUInteger)(N_LAYERS * 128 * sizeof(int32_t))
+                                        options:MTLResourceStorageModeShared];
+    if (m->gpu_slot_of) memset(m->gpu_slot_of.contents, 0xFF, N_LAYERS * 128 * sizeof(int32_t));
     for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) { m->slot_of[i][j] = -1; m->exp_freq[i][j] = 0; }
     m->cache.assign(m->cache_slots, ink_model::CacheSlot{-1, -1, 0, 0, 0});
+    const char *cpol = getenv("INK_CACHE_POLICY");
+    if (cpol && !strcmp(cpol, "lru")) m->cache_policy = 0;
+    else if (cpol && !strcmp(cpol, "arc")) m->cache_policy = 2;
+    else m->cache_policy = 1; // default: scan-resistant LFU+LRU (best decode hit rate + Belady prefill)
+    m->arc[0].init(m->pool_slots[0]);
+    if (m->dual_cache) m->arc[1].init(m->pool_slots[1]);
     return true;
 }
 
 static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, int count, uint32_t slot_map[128],
                                uint64_t keep_pin1 = 0, uint64_t keep_pin2 = 0, uint64_t *out_pin_gen = nullptr,
-                               __strong id<MTLIOCommandBuffer> *out_iocb = nullptr) {
+                               __strong id<MTLIOCommandBuffer> *out_iocb = nullptr,
+                               const int *belady_dist = nullptr) {
     if (out_iocb) *out_iocb = nil;
-    static const bool pure_lru = getenv("INK_CACHE_POLICY") && !strcmp(getenv("INK_CACHE_POLICY"), "lru");
+    const bool use_arc = (m->cache_policy == 2);
+    const bool pure_lru = (m->cache_policy == 0);
+    const bool is_scan = (belady_dist != nullptr);
     ++m->pin_gen;
     if (out_pin_gen) *out_pin_gen = m->pin_gen;
-    if ((++m->freq_ops & 4095u) == 0) {
+    if (!is_scan && !use_arc && (++m->freq_ops & 4095u) == 0) {
         for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) m->exp_freq[i][j] >>= 1;
     }
+    const uint8_t pool = m->dual_cache ? m->layer_pool[layer] : 0u;
+    const uint32_t pbase = m->pool_base[pool];
+    const uint32_t pend = pbase + m->pool_slots[pool];
+    const uint64_t pstride = m->cache_stride_for(layer);
+    id<MTLBuffer> pbuf_dst = m->cache_buf_for(layer);
+    ArcPool &ap = m->arc[pool];
     uint32_t misses[128];
     int nmiss = 0;
     bool seen[128] = {false};
@@ -799,18 +1460,31 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
         uint32_t e = eids[k];
         if (e >= 128 || seen[e]) continue;
         seen[e] = true;
-        if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
+        if (!is_scan && m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
         int32_t cs = m->slot_of[layer][e];
         if (cs >= 0) {
             m->cache[cs].pin_gen = m->pin_gen;
             m->cache[cs].lru = ++m->lru_clock;
-            slot_map[e] = (uint32_t)cs;
+            uint32_t local_slot = (uint32_t)(cs - (int32_t)pbase);
+            if (use_arc) ap.touch(local_slot, is_scan);
+            slot_map[e] = local_slot;
             m->stat_hits++;
         } else {
             misses[nmiss++] = e;
         }
     }
     if (nmiss == 0) return 0;
+
+    auto is_pinned_cs = [&](uint32_t cs) -> bool {
+        uint64_t pg = m->cache[cs].pin_gen;
+        return pg == m->pin_gen || (keep_pin1 && pg == keep_pin1) || (keep_pin2 && pg == keep_pin2);
+    };
+    auto oldest_unpinned = [&](const ArcPool::DList &L) -> int32_t {
+        for (int32_t n = L.head; n >= 0; n = ap.s_next[n]) {
+            if (!is_pinned_cs(pbase + (uint32_t)n)) return n;
+        }
+        return -1;
+    };
 
     const Layer &l = m->L[layer];
     const uint64_t gu_bytes = l.gate_up.row_bytes() * l.gate_up.rows();
@@ -819,46 +1493,140 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
     uint64_t max_gpu_wait = 0;
     for (int k = 0; k < nmiss; k++) {
         uint32_t e = misses[k];
-        uint32_t victim = 0;
-        uint32_t best_freq = UINT32_MAX;
-        uint64_t best_lru = UINT64_MAX;
-        for (uint32_t cs = 0; cs < m->cache_slots; cs++) {
-            const auto &c = m->cache[cs];
-            if (c.pin_gen == m->pin_gen || (keep_pin1 && c.pin_gen == keep_pin1) || (keep_pin2 && c.pin_gen == keep_pin2)) continue;
-            if (c.layer < 0) { victim = cs; break; }
-            uint32_t f = pure_lru ? 0u : (uint32_t)m->exp_freq[c.layer][c.exp];
-            if (f < best_freq || (f == best_freq && c.lru < best_lru)) {
-                best_freq = f; best_lru = c.lru; victim = cs;
+        const uint16_t key = (uint16_t)(layer * 128 + (int)e);
+        uint32_t victim = pbase;
+        if (use_arc) {
+            bool to_t2 = false, from_b2 = false;
+            if (!is_scan && ap.ghost_of[key] >= 0) {
+                int32_t g = ap.ghost_of[key];
+                uint8_t gl = ap.g_list[g];
+                if (gl == 1) {
+                    uint32_t delta = (ap.b1.count >= ap.b2.count) ? 1u : (ap.b2.count / std::max<uint32_t>(1u, ap.b1.count));
+                    ap.target_t1 = std::min<uint32_t>(ap.cap, ap.target_t1 + delta);
+                } else {
+                    uint32_t delta = (ap.b2.count >= ap.b1.count) ? 1u : (ap.b1.count / std::max<uint32_t>(1u, ap.b2.count));
+                    ap.target_t1 = ap.target_t1 > delta ? ap.target_t1 - delta : 0u;
+                    from_b2 = true;
+                }
+                ap.drop_ghost(g);
+                to_t2 = true;
+            }
+            if (!ap.free_slots.empty()) {
+                uint32_t ls = ap.free_slots.back(); ap.free_slots.pop_back();
+                victim = pbase + ls;
+                ap.insert_slot(ls, key, to_t2, is_scan);
+            } else if (is_scan) {
+                // Belady optimal prefill eviction, tie-breaking to evict T1 scan slots before T2 hot decode slots.
+                int best_dist = -1;
+                uint32_t best_t = 3u;
+                uint64_t best_lru = UINT64_MAX;
+                for (uint32_t cs = pbase; cs < pend; cs++) {
+                    if (is_pinned_cs(cs)) continue;
+                    const auto &c = m->cache[cs];
+                    int d = belady_dist[c.layer];
+                    uint32_t ls = cs - pbase;
+                    uint32_t tier = (ap.s_list[ls] == 1 && ap.s_scan[ls]) ? 0u : (ap.s_list[ls] == 1 ? 1u : 2u);
+                    if (d > best_dist || (d == best_dist && (tier < best_t || (tier == best_t && c.lru < best_lru)))) {
+                        best_dist = d; best_t = tier; best_lru = c.lru; victim = cs;
+                    }
+                }
+                uint32_t ls = victim - pbase;
+                ap.remove_slot(ls, /*record_ghost=*/false);
+                ap.insert_slot(ls, key, /*to_t2=*/false, /*is_scan=*/true);
+            } else {
+                int32_t ls = -1;
+                bool pick_t1 = (ap.t1.count > 0) && (ap.t1.count > ap.target_t1 || (from_b2 && ap.t1.count == ap.target_t1));
+                if (pick_t1) { ls = oldest_unpinned(ap.t1); if (ls < 0) ls = oldest_unpinned(ap.t2); }
+                else         { ls = oldest_unpinned(ap.t2); if (ls < 0) ls = oldest_unpinned(ap.t1); }
+                if (ls < 0) ls = 0;
+                victim = pbase + (uint32_t)ls;
+                ap.remove_slot((uint32_t)ls, /*record_ghost=*/true);
+                ap.insert_slot((uint32_t)ls, key, to_t2, /*is_scan=*/false);
+            }
+        } else {
+            int best_dist = -2000000000;
+            uint32_t best_freq = UINT32_MAX;
+            uint64_t best_lru = UINT64_MAX;
+            for (uint32_t cs = pbase; cs < pend; cs++) {
+                const auto &c = m->cache[cs];
+                if (is_pinned_cs(cs)) continue;
+                if (c.layer < 0) { victim = cs; break; }
+                if (belady_dist) {
+                    const uint64_t gpu_done_now = (c.gpu_done > 0 && m->gpu_ev) ? m->gpu_ev.signaledValue : UINT64_MAX;
+                    const bool busy = (c.gpu_done > gpu_done_now);
+                    int d = busy ? -2000000 + belady_dist[c.layer] : belady_dist[c.layer];
+                    uint32_t f = pure_lru ? 0u : (uint32_t)m->exp_freq[c.layer][c.exp];
+                    if (d > best_dist || (d == best_dist && (f < best_freq || (f == best_freq && c.lru < best_lru)))) {
+                        best_dist = d; best_freq = f; best_lru = c.lru; victim = cs;
+                    }
+                } else {
+                    uint32_t f = pure_lru ? 0u : (uint32_t)m->exp_freq[c.layer][c.exp];
+                    if (f < best_freq || (f == best_freq && c.lru < best_lru)) {
+                        best_freq = f; best_lru = c.lru; victim = cs;
+                    }
+                }
             }
         }
         auto &sl = m->cache[victim];
         if (sl.gpu_done > max_gpu_wait) max_gpu_wait = sl.gpu_done;
-        if (sl.layer >= 0) m->slot_of[sl.layer][sl.exp] = -1;
+        int32_t *gso = m->gpu_slot_of ? (int32_t *)m->gpu_slot_of.contents : nullptr;
+        if (sl.layer >= 0) {
+            m->slot_of[sl.layer][sl.exp] = -1;
+            if (gso) gso[sl.layer * 128 + sl.exp] = -1;
+        }
         sl.layer = (int16_t)layer; sl.exp = (int16_t)e; sl.lru = ++m->lru_clock; sl.pin_gen = m->pin_gen; sl.gpu_done = 0;
         m->slot_of[layer][e] = (int32_t)victim;
-        slot_map[e] = victim;
-        victims[k] = victim;
+        uint32_t local_slot = victim - pbase;
+        if (gso) gso[layer * 128 + e] = (int32_t)local_slot;
+        slot_map[e] = local_slot;
+        victims[k] = local_slot;
         m->stat_misses++;
+    }
+    uint64_t sig = ++m->io_ev_val;
+    if (m->ssd_pool) {
+        uint8_t *buf_base = (uint8_t *)pbuf_dst.contents;
+        const size_t piece_sz = (nmiss >= 4) ? (2048ull << 10) : (512ull << 10);
+        std::vector<SsdPool::Piece> job;
+        job.reserve((size_t)nmiss * 6u);
+        auto push_span = [&](uint8_t *dst, uint64_t off, uint64_t len) {
+            for (uint64_t p = 0; p < len; p += piece_sz) {
+                job.push_back(SsdPool::Piece{m->io_fd, dst + p, off + p, (size_t)std::min<uint64_t>(piece_sz, len - p)});
+            }
+            m->stat_io_bytes += len;
+        };
+        for (int k = 0; k < nmiss; k++) {
+            uint32_t e = misses[k], local_slot = victims[k];
+            uint8_t *dst = buf_base + (uint64_t)local_slot * pstride;
+            if (m->has_sidecar) {
+                const uint64_t src_off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer];
+                push_span(dst, src_off, m->sidecar_blob[layer]);
+            } else {
+                push_span(dst, l.gate_up.file_off() + (uint64_t)e * gu_bytes, gu_bytes);
+                push_span(dst + m->dn_off, l.down.file_off() + (uint64_t)e * dn_bytes, dn_bytes);
+            }
+        }
+        std::atomic<uint32_t> *spin_ptr = m->spin_buf ? (std::atomic<uint32_t> *)m->spin_buf.contents : nullptr;
+        m->ssd_pool->submit(std::move(job), m->io_ev, sig, m->gpu_ev, max_gpu_wait, spin_ptr);
+        return sig;
     }
     id<MTLIOCommandBuffer> iocb = [m->io_queue commandBuffer];
     if (max_gpu_wait > 0 && m->gpu_ev) [iocb waitForEvent:m->gpu_ev value:max_gpu_wait];
     for (int k = 0; k < nmiss; k++) {
-        uint32_t e = misses[k], victim = victims[k];
-        const uint64_t dst_base = (uint64_t)victim * m->slot_stride;
+        uint32_t e = misses[k], local_slot = victims[k];
+        const uint64_t dst_base = (uint64_t)local_slot * pstride;
         if (m->has_sidecar) {
             const uint64_t src_off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer];
-            [iocb loadBuffer:m->cache_buf offset:(NSUInteger)dst_base size:(NSUInteger)m->sidecar_blob[layer]
+            [iocb loadBuffer:pbuf_dst offset:(NSUInteger)dst_base size:(NSUInteger)m->sidecar_blob[layer]
                 sourceHandle:m->io_file sourceHandleOffset:(NSUInteger)src_off];
             m->stat_io_bytes += m->sidecar_blob[layer];
         } else {
-            [iocb loadBuffer:m->cache_buf offset:(NSUInteger)dst_base size:(NSUInteger)gu_bytes
+            [iocb loadBuffer:pbuf_dst offset:(NSUInteger)dst_base size:(NSUInteger)gu_bytes
                 sourceHandle:m->io_file sourceHandleOffset:(NSUInteger)(l.gate_up.file_off() + (uint64_t)e * gu_bytes)];
-            [iocb loadBuffer:m->cache_buf offset:(NSUInteger)(dst_base + m->dn_off) size:(NSUInteger)dn_bytes
+            [iocb loadBuffer:pbuf_dst offset:(NSUInteger)(dst_base + m->dn_off) size:(NSUInteger)dn_bytes
                 sourceHandle:m->io_file sourceHandleOffset:(NSUInteger)(l.down.file_off() + (uint64_t)e * dn_bytes)];
             m->stat_io_bytes += gu_bytes + dn_bytes;
         }
     }
-    uint64_t sig = ++m->io_ev_val;
     [iocb signalEvent:m->io_ev value:sig];
     [iocb commit];
     if (out_iocb) *out_iocb = iocb;
@@ -979,18 +1747,24 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
         m->dev = MTLCreateSystemDefaultDevice();
         if (!m->dev) { snprintf(err, errlen, "no Metal device"); ink_model_close(m); return nullptr; }
         m->has_neural_accel = [m->dev supportsFamily:(MTLGPUFamily)1010]; // MTLGPUFamilyApple10 (M5+)
-        const int ram_mb = getenv("INK_RAM_MB") ? atoi(getenv("INK_RAM_MB")) : 0;
+        int ram_mb = getenv("INK_RAM_MB") ? atoi(getenv("INK_RAM_MB")) : 0;
         const int cache_mb = getenv("INK_CACHE_MB") ? atoi(getenv("INK_CACHE_MB")) : 0;
-        if (ram_mb > 0 || cache_mb > 0) {
-            uint64_t extra_dense = 0;
-            if (dense_bits > 0) {
-                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
-                extra_dense = dense_repack_total_bytes(m, wfmt);
+        const char *sc_opt = (opts && opts->sidecar && opts->sidecar[0]) ? opts->sidecar : getenv("INK_SIDECAR");
+        // Auto-enable SSD streaming when the GGUF exceeds Metal's maxBufferLength (e.g. 4 GiB on 8 GB MacBook Neo)
+        // or 90% of recommendedMaxWorkingSetSize so ink works out of the box with zero env vars.
+        if (ram_mb == 0 && cache_mb == 0) {
+            const uint64_t max_buf = (uint64_t)m->dev.maxBufferLength;
+            const uint64_t ws = (uint64_t)m->dev.recommendedMaxWorkingSetSize;
+            if ((max_buf > 0 && m->f.size > max_buf) || (ws > 0 && m->f.size > ws * 9 / 10)) {
+                // On 8 GB Macs (ws ~ 5.3 GiB), keep phys_footprint <= ~4.2 GiB to avoid macOS swap thrashing.
+                uint64_t headroom = (ws <= (6144ull << 20)) ? (1312ull << 20) : (512ull << 20);
+                uint64_t target = ws > headroom ? (ws - headroom) : (ws * 7 / 10);
+                ram_mb = (int)std::max<uint64_t>(2048, target >> 20);
             }
-            if (!setup_streaming(m, path, ram_mb, cache_mb, extra_dense, err, errlen)) { ink_model_close(m); return nullptr; }
-            if (m->streaming && dense_bits > 0) {
-                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
-                if (!repack_dense_in_memory(m, wfmt, err, errlen)) { ink_model_close(m); return nullptr; }
+        }
+        if (ram_mb > 0 || cache_mb > 0) {
+            if (!setup_streaming(m, path, ram_mb, cache_mb, dense_bits, sc_opt, no_sidecar, auto_pack, err, errlen)) {
+                ink_model_close(m); return nullptr;
             }
         }
         if (!m->streaming) {
@@ -1000,7 +1774,6 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
             m->weights = [m->dev newBufferWithBytesNoCopy:(void *)m->f.base length:len
                                                   options:MTLResourceStorageModeShared deallocator:nil];
             if (!m->weights) { snprintf(err, errlen, "cannot wrap %zu-byte file as a Metal buffer", len); ink_model_close(m); return nullptr; }
-            const char *sc_opt = (opts && opts->sidecar && opts->sidecar[0]) ? opts->sidecar : getenv("INK_SIDECAR");
             std::string sc_path = (sc_opt && sc_opt[0]) ? std::string(sc_opt) : (std::string(path) + ".inkx");
             if (!no_sidecar) {
                 bool matched = false;
@@ -1049,13 +1822,21 @@ void ink_model_close(ink_model *m) {
     m->sem4 = nil; m->has_mtl4 = false;
     m->lib = nil;
     m->cache_buf = nil;
+    m->cache_buf_lg = nil;
+    m->gpu_slot_of = nil;
     m->gpu_ev = nil;
     m->io_ev = nil;
+    delete m->ssd_pool; m->ssd_pool = nullptr;
+    m->spin_pso = nil; m->spin_buf = nil;
+    if (m->io_fd >= 0) { close(m->io_fd); m->io_fd = -1; }
     m->io_queue = nil;
     m->io_file = nil;
     m->dense_repack_buf = nil;
     m->repack_buf = nil;
+    m->pinned_moe_buf = nil;
     m->lm_q2_buf = nil;
+    if (m->embd_fd >= 0) { close(m->embd_fd); m->embd_fd = -1; }
+    if (m->lm_nocache_fd >= 0) { close(m->lm_nocache_fd); m->lm_nocache_fd = -1; }
     if (m->repack_base) { munmap(m->repack_base, m->repack_size); m->repack_base = nullptr; }
     if (m->repack_fd >= 0) { close(m->repack_fd); m->repack_fd = -1; }
     m->weights = nil;
@@ -1091,9 +1872,13 @@ size_t ink_model_describe(const ink_model *m, char *out, size_t outlen) {
     for (int t = 0; t < 64 && n > 0 && (size_t)n < outlen; t++)
         if (by_type[t]) n += snprintf(out + n, outlen - n, "  %-8s %6.2f GB\n", gguf_type_name(t), by_type[t] / 1e9);
     if (m->streaming && n > 0 && (size_t)n < outlen) {
-        n += snprintf(out + n, outlen - n, "  streaming: %u/24 layers pinned (%.2f GB) + %u-slot LRU cache (%.2f GB), source=%s\n",
+        n += snprintf(out + n, outlen - n, "  streaming: %u/24 layers pinned (%.2f GB) + %u-slot%s LRU cache (%.2f GB), source=%s%s%s\n",
                       m->n_pinned_layers, m->resident_bytes / 1e9, m->cache_slots,
-                      (m->cache_slots * m->slot_stride) / 1e9, m->has_sidecar ? "inkx sidecar" : "gguf");
+                      m->dual_cache ? " dual" : "",
+                      m->cache_bytes_total / 1e9,
+                      m->has_repack_moe ? "inkx2 sidecar" : m->has_sidecar ? "inkx sidecar" : "gguf",
+                      m->stream_embd ? ", embd=streamed" : "",
+                      m->stream_lm_head ? ", lm=streamed" : "");
     }
     return n > 0 ? (size_t)n : 0;
 }
@@ -1113,7 +1898,7 @@ size_t ink_memory_report(const ink_model *m, char *out, size_t outlen) {
         n = snprintf(out, outlen,
                      "memory: %.2f GiB phys_footprint (%.2f GB pinned + %.2f GB cache, %u/24 layers pinned, %s%s); "
                      "cache hits %llu/%llu (%.1f%%), SSD read %.1f MB\n",
-                     phys_gb, m->resident_bytes / 1e9, (m->cache_slots * m->slot_stride) / 1e9, m->n_pinned_layers,
+                     phys_gb, m->resident_bytes / 1e9, m->cache_bytes_total / 1e9, m->n_pinned_layers,
                      m->has_sidecar ? "inkx" : "gguf", dtag,
                      (unsigned long long)m->stat_hits, (unsigned long long)tot, hr, m->stat_io_bytes / 1e6);
     } else {
@@ -1803,7 +2588,425 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     }
 }
 
+// ------------------------------------------------------------------ ANE Prefill Runtime (W8A8 dynamic-weight matmul)
+struct AneApi {
+    bool ok = false;
+    __strong id<InkAneClient> client = nil;
+    Class<InkAneModel> cModel = nil;
+    Class<InkAneSurface> cSurf = nil;
+    Class<InkAneWaitEvent> cWait = nil;
+    Class<InkAneSignalEvent> cSig = nil;
+    Class<InkAneSharedEvents> cEvs = nil;
+    Class<InkAneRequest> cReq = nil;
+};
+
+static const AneApi &get_ane_api() {
+    static const AneApi *api = []() {
+        AneApi *a = new AneApi();
+        @autoreleasepool {
+            @try {
+                if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW))
+                    return a;
+                struct Sig { const char *cls; char kind; const char *sel; const char *types; };
+                static const Sig kSigs[] = {
+                    {"_ANEClient", '+', "sharedConnection", "@@:"},
+                    {"_ANEClient", '-', "compiledModelExistsFor:", "B@:@"},
+                    {"_ANEClient", '-', "compileModel:options:qos:error:", "B@:@@I^@"},
+                    {"_ANEClient", '-', "loadModel:options:qos:error:", "B@:@@I^@"},
+                    {"_ANEClient", '-', "unloadModel:options:qos:error:", "B@:@@I^@"},
+                    {"_ANEClient", '-', "purgeCompiledModel:", "v@:@"},
+                    {"_ANEClient", '-', "evaluateWithModel:options:request:qos:error:", "B@:@@@I^@"},
+                    {"_ANEModel", '+', "modelAtURL:key:", "@@:@@"},
+                    {"_ANEModel", '-', "modelAttributes", "@@:"},
+                    {"_ANEIOSurfaceObject", '+', "objectWithIOSurface:", "@@:^{__IOSurface=}"},
+                    {"_ANESharedWaitEvent", '+', "waitEventWithValue:sharedEvent:eventType:", "@@:Q@Q"},
+                    {"_ANESharedSignalEvent", '+', "signalEventWithValue:symbolIndex:eventType:sharedEvent:", "@@:QIq@"},
+                    {"_ANESharedEvents", '+', "sharedEventsWithSignalEvents:waitEvents:", "@@:@@"},
+                    {"_ANERequest", '+', "requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:sharedEvents:transactionHandle:", "@@:@@@@@@@@@"},
+                    {"_ANERequest", '-', "setCompletionHandler:", "v@:@?"},
+                };
+                for (const auto &s : kSigs) {
+                    Class c = NSClassFromString(@(s.cls));
+                    if (!c) return a;
+                    SEL sel = sel_registerName(s.sel);
+                    Method mt = (s.kind == '+') ? class_getClassMethod(c, sel) : class_getInstanceMethod(c, sel);
+                    if (!mt) return a;
+                    const char *enc = method_getTypeEncoding(mt);
+                    if (!enc) return a;
+                    std::string stripped;
+                    for (const char *p = enc; *p; p++) if (*p < '0' || *p > '9') stripped.push_back(*p);
+                    if (stripped != s.types) return a;
+                }
+                Class cClient = NSClassFromString(@"_ANEClient");
+                id shared = [(Class<InkAneClient>)cClient sharedConnection];
+                if (!shared || ![shared isKindOfClass:cClient]) return a;
+                a->client = shared;
+                a->cModel = (Class<InkAneModel>)NSClassFromString(@"_ANEModel");
+                a->cSurf = (Class<InkAneSurface>)NSClassFromString(@"_ANEIOSurfaceObject");
+                a->cWait = (Class<InkAneWaitEvent>)NSClassFromString(@"_ANESharedWaitEvent");
+                a->cSig = (Class<InkAneSignalEvent>)NSClassFromString(@"_ANESharedSignalEvent");
+                a->cEvs = (Class<InkAneSharedEvents>)NSClassFromString(@"_ANESharedEvents");
+                a->cReq = (Class<InkAneRequest>)NSClassFromString(@"_ANERequest");
+                a->ok = true;
+            } @catch (NSException *) {
+                a->ok = false;
+            }
+        }
+        return a;
+    }();
+    return *api;
+}
+
+struct AneSurf {
+    IOSurfaceRef ref = nullptr;
+    id<MTLBuffer> buf = nil;
+    id surf_obj = nil;
+    uint32_t rows = 0, width = 0, eb = 0, stride_b = 0;
+    uint64_t alloc_b = 0;
+
+    bool create(id<MTLDevice> dev, Class<InkAneSurface> cSurf, uint32_t r, uint32_t w, bool is_int8) {
+        release();
+        rows = r; width = w; eb = is_int8 ? 1u : 2u;
+        stride_b = ((w * eb + 63u) / 64u) * 64u;
+        alloc_b = ((uint64_t)stride_b * r + 16383ull) & ~16383ull;
+        NSDictionary *props = @{
+            (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(r),
+            (id)kIOSurfaceBytesPerElement: @(eb), (id)kIOSurfaceBytesPerRow: @(stride_b),
+            (id)kIOSurfaceAllocSize: @(alloc_b),
+            (id)kIOSurfacePixelFormat: @(is_int8 ? 0x4c303038 : 0x4c303068),
+        };
+        ref = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!ref) return false;
+        if (IOSurfaceGetBytesPerRow(ref) != stride_b || IOSurfaceGetAllocSize(ref) != alloc_b) { release(); return false; }
+        void *ptr = IOSurfaceGetBaseAddress(ref);
+        buf = [dev newBufferWithBytesNoCopy:ptr length:alloc_b options:MTLResourceStorageModeShared deallocator:nil];
+        if (!buf) { release(); return false; }
+        surf_obj = [cSurf objectWithIOSurface:ref];
+        if (!surf_obj) { release(); return false; }
+        return true;
+    }
+    std::string strides_str() const {
+        uint64_t st = stride_b / eb, pl = (uint64_t)rows * st;
+        return "[" + std::to_string(pl) + ", " + std::to_string(pl) + ", " + std::to_string(st) + ", 1]";
+    }
+    std::string buf_type() const {
+        return std::string("tensor_buffer<") + (eb == 1u ? "int8" : "fp16") + ", shape=[1, 1, " +
+               std::to_string(rows) + ", " + std::to_string(width) + "], strides=" + strides_str() +
+               ", interleave_factors=[1, 1, 1, 1]>";
+    }
+    void release() {
+        surf_obj = nil;
+        buf = nil;
+        if (ref) { CFRelease(ref); ref = nullptr; }
+        rows = width = eb = stride_b = 0; alloc_b = 0;
+    }
+};
+
+struct AneDenseCtx {
+    uint32_t N = 0;
+    bool ready = false;
+    std::atomic<bool> failed{false};
+    id model = nil;
+    id<MTLSharedEvent> ev = nil;
+    uint64_t ev_val = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    int inflight = 0;
+    // QKV + Out FP16 surfaces (transient, released immediately after ink_prefill -> 0 MB steady-state)
+    AneSurf w0, w1, w2, x0, x1, x2, y_qkv;
+    AneSurf w_out, x_out, y_out;
+    // Pre-bound procedure arguments
+    NSNumber *qkv_proc = nil, *out_proc = nil;
+    NSArray *qkv_in_sep = nil, *qkv_in_shared = nil, *qkv_in_idx = nil, *qkv_out = nil, *qkv_out_idx = nil;
+    NSArray *out_in = nil, *out_in_idx = nil, *out_out = nil, *out_out_idx = nil;
+
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return inflight == 0; });
+    }
+
+    void release() {
+        wait_idle();
+        const AneApi &a = get_ane_api();
+        if (model && a.ok) {
+            @try { [a.client unloadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:nil]; } @catch (NSException *) {}
+        }
+        model = nil;
+        qkv_proc = out_proc = nil;
+        qkv_in_sep = qkv_in_shared = qkv_in_idx = qkv_out = qkv_out_idx = nil;
+        out_in = out_in_idx = out_out = out_out_idx = nil;
+        w0.release(); w1.release(); w2.release();
+        x0.release(); x1.release(); x2.release();
+        y_qkv.release();
+        w_out.release(); x_out.release(); y_out.release();
+        ev = nil;
+        ev_val = 0;
+        N = 0;
+        ready = false;
+        failed.store(false, std::memory_order_relaxed);
+    }
+
+    ~AneDenseCtx() { release(); }
+
+    bool init(id<MTLDevice> dev, uint32_t n_bucket) {
+        if (ready && N == n_bucket && !failed.load(std::memory_order_acquire)) return true;
+        release();
+        const AneApi &a = get_ane_api();
+        if (!a.ok) return false;
+        ev = [dev newSharedEvent];
+        if (!ev || ![(id)ev respondsToSelector:NSSelectorFromString(@"eventPort")]) { release(); return false; }
+        ev_val = 0;
+        N = n_bucket;
+        if (!w0.create(dev, a.cSurf, 6552, 2304, false) || !w1.create(dev, a.cSurf, 1056, 2304, false) ||
+            !w2.create(dev, a.cSurf, 1056, 2304, false) ||
+            !x0.create(dev, a.cSurf, 2304, N, false) || !x1.create(dev, a.cSurf, 2304, N, false) ||
+            !x2.create(dev, a.cSurf, 2304, N, false) ||
+            !y_qkv.create(dev, a.cSurf, 8664, N, false) ||
+            !w_out.create(dev, a.cSurf, 2304, 3072, false) ||
+            !x_out.create(dev, a.cSurf, 3072, N, false) ||
+            !y_out.create(dev, a.cSurf, 2304, N, false)) {
+            release();
+            return false;
+        }
+
+        const std::string sn = std::to_string(N);
+        std::string mil = "program(1.3)\n{\n";
+        mil += "    func qkv<ios18>(" +
+               w0.buf_type() + " w0, " + w1.buf_type() + " w1, " + w2.buf_type() + " w2, " +
+               x0.buf_type() + " x0, " + x1.buf_type() + " x1, " + x2.buf_type() + " x2) {\n";
+        auto emit_proj = [&](const char *idx, const char *rows_s) {
+            std::string s(idx), r(rows_s);
+            mil += "        tensor<fp16, [1, 1, " + r + ", 2304]> w" + s + "t = tensor_buffer_to_tensor<ios17>(input = w" + s + ");\n";
+            mil += "        tensor<fp16, [1, 1, 2304, " + sn + "]> x" + s + "t = tensor_buffer_to_tensor<ios17>(input = x" + s + ");\n";
+            mil += "        tensor<fp16, [1, 1, " + r + ", " + sn + "]> y" + s + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = w" + s + "t, y = x" + s + "t);\n";
+        };
+        emit_proj("0", "6552");
+        emit_proj("1", "1056");
+        emit_proj("2", "1056");
+        mil += "        tensor<fp16, [1, 1, 8664, " + sn + "]> yt = concat(axis = int32(2), interleave = bool(false), values = (y0, y1, y2));\n";
+        mil += "        " + y_qkv.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + y_qkv.strides_str() + "));\n";
+        mil += "    } -> (y);\n";
+        mil += "    func out<ios18>(" + w_out.buf_type() + " w, " + x_out.buf_type() + " x) {\n";
+        mil += "        tensor<fp16, [1, 1, 2304, 3072]> wt = tensor_buffer_to_tensor<ios17>(input = w);\n";
+        mil += "        tensor<fp16, [1, 1, 3072, " + sn + "]> xt = tensor_buffer_to_tensor<ios17>(input = x);\n";
+        mil += "        tensor<fp16, [1, 1, 2304, " + sn + "]> yt = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wt, y = xt);\n";
+        mil += "        " + y_out.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + y_out.strides_str() + "));\n";
+        mil += "    } -> (y);\n}\n";
+
+        uint64_t h = 14695981039346656037ull;
+        for (char ch : mil) { h ^= (uint8_t)ch; h *= 1099511628211ull; }
+        char keybuf[64];
+        snprintf(keybuf, sizeof keybuf, "ink_dense_f16_%u_%016llx", N, (unsigned long long)h);
+        std::string key(keybuf);
+
+        char cdir[PATH_MAX];
+        std::string base_dir = (confstr(_CS_DARWIN_USER_CACHE_DIR, cdir, sizeof cdir) > 0)
+                             ? (std::string(cdir) + "/ink-ane") : std::string("/tmp/ink-ane");
+        std::string dir = base_dir + "/" + key;
+        @autoreleasepool {
+            NSError *fm_err = nil;
+            if (![[NSFileManager defaultManager] createDirectoryAtPath:@(dir.c_str()) withIntermediateDirectories:YES attributes:nil error:&fm_err]) {
+                release(); return false;
+            }
+        }
+        std::string mil_path = dir + "/model.mil";
+        bool need_write = true;
+        if (FILE *fp = fopen(mil_path.c_str(), "rb")) {
+            fseek(fp, 0, SEEK_END);
+            long sz = ftell(fp);
+            if (sz == (long)mil.size()) {
+                fseek(fp, 0, SEEK_SET);
+                std::string cur(mil.size(), '\0');
+                if (fread(&cur[0], 1, mil.size(), fp) == mil.size() && cur == mil) need_write = false;
+            }
+            fclose(fp);
+        }
+        if (need_write) {
+            std::string tmp = mil_path + "." + std::to_string(getpid()) + ".tmp";
+            FILE *fp = fopen(tmp.c_str(), "wb");
+            if (!fp || fwrite(mil.data(), 1, mil.size(), fp) != mil.size() || fclose(fp) != 0) {
+                if (fp) fclose(fp);
+                unlink(tmp.c_str());
+                release(); return false;
+            }
+            if (rename(tmp.c_str(), mil_path.c_str()) != 0) {
+                unlink(tmp.c_str());
+                release(); return false;
+            }
+        }
+
+        @autoreleasepool {
+            @try {
+                model = [a.cModel modelAtURL:[NSURL fileURLWithPath:@(dir.c_str()) isDirectory:YES] key:@(key.c_str())];
+                if (!model) { release(); return false; }
+                NSError *err = nil;
+                BOOL compiled = [a.client compiledModelExistsFor:model];
+                NSDictionary *copts = @{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"};
+                if (!compiled) {
+                    if (![a.client compileModel:model options:copts qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                        release(); return false;
+                    }
+                }
+                if (![a.client loadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                    if (compiled) {
+                        [a.client purgeCompiledModel:model];
+                        err = nil;
+                        if (![a.client compileModel:model options:copts qos:QOS_CLASS_USER_INITIATED error:&err] ||
+                            ![a.client loadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                            model = nil; release(); return false;
+                        }
+                    } else {
+                        model = nil; release(); return false;
+                    }
+                }
+                NSDictionary *attrs = [model modelAttributes];
+                NSDictionary *desc = [attrs isKindOfClass:NSDictionary.class] ? attrs[@"ANEFModelDescription"] : nil;
+                NSArray *syms = [desc isKindOfClass:NSDictionary.class] ? desc[@"kANEFModelInputSymbolsArrayKey"] : nil;
+                NSDictionary *pmap = [desc isKindOfClass:NSDictionary.class] ? desc[@"kANEFModelProcedureNameToIDMapKey"] : nil;
+                NSArray *procs = [desc isKindOfClass:NSDictionary.class] ? desc[@"ANEFModelProcedures"] : nil;
+                if (!syms || !pmap || !procs) { release(); return false; }
+                NSNumber *qid = pmap[@"qkv"], *oid = pmap[@"out"];
+                if (!qid || !oid) { release(); return false; }
+                NSDictionary *qp = nil, *op = nil;
+                for (NSDictionary *pe in procs) {
+                    NSNumber *pid = pe[@"ANEFModelProcedureID"];
+                    if ([pid isEqualToNumber:qid]) qp = pe;
+                    if ([pid isEqualToNumber:oid]) op = pe;
+                }
+                if (!qp || !op) { release(); return false; }
+                NSDictionary *qmap_sep = @{
+                    @"w0": w0.surf_obj, @"w1": w1.surf_obj, @"w2": w2.surf_obj,
+                    @"x0": x0.surf_obj, @"x1": x1.surf_obj, @"x2": x2.surf_obj,
+                };
+                NSDictionary *qmap_sh = @{
+                    @"w0": w0.surf_obj, @"w1": w1.surf_obj, @"w2": w2.surf_obj,
+                    @"x0": x0.surf_obj, @"x1": x0.surf_obj, @"x2": x0.surf_obj,
+                };
+                NSArray *qi = qp[@"ANEFModelInputSymbolIndexArray"];
+                NSMutableArray *qs = [NSMutableArray arrayWithCapacity:qi.count];
+                NSMutableArray *qsh = [NSMutableArray arrayWithCapacity:qi.count];
+                for (NSNumber *si in qi) {
+                    NSString *sn2 = syms[si.unsignedIntegerValue];
+                    id o1 = qmap_sep[sn2], o2 = qmap_sh[sn2];
+                    if (!o1 || !o2) { release(); return false; }
+                    [qs addObject:o1]; [qsh addObject:o2];
+                }
+                qkv_proc = qid;
+                qkv_in_sep = [qs copy];
+                qkv_in_shared = [qsh copy];
+                qkv_in_idx = [qi copy];
+                qkv_out = @[y_qkv.surf_obj];
+                qkv_out_idx = [qp[@"ANEFModelOutputSymbolIndexArray"] copy];
+
+                NSDictionary *omap = @{@"w": w_out.surf_obj, @"x": x_out.surf_obj};
+                NSArray *oi = op[@"ANEFModelInputSymbolIndexArray"];
+                NSMutableArray *os = [NSMutableArray arrayWithCapacity:oi.count];
+                for (NSNumber *si in oi) {
+                    id o1 = omap[syms[si.unsignedIntegerValue]];
+                    if (!o1) { release(); return false; }
+                    [os addObject:o1];
+                }
+                out_proc = oid;
+                out_in = [os copy];
+                out_in_idx = [oi copy];
+                out_out = @[y_out.surf_obj];
+                out_out_idx = [op[@"ANEFModelOutputSymbolIndexArray"] copy];
+                ready = true;
+                if (getenv("INK_ANE_LOG")) {
+                    auto timed_sync = [&](NSArray *inO, NSArray *inI, NSArray *outO, NSArray *outI, NSNumber *proc) -> double {
+                        id req = [a.cReq requestWithInputs:inO inputIndices:inI outputs:outO outputIndices:outI
+                                             weightsBuffer:nil perfStats:nil procedureIndex:proc sharedEvents:nil transactionHandle:nil];
+                        double t0 = CFAbsoluteTimeGetCurrent();
+                        [a.client evaluateWithModel:model options:@{} request:req qos:QOS_CLASS_USER_INITIATED error:nil];
+                        double t1 = CFAbsoluteTimeGetCurrent();
+                        [a.client evaluateWithModel:model options:@{} request:req qos:QOS_CLASS_USER_INITIATED error:nil];
+                        return (CFAbsoluteTimeGetCurrent() - t1) * 1000.0 + 0.0 * (t1 - t0);
+                    };
+                    double qms = timed_sync(qkv_in_sep, qkv_in_idx, qkv_out, qkv_out_idx, qkv_proc);
+                    double oms = timed_sync(out_in, out_in_idx, out_out, out_out_idx, out_proc);
+                    fprintf(stderr, "ink: ANE dense prefill ready (N=%u, key=%s, qkv=%.2fms, out=%.2fms)\n",
+                            N, key.c_str(), qms, oms);
+                }
+                return true;
+            } @catch (NSException *ex) {
+                if (getenv("INK_ANE_LOG"))
+                    fprintf(stderr, "ink: ANE dense init exception: %s\n", ex.reason.UTF8String ?: "");
+                release();
+                return false;
+            }
+        }
+    }
+
+    bool enqueue(NSArray *inObjs, NSArray *inIdx, NSArray *outObjs, NSArray *outIdx, NSNumber *proc,
+                 uint64_t wait_v, uint64_t sig_v) {
+        if (!ready || failed.load(std::memory_order_acquire)) return false;
+        const AneApi &a = get_ane_api();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return inflight < 8; });
+            inflight++;
+        }
+        @autoreleasepool {
+            @try {
+                id we = [a.cWait waitEventWithValue:wait_v sharedEvent:ev eventType:0];
+                id se = [a.cSig signalEventWithValue:sig_v symbolIndex:0 eventType:0 sharedEvent:ev];
+                id evs = [a.cEvs sharedEventsWithSignalEvents:@[se] waitEvents:@[we]];
+                id req = [a.cReq requestWithInputs:inObjs inputIndices:inIdx outputs:outObjs outputIndices:outIdx
+                                     weightsBuffer:nil perfStats:nil procedureIndex:proc sharedEvents:evs transactionHandle:nil];
+                if (!req) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    inflight--; cv.notify_all();
+                    failed.store(true, std::memory_order_release);
+                    return false;
+                }
+                AneDenseCtx *self_ptr = this;
+                id<MTLSharedEvent> ev_ref = ev;
+                [req setCompletionHandler:^(BOOL success, NSError *) {
+                    if (!success) {
+                        self_ptr->failed.store(true, std::memory_order_release);
+                        if (ev_ref.signaledValue < sig_v) ev_ref.signaledValue = sig_v;
+                    }
+                    std::lock_guard<std::mutex> lk(self_ptr->mu);
+                    self_ptr->inflight--;
+                    self_ptr->cv.notify_all();
+                }];
+                NSError *err = nil;
+                if (![a.client evaluateWithModel:model options:@{} request:req qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    inflight--; cv.notify_all();
+                    failed.store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
+            } @catch (NSException *) {
+                std::lock_guard<std::mutex> lk(mu);
+                inflight--; cv.notify_all();
+                failed.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+    }
+};
+
+static void release_ane_dense(ink_session *s) {
+    if (s->ane) {
+        delete s->ane;
+        s->ane = nullptr;
+    }
+}
+
+static bool ensure_ane_dense(ink_session *s, uint32_t L) {
+    const uint32_t bucket = (L <= 256u) ? 256u : 512u;
+    if (!s->ane) s->ane = new AneDenseCtx();
+    if (!s->ane->init(s->m->dev, bucket)) {
+        release_ane_dense(s);
+        return false;
+    }
+    return true;
+}
+
 static void release_prefill_scratch(ink_session *s) {
+    release_ane_dense(s);
     if (getenv("INK_DEBUG_DIR")) return;
     s->p_cap = 0;
     s->p_tokens = nil;
@@ -1831,6 +3034,8 @@ static void refresh_res4(ink_session *s) {
         }
         auto add = [&](id<MTLBuffer> b) { if (b) [rs addAllocation:b]; };
         add(s->param4);
+        add(s->embd_tmp); add(s->embd_seq);
+        add(s->spec_grids); add(s->spec_miss); add(s->spec_hits);
         add(s->b_tokens);
         for (int k = 0; k < 4; k++) add(s->b_hb[k]);
         add(s->b_slots); add(s->b_mixed); add(s->b_msgs); add(s->b_xin); add(s->b_low);
@@ -1838,7 +3043,8 @@ static void refresh_res4(ink_session *s) {
         add(s->b_xh); add(s->b_xs);
         add(s->b_router); add(s->b_ids); add(s->b_wts); add(s->b_counts); add(s->b_lists);
         add(s->b_active); add(s->b_act); add(s->b_z); add(s->b_logits); add(s->b_rinv); add(s->b_att);
-        add(s->lm_part); add(s->argmax_tok); add(s->conv_buf); add(s->hist_buf); add(s->debug);
+        add(s->lm_part); add(s->argmax_tok); add(s->lm_cand_buf); add(s->lm_x_shared);
+        add(s->conv_buf); add(s->hist_buf); add(s->debug);
         for (id<MTLBuffer> b : s->K) add(b);
         for (id<MTLBuffer> b : s->V) add(b);
         for (id<MTLBuffer> b : s->K_bbox) add(b);
@@ -1866,7 +3072,8 @@ static void refresh_res4(ink_session *s) {
 
 static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, char *err, size_t errlen) {
     ink_model *m = s->m;
-    const uint32_t max_cap = (uint32_t)align_up((uint64_t)s->max_ctx, 1024u);
+    const uint32_t align_step = m->streaming ? 512u : 1024u;
+    const uint32_t max_cap = (uint32_t)align_up((uint64_t)s->max_ctx, align_step);
     const bool need_kv = needed_end > s->kv_cap;
     const bool need_d = s->dr != nullptr && (s->dr->is_dflash2 ? (!s->d_K || !s->d_V) : (needed_end + DBLOCK + MAXB > s->d_slots));
     const uint32_t eff_end = std::max<uint32_t>(needed_end, s->kv_cap);
@@ -1891,10 +3098,11 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
         };
 
         if (need_kv) {
+            const uint32_t init_cap = m->streaming ? 512u : 4096u;
             uint32_t target = s->kv_cap == 0
-                ? std::max<uint32_t>(std::min<uint32_t>((uint32_t)s->max_ctx, 4096u), needed_end)
+                ? std::max<uint32_t>(std::min<uint32_t>((uint32_t)s->max_ctx, init_cap), needed_end)
                 : std::max<uint32_t>(s->kv_cap * 2u, needed_end);
-            uint32_t new_cap = (uint32_t)std::min<uint64_t>(align_up(target, 1024u), std::max<uint64_t>(max_cap, align_up(needed_end, 1024u)));
+            uint32_t new_cap = (uint32_t)std::min<uint64_t>(align_up(target, align_step), std::max<uint64_t>(max_cap, align_up(needed_end, align_step)));
             if (new_cap < needed_end) new_cap = needed_end;
             const size_t hb = kv_head_bytes(s->kv_fmt);
             const size_t old_head_stride = (size_t)s->kv_cap * hb;
@@ -1997,7 +3205,7 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     ink_session *s = new ink_session();
     s->m = m;
     s->max_ctx = max_ctx;
-    s->kv_fmt = select_kv_fmt();
+    s->kv_fmt = select_kv_fmt(m->streaming && max_ctx >= 512);
     if (const char *sp = getenv("INK_KV_SPARSE")) {
         int k = atoi(sp);
         if (k > 0) s->kv_sparse_k = (uint32_t)std::min(k, 200);
@@ -2038,13 +3246,72 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
             s->V[v] = pbuf(m, (size_t)RING * kv_sf);
         }
     }
-    if (!ensure_kv_cap(s, (uint32_t)std::min(max_ctx, 4096), 1u, err, errlen)) { delete s; return nullptr; }
+    if (m->stream_embd) {
+        s->embd_tmp_cap = (uint32_t)MAXB;
+        s->embd_tmp = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)MAXB * m->embd_row_bytes)
+                                         options:MTLResourceStorageModeShared];
+        s->embd_seq = [m->dev newBufferWithLength:(NSUInteger)(MAXB * sizeof(uint32_t))
+                                         options:MTLResourceStorageModeShared];
+        if (!s->embd_tmp || !s->embd_seq) { snprintf(err, errlen, "cannot allocate embd staging buffer"); delete s; return nullptr; }
+        uint32_t *seq = (uint32_t *)s->embd_seq.contents;
+        for (uint32_t k = 0; k < (uint32_t)MAXB; k++) seq[k] = k;
+    }
+    if (m->streaming) {
+        s->spec_grids = [m->dev newBufferWithLength:(NSUInteger)(2048u * 3u * sizeof(uint32_t))
+                                           options:MTLResourceStorageModeShared];
+        s->spec_miss = [m->dev newBufferWithLength:(NSUInteger)64u options:MTLResourceStorageModeShared];
+        s->spec_hits = [m->dev newBufferWithLength:(NSUInteger)(N_VISITS * 4u * sizeof(uint32_t))
+                                          options:MTLResourceStorageModeShared];
+        s->spec_hit_active = [m->dev newBufferWithLength:(NSUInteger)(129u * sizeof(uint32_t))
+                                                options:MTLResourceStorageModeShared];
+        s->spec_miss_active = [m->dev newBufferWithLength:(NSUInteger)(129u * sizeof(uint32_t))
+                                                 options:MTLResourceStorageModeShared];
+    }
+    if (m->stream_lm_head) {
+        s->lm_cand_buf = buf(m, (size_t)MAXB * (32768u / 4u));
+        s->lm_x_shared = buf(m, (size_t)MAXB * H);
+        if (!s->lm_cand_buf || !s->lm_x_shared) { snprintf(err, errlen, "cannot allocate streamed lm_head buffers"); delete s; return nullptr; }
+    }
+    if (!ensure_kv_cap(s, (uint32_t)std::min(max_ctx, m->streaming ? 512 : 4096), 1u, err, errlen)) { delete s; return nullptr; }
     refresh_res4(s);
     return s;
 }
 
+static bool stage_embd(ink_session *s, const int32_t *toks, uint32_t n) {
+    ink_model *m = s->m;
+    if (!m->stream_embd || n == 0) return true;
+    const uint64_t rb = m->embd_row_bytes;
+    if (n > s->embd_tmp_cap) {
+        uint32_t new_cap = std::max<uint32_t>(n, (uint32_t)MAXB);
+        id<MTLBuffer> nb = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)new_cap * rb)
+                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ns = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)new_cap * sizeof(uint32_t))
+                                              options:MTLResourceStorageModeShared];
+        if (!nb || !ns) return false;
+        uint32_t *seq = (uint32_t *)ns.contents;
+        for (uint32_t k = 0; k < new_cap; k++) seq[k] = k;
+        s->embd_tmp = nb;
+        s->embd_seq = ns;
+        s->embd_tmp_cap = new_cap;
+        refresh_res4(s);
+    }
+    uint8_t *dst = (uint8_t *)s->embd_tmp.contents;
+    const uint64_t vocab_rows = (uint64_t)m->embd.rows();
+    for (uint32_t k = 0; k < n; k++) {
+        if (k > 0 && toks[k] == toks[k - 1]) {
+            memcpy(dst + (uint64_t)k * rb, dst + (uint64_t)(k - 1) * rb, (size_t)rb);
+            continue;
+        }
+        uint64_t tid = (uint64_t)(uint32_t)toks[k];
+        if (tid >= vocab_rows) tid = 0;
+        if (!pread_all(m->embd_fd, dst + (uint64_t)k * rb, (size_t)rb, m->embd_file_off + tid * rb)) return false;
+    }
+    return true;
+}
+
 void ink_session_free(ink_session *s) {
     if (!s) return;
+    release_ane_dense(s);
     if (@available(macOS 26.0, *)) {
         if (s->s_res4) [(id<MTLResidencySet>)s->s_res4 endResidency];
     }
@@ -2132,6 +3399,10 @@ struct Enc {
 
     id extra_res4[MAXB] = {nil};
     int n_extra_res4 = 0;
+    // Optional zero-sync indirect dispatch gate (when gate_buf != nil, disp() writes {gx,gy,gz} and dispatches indirectly)
+    id<MTLBuffer> gate_buf = nil;
+    uint32_t *gate_ptr = nullptr;
+    uint32_t gate_count = 0, gate_cap = 0;
 
     void begin_mtl4(ink_session *s, const id *more_res = nullptr, int n_more = 0) {
         if (@available(macOS 26.0, *)) {
@@ -2245,6 +3516,21 @@ struct Enc {
         [e setComputePipelineState:m->pso[k]];
     }
     void disp(MTLSize grid, MTLSize tg, bool bar = true) {
+        if (gate_buf && gate_count < gate_cap) {
+            uint32_t *g = gate_ptr + gate_count * 3u;
+            g[0] = (uint32_t)grid.width; g[1] = (uint32_t)grid.height; g[2] = (uint32_t)grid.depth;
+            size_t off = (size_t)gate_count * 12u;
+            gate_count++;
+            if (e4) {
+                if (@available(macOS 26.0, *))
+                    [(id<MTL4ComputeCommandEncoder>)e4 dispatchThreadgroupsWithIndirectBuffer:gate_buf.gpuAddress + off
+                                                                        threadsPerThreadgroup:tg];
+            } else {
+                [e dispatchThreadgroupsWithIndirectBuffer:gate_buf indirectBufferOffset:off threadsPerThreadgroup:tg];
+            }
+            if (bar && auto_barrier) barrier();
+            return;
+        }
         if (e4) {
             if (@available(macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e4 dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         } else {
@@ -2367,8 +3653,9 @@ struct Enc {
         return ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
     }
     // Two-stage 2-bit shortlist lm_head (138 MiB screen + exact Q6_K/Q8_0 on candidates -> out_tok[0]).
+    // When m->stream_lm_head is active, stops after lm_q2_plan into Shared scratch + copies hidden row into x_shared.
     void lm_head_shortlist_decode(id<MTLBuffer> x, size_t xoff, id<MTLBuffer> scores, id<MTLBuffer> part,
-                                  id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok) {
+                                  id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok, id<MTLBuffer> x_shared = nil) {
         constexpr size_t META_OFF = 0u;
         constexpr size_t CAND_OFF = 64u;
         constexpr size_t CPART_OFF = 16384u;
@@ -2389,6 +3676,13 @@ struct Enc {
         use(@"lm_q2_plan");
         buf(scratch, META_OFF, 0); buf(scratch, CAND_OFF, 1);
         tgs(1, 32);
+        if (m->stream_lm_head && x_shared) {
+            uint32_t cp[2] = {1u, (uint32_t)H};
+            use(@"lm_copy_x");
+            b(x, 0, xoff); b(x_shared, 1); bytes(cp, sizeof cp, 2);
+            tgs((H + 255u) / 256u, 256);
+            return;
+        }
         MvsParams pr{};
         pr.nseg = 1;
         pr.seg[0] = Seg{0, rows, 0, 0, m->lm_head.off()};
@@ -2402,12 +3696,13 @@ struct Enc {
         tgs(1, 1024);
     }
     // Batched two-stage 2-bit shortlist lm_head for L <= 16 greedy verify tokens (reads 138 MiB once).
+    // When m->stream_lm_head is active, stops after lm_q2_plan into Shared scratch + copies L hidden rows into x_shared.
     void lm_head_shortlist_batch(id<MTLBuffer> x, uint32_t xts, uint32_t L, id<MTLBuffer> scores, id<MTLBuffer> part,
-                                 id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok) {
+                                 id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok, id<MTLBuffer> x_shared = nil) {
         static const bool no_q2_tc = getenv("INK_NO_Q2_TC") != nullptr;
         const uint32_t rows = (uint32_t)m->lm_head.rows();
         const uint32_t cols = (uint32_t)m->lm_head.cols();
-        const bool use_tc = m->has_neural_accel && L >= 4 && !no_q2_tc;
+        const bool use_tc = !no_q2_tc && (m->has_neural_accel ? (L >= 4) : (L >= 8));
         uint32_t sp[4] = {rows, cols, L, xts};
         uint32_t nparts;
         if (use_tc) {
@@ -2443,6 +3738,15 @@ struct Enc {
             use(@"lm_q2_plan");
             buf(scratch, soff, 0); buf(scratch, soff + 64u, 1);
             tgs(1, 32, false);
+        }
+        if (m->stream_lm_head && x_shared) {
+            uint32_t cp[2] = {L, xts};
+            use(@"lm_copy_x");
+            b(x, 0); b(x_shared, 1); bytes(cp, sizeof cp, 2);
+            tgs((L * H + 255u) / 256u, 256, false);
+            auto_barrier = old_bar;
+            if (old_bar) barrier();
+            return;
         }
         if (old_bar) barrier();
         MvsParams pr{};
@@ -2671,8 +3975,9 @@ static bool ensure_profiler(ink_session *s, char *err, size_t errlen) {
     return true;
 }
 
-static void record_profile(ink_session *s, const Profiler &prof) {
+static void record_profile(ink_session *s, const Profiler &prof, double cb_sec = -1.0) {
     if (prof.names.empty()) return;
+    double use_sec = cb_sec >= 0.0 ? cb_sec : s->gpu_seconds;
     double ticks = 0;
     std::vector<double> dt(prof.names.size());
     for (size_t base = 0; base < prof.names.size(); base += 2048) {
@@ -2683,11 +3988,11 @@ static void record_profile(ink_session *s, const Profiler &prof) {
     }
     for (size_t k = 0; k < prof.names.size(); k++) {
         NSString *n = prof.names[k];
-        double sec = ticks > 0 ? dt[k] / ticks * s->gpu_seconds : 0;
+        double sec = ticks > 0 ? dt[k] / ticks * use_sec : 0;
         s->prof_time[n] = @(s->prof_time[n].doubleValue + sec);
         s->prof_count[n] = @(s->prof_count[n].integerValue + 1);
     }
-    s->prof_total += s->gpu_seconds;
+    s->prof_total += use_sec;
 }
 
 static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off = 0, id<MTLBuffer> feat_override = nil);
@@ -2744,34 +4049,24 @@ static_assert(sizeof(Q2LmStep4Host) == 320, "Q2LmStep4Host size");
 struct Q6KBlockHost { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; __fp16 d; };
 static_assert(sizeof(Q6KBlockHost) == 210, "Q6KBlockHost size");
 
-static void ensure_lm_q2(ink_model *m) {
-    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
-    const bool is_q8 = m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    if (m->lm_q2_buf || m->streaming || (!is_q6 && !is_q8)) return;
-    if (getenv("INK_NO_LM_SHORTLIST")) return;
-    const size_t rows = (size_t)m->lm_head.rows(), cols = (size_t)m->lm_head.cols();
-    if (rows % 4 != 0 || cols % 256 != 0) return;
-    const size_t ng4 = rows / 4, nsb = cols / 256;
-    const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
-    id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
-    if (!b) return;
-    Q2LmStep4Host *dst = (Q2LmStep4Host *)b.contents;
-    const uint8_t *wbase = (const uint8_t *)m->weights.contents + m->lm_head.off();
-    const size_t rb = m->lm_head.row_bytes();
+static void quantize_lm_q2_rows(Q2LmStep4Host *dst, const uint8_t *wbase, size_t row0, size_t nrows,
+                                size_t cols, size_t rb, bool is_q6) {
+    const size_t ng4 = nrows / 4, nsb = cols / 256;
     dispatch_apply(ng4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t g4) {
         Q2LmStep4Host *out = dst + g4 * nsb;
         for (size_t sb = 0; sb < nsb; sb++) {
             Q2LmStep4Host &tile = out[sb];
             for (int r = 0; r < 4; r++) {
-                size_t row = g4 * 4 + (size_t)r;
-                if (row >= (size_t)VOCAB_REAL) {
+                size_t lrow = g4 * 4 + (size_t)r;
+                size_t grow = row0 + lrow;
+                if (grow >= (size_t)VOCAB_REAL) {
                     for (int ib = 0; ib < 8; ib++) tile.d[r][ib] = (__fp16)0.f;
                     for (int l = 0; l < 32; l++) tile.q[r][l] = 0;
                     continue;
                 }
                 float w[256];
                 if (is_q6) {
-                    const Q6KBlockHost &bk = ((const Q6KBlockHost *)(wbase + row * rb))[sb];
+                    const Q6KBlockHost &bk = ((const Q6KBlockHost *)(wbase + lrow * rb))[sb];
                     float d6 = (float)bk.d;
                     for (int n = 0; n < 2; n++) {
                         const uint8_t *qln = bk.ql + 64 * n, *qhn = bk.qh + 32 * n;
@@ -2790,7 +4085,7 @@ static void ensure_lm_q2(ink_model *m) {
                         }
                     }
                 } else {
-                    const uint8_t *rp = wbase + row * rb + sb * 8 * 34;
+                    const uint8_t *rp = wbase + lrow * rb + sb * 8 * 34;
                     for (int ib = 0; ib < 8; ib++) {
                         __fp16 dh; memcpy(&dh, rp + ib * 34, 2);
                         float d8 = (float)dh;
@@ -2823,6 +4118,28 @@ static void ensure_lm_q2(ink_model *m) {
             }
         }
     });
+}
+
+static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off) {
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const bool is_q8 = m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    if (m->lm_q2_buf || fd < 0 || (!is_q6 && !is_q8)) return;
+    if (getenv("INK_NO_LM_SHORTLIST")) return;
+    const size_t rows = (size_t)m->lm_head.rows(), cols = (size_t)m->lm_head.cols();
+    if (rows % 4 != 0 || cols % 256 != 0) return;
+    const size_t ng4 = rows / 4, nsb = cols / 256;
+    const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
+    id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (!b) return;
+    Q2LmStep4Host *dst = (Q2LmStep4Host *)b.contents;
+    const size_t rb = m->lm_head.row_bytes();
+    constexpr size_t CHUNK_ROWS = 16384; // multiple of 4 (~30 MiB transient heap, zero page-cache bloat via F_NOCACHE)
+    std::vector<uint8_t> tmp(CHUNK_ROWS * rb);
+    for (size_t r0 = 0; r0 < rows; r0 += CHUNK_ROWS) {
+        const size_t nr = std::min(CHUNK_ROWS, rows - r0);
+        if (!pread_all(fd, tmp.data(), nr * rb, file_off + (uint64_t)r0 * rb)) return;
+        quantize_lm_q2_rows(dst + (r0 / 4) * nsb, tmp.data(), r0, nr, cols, rb, is_q6);
+    }
     m->lm_q2_buf = b;
     if (@available(macOS 26.0, *)) {
         if (m->m_res4) {
@@ -2831,6 +4148,420 @@ static void ensure_lm_q2(ink_model *m) {
             [rs commit];
         }
     }
+}
+
+static void ensure_lm_q2(ink_model *m) {
+    if (m->stream_lm_head) {
+        if (!m->lm_q2_buf) build_lm_q2_from_fd(m, m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd, m->lm_head_file_off);
+        return;
+    }
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const bool is_q8 = m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    if (m->lm_q2_buf || (!is_q6 && !is_q8)) return;
+    if (getenv("INK_NO_LM_SHORTLIST")) return;
+    const size_t rows = (size_t)m->lm_head.rows(), cols = (size_t)m->lm_head.cols();
+    if (rows % 4 != 0 || cols % 256 != 0) return;
+    const size_t ng4 = rows / 4, nsb = cols / 256;
+    const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
+    id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (!b) return;
+    quantize_lm_q2_rows((Q2LmStep4Host *)b.contents, (const uint8_t *)m->weights.contents + m->lm_head.off(),
+                        0, rows, cols, m->lm_head.row_bytes(), is_q6);
+    m->lm_q2_buf = b;
+    if (@available(macOS 26.0, *)) {
+        if (m->m_res4) {
+            id<MTLResidencySet> rs = m->m_res4;
+            [rs addAllocation:b];
+            [rs commit];
+        }
+    }
+}
+
+// Exact Q6_K / Q8_0 row dot product on CPU for streamed lm_head shortlist candidates (~10-80 rows/tok).
+static inline float dot_lm_row_cpu(const uint8_t *row_buf, const float *x, size_t cols, bool is_q6) {
+    if (is_q6) {
+        float acc = 0.f;
+        const size_t nsb = cols / 256;
+        const Q6KBlockHost *bks = (const Q6KBlockHost *)row_buf;
+        for (size_t sb = 0; sb < nsb; sb++) {
+            const Q6KBlockHost &bk = bks[sb];
+            const float d = (float)bk.d;
+            const float *xb = x + sb * 256;
+            for (int n = 0; n < 2; n++) {
+                const uint8_t *qln = bk.ql + 64 * n, *qhn = bk.qh + 32 * n;
+                const int8_t *scn = bk.scales + 8 * n;
+                const float *xn = xb + 128 * n;
+                for (int l = 0; l < 32; l++) {
+                    const int is = l >> 4;
+                    const int q1 = (int)((qln[l +  0] & 0xF) | (((qhn[l] >> 0) & 3) << 4)) - 32;
+                    const int q2 = (int)((qln[l + 32] & 0xF) | (((qhn[l] >> 2) & 3) << 4)) - 32;
+                    const int q3 = (int)((qln[l +  0] >>  4) | (((qhn[l] >> 4) & 3) << 4)) - 32;
+                    const int q4 = (int)((qln[l + 32] >>  4) | (((qhn[l] >> 6) & 3) << 4)) - 32;
+                    acc += (d * (float)scn[is + 0] * (float)q1) * xn[l +  0]
+                         + (d * (float)scn[is + 2] * (float)q2) * xn[l + 32]
+                         + (d * (float)scn[is + 4] * (float)q3) * xn[l + 64]
+                         + (d * (float)scn[is + 6] * (float)q4) * xn[l + 96];
+                }
+            }
+        }
+        return acc;
+    } else {
+        float acc = 0.f;
+        const size_t nb = cols / 32;
+        for (size_t ib = 0; ib < nb; ib++) {
+            const uint8_t *bp = row_buf + ib * 34;
+            __fp16 dh; memcpy(&dh, bp, 2);
+            const int8_t *qs = (const int8_t *)(bp + 2);
+            const float *xb = x + ib * 32;
+            float s = 0.f;
+            for (int j = 0; j < 32; j++) s += (float)qs[j] * xb[j];
+            acc += (float)dh * s;
+        }
+        return acc;
+    }
+}
+
+static bool finish_streamed_lm_argmax(ink_session *s, uint32_t L) {
+    ink_model *m = s->m;
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const size_t cols = (size_t)m->lm_head.cols();
+    const size_t rb = (size_t)m->lm_head_row_bytes;
+    const uint8_t *cand_base = (const uint8_t *)s->lm_cand_buf.contents;
+    const float *x_all = (const float *)s->lm_x_shared.contents;
+    int32_t *out_tok = (int32_t *)s->argmax_tok.contents;
+
+    std::vector<uint32_t> uniq;
+    uniq.reserve(L * 64u);
+    for (uint32_t t = 0; t < L; t++) {
+        const uint8_t *base = cand_base + (size_t)t * 32768u;
+        const uint32_t *meta = (const uint32_t *)base;
+        const uint32_t *cids = (const uint32_t *)(base + 64u);
+        uint32_t c0 = meta[2], c1 = meta[6], c2 = meta[7];
+        uint32_t tot = c0 + c1 + c2;
+        for (uint32_t ci = 0; ci < tot; ci++) {
+            uint32_t row = ci < c0 ? cids[ci] : ci < c0 + c1 ? cids[512u + (ci - c0)] : cids[1536u + (ci - c0 - c1)];
+            uniq.push_back(row);
+        }
+    }
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    const size_t nu = uniq.size();
+    s->lm_row_scratch.resize(nu * rb);
+    uint8_t *rbuf = s->lm_row_scratch.data();
+    if (nu >= 24) {
+        std::atomic<bool> io_err{false};
+        std::atomic<bool> *io_err_p = &io_err;
+        const uint32_t *up = uniq.data();
+        const int efd = m->embd_fd;
+        const uint64_t lm_off = m->lm_head_file_off;
+        dispatch_apply(nu, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            if (!pread_all(efd, rbuf + i * rb, rb, lm_off + (uint64_t)up[i] * rb))
+                io_err_p->store(true, std::memory_order_relaxed);
+        });
+        if (io_err.load(std::memory_order_relaxed)) return false;
+    } else {
+        for (size_t i = 0; i < nu; i++) {
+            if (!pread_all(m->embd_fd, rbuf + i * rb, rb, m->lm_head_file_off + (uint64_t)uniq[i] * rb)) return false;
+        }
+    }
+    auto eval_tok = [&](uint32_t t) {
+        const uint8_t *base = cand_base + (size_t)t * 32768u;
+        const uint32_t *meta = (const uint32_t *)base;
+        const uint32_t *cids = (const uint32_t *)(base + 64u);
+        const uint32_t c0 = meta[2], c1 = meta[6], c2 = meta[7];
+        const uint32_t tot = c0 + c1 + c2;
+        const float *xt = x_all + (size_t)t * H;
+        float best = -INFINITY;
+        uint32_t bidx = 0xFFFFFFFFu;
+        for (uint32_t ci = 0; ci < tot; ci++) {
+            uint32_t row = ci < c0 ? cids[ci] : ci < c0 + c1 ? cids[512u + (ci - c0)] : cids[1536u + (ci - c0 - c1)];
+            auto it = std::lower_bound(uniq.begin(), uniq.end(), row);
+            const uint8_t *rp = rbuf + (size_t)(it - uniq.begin()) * rb;
+            float v = dot_lm_row_cpu(rp, xt, cols, is_q6);
+            if (v > best || (v == best && row < bidx)) { best = v; bidx = row; }
+        }
+        out_tok[t] = (int32_t)bidx;
+    };
+    if (L > 1 && nu >= 48) {
+        dispatch_apply(L, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) { eval_tok((uint32_t)t); });
+    } else {
+        for (uint32_t t = 0; t < L; t++) eval_tok(t);
+    }
+    return true;
+}
+
+static bool finish_streamed_d_cand(ink_session *s, uint32_t n, const float *w2_b) {
+    ink_model *m = s->m;
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const size_t cols = (size_t)m->lm_head.cols();
+    const size_t rb = (size_t)m->lm_head_row_bytes;
+    const uint32_t *meta_all = (const uint32_t *)s->d_cand_meta.contents;
+    const uint32_t *raw_all = (const uint32_t *)s->d_cand_raw.contents;
+    const float *x_all = (const float *)s->d_hid.contents + H;
+    uint32_t *out_rows = (uint32_t *)s->d_cand_rows.contents;
+    float *out_base = (float *)s->d_cand_base.contents;
+
+    std::vector<uint32_t> uniq;
+    uniq.reserve(n * 128u);
+    for (uint32_t t = 0; t < n; t++) {
+        const uint32_t *meta = meta_all + (size_t)t * 8u;
+        const uint32_t c0 = meta[1], n1 = meta[2], tot = meta[4];
+        const uint32_t *rids = raw_all + (size_t)t * 4096u;
+        for (uint32_t ci = 0; ci < tot; ci++) {
+            uint32_t row = ci < c0 ? rids[ci] : ci < c0 + n1 ? rids[512u + (ci - c0)] : rids[1536u + (ci - c0 - n1)];
+            uniq.push_back(row);
+        }
+    }
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    const size_t nu = uniq.size();
+    s->lm_row_scratch.resize(nu * rb);
+    uint8_t *rbuf = s->lm_row_scratch.data();
+    if (nu >= 24) {
+        std::atomic<bool> io_err{false};
+        std::atomic<bool> *io_err_p = &io_err;
+        const uint32_t *up = uniq.data();
+        const int efd = m->embd_fd;
+        const uint64_t lm_off = m->lm_head_file_off;
+        dispatch_apply(nu, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            if (!pread_all(efd, rbuf + i * rb, rb, lm_off + (uint64_t)up[i] * rb))
+                io_err_p->store(true, std::memory_order_relaxed);
+        });
+        if (io_err.load(std::memory_order_relaxed)) return false;
+    } else {
+        for (size_t i = 0; i < nu; i++) {
+            if (!pread_all(m->embd_fd, rbuf + i * rb, rb, m->lm_head_file_off + (uint64_t)uniq[i] * rb)) return false;
+        }
+    }
+    auto eval_row = [&](uint32_t t) {
+        const uint32_t *meta = meta_all + (size_t)t * 8u;
+        const uint32_t c0 = meta[1], n1 = meta[2], tot = meta[4];
+        const uint32_t *rids = raw_all + (size_t)t * 4096u;
+        const float *xt = x_all + (size_t)t * H;
+        uint32_t *orows = out_rows + (size_t)t * 2048u;
+        float *obase = out_base + (size_t)t * 2048u;
+        for (uint32_t ci = 0; ci < tot; ci++) {
+            uint32_t row = ci < c0 ? rids[ci] : ci < c0 + n1 ? rids[512u + (ci - c0)] : rids[1536u + (ci - c0 - n1)];
+            auto it = std::lower_bound(uniq.begin(), uniq.end(), row);
+            const uint8_t *rp = rbuf + (size_t)(it - uniq.begin()) * rb;
+            float v = dot_lm_row_cpu(rp, xt, cols, is_q6);
+            if (w2_b) v += w2_b[row];
+            orows[ci] = row;
+            obase[ci] = v;
+        }
+    };
+    if (n > 1 && nu >= 32) {
+        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) { eval_row((uint32_t)t); });
+    } else {
+        for (uint32_t t = 0; t < n; t++) eval_row(t);
+    }
+    return true;
+}
+
+// Double-buffered 8192-row (~15 MiB transient) GPU chunked full lm_head for decode (L=1), batch (L<=16), and prefill (eval).
+static bool run_streamed_lm_head_full_decode(ink_session *s, id<MTLBuffer> x, size_t xoff, id<MTLBuffer> logits,
+                                             uint32_t ep, double *gpu_acc, char *err, size_t errlen) {
+    ink_model *m = s->m;
+    const int fd = m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd;
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const uint32_t rows = (uint32_t)m->lm_head.rows(), cols = (uint32_t)m->lm_head.cols();
+    const uint64_t rb = m->lm_head_row_bytes;
+    constexpr uint32_t CHUNK = 8192u;
+    @autoreleasepool {
+        id<MTLBuffer> cbuf[2] = {
+            [m->dev newBufferWithLength:(NSUInteger)((uint64_t)CHUNK * rb) options:MTLResourceStorageModeShared],
+            [m->dev newBufferWithLength:(NSUInteger)((uint64_t)CHUNK * rb) options:MTLResourceStorageModeShared]
+        };
+        id<MTLBuffer> pbuf_sh[2] = {
+            [m->dev newBufferWithLength:(NSUInteger)((CHUNK / 16u) * 8u) options:MTLResourceStorageModeShared],
+            [m->dev newBufferWithLength:(NSUInteger)((CHUNK / 16u) * 8u) options:MTLResourceStorageModeShared]
+        };
+        if (!cbuf[0] || !cbuf[1] || !pbuf_sh[0] || !pbuf_sh[1]) {
+            snprintf(err, errlen, "cannot allocate streamed lm_head chunk buffers"); return false;
+        }
+        float best = -INFINITY; uint32_t bidx = 0xFFFFFFFFu;
+        id<MTLCommandBuffer> prev_cb = nil;
+        uint32_t prev_nparts = 0;
+        int prev_slot = 0;
+        int cur_slot = 0;
+        for (uint32_t r0 = 0; r0 < rows; r0 += CHUNK) {
+            const uint32_t nr = std::min(CHUNK, rows - r0);
+            if (!pread_all(fd, cbuf[cur_slot].contents, (size_t)nr * (size_t)rb, m->lm_head_file_off + (uint64_t)r0 * rb)) {
+                snprintf(err, errlen, "pread failed streaming lm_head decode"); return false;
+            }
+            if (prev_cb) {
+                [prev_cb waitUntilCompleted];
+                if (prev_cb.status != MTLCommandBufferStatusCompleted) { snprintf(err, errlen, "GPU error in streamed lm_head"); return false; }
+                if (gpu_acc) *gpu_acc += prev_cb.GPUEndTime - prev_cb.GPUStartTime;
+                const float *pt = (const float *)pbuf_sh[prev_slot].contents;
+                for (uint32_t k = 0; k < prev_nparts; k++) {
+                    float v = pt[k * 2]; uint32_t idx; memcpy(&idx, &pt[k * 2 + 1], 4);
+                    if (v > best || (v == best && idx < bidx)) { best = v; bidx = idx; }
+                }
+            }
+            id<MTLCommandBuffer> cb = new_cb(m);
+            Enc E{m, [cb computeCommandEncoder], cb, nullptr};
+            MvsParams pr{};
+            pr.nseg = 1; pr.seg[0] = Seg{0, nr, 0, r0, 0};
+            pr.cols = cols; pr.total_rows = nr; pr.row_bytes = rb; pr.ep = ep;
+            uint32_t nparts = (nr / 4u + 3u) / 4u;
+            if (is_q6) {
+                E.use(@"lm_head_q6_K");
+                E.buf(cbuf[cur_slot], 0, 0); E.b(x, 1, xoff); E.b(logits, 2); E.buf(pbuf_sh[cur_slot], 0, 3); E.p(pr, 4);
+                E.tgs(nparts, 128);
+            } else {
+                E.use(@"mvs_q8_0_r4");
+                E.buf(cbuf[cur_slot], 0, 0); E.b(x, 1, xoff); E.b(x, 2, xoff); E.b(x, 3, xoff);
+                E.b(logits, 4); E.b(logits, 5); E.b(logits, 6); E.buf(pbuf_sh[cur_slot], 0, 7); E.p(pr, 8);
+                E.tgs(nparts, 128);
+            }
+            [E.e endEncoding];
+            [cb commit];
+            prev_cb = cb; prev_nparts = nparts; prev_slot = cur_slot;
+            cur_slot ^= 1;
+        }
+        if (prev_cb) {
+            [prev_cb waitUntilCompleted];
+            if (prev_cb.status != MTLCommandBufferStatusCompleted) { snprintf(err, errlen, "GPU error in streamed lm_head"); return false; }
+            if (gpu_acc) *gpu_acc += prev_cb.GPUEndTime - prev_cb.GPUStartTime;
+            const float *pt = (const float *)pbuf_sh[prev_slot].contents;
+            for (uint32_t k = 0; k < prev_nparts; k++) {
+                float v = pt[k * 2]; uint32_t idx; memcpy(&idx, &pt[k * 2 + 1], 4);
+                if (v > best || (v == best && idx < bidx)) { best = v; bidx = idx; }
+            }
+        }
+        ((int32_t *)s->argmax_tok.contents)[0] = (int32_t)bidx;
+    }
+    return true;
+}
+
+static bool run_streamed_lm_head_full_batch(ink_session *s, id<MTLBuffer> x, size_t xoff, uint32_t xts, uint32_t L,
+                                            id<MTLBuffer> logits, uint32_t ep, double *gpu_acc, char *err, size_t errlen) {
+    ink_model *m = s->m;
+    const int fd = m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd;
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const uint32_t rows = (uint32_t)m->lm_head.rows(), cols = (uint32_t)m->lm_head.cols();
+    const uint64_t rb = m->lm_head_row_bytes;
+    const uint32_t tg_rows = L <= 4 ? 16u : 8u;
+    constexpr uint32_t CHUNK = 8192u;
+    @autoreleasepool {
+        id<MTLBuffer> cbuf[2] = {
+            [m->dev newBufferWithLength:(NSUInteger)((uint64_t)CHUNK * rb) options:MTLResourceStorageModeShared],
+            [m->dev newBufferWithLength:(NSUInteger)((uint64_t)CHUNK * rb) options:MTLResourceStorageModeShared]
+        };
+        id<MTLBuffer> pbuf_sh[2] = {
+            [m->dev newBufferWithLength:(NSUInteger)((size_t)L * (CHUNK / tg_rows) * 8u) options:MTLResourceStorageModeShared],
+            [m->dev newBufferWithLength:(NSUInteger)((size_t)L * (CHUNK / tg_rows) * 8u) options:MTLResourceStorageModeShared]
+        };
+        if (!cbuf[0] || !cbuf[1] || !pbuf_sh[0] || !pbuf_sh[1]) {
+            snprintf(err, errlen, "cannot allocate streamed lm_head batch chunk buffers"); return false;
+        }
+        float best[MAXB]; uint32_t bidx[MAXB];
+        for (uint32_t t = 0; t < L; t++) { best[t] = -INFINITY; bidx[t] = 0xFFFFFFFFu; }
+        id<MTLCommandBuffer> prev_cb = nil;
+        uint32_t prev_nparts = 0;
+        int prev_slot = 0, cur_slot = 0;
+        auto finish_prev = [&]() -> bool {
+            if (!prev_cb) return true;
+            [prev_cb waitUntilCompleted];
+            if (prev_cb.status != MTLCommandBufferStatusCompleted) { snprintf(err, errlen, "GPU error in streamed lm_head batch"); return false; }
+            if (gpu_acc) *gpu_acc += prev_cb.GPUEndTime - prev_cb.GPUStartTime;
+            if (ep == 1u || ep == 4u) {
+                const float *pt = (const float *)pbuf_sh[prev_slot].contents;
+                for (uint32_t t = 0; t < L; t++) {
+                    const float *rowp = pt + (size_t)t * prev_nparts * 2u;
+                    for (uint32_t k = 0; k < prev_nparts; k++) {
+                        float v = rowp[k * 2]; uint32_t idx; memcpy(&idx, &rowp[k * 2 + 1], 4);
+                        if (v > best[t] || (v == best[t] && idx < bidx[t])) { best[t] = v; bidx[t] = idx; }
+                    }
+                }
+            }
+            return true;
+        };
+        for (uint32_t r0 = 0; r0 < rows; r0 += CHUNK) {
+            const uint32_t nr = std::min(CHUNK, rows - r0);
+            if (!pread_all(fd, cbuf[cur_slot].contents, (size_t)nr * (size_t)rb, m->lm_head_file_off + (uint64_t)r0 * rb)) {
+                snprintf(err, errlen, "pread failed streaming lm_head batch"); return false;
+            }
+            if (!finish_prev()) return false;
+            id<MTLCommandBuffer> cb = new_cb(m);
+            Enc E{m, [cb computeCommandEncoder], cb, nullptr};
+            MvsbParams pr{};
+            pr.nseg = 1; pr.seg[0] = Seg{0, nr, 0, r0, 0};
+            pr.cols = cols; pr.row_bytes = rb; pr.total_rows = nr;
+            pr.ep = ep; pr.L = L; pr.xts[0] = xts; pr.yts = INK_VOCAB;
+            uint32_t nparts = nr / tg_rows;
+            if (is_q6) {
+                E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
+                E.buf(cbuf[cur_slot], 0, 0); E.b(x, 1, xoff); E.b(logits, 2); E.buf(pbuf_sh[cur_slot], 0, 3); E.p(pr, 4);
+                E.tgs(nparts, 128);
+            } else {
+                E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
+                E.buf(cbuf[cur_slot], 0, 0); E.b(x, 1, xoff); E.b(x, 2, xoff); E.b(x, 3, xoff);
+                E.b(logits, 4); E.b(logits, 5); E.b(logits, 6); E.buf(pbuf_sh[cur_slot], 0, 7); E.p(pr, 8); E.b(logits, 9);
+                E.tgs(nparts, 128);
+            }
+            [E.e endEncoding];
+            [cb commit];
+            prev_cb = cb; prev_nparts = nparts; prev_slot = cur_slot;
+            cur_slot ^= 1;
+        }
+        if (!finish_prev()) return false;
+        if (ep == 1u || ep == 4u) {
+            int32_t *am = (int32_t *)s->argmax_tok.contents;
+            for (uint32_t t = 0; t < L; t++) am[t] = (int32_t)bidx[t];
+        }
+    }
+    return true;
+}
+
+static bool run_streamed_lm_head_full_prefill(ink_session *s, id<MTLBuffer> x, uint32_t xts, uint32_t L,
+                                              id<MTLBuffer> logits, double *gpu_acc, char *err, size_t errlen) {
+    ink_model *m = s->m;
+    const int fd = m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd;
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const uint32_t rows = (uint32_t)m->lm_head.rows(), cols = (uint32_t)m->lm_head.cols();
+    const uint64_t rb = m->lm_head_row_bytes;
+    const uint32_t ttiles = (L + 31u) / 32u;
+    constexpr uint32_t CHUNK = 8192u;
+    @autoreleasepool {
+        id<MTLBuffer> cbuf[2] = {
+            [m->dev newBufferWithLength:(NSUInteger)((uint64_t)CHUNK * rb) options:MTLResourceStorageModeShared],
+            [m->dev newBufferWithLength:(NSUInteger)((uint64_t)CHUNK * rb) options:MTLResourceStorageModeShared]
+        };
+        if (!cbuf[0] || !cbuf[1]) { snprintf(err, errlen, "cannot allocate streamed lm_head prefill chunk buffers"); return false; }
+        id<MTLCommandBuffer> prev_cb = nil;
+        int cur_slot = 0;
+        for (uint32_t r0 = 0; r0 < rows; r0 += CHUNK) {
+            const uint32_t nr = std::min(CHUNK, rows - r0);
+            if (!pread_all(fd, cbuf[cur_slot].contents, (size_t)nr * (size_t)rb, m->lm_head_file_off + (uint64_t)r0 * rb)) {
+                snprintf(err, errlen, "pread failed streaming lm_head prefill"); return false;
+            }
+            if (prev_cb) {
+                [prev_cb waitUntilCompleted];
+                if (prev_cb.status != MTLCommandBufferStatusCompleted) { snprintf(err, errlen, "GPU error in streamed lm_head prefill"); return false; }
+                if (gpu_acc) *gpu_acc += prev_cb.GPUEndTime - prev_cb.GPUStartTime;
+            }
+            id<MTLCommandBuffer> cb = new_cb(m);
+            Enc E{m, [cb computeCommandEncoder], cb, nullptr};
+            PsegParams pr{};
+            pr.nseg = 1; pr.seg[0] = Seg{0, nr, 0, r0, 0};
+            pr.cols = cols; pr.row_bytes = rb; pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1u; pr.xts[0] = xts;
+            E.use(pf_gemm(m, is_q6 ? @"pf_q6_K" : @"pf_q8"));
+            E.buf(cbuf[cur_slot], 0, 0); E.b(x, 1); E.b(x, 2); E.b(x, 3); E.b(logits, 4); E.p(pr, 5);
+            E.tgs2((nr + 63u) / 64u, ttiles, 128);
+            [E.e endEncoding];
+            [cb commit];
+            prev_cb = cb;
+            cur_slot ^= 1;
+        }
+        if (prev_cb) {
+            [prev_cb waitUntilCompleted];
+            if (prev_cb.status != MTLCommandBufferStatusCompleted) { snprintf(err, errlen, "GPU error in streamed lm_head prefill"); return false; }
+            if (gpu_acc) *gpu_acc += prev_cb.GPUEndTime - prev_cb.GPUStartTime;
+        }
+    }
+    return true;
 }
 
 static void ensure_lora_scratch(ink_session *s, bool need_gu) {
@@ -2927,6 +4658,46 @@ static void encode_samp_laws(Enc &E, ink_session *s, id<MTLBuffer> logits, size_
     E.tgs2(1, L, 64);
 }
 
+struct SpecMissHost {
+    uint32_t missed;
+    uint32_t visit;
+    uint32_t layer;
+    uint32_t total_disps;
+    uint32_t n_ids;
+    uint32_t pad[3];
+    uint32_t ids[8];
+};
+struct SpecCheckPHost { uint32_t visit, layer, gate_from, pad; };
+
+static void apply_spec_hits(ink_model *m, size_t v0, size_t v1, const uint32_t *hit_mask) {
+    const bool use_arc = (m->cache_policy == 2);
+    for (size_t vi = v0; vi < v1; vi++) {
+        const uint32_t *hm = hit_mask + vi * 4u;
+        if ((hm[0] | hm[1] | hm[2] | hm[3]) == 0u) continue;
+        if (!use_arc && (++m->freq_ops & 4095u) == 0u) {
+            for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) m->exp_freq[i][j] >>= 1;
+        }
+        const int layer = m->schedule[vi].layer;
+        const uint8_t pool = m->dual_cache ? m->layer_pool[layer] : 0u;
+        const uint32_t pbase = m->pool_base[pool];
+        for (uint32_t w = 0u; w < 4u; w++) {
+            uint32_t bits = hm[w];
+            while (bits) {
+                uint32_t b = (uint32_t)__builtin_ctz(bits);
+                bits &= bits - 1u;
+                uint32_t e = w * 32u + b;
+                if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
+                int32_t cs = m->slot_of[layer][e];
+                if (cs >= 0) {
+                    m->cache[cs].lru = ++m->lru_clock;
+                    if (use_arc) m->arc[pool].touch((uint32_t)(cs - (int32_t)pbase), /*is_scan=*/false);
+                }
+                m->stat_hits++;
+            }
+        }
+    }
+}
+
 static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp_cfg, int32_t *out_tok,
                        char *err, size_t errlen) {
     ink_model *m = s->m;
@@ -2936,21 +4707,24 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
     if (samp_cfg && !ensure_samp_bufs(s, err, errlen)) return -1;
     static const bool force_shortlist = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist = !samp_cfg && (s->greedy_only || force_shortlist) && !m->streaming && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist = !samp_cfg && (s->greedy_only || force_shortlist) && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        static const bool no_spec_stream = getenv("INK_NO_SPEC_STREAM") != nullptr;
+        const bool spec_stream = m->streaming && !profiling && !no_spec_stream &&
+                                 m->gpu_slot_of && s->spec_grids && s->spec_miss && s->spec_hits;
         const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling;
-        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
+        id<MTLCommandBuffer> cb = (use_mtl4 || spec_stream) ? nil : new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
-        if (use_mtl4) {
+        if (use_mtl4 && !spec_stream) {
             E.begin_mtl4(s);
         } else if (profiling) {
             if (!ensure_profiler(s, err, errlen)) return -1;
             prof.samples = s->samples;
             E.prof = &prof;
-        } else {
+        } else if (!spec_stream) {
             E.e = [cb computeCommandEncoder];
         }
         E.rinv = s->rinv;
@@ -2979,27 +4753,34 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
         };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
             if (use_mtl4) {
-                if (!E.commit_mtl4(&gpu_total, err, errlen)) return false;
+                double fg = 0.0;
+                if (!E.commit_mtl4(&fg, err, errlen)) return false;
+                gpu_total += fg;
                 s->gpu_seconds = gpu_total;
+                for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
+                visits_in_cb = 0;
+                kicked_run = false;
                 return true;
             }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
             inflight_cbs.push_back(cb);
+            double flush_gpu = 0.0;
             for (id<MTLCommandBuffer> c : inflight_cbs) {
                 if (c.status != MTLCommandBufferStatusCompleted) {
                     snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
                     return false;
                 }
-                gpu_total += c.GPUEndTime - c.GPUStartTime;
+                flush_gpu += c.GPUEndTime - c.GPUStartTime;
             }
+            gpu_total += flush_gpu;
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
-            if (E.prof) { record_profile(s, prof); prof.names.clear(); }
+            if (E.prof) { record_profile(s, prof, flush_gpu); prof.names.clear(); }
             if (wait_val != UINT64_MAX) {
                 cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
@@ -3009,236 +4790,423 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
             return true;
         };
         const uint32_t dummy_slot = 0;
+        if (m->stream_embd && !stage_embd(s, &token, 1)) { snprintf(err, errlen, "token_embd pread failed"); return -1; }
 
-        flush_pending_conv(E, s);
-        E.use(k_embed(m->embd.t->type, false));
-        uint32_t tok = (uint32_t)token;
-        E.w(m->embd, 0); E.b(s->hb[cur], 1); E.p(tok, 2); E.w(m->embd_norm, 3);
-        E.tgs(1, 192);
+        static const bool timing = getenv("INK_STREAM_TIMING") != nullptr;
+        static const bool no_hit_overlap = getenv("INK_NO_HIT_OVERLAP") != nullptr;
+        static double st_enc = 0, st_wait = 0, st_ens = 0, st_lm = 0, st_gpu = 0;
+        static uint64_t st_toks = 0, st_restarts = 0;
+        size_t start_vi = 0;
+        bool resume_moe = false;
+        uint64_t pending_io_wait = 0;
+        uint32_t pending_hit_mask = 0, pending_miss_mask = 0;
+        std::vector<std::pair<size_t, uint32_t>> bbox_updates;
 
-        std::vector<int> blocks, prelude_blocks, bank_blocks;
-        int next_slot = 0;
-
-        for (size_t vi = 0; vi < m->schedule.size(); vi++) {
-            const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
-            const Layer &l = m->L[i];
-            const bool global = is_global(i), bank = pass > 0;
-            id<MTLBuffer> cs = s->conv_buf;
-            const size_t cs_base = vi * CONV_VISIT_FLOATS;
-            const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
-
-            if (i == LOOP_START && prelude < 0) {
-                prelude = cur;
-                prelude_blocks = blocks;
-            } else if (i == LOOP_START) {
-                bank_blocks.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
-                bankb = cur;
-                cur = prelude;
-                blocks = prelude_blocks;
-            }
-            id<MTLBuffer> h = s->hb[cur];
-
-            // attention inputs: mix (+ block append), then either the input norms or the loop controllers
-            const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
-            const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
-                    *nv = global ? &l.v_inp_norm : &l.attn_norm;
-            if (bank) E.mixk(s->slots, blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->mixed, i == 0, write_slot, {}, RI_MIXED, false);
-            else if (global) E.mixk(s->slots, blocks, h, &l.attn_res_query, 3, s->mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
-            else E.mixk(s->slots, blocks, h, i ? &l.attn_res_query : nullptr, 1, s->mixed, i == 0, write_slot, {nq}, RI_MIXED);
-            if (write_slot >= 0) blocks.push_back(write_slot);
-
-            id<MTLBuffer> xin[3];
-            size_t xoff[3];
-            if (bank) {
-                E.mixk(s->slots, bank_blocks, s->hb[bankb], &l.loop_msg_query, 4, s->msgs, false, -1, {}, RI_MSGS);
-                const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
-                E.ctrl(l, {0, 1, 2}, s->mixed, {0, r1, r2}, s->msgs, {0, 1, 2}, s->xin, {0, 1, 2}, s->low,
-                       {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
-                for (int k = 0; k < 3; k++) { xin[k] = s->xin; xoff[k] = (size_t)k * H; }
-            } else {
-                for (int k = 0; k < 3; k++) { xin[k] = s->mixed; xoff[k] = global ? (size_t)k * H : 0; }
-            }
-
-            // projections, one dispatch
-            if (global)
-                E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
-                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
-                      xin, xoff, s->proj, 0);
-            else
-                E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
-                       {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, xoff, s->proj, 0);
-            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
-                const uint32_t xts0[3] = {0, 0, 0};
-                E.lora_attn_in(s->lora, s->lora_scale, i, global, xin, xoff, xts0, s->proj, 0, P_END, s->lora_mid, 1);
-            }
-
-            // per-head norms, k/v convs, KV store, relative-bias table
-            const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
-            const float tau = global ? 1.f + LOG_ALPHA * logf(fmaxf((pos + 1) / LOG_FLOOR, 1.f)) : 1.f;
-            QkvParams qp{pos, global ? 1u : 0u, global ? pos : pos % RING, tau, global ? dconv : sconv, kv_stride,
-                         l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
-            E.use(k_kv(@"qkv_post", s->kv_fmt));
-            E.buf(m->weights, 0, 0);
-            E.b(s->proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->qn, 5); E.b(s->rel, 6); E.p(qp, 7);
-            E.tgs(136, 32);
-
-            // attention (coalesced GQA split-K over key-aligned chunks, then combine with sink + gate)
-            {
-                const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
-                const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
-                const bool use_sparse = global && s->kv_sparse_k > 0 && s->K_bbox[vi] && n_int > s->kv_sparse_k && n_int <= 2048u;
-                if (use_sparse) {
-                    const uint32_t blk_stride = (s->kv_cap + 63u) / 64u;
-                    const uint32_t want_blks = recent_lo;
-                    if (s->kv_bbox_valid[vi] < want_blks) {
-                        KvBboxParams bp{s->kv_bbox_valid[vi], want_blks - s->kv_bbox_valid[vi], kv_stride, blk_stride};
-                        E.use(k_kv(@"kv_bbox_build", s->kv_fmt));
-                        E.b(s->K[vi], 0); E.b(s->K_bbox[vi], 1); E.p(bp, 2);
-                        E.tgs2(8, bp.nblks, 32);
-                        s->kv_bbox_valid[vi] = want_blks;
-                    }
-                    const uint32_t last_blk = pos / 64u;
-                    const uint32_t K_sel = std::min<uint32_t>(s->kv_sparse_k, 200u);
-                    const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
-                    const uint32_t nch = (n_sel + 3u) / 4u;
-                    BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
-                    E.use(@"attn_bbox_select");
-                    E.b(s->qn, 0); E.b(s->K_bbox[vi], 1); E.b(s->proj, 2); E.b(s->att_sel, 3); E.p(sp, 4);
-                    E.tgs2(8, 1, 384);
-                    Att2Params ap{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, ATT_CHUNK_GLOBAL, nch, kv_stride, 0u};
-                    E.use(k_kv(@"attn_split_sparse", s->kv_fmt));
-                    E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
-                    E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7); E.b(s->att_sel, 8);
-                    E.tgs2(8, nch, 96);
-                    E.use(@"attn_combine");
-                    E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
-                    E.tgs(N_HEAD, 128);
+        while (true) {
+            double t_iter0 = timing ? SsdPool::mono_s() : 0.0;
+            SpecMissHost *sm_hdr = spec_stream ? (SpecMissHost *)s->spec_miss.contents : nullptr;
+            static const bool cpu_io_wait = getenv("INK_CPU_IO_WAIT") != nullptr;
+            const bool do_hit_overlap = spec_stream && resume_moe && pending_io_wait > 0 && !use_mtl4 && !cpu_io_wait &&
+                                        !no_hit_overlap && pending_hit_mask != 0u && pending_miss_mask != 0u;
+            if (spec_stream) {
+                if (use_mtl4) {
+                    pending_io_wait = 0;
+                    E.begin_mtl4(s);
                 } else {
-                    const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                    const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
-                    const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
-                    Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
-                    E.use(k_kv(@"attn_split", s->kv_fmt));
-                    E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
-                    E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7);
-                    E.tgs2(8, nch, 96);
-                    if (nch > 1) {
-                        E.use(@"attn_combine");
-                        E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
-                        E.tgs(N_HEAD, 128);
+                    if (!do_hit_overlap && pending_io_wait > 0 && !cpu_io_wait && m->spin_pso && m->spin_buf) {
+                        id<MTLCommandBuffer> spin_cb = new_cb(m);
+                        id<MTLComputeCommandEncoder> se = [spin_cb computeCommandEncoder];
+                        uint32_t sp[2] = {(uint32_t)pending_io_wait, 4000000u};
+                        [se setComputePipelineState:m->spin_pso];
+                        [se setBuffer:m->spin_buf offset:0 atIndex:0];
+                        [se setBytes:sp length:sizeof sp atIndex:1];
+                        [se setBuffer:m->spin_buf offset:128 atIndex:2];
+                        [se dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        [se endEncoding];
+                        [spin_cb commit];
+                    }
+                    cb = new_cb(m);
+                    if (pending_io_wait > 0 && !cpu_io_wait) [cb encodeWaitForEvent:m->io_ev value:pending_io_wait];
+                    E.cb = cb;
+                    E.e = [cb computeCommandEncoder];
+                }
+                E.gate_buf = nil;
+                sm_hdr->missed = 0; sm_hdr->visit = 0; sm_hdr->layer = 0; sm_hdr->total_disps = 0; sm_hdr->n_ids = 0;
+                memset(s->spec_hits.contents, 0, N_VISITS * 4u * sizeof(uint32_t));
+            }
+
+            if (start_vi == 0 && !resume_moe) {
+                flush_pending_conv(E, s);
+                E.use(k_embed(m->embd.t->type, false));
+                uint32_t tok = (uint32_t)token;
+                if (m->stream_embd) {
+                    uint32_t zero_tok = 0;
+                    E.b(s->embd_tmp, 0); E.b(s->hb[0], 1); E.p(zero_tok, 2); E.w(m->embd_norm, 3);
+                } else {
+                    E.w(m->embd, 0); E.b(s->hb[0], 1); E.p(tok, 2); E.w(m->embd_norm, 3);
+                }
+                E.tgs(1, 192);
+            }
+
+            if (spec_stream) {
+                E.gate_buf = s->spec_grids;
+                E.gate_ptr = (uint32_t *)s->spec_grids.contents;
+                E.gate_count = 0;
+                E.gate_cap = 2048u;
+            }
+
+            cur = 0; prelude = -1; bankb = -1;
+            std::vector<int> blocks, prelude_blocks, bank_blocks;
+            int next_slot = 0;
+            bbox_updates.clear();
+
+            for (size_t vi = 0; vi < m->schedule.size(); vi++) {
+                const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
+                const Layer &l = m->L[i];
+                const bool global = is_global(i), bank = pass > 0;
+                id<MTLBuffer> cs = s->conv_buf;
+                const size_t cs_base = vi * CONV_VISIT_FLOATS;
+                const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
+
+                if (i == LOOP_START && prelude < 0) {
+                    prelude = cur;
+                    prelude_blocks = blocks;
+                } else if (i == LOOP_START) {
+                    bank_blocks.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+                    bankb = cur;
+                    cur = prelude;
+                    blocks = prelude_blocks;
+                }
+                id<MTLBuffer> h = s->hb[cur];
+
+                // attention inputs: mix (+ block append), then either the input norms or the loop controllers
+                const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
+                if (vi < start_vi) {
+                    if (write_slot >= 0) blocks.push_back(write_slot);
+                    cur = next_h();
+                    continue;
+                }
+                const bool run_attn = (!resume_moe || vi > start_vi);
+                const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
+                        *nv = global ? &l.v_inp_norm : &l.attn_norm;
+                if (run_attn) {
+                    if (bank) E.mixk(s->slots, blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->mixed, i == 0, write_slot, {}, RI_MIXED, false);
+                    else if (global) E.mixk(s->slots, blocks, h, &l.attn_res_query, 3, s->mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
+                    else E.mixk(s->slots, blocks, h, i ? &l.attn_res_query : nullptr, 1, s->mixed, i == 0, write_slot, {nq}, RI_MIXED);
+                }
+                if (write_slot >= 0) blocks.push_back(write_slot);
+
+                id<MTLBuffer> ffn_in = s->y;
+                size_t ffn_off = bank ? H : 0;
+                uint32_t slot_map[128] = {0};
+                const bool streamed = !l.pinned;
+                if (run_attn) {
+                    id<MTLBuffer> xin[3];
+                    size_t xoff[3];
+                    if (bank) {
+                        E.mixk(s->slots, bank_blocks, s->hb[bankb], &l.loop_msg_query, 4, s->msgs, false, -1, {}, RI_MSGS);
+                        const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
+                        E.ctrl(l, {0, 1, 2}, s->mixed, {0, r1, r2}, s->msgs, {0, 1, 2}, s->xin, {0, 1, 2}, s->low,
+                               {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
+                        for (int k = 0; k < 3; k++) { xin[k] = s->xin; xoff[k] = (size_t)k * H; }
+                    } else {
+                        for (int k = 0; k < 3; k++) { xin[k] = s->mixed; xoff[k] = global ? (size_t)k * H : 0; }
+                    }
+
+                    // projections, one dispatch
+                    if (global)
+                        E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                               {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
+                              xin, xoff, s->proj, 0);
+                    else
+                        E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                               {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, xoff, s->proj, 0);
+                    if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
+                        const uint32_t xts0[3] = {0, 0, 0};
+                        E.lora_attn_in(s->lora, s->lora_scale, i, global, xin, xoff, xts0, s->proj, 0, P_END, s->lora_mid, 1);
+                    }
+
+                    // per-head norms, k/v convs, KV store, relative-bias table
+                    const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
+                    const float tau = global ? 1.f + LOG_ALPHA * logf(fmaxf((pos + 1) / LOG_FLOOR, 1.f)) : 1.f;
+                    QkvParams qp{pos, global ? 1u : 0u, global ? pos : pos % RING, tau, global ? dconv : sconv, kv_stride,
+                                 l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off()};
+                    E.use(k_kv(@"qkv_post", s->kv_fmt));
+                    E.buf(m->weights, 0, 0);
+                    E.b(s->proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->qn, 5); E.b(s->rel, 6); E.p(qp, 7);
+                    E.tgs(136, 32);
+
+                    // attention (coalesced GQA split-K over key-aligned chunks, then combine with sink + gate)
+                    {
+                        const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
+                        const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
+                        const bool use_sparse = global && s->kv_sparse_k > 0 && s->K_bbox[vi] && n_int > s->kv_sparse_k && n_int <= 2048u;
+                        if (use_sparse) {
+                            const uint32_t blk_stride = (s->kv_cap + 63u) / 64u;
+                            const uint32_t want_blks = recent_lo;
+                            if (s->kv_bbox_valid[vi] < want_blks) {
+                                KvBboxParams bp{s->kv_bbox_valid[vi], want_blks - s->kv_bbox_valid[vi], kv_stride, blk_stride};
+                                E.use(k_kv(@"kv_bbox_build", s->kv_fmt));
+                                E.b(s->K[vi], 0); E.b(s->K_bbox[vi], 1); E.p(bp, 2);
+                                E.tgs2(8, bp.nblks, 32);
+                                if (spec_stream) bbox_updates.push_back({vi, want_blks});
+                                else s->kv_bbox_valid[vi] = want_blks;
+                            }
+                            const uint32_t last_blk = pos / 64u;
+                            const uint32_t K_sel = std::min<uint32_t>(s->kv_sparse_k, 200u);
+                            const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
+                            const uint32_t nch = (n_sel + 3u) / 4u;
+                            BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
+                            E.use(@"attn_bbox_select");
+                            E.b(s->qn, 0); E.b(s->K_bbox[vi], 1); E.b(s->proj, 2); E.b(s->att_sel, 3); E.p(sp, 4);
+                            E.tgs2(8, 1, 384);
+                            Att2Params ap{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, ATT_CHUNK_GLOBAL, nch, kv_stride, 0u};
+                            E.use(k_kv(@"attn_split_sparse", s->kv_fmt));
+                            E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
+                            E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7); E.b(s->att_sel, 8);
+                            E.tgs2(8, nch, 96);
+                            E.use(@"attn_combine");
+                            E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
+                            E.tgs(N_HEAD, 128);
+                        } else {
+                            const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                            const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                            const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
+                            Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
+                            E.use(k_kv(@"attn_split", s->kv_fmt));
+                            E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
+                            E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7);
+                            E.tgs2(8, nch, 96);
+                            if (nch > 1) {
+                                E.use(@"attn_combine");
+                                E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
+                                E.tgs(N_HEAD, 128);
+                            }
+                        }
+                    }
+
+                    // output projection + post conv + residual (a block boundary starts a new partial sum)
+                    {
+                        id<MTLBuffer> xo[3] = {s->o, nil, nil};
+                        size_t xz[3] = {0, 0, 0};
+                        if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
+                            E.mvs({{&l.out, {0, 0}}}, xo, xz, s->y, 0, 0);
+                            E.lora_out(s->lora, s->lora_scale, i, s->o, 0, 3072, s->y, 0, H, s->lora_mid, 1);
+                            Cp1Params cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, 0};
+                            E.use(@"conv_post_1");
+                            E.b(s->y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->resid, 3); E.buf(m->weights, 0, 4); E.p(cp, 5);
+                            E.grid1(H);
+                        } else {
+                            E.mvs({{&l.out, {0, 0}}}, xo, xz, s->resid, 0, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
+                                  cs, s_a, h, s->resid);
+                        }
+                    }
+
+                    // FFN input: mix (+ norm), or mix + loop controller + norm
+                    if (bank) {
+                        E.mixk(s->slots, blocks, s->resid, &l.ffn_res_query, 1, s->y, false, -1, {}, RI_FFN);
+                        E.ctrl(l, {3}, s->y, {0}, s->msgs, {3}, s->y, {1}, s->low, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
+                    } else {
+                        E.mixk(s->slots, blocks, s->resid, &l.ffn_res_query, 1, s->y, false, -1, {&l.ffn_norm});
+                    }
+
+                    // MoE router
+                    E.use(@"mv_f32");
+                    uint32_t rc[2] = {128, (uint32_t)H};
+                    E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); E.bytes(rc, sizeof rc, 3);
+                    E.tgs(64, 64);
+
+                    if (streamed) {
+                        if (spec_stream) {
+                            SpecCheckPHost scp{(uint32_t)vi, (uint32_t)i, E.gate_count + 1u, 0u};
+                            E.use(@"spec_check_cache");
+                            E.b(s->router, 0); E.w(l.router_bias, 1); E.buf(m->gpu_slot_of, 0, 2);
+                            E.b(s->spec_miss, 3); E.b(s->spec_grids, 4); E.b(s->spec_hits, 5); E.p(scp, 6);
+                            E.tgs(1, 256);
+                        } else {
+                            uint32_t one = 1;
+                            E.use(@"route_group_b");
+                            E.b(s->router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
+                            E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(one, 7);
+                            E.tgs(1, 128);
+                            if (!flush_cb(UINT64_MAX)) return -1;
+                            uint64_t wait_val = ensure_experts(m, i, (const uint32_t *)s->b_ids.contents, 8, slot_map);
+                            cb = new_cb(m);
+                            if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                            E.cb = cb;
+                            if (!E.prof) E.e = [cb computeCommandEncoder];
+                        }
                     }
                 }
+                const bool rp_moe = m->has_repack_moe;
+                const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
+                const bool overlap_here = do_hit_overlap && vi == start_vi && streamed && !has_gu_lora;
+                const int nh = next_h();
+                if (overlap_here) {
+                    // Run resident HIT experts immediately in parallel with SsdPool pread of missed experts,
+                    // then keep GPU clocks awake until SsdPool finishes.
+                    id<MTLCommandBuffer> hit_cb = new_cb(m);
+                    Enc HE{m, [hit_cb computeCommandEncoder], hit_cb, nullptr};
+                    MoeParams hgp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i),
+                                  0, 0, 1u | (pending_hit_mask << 8)};
+                    HE.use(k_gate_up(l.gate_up.t->type, rp_moe));
+                    HE.buf(m->cache_buf_for(i), 0, 0);
+                    HE.b(ffn_in, 1, ffn_off); HE.b(s->act, 2); HE.p(hgp, 3); HE.b(s->router, 4); HE.w(l.router_bias, 5);
+                    HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 6);
+                    HE.b(s->act, 7);
+                    HE.tgs(TOP_K * FF / 8, 128);
+                    [HE.e endEncoding];
+                    [hit_cb commit];
+                    inflight_cbs.push_back(hit_cb);
+                    if (m->spin_pso && m->spin_buf) {
+                        id<MTLCommandBuffer> spin_cb = new_cb(m);
+                        id<MTLComputeCommandEncoder> se = [spin_cb computeCommandEncoder];
+                        uint32_t sp[2] = {(uint32_t)pending_io_wait, 4000000u};
+                        [se setComputePipelineState:m->spin_pso];
+                        [se setBuffer:m->spin_buf offset:0 atIndex:0];
+                        [se setBytes:sp length:sizeof sp atIndex:1];
+                        [se setBuffer:m->spin_buf offset:128 atIndex:2];
+                        [se dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        [se endEncoding];
+                        [spin_cb commit];
+                    }
+                }
+                if (has_gu_lora)
+                    E.lora_moe_gu(s->lora, s->lora_scale, i, ffn_in, ffn_off, 0, s->lora_mid, s->lora_gu, 0, s->router, l.router_bias, nil, 0, false, 1);
+                MoeParams gp{FF, H, l.gate_up.row_bytes(),
+                             streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                             0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u) | (overlap_here ? (pending_miss_mask << 8) : 0u)};
+                E.use(k_gate_up(l.gate_up.t->type, rp_moe));
+                if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
+                else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
+                else E.w(l.gate_up, 0);
+                E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
+                if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 6);
+                else if (streamed) E.bytes(slot_map, sizeof slot_map, 6);
+                else E.p(dummy_slot, 6);
+                E.b(has_gu_lora ? s->lora_gu : s->act, 7);
+                E.tgs(TOP_K * FF / 8, 128);
+                MoeParams dp{FF, FF, l.down.row_bytes(),
+                             streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                             l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+                E.use(k_down(l.down.t->type, rp_moe));
+                if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
+                else E.w(l.down, 0);
+                E.b(s->act, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
+                E.b(cs, 6, s_f); E.b(s->resid, 7);
+                E.buf(m->weights, 0, 8);
+                if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 9);
+                else if (streamed) E.bytes(slot_map, sizeof slot_map, 9);
+                else E.p(dummy_slot, 9);
+                E.tgs(H / 8, 128);
+                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
+                    E.lora_moe_dn_dec(s->lora, s->lora_scale, i, s->act, s->lora_mid, s->hb[nh], cs, s_f, s->router, l.router_bias, l.ffn_post_conv.off(), sconv);
+                cur = nh;
+                if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, 1);
+                static const int stop_after = getenv("INK_DEBUG_STOP") ? atoi(getenv("INK_DEBUG_STOP")) : -1;
+                if (stop_after >= 0 && (int)vi == stop_after) break;
+                if (s->debug) {
+                    E.use(@"copy_f32");
+                    uint32_t n = H;
+                    E.b(s->hb[cur], 0); E.b(s->debug, 1, vi * H); E.p(n, 2); E.grid1(H);
+                }
+                visits_in_cb++;
+                if (!spec_stream && !E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
+                    vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+                    kick_cb();
             }
 
-            // output projection + post conv + residual (a block boundary starts a new partial sum)
-            {
-                id<MTLBuffer> xo[3] = {s->o, nil, nil};
-                size_t xz[3] = {0, 0, 0};
-                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
-                    E.mvs({{&l.out, {0, 0}}}, xo, xz, s->y, 0, 0);
-                    E.lora_out(s->lora, s->lora_scale, i, s->o, 0, 3072, s->y, 0, H, s->lora_mid, 1);
-                    Cp1Params cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, 0};
-                    E.use(@"conv_post_1");
-                    E.b(s->y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->resid, 3); E.buf(m->weights, 0, 4); E.p(cp, 5);
-                    E.grid1(H);
+            // output: mix + norm, lm_head + softcap (or greedy-only argmax / 2-bit shortlist)
+            E.mixk(s->slots, blocks, s->hb[cur], &m->out_res_query, 1, s->y, false, -1, {&m->out_norm});
+            if (use_shortlist && m->lm_q2_buf) {
+                if (m->stream_lm_head) {
+                    E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
                 } else {
-                    E.mvs({{&l.out, {0, 0}}}, xo, xz, s->resid, 0, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
-                          cs, s_a, h, s->resid);
+                    if (spec_stream) {
+                        id<MTLBuffer> saved_gate = E.gate_buf; E.gate_buf = nil;
+                        uint32_t one_L = 1u;
+                        E.use(@"spec_zero_u3_if_miss");
+                        E.b(s->b_z, 0); E.b(s->spec_miss, 1); E.p(one_L, 2);
+                        E.tgs(1, 32);
+                        E.gate_buf = saved_gate;
+                    }
+                    E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->b_z, s->argmax_tok);
+                }
+            } else if (!m->stream_lm_head) {
+                uint32_t nparts = E.lm_head_decode(s->y, 0, s->logits, s->lm_part, (!samp_cfg && s->greedy_only) ? 4u : 1u);
+                E.use(@"lm_argmax");
+                E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+                E.tgs(1, 1024);
+            }
+            if (samp_cfg && !m->stream_lm_head) {
+                encode_samp_laws(E, s, s->logits, 0, INK_VOCAB, 1, s->samp_law, 0, samp_cfg, pos + 1u, 10u, s->samp_out, 0, true);
+            }
+            if (s->dr) { dspark_tap(E, s, s->y, H, 3, 1); dspark_inject(E, s, 1, pos); }
+
+            if (spec_stream) {
+                sm_hdr->total_disps = E.gate_count;
+                E.gate_buf = nil;
+                if (pending_io_wait > 0 && cpu_io_wait && m->ssd_pool) {
+                    m->ssd_pool->wait_val(pending_io_wait);
+                }
+                pending_io_wait = 0;
+            }
+            double t_enc_done = timing ? SsdPool::mono_s() : 0.0;
+            if (!flush_cb(UINT64_MAX)) return -1;
+            double t_wait_done = timing ? SsdPool::mono_s() : 0.0;
+            if (timing) { st_enc += t_enc_done - t_iter0; st_wait += t_wait_done - t_enc_done; }
+            if (!spec_stream) break;
+
+            const size_t done_vi = sm_hdr->missed ? (size_t)sm_hdr->visit : m->schedule.size();
+            for (const auto &bu : bbox_updates) if (bu.first <= done_vi) s->kv_bbox_valid[bu.first] = bu.second;
+            apply_spec_hits(m, start_vi, done_vi, (const uint32_t *)s->spec_hits.contents);
+            if (!sm_hdr->missed) break;
+            st_restarts++;
+            double t_ens0 = timing ? SsdPool::mono_s() : 0.0;
+            pending_hit_mask = 0u; pending_miss_mask = 0u;
+            for (uint32_t k = 0; k < 8u; k++) {
+                uint32_t eid = sm_hdr->ids[k];
+                if (eid < 128u && m->slot_of[sm_hdr->layer][eid] >= 0) pending_hit_mask |= (1u << k);
+                else pending_miss_mask |= (1u << k);
+            }
+            uint32_t dummy_sm[128];
+            pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, sm_hdr->ids, 8, dummy_sm);
+            if (timing) st_ens += SsdPool::mono_s() - t_ens0;
+            start_vi = (size_t)sm_hdr->visit;
+            resume_moe = true;
+        }
+        double t_lm0 = timing ? SsdPool::mono_s() : 0.0;
+        if (m->stream_lm_head) {
+            if (use_shortlist && m->lm_q2_buf) {
+                if (!finish_streamed_lm_argmax(s, 1u)) { snprintf(err, errlen, "pread failed in streamed lm_head decode"); return -1; }
+            } else {
+                if (!run_streamed_lm_head_full_decode(s, s->y, 0, s->logits, (!samp_cfg && s->greedy_only) ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+                if (samp_cfg) {
+                    id<MTLCommandBuffer> scb = new_cb(m);
+                    Enc SE{m, [scb computeCommandEncoder], scb, nullptr};
+                    encode_samp_laws(SE, s, s->logits, 0, INK_VOCAB, 1, s->samp_law, 0, samp_cfg, pos + 1u, 10u, s->samp_out, 0, true);
+                    [SE.e endEncoding]; [scb commit]; [scb waitUntilCompleted];
+                    if (scb.status != MTLCommandBufferStatusCompleted) { snprintf(err, errlen, "GPU error in streamed decode sample"); return -1; }
+                    gpu_total += scb.GPUEndTime - scb.GPUStartTime;
                 }
             }
-
-            // FFN input: mix (+ norm), or mix + loop controller + norm
-            id<MTLBuffer> ffn_in = s->y;
-            size_t ffn_off = 0;
-            if (bank) {
-                E.mixk(s->slots, blocks, s->resid, &l.ffn_res_query, 1, s->y, false, -1, {}, RI_FFN);
-                E.ctrl(l, {3}, s->y, {0}, s->msgs, {3}, s->y, {1}, s->low, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
-                ffn_off = H;
-            } else {
-                E.mixk(s->slots, blocks, s->resid, &l.ffn_res_query, 1, s->y, false, -1, {&l.ffn_norm});
-            }
-
-            // MoE: router, gate/up (+top-8, SwiGLU), down (+weights, post conv, residual)
-            E.use(@"mv_f32");
-            uint32_t rc[2] = {128, (uint32_t)H};
-            E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); E.bytes(rc, sizeof rc, 3);
-            E.tgs(64, 64);
-            uint32_t slot_map[128] = {0};
-            const bool streamed = !l.pinned;
-            if (streamed) {
-                uint32_t one = 1;
-                E.use(@"route_group_b");
-                E.b(s->router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
-                E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(one, 7);
-                E.tgs(1, 128);
-                if (!flush_cb(UINT64_MAX)) return -1;
-                uint64_t wait_val = ensure_experts(m, i, (const uint32_t *)s->b_ids.contents, 8, slot_map);
-                cb = new_cb(m);
-                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
-                E.cb = cb;
-                if (!E.prof) E.e = [cb computeCommandEncoder];
-            }
-            const bool rp_moe = !streamed && m->has_repack_moe;
-            const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
-            if (has_gu_lora)
-                E.lora_moe_gu(s->lora, s->lora_scale, i, ffn_in, ffn_off, 0, s->lora_mid, s->lora_gu, 0, s->router, l.router_bias, nil, 0, false, 1);
-            MoeParams gp{FF, H, l.gate_up.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
-                         0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-            E.use(k_gate_up(l.gate_up.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, 0, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
-            else E.w(l.gate_up, 0);
-            E.b(ffn_in, 1, ffn_off); E.b(s->act, 2); E.p(gp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
-            if (streamed) E.bytes(slot_map, sizeof slot_map, 6); else E.p(dummy_slot, 6);
-            E.b(has_gu_lora ? s->lora_gu : s->act, 7);
-            E.tgs(TOP_K * FF / 8, 128);
-            const int nh = next_h();
-            MoeParams dp{FF, FF, l.down.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
-                         l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-            E.use(k_down(l.down.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
-            else E.w(l.down, 0);
-            E.b(s->act, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
-            E.b(cs, 6, s_f); E.b(s->resid, 7);
-            E.buf(m->weights, 0, 8);
-            if (streamed) E.bytes(slot_map, sizeof slot_map, 9); else E.p(dummy_slot, 9);
-            E.tgs(H / 8, 128);
-            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
-                E.lora_moe_dn_dec(s->lora, s->lora_scale, i, s->act, s->lora_mid, s->hb[nh], cs, s_f, s->router, l.router_bias, l.ffn_post_conv.off(), sconv);
-            cur = nh;
-            if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, 1);
-            static const int stop_after = getenv("INK_DEBUG_STOP") ? atoi(getenv("INK_DEBUG_STOP")) : -1;
-            if (stop_after >= 0 && (int)vi == stop_after) break;
-            if (s->debug) {
-                E.use(@"copy_f32");
-                uint32_t n = H;
-                E.b(s->hb[cur], 0); E.b(s->debug, 1, vi * H); E.p(n, 2); E.grid1(H);
-            }
-            visits_in_cb++;
-            if (!E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
-                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
-                kick_cb();
         }
-
-        // output: mix + norm, lm_head + softcap (or greedy-only argmax / 2-bit shortlist)
-        E.mixk(s->slots, blocks, s->hb[cur], &m->out_res_query, 1, s->y, false, -1, {&m->out_norm});
-        if (use_shortlist && m->lm_q2_buf) {
-            E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->b_z, s->argmax_tok);
-        } else {
-            uint32_t nparts = E.lm_head_decode(s->y, 0, s->logits, s->lm_part, (!samp_cfg && s->greedy_only) ? 4u : 1u);
-            E.use(@"lm_argmax");
-            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
-            E.tgs(1, 1024);
+        if (timing) {
+            st_lm += SsdPool::mono_s() - t_lm0;
+            st_gpu += gpu_total;
+            st_toks++;
+            if (st_toks % 64 == 0) {
+                double io_s = m->ssd_pool ? m->ssd_pool->total_io_s : 0.0;
+                uint64_t io_b = m->ssd_pool ? m->ssd_pool->total_batches : 0;
+                fprintf(stderr, "[timing %llu tok] restarts=%.1f/tok enc=%.2fms wait=%.2fms gpu=%.2fms ssd_io=%.2fms (%llu batches) ens=%.2fms lm_cpu=%.2fms\n",
+                        (unsigned long long)st_toks, (double)st_restarts / st_toks,
+                        st_enc * 1e3 / st_toks, st_wait * 1e3 / st_toks, st_gpu * 1e3 / st_toks,
+                        io_s * 1e3 / st_toks, (unsigned long long)io_b, st_ens * 1e3 / st_toks, st_lm * 1e3 / st_toks);
+            }
         }
-        if (samp_cfg) {
-            encode_samp_laws(E, s, s->logits, 0, INK_VOCAB, 1, s->samp_law, 0, samp_cfg, pos + 1u, 10u, s->samp_out, 0, true);
-        }
-        if (s->dr) { dspark_tap(E, s, s->y, H, 3, 1); dspark_inject(E, s, 1, pos); }
-
-        if (!flush_cb(UINT64_MAX)) return -1;
         s->gpu_seconds = gpu_total;
         s->pos++;
         s->tok_hist.push_back(token);
@@ -3321,23 +5289,26 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     }
     static const bool force_shortlist_b = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_b = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist_b = !samp_cfg && n <= MAXB && (s->greedy_only || force_shortlist_b) && !m->streaming && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist_b = !samp_cfg && n <= MAXB && (s->greedy_only || force_shortlist_b) && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist_b && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
+        static const bool no_spec_stream = getenv("INK_NO_SPEC_STREAM") != nullptr;
+        const bool spec_stream = m->streaming && !profiling && !no_spec_stream &&
+                                 m->gpu_slot_of && s->spec_grids && s->spec_miss && s->spec_hits;
         const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling;
-        id<MTLCommandBuffer> cb = use_mtl4 ? nil : new_cb(m);
+        id<MTLCommandBuffer> cb = (use_mtl4 || spec_stream) ? nil : new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
-        if (use_mtl4) {
+        if (use_mtl4 && !spec_stream) {
             E.begin_mtl4(s);
         } else if (profiling) {
             if (!ensure_profiler(s, err, errlen)) return -1;
             prof.samples = s->samples;
             E.prof = &prof;
-        } else {
+        } else if (!spec_stream) {
             E.e = [cb computeCommandEncoder];
         }
         E.rinv = s->b_rinv;
@@ -3411,8 +5382,10 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             if (is_tree) { pr.is_tree = 1u; memcpy(pr.anc, t_anc, sizeof t_anc); }
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
-            static const int tf_min_l = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 4;
-            if (use_rp && m->has_neural_accel && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
+            const bool use_sg_gemm = !m->has_neural_accel;
+            static const int tf_min_l_env = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 0;
+            const int tf_min_l = tf_min_l_env > 0 ? tf_min_l_env : (use_sg_gemm ? 6 : 4);
+            if (use_rp && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
                 // Deduplicate up to 3 input slots and convert to half + per-32-group sum concurrently.
                 uint32_t slot_map[3] = {0, 0, 0};
                 bool used_in[3] = {false, false, false};
@@ -3450,7 +5423,11 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     row32 += ((uint32_t)tt.rows() + 31u) / 32u * 32u;
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
-                E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                if (use_sg_gemm) {
+                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                } else {
+                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
                     uint32_t sk = k < n_prep ? k : 0u;
@@ -3458,7 +5435,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     E.b(s->b_xs, 6 + k, (size_t)sk * 96u * 16u);
                 }
                 E.b(dst_y, 4); E.p(tp, 5);
-                E.tgs2(row32 / 32u, 1, 256);
+                E.tgs2(row32 / 32u, use_sg_gemm ? ((L + 7u) / 8u) : 1u, use_sg_gemm ? 128u : 256u);
                 if (ep == 2 || ep == 3) {
                     CpbParams cp{conv->off(), scale, ep == 3 ? 0u : 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
                     if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
@@ -3507,27 +5484,34 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         };
         auto flush_cb = [&](uint64_t wait_val) -> bool {
             if (use_mtl4) {
-                if (!E.commit_mtl4(&gpu_total, err, errlen)) return false;
+                double fg = 0.0;
+                if (!E.commit_mtl4(&fg, err, errlen)) return false;
+                gpu_total += fg;
                 s->gpu_seconds = gpu_total;
+                for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
+                visits_in_cb = 0;
+                kicked_run = false;
                 return true;
             }
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
             inflight_cbs.push_back(cb);
+            double flush_gpu = 0.0;
             for (id<MTLCommandBuffer> c : inflight_cbs) {
                 if (c.status != MTLCommandBufferStatusCompleted) {
                     snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
                     return false;
                 }
-                gpu_total += c.GPUEndTime - c.GPUStartTime;
+                flush_gpu += c.GPUEndTime - c.GPUStartTime;
             }
+            gpu_total += flush_gpu;
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
-            if (E.prof) { record_profile(s, prof); prof.names.clear(); }
+            if (E.prof) { record_profile(s, prof, flush_gpu); prof.names.clear(); }
             if (wait_val != UINT64_MAX) {
                 cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
@@ -3537,261 +5521,460 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             return true;
         };
         const uint32_t dummy_slot = 0;
+        if (m->stream_embd && !stage_embd(s, (const int32_t *)s->b_tokens.contents, L)) {
+            snprintf(err, errlen, "token_embd pread failed"); return -1;
+        }
 
-        flush_pending_conv(E, s);
-        E.use(k_embed(m->embd.t->type, true));
-        E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
-        E.tgs(L, 192);
+        static const bool timing = getenv("INK_STREAM_TIMING") != nullptr;
+        static const bool no_hit_overlap_b = getenv("INK_NO_HIT_OVERLAP") != nullptr;
+        static double st_enc = 0, st_wait = 0, st_ens = 0, st_lm = 0, st_gpu = 0;
+        static uint64_t st_toks = 0, st_restarts = 0;
+        size_t start_vi = 0;
+        bool resume_moe = false;
+        uint64_t pending_io_wait = 0;
+        uint32_t pending_nhit = 0, pending_nmiss = 0;
+        std::vector<std::pair<size_t, uint32_t>> bbox_updates;
 
-        std::vector<int> blocks, prelude_blocks, bank_blocks;
-        int next_slot = 0;
-        for (size_t vi = 0; vi < m->schedule.size(); vi++) {
-            const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
-            const Layer &l = m->L[i];
-            const bool global = is_global(i), bank = pass > 0;
-            id<MTLBuffer> cs = s->conv_buf, hs = s->hist_buf;
-            const size_t cs_base = vi * CONV_VISIT_FLOATS, hs_base = vi * HIST_VISIT_FLOATS;
-            const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
-            const size_t h_a = hs_base + 2 * (3 + L) * KV_DIM, h_f = h_a + (3 + L) * H;
-
-            if (i == LOOP_START && prelude < 0) { prelude = cur; prelude_blocks = blocks; }
-            else if (i == LOOP_START) {
-                bank_blocks.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
-                bankb = cur; cur = prelude; blocks = prelude_blocks;
-            }
-            id<MTLBuffer> h = s->b_hb[cur];
-
-            const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
-            const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
-                    *nv = global ? &l.v_inp_norm : &l.attn_norm;
-            if (bank) mixb(blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->b_mixed, i == 0, write_slot, {}, RI_MIXED, false);
-            else if (global) mixb(blocks, h, &l.attn_res_query, 3, s->b_mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
-            else mixb(blocks, h, i ? &l.attn_res_query : nullptr, 1, s->b_mixed, i == 0, write_slot, {nq}, RI_MIXED);
-            if (write_slot >= 0) blocks.push_back(write_slot);
-
-            In xin[3];
-            if (bank) {
-                mixb(bank_blocks, s->b_hb[bankb], &l.loop_msg_query, 4, s->b_msgs, false, -1, {}, RI_MSGS);
-                const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
-                ctrlb(l, {0, 1, 2}, s->b_mixed, {0, r1, r2}, {0, 1, 2}, s->b_xin, {0, 1, 2},
-                      {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
-                for (int k = 0; k < 3; k++) xin[k] = In{s->b_xin, (size_t)k * H, S4};
-            } else {
-                for (int k = 0; k < 3; k++) xin[k] = In{s->b_mixed, global ? (size_t)k * H : 0, S4};
-            }
-            if (global)
-                mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
-                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
-                     xin, s->b_proj, P_END, 0);
-            else
-                mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
-                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
-            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
-                id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
-                size_t loff[3] = {xin[0].off, xin[1].off, xin[2].off};
-                uint32_t lts[3] = {xin[0].ts, xin[1].ts, xin[2].ts};
-                E.lora_attn_in(s->lora, s->lora_scale, i, global, lx, loff, lts, s->b_proj, 0, P_END, s->lora_mid, L);
-            }
-
-            const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
-            QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
-                          l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off(),
-                          is_tree ? 1u : 0u, 0u, {0}, {0}};
-            if (is_tree) { memcpy(qp.depth, t_depth, sizeof t_depth); memcpy(qp.anc, t_anc, sizeof t_anc); }
-            E.use(k_kv(@"qkv_post_b", s->kv_fmt));
-            W0(0); E.b(s->b_proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->b_qn, 5); E.b(s->b_rel, 6);
-            E.p(qp, 7); E.b(hs, 8, hs_base);
-            E.tgs(136, 32);
-
-            {
-                const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
-                const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
-                const bool use_sparse = global && s->kv_sparse_k > 0 && s->K_bbox[vi] && n_int > s->kv_sparse_k && n_int <= 2048u;
-                if (use_sparse) {
-                    const uint32_t blk_stride = (s->kv_cap + 63u) / 64u;
-                    if (s->kv_bbox_valid[vi] < recent_lo) {
-                        KvBboxParams bp{s->kv_bbox_valid[vi], recent_lo - s->kv_bbox_valid[vi], kv_stride, blk_stride};
-                        E.use(k_kv(@"kv_bbox_build", s->kv_fmt));
-                        E.b(s->K[vi], 0); E.b(s->K_bbox[vi], 1); E.p(bp, 2);
-                        E.tgs2(8, bp.nblks, 32);
-                        s->kv_bbox_valid[vi] = recent_lo;
-                    }
-                    const uint32_t last_blk = (pos + L - 1u) / 64u;
-                    const uint32_t K_sel = std::min<uint32_t>(s->kv_sparse_k, 200u);
-                    const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
-                    const uint32_t nch = (n_sel + 3u) / 4u;
-                    BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
-                    E.use(@"attn_bbox_select");
-                    E.b(s->b_qn, 0); E.b(s->K_bbox[vi], 1); E.b(s->b_proj, 2); E.b(s->att_sel, 3); E.p(sp, 4);
-                    E.tgs2(8, L, 384);
-                    AttbParams ap{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, nch, 1u, L, kv_stride,
-                                  is_tree ? 1u : 0u, 0u, {0}, {0}};
-                    if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
-                    E.use(k_kv(@"attn_split_b_sparse", s->kv_fmt));
-                    E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
-                    E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7); E.b(s->att_sel, 8);
-                    E.tgs3(8, nch, L, 96);
-                    E.use(@"attn_combine_b");
-                    E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
-                    E.tgs2(N_HEAD, L, 128);
+        while (true) {
+            double t_iter0 = timing ? SsdPool::mono_s() : 0.0;
+            SpecMissHost *sm_hdr = spec_stream ? (SpecMissHost *)s->spec_miss.contents : nullptr;
+            static const bool cpu_io_wait = getenv("INK_CPU_IO_WAIT") != nullptr;
+            const bool do_hit_overlap = spec_stream && resume_moe && pending_io_wait > 0 && !use_mtl4 && !cpu_io_wait &&
+                                        !no_hit_overlap_b && pending_nhit > 0u && pending_nmiss > 0u &&
+                                        s->spec_hit_active && s->spec_miss_active;
+            if (spec_stream) {
+                if (use_mtl4) {
+                    pending_io_wait = 0;
+                    E.begin_mtl4(s);
                 } else {
-                    const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                    const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
-                    const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1u) / ch, nch = c1 - c0 + 1u;
-                    AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride,
+                    if (!do_hit_overlap && pending_io_wait > 0 && !cpu_io_wait && m->spin_pso && m->spin_buf) {
+                        id<MTLCommandBuffer> spin_cb = new_cb(m);
+                        id<MTLComputeCommandEncoder> se = [spin_cb computeCommandEncoder];
+                        uint32_t sp[2] = {(uint32_t)pending_io_wait, 4000000u};
+                        [se setComputePipelineState:m->spin_pso];
+                        [se setBuffer:m->spin_buf offset:0 atIndex:0];
+                        [se setBytes:sp length:sizeof sp atIndex:1];
+                        [se setBuffer:m->spin_buf offset:128 atIndex:2];
+                        [se dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        [se endEncoding];
+                        [spin_cb commit];
+                    }
+                    cb = new_cb(m);
+                    if (pending_io_wait > 0 && !cpu_io_wait) [cb encodeWaitForEvent:m->io_ev value:pending_io_wait];
+                    E.cb = cb;
+                    E.e = [cb computeCommandEncoder];
+                }
+                E.gate_buf = nil;
+                sm_hdr->missed = 0; sm_hdr->visit = 0; sm_hdr->layer = 0; sm_hdr->total_disps = 0; sm_hdr->n_ids = 0;
+                memset(s->spec_hits.contents, 0, N_VISITS * 4u * sizeof(uint32_t));
+            }
+
+            if (start_vi == 0 && !resume_moe) {
+                flush_pending_conv(E, s);
+                E.use(k_embed(m->embd.t->type, true));
+                if (m->stream_embd) {
+                    E.b(s->embd_tmp, 0); E.b(s->b_hb[0], 1); E.b(s->embd_seq, 2); E.w(m->embd_norm, 3);
+                } else {
+                    E.w(m->embd, 0); E.b(s->b_hb[0], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
+                }
+                E.tgs(L, 192);
+            }
+
+            if (spec_stream) {
+                E.gate_buf = s->spec_grids;
+                E.gate_ptr = (uint32_t *)s->spec_grids.contents;
+                E.gate_count = 0;
+                E.gate_cap = 2048u;
+            }
+
+            cur = 0; prelude = -1; bankb = -1;
+            std::vector<int> blocks, prelude_blocks, bank_blocks;
+            int next_slot = 0;
+            bbox_updates.clear();
+            for (size_t vi = 0; vi < m->schedule.size(); vi++) {
+                const int i = m->schedule[vi].layer, pass = m->schedule[vi].pass;
+                const Layer &l = m->L[i];
+                const bool global = is_global(i), bank = pass > 0;
+                id<MTLBuffer> cs = s->conv_buf, hs = s->hist_buf;
+                const size_t cs_base = vi * CONV_VISIT_FLOATS, hs_base = vi * HIST_VISIT_FLOATS;
+                const size_t s_a = cs_base + 6 * KV_DIM, s_f = cs_base + 6 * KV_DIM + 3 * H;
+                const size_t h_a = hs_base + 2 * (3 + L) * KV_DIM, h_f = h_a + (3 + L) * H;
+
+                if (i == LOOP_START && prelude < 0) { prelude = cur; prelude_blocks = blocks; }
+                else if (i == LOOP_START) {
+                    bank_blocks.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+                    bankb = cur; cur = prelude; blocks = prelude_blocks;
+                }
+                id<MTLBuffer> h = s->b_hb[cur];
+
+                const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
+                if (vi < start_vi) {
+                    if (write_slot >= 0) blocks.push_back(write_slot);
+                    cur = next_h();
+                    continue;
+                }
+                const bool run_attn = (!resume_moe || vi > start_vi);
+                const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
+                        *nv = global ? &l.v_inp_norm : &l.attn_norm;
+                if (run_attn) {
+                    if (bank) mixb(blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->b_mixed, i == 0, write_slot, {}, RI_MIXED, false);
+                    else if (global) mixb(blocks, h, &l.attn_res_query, 3, s->b_mixed, false, write_slot, {nq, nk, nv}, RI_MIXED);
+                    else mixb(blocks, h, i ? &l.attn_res_query : nullptr, 1, s->b_mixed, i == 0, write_slot, {nq}, RI_MIXED);
+                }
+                if (write_slot >= 0) blocks.push_back(write_slot);
+
+                size_t ffn_off = bank ? H : 0;
+                uint32_t slot_map[128] = {0};
+                const bool streamed = !l.pinned;
+                if (run_attn) {
+                    In xin[3];
+                    if (bank) {
+                        mixb(bank_blocks, s->b_hb[bankb], &l.loop_msg_query, 4, s->b_msgs, false, -1, {}, RI_MSGS);
+                        const uint32_t r1 = global ? 1u : 0u, r2 = global ? 2u : 0u;
+                        ctrlb(l, {0, 1, 2}, s->b_mixed, {0, r1, r2}, {0, 1, 2}, s->b_xin, {0, 1, 2},
+                              {RI_MIXED, RI_MIXED + r1, RI_MIXED + r2}, {RI_MSGS, RI_MSGS + 1, RI_MSGS + 2}, {nq, nk, nv});
+                        for (int k = 0; k < 3; k++) xin[k] = In{s->b_xin, (size_t)k * H, S4};
+                    } else {
+                        for (int k = 0; k < 3; k++) xin[k] = In{s->b_mixed, global ? (size_t)k * H : 0, S4};
+                    }
+                    if (global)
+                        mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                              {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
+                             xin, s->b_proj, P_END, 0);
+                    else
+                        mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                              {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
+                    if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
+                        id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
+                        size_t loff[3] = {xin[0].off, xin[1].off, xin[2].off};
+                        uint32_t lts[3] = {xin[0].ts, xin[1].ts, xin[2].ts};
+                        E.lora_attn_in(s->lora, s->lora_scale, i, global, lx, loff, lts, s->b_proj, 0, P_END, s->lora_mid, L);
+                    }
+
+                    const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
+                    QkvbParams qp{pos, global ? 1u : 0u, (uint32_t)RING, L, global ? dconv : sconv, kv_stride,
+                                  l.q_clip.off(), l.rel_clip.off(), l.rel_bias.off(), l.k_conv.off(), l.v_conv.off(),
                                   is_tree ? 1u : 0u, 0u, {0}, {0}};
-                    if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
-                    const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
-                    E.use(k_kv(@"attn_split_b", s->kv_fmt));
-                    E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
-                    E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
-                    E.tgs3(8, nch, qgroups, sgs * 32);
-                    if (nch > 1) {
-                        E.use(@"attn_combine_b");
-                        E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
-                        E.tgs2(N_HEAD, L, 128);
+                    if (is_tree) { memcpy(qp.depth, t_depth, sizeof t_depth); memcpy(qp.anc, t_anc, sizeof t_anc); }
+                    E.use(k_kv(@"qkv_post_b", s->kv_fmt));
+                    W0(0); E.b(s->b_proj, 1); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4); E.b(s->b_qn, 5); E.b(s->b_rel, 6);
+                    E.p(qp, 7); E.b(hs, 8, hs_base);
+                    E.tgs(136, 32);
+
+                    {
+                        const uint32_t recent_lo = (pos + 1u > 1024u) ? ((pos + 1u - 1024u) / 64u) : 1u;
+                        const uint32_t n_int = recent_lo > 1u ? (recent_lo - 1u) : 0u;
+                        const bool use_sparse = global && s->kv_sparse_k > 0 && s->K_bbox[vi] && n_int > s->kv_sparse_k && n_int <= 2048u;
+                        if (use_sparse) {
+                            const uint32_t blk_stride = (s->kv_cap + 63u) / 64u;
+                            if (s->kv_bbox_valid[vi] < recent_lo) {
+                                KvBboxParams bp{s->kv_bbox_valid[vi], recent_lo - s->kv_bbox_valid[vi], kv_stride, blk_stride};
+                                E.use(k_kv(@"kv_bbox_build", s->kv_fmt));
+                                E.b(s->K[vi], 0); E.b(s->K_bbox[vi], 1); E.p(bp, 2);
+                                E.tgs2(8, bp.nblks, 32);
+                                if (spec_stream) bbox_updates.push_back({vi, recent_lo});
+                                else s->kv_bbox_valid[vi] = recent_lo;
+                            }
+                            const uint32_t last_blk = (pos + L - 1u) / 64u;
+                            const uint32_t K_sel = std::min<uint32_t>(s->kv_sparse_k, 200u);
+                            const uint32_t n_sel = 1u + K_sel + (last_blk - recent_lo + 1u);
+                            const uint32_t nch = (n_sel + 3u) / 4u;
+                            BboxSelParams sp{recent_lo, last_blk, K_sel, blk_stride, ATT_BBOX_MAX_SEL, 3072u, P_END, 0u};
+                            E.use(@"attn_bbox_select");
+                            E.b(s->b_qn, 0); E.b(s->K_bbox[vi], 1); E.b(s->b_proj, 2); E.b(s->att_sel, 3); E.p(sp, 4);
+                            E.tgs2(8, L, 384);
+                            AttbParams ap{pos, 0u, n_sel, ATT_BBOX_MAX_SEL, nch, 1u, L, kv_stride,
+                                          is_tree ? 1u : 0u, 0u, {0}, {0}};
+                            if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
+                            E.use(k_kv(@"attn_split_b_sparse", s->kv_fmt));
+                            E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
+                            E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7); E.b(s->att_sel, 8);
+                            E.tgs3(8, nch, L, 96);
+                            E.use(@"attn_combine_b");
+                            E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
+                            E.tgs2(N_HEAD, L, 128);
+                        } else {
+                            const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
+                            const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                            const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1u) / ch, nch = c1 - c0 + 1u;
+                            AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride,
+                                          is_tree ? 1u : 0u, 0u, {0}, {0}};
+                            if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
+                            const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
+                            E.use(k_kv(@"attn_split_b", s->kv_fmt));
+                            E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
+                            E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
+                            E.tgs3(8, nch, qgroups, sgs * 32);
+                            if (nch > 1) {
+                                E.use(@"attn_combine_b");
+                                E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
+                                E.tgs2(N_HEAD, L, 128);
+                            }
+                        }
+                    }
+                    {
+                        const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
+                        if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
+                            mvsb({{&l.out, {0, 0}}}, xo, s->b_y, H, 0);
+                            E.lora_out(s->lora, s->lora_scale, i, s->b_o, 0, 3072, s->b_y, 0, H, s->lora_mid, L);
+                            CpbParams cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
+                            if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
+                            E.use(@"conv_post_b");
+                            E.b(s->b_y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->b_resid, 3); W0(4); E.b(hs, 5, h_a); E.p(cp, 6);
+                            E.grid1(H);
+                        } else {
+                            mvsb({{&l.out, {0, 0}}}, xo, s->b_resid, H, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
+                                 cs, s_a, h, s->b_resid, hs, h_a);
+                        }
+                    }
+
+                    if (bank) {
+                        mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {}, RI_FFN);
+                        ctrlb(l, {3}, s->b_y, {0}, {3}, s->b_y, {1}, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
+                    } else {
+                        mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {&l.ffn_norm}, RI_FFN);
+                    }
+
+                    E.use(@"mv_f32_b");
+                    uint32_t rp[4] = {128, (uint32_t)H, L, S4};
+                    E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
+                    E.tgs(32, 128);
+                    E.use(@"route_group_b");
+                    E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
+                    E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(L, 7);
+                    E.tgs(1, std::max<uint32_t>(128, 32 * L));
+                    if (streamed) {
+                        if (spec_stream) {
+                            SpecCheckPHost scp{(uint32_t)vi, (uint32_t)i, E.gate_count + 1u, 0u};
+                            E.use(@"spec_check_cache_b");
+                            E.b(s->b_active, 0); E.buf(m->gpu_slot_of, 0, 1);
+                            E.b(s->spec_miss, 2); E.b(s->spec_grids, 3); E.b(s->spec_hits, 4); E.p(scp, 5);
+                            E.tgs(1, 256);
+                        } else {
+                            if (!flush_cb(UINT64_MAX)) return -1;
+                            const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+                            uint64_t wait_val = ensure_experts(m, i, act_ptr, (int)act_ptr[128], slot_map);
+                            cb = new_cb(m);
+                            if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                            E.cb = cb;
+                            if (!E.prof) E.e = [cb computeCommandEncoder];
+                        }
                     }
                 }
+                const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
+                const bool rp_moe = m->has_repack_moe;
+                const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
+                const bool overlap_here = do_hit_overlap && vi == start_vi && streamed && !has_gu_lora;
+                if (overlap_here) {
+                    id<MTLCommandBuffer> hit_cb = new_cb(m);
+                    Enc HE{m, [hit_cb computeCommandEncoder], hit_cb, nullptr};
+                    MoeParams hgp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i), 0, 0, 1u};
+                    HE.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                    HE.buf(m->cache_buf_for(i), 0, 0);
+                    HE.b(s->b_y, 1, ffn_off); HE.b(s->b_act, 2); HE.p(hgp, 3); HE.b(s->b_counts, 4);
+                    HE.b(s->b_lists, 5); HE.b(s->spec_hit_active, 6); HE.p(S4, 7);
+                    HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
+                    HE.b(s->b_act, 9);
+                    HE.tgs2(pending_nhit, FF / 8, 128);
+                    MoeParams hdp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
+                    HE.use(k_down_b(l.down.t->type, rp_moe));
+                    HE.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                    HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
+                    HE.b(s->spec_hit_active, 6);
+                    HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
+                    HE.tgs2(pending_nhit, H / 8, 128);
+                    [HE.e endEncoding];
+                    [hit_cb commit];
+                    inflight_cbs.push_back(hit_cb);
+                    if (m->spin_pso && m->spin_buf) {
+                        id<MTLCommandBuffer> spin_cb = new_cb(m);
+                        id<MTLComputeCommandEncoder> se = [spin_cb computeCommandEncoder];
+                        uint32_t sp[2] = {(uint32_t)pending_io_wait, 4000000u};
+                        [se setComputePipelineState:m->spin_pso];
+                        [se setBuffer:m->spin_buf offset:0 atIndex:0];
+                        [se setBytes:sp length:sizeof sp atIndex:1];
+                        [se setBuffer:m->spin_buf offset:128 atIndex:2];
+                        [se dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        [se endEncoding];
+                        [spin_cb commit];
+                    }
+                }
+                if (has_gu_lora)
+                    E.lora_moe_gu(s->lora, s->lora_scale, i, s->b_y, ffn_off, S4, s->lora_mid, s->lora_gu, 0, nil, l.router_bias, s->b_ids, 0, true, L);
+                id<MTLBuffer> act_list_buf = overlap_here ? s->spec_miss_active : s->b_active;
+                const uint32_t dispatch_act = overlap_here ? pending_nmiss : maxact;
+                MoeParams gp{FF, H, l.gate_up.row_bytes(),
+                             streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                             0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
+                E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
+                else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
+                else E.w(l.gate_up, 0);
+                E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
+                E.b(s->b_lists, 5); E.b(act_list_buf, 6); E.p(S4, 7);
+                if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
+                else if (streamed) E.bytes(slot_map, sizeof slot_map, 8);
+                else E.p(dummy_slot, 8);
+                E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
+                E.tgs2(dispatch_act, FF / 8, 128);
+                MoeParams dp{FF, FF, l.down.row_bytes(),
+                             streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                             l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+                E.use(k_down_b(l.down.t->type, rp_moe));
+                if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
+                else E.w(l.down, 0);
+                E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
+                if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
+                else if (streamed) E.bytes(slot_map, sizeof slot_map, 7);
+                else E.p(dummy_slot, 7);
+                E.tgs2(dispatch_act, H / 8, 128);
+                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
+                    E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
+                const int nh = next_h();
+                MoecParams mc{L, is_tree ? 1u : 0u, {0}};
+                if (is_tree) memcpy(mc.anc, t_anc, sizeof t_anc);
+                E.use(@"moe_combine_b");
+                E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->b_hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->b_resid, 5);
+                W0(6); E.b(hs, 7, h_f); E.p(mc, 8);
+                E.grid1(H);
+                cur = nh;
+                if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->b_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L);
+                visits_in_cb++;
+                if (!spec_stream && !E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
+                    vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
+                    kick_cb();
             }
-            {
-                const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
-                if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
-                    mvsb({{&l.out, {0, 0}}}, xo, s->b_y, H, 0);
-                    E.lora_out(s->lora, s->lora_scale, i, s->b_o, 0, 3072, s->b_y, 0, H, s->lora_mid, L);
-                    CpbParams cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
-                    if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
-                    E.use(@"conv_post_b");
-                    E.b(s->b_y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->b_resid, 3); W0(4); E.b(hs, 5, h_a); E.p(cp, 6);
-                    E.grid1(H);
+
+            mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
+            if (use_shortlist_b && m->lm_q2_buf) {
+                if (m->stream_lm_head) {
+                    E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
                 } else {
-                    mvsb({{&l.out, {0, 0}}}, xo, s->b_resid, H, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
-                         cs, s_a, h, s->b_resid, hs, h_a);
+                    if (spec_stream) {
+                        id<MTLBuffer> saved_gate = E.gate_buf; E.gate_buf = nil;
+                        E.use(@"spec_zero_u3_if_miss");
+                        E.b(s->b_z, 0); E.b(s->spec_miss, 1); E.p(L, 2);
+                        E.tgs(1, 64);
+                        E.gate_buf = saved_gate;
+                    }
+                    E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
+                }
+            } else if (!m->stream_lm_head) {
+                const uint32_t tg_rows = L <= 4 ? 16 : 8;
+                uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
+                if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                    MvsbParams pr{};
+                    pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                    pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                    pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
+                    pr.ep = (!samp_cfg && s->greedy_only) ? 4u : 1u; pr.L = L;
+                    pr.xts[0] = S4; pr.yts = INK_VOCAB;
+                    E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
+                    W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
+                    E.tgs(nparts, 128);
+                } else {
+                    const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                    mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, (!samp_cfg && s->greedy_only) ? 4u : 1u,
+                         nullptr, 0, nil, 0, nil, s->lm_part);
+                }
+                E.use(@"lm_argmax");
+                E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+                E.tgs(L, 1024);
+            }
+            if (samp_cfg && !m->stream_lm_head) {
+                if (is_tree) {
+                    encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 30u, s->samp_out, 0, true);
+                } else {
+                    encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 20u, s->samp_out, 0, false);
+                    SampP vp = make_samp_p(samp_cfg, INK_VOCAB, L, pos + 1u, 20u, 0, 0, false, ratio_mode ? 1u : 0u, L - 1u);
+                    id<MTLBuffer> d_lg_b = (ratio_mode && s->d_lg) ? s->d_lg : s->b_logits;
+                    id<MTLBuffer> d_lw_b = (ratio_mode && s->d_samp_law) ? s->d_samp_law : s->samp_law;
+                    E.use(@"samp_decide_accept");
+                    E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
+                    E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.p(vp, 6);
+                    E.tgs(1, 32);
+                    E.use(@"samp_residual_part");
+                    E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
+                    E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.b(s->samp_part, 6); E.p(vp, 7);
+                    E.tgs(64, 256);
+                    E.use(@"samp_residual_reduce");
+                    E.b(s->samp_part, 0); E.b(s->samp_out, 1);
+                    E.tgs(1, 64);
                 }
             }
+            if (s->dr) {
+                dspark_tap(E, s, s->b_y, S4, 3, L);
+                if (!is_tree) dspark_inject(E, s, L, pos);
+            }
+            if (spec_stream) {
+                sm_hdr->total_disps = E.gate_count;
+                E.gate_buf = nil;
+                if (pending_io_wait > 0 && cpu_io_wait && m->ssd_pool) {
+                    m->ssd_pool->wait_val(pending_io_wait);
+                }
+                pending_io_wait = 0;
+            }
+            if (!flush_cb(UINT64_MAX)) return -1;
+            if (!spec_stream) break;
 
-            size_t ffn_off = 0;
-            if (bank) {
-                mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {}, RI_FFN);
-                ctrlb(l, {3}, s->b_y, {0}, {3}, s->b_y, {1}, {RI_FFN}, {RI_MSGS + 3}, {&l.ffn_norm});
-                ffn_off = H;
+            const size_t done_vi = sm_hdr->missed ? (size_t)sm_hdr->visit : m->schedule.size();
+            for (const auto &bu : bbox_updates) if (bu.first <= done_vi) s->kv_bbox_valid[bu.first] = bu.second;
+            apply_spec_hits(m, start_vi, done_vi, (const uint32_t *)s->spec_hits.contents);
+            if (!sm_hdr->missed) break;
+            const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+            pending_nhit = 0u; pending_nmiss = 0u;
+            if (s->spec_hit_active && s->spec_miss_active) {
+                uint32_t *h_dst = (uint32_t *)s->spec_hit_active.contents;
+                uint32_t *m_dst = (uint32_t *)s->spec_miss_active.contents;
+                for (uint32_t k = 0; k < sm_hdr->n_ids; k++) {
+                    uint32_t eid = act_ptr[k];
+                    if (eid < 128u && m->slot_of[sm_hdr->layer][eid] >= 0) h_dst[pending_nhit++] = eid;
+                    else m_dst[pending_nmiss++] = eid;
+                }
+                h_dst[128] = pending_nhit;
+                m_dst[128] = pending_nmiss;
+            }
+            uint32_t dummy_sm[128];
+            pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, act_ptr, (int)sm_hdr->n_ids, dummy_sm);
+            start_vi = (size_t)sm_hdr->visit;
+            resume_moe = true;
+        }
+        if (m->stream_lm_head) {
+            if (use_shortlist_b && m->lm_q2_buf) {
+                if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head forward"); return -1; }
             } else {
-                mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {&l.ffn_norm}, RI_FFN);
-            }
-
-            E.use(@"mv_f32_b");
-            uint32_t rp[4] = {128, (uint32_t)H, L, S4};
-            E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
-            E.tgs(32, 128);
-            E.use(@"route_group_b");
-            E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
-            E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(L, 7);
-            E.tgs(1, std::max<uint32_t>(128, 32 * L));
-            uint32_t slot_map[128] = {0};
-            const bool streamed = !l.pinned;
-            if (streamed) {
-                if (!flush_cb(UINT64_MAX)) return -1;
-                const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
-                uint64_t wait_val = ensure_experts(m, i, act_ptr, (int)act_ptr[128], slot_map);
-                cb = new_cb(m);
-                if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
-                E.cb = cb;
-                if (!E.prof) E.e = [cb computeCommandEncoder];
-            }
-            const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
-            const bool rp_moe = !streamed && m->has_repack_moe;
-            const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
-            if (has_gu_lora)
-                E.lora_moe_gu(s->lora, s->lora_scale, i, s->b_y, ffn_off, S4, s->lora_mid, s->lora_gu, 0, nil, l.router_bias, s->b_ids, 0, true, L);
-            MoeParams gp{FF, H, l.gate_up.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
-                         0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-            E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, 0, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
-            else E.w(l.gate_up, 0);
-            E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
-            E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
-            if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
-            E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
-            E.tgs2(maxact, FF / 8, 128);
-            MoeParams dp{FF, FF, l.down.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
-                         l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-            E.use(k_down_b(l.down.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
-            else E.w(l.down, 0);
-            E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
-            if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs2(maxact, H / 8, 128);
-            if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
-                E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
-            const int nh = next_h();
-            MoecParams mc{L, is_tree ? 1u : 0u, {0}};
-            if (is_tree) memcpy(mc.anc, t_anc, sizeof t_anc);
-            E.use(@"moe_combine_b");
-            E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->b_hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->b_resid, 5);
-            W0(6); E.b(hs, 7, h_f); E.p(mc, 8);
-            E.grid1(H);
-            cur = nh;
-            if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->b_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L);
-            visits_in_cb++;
-            if (!E.prof && split_k > 0 && !kicked_run && visits_in_cb >= split_k &&
-                vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned)
-                kick_cb();
-        }
-
-        mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-        if (use_shortlist_b && m->lm_q2_buf) {
-            E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
-        } else {
-            const uint32_t tg_rows = L <= 4 ? 16 : 8;
-            uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
-            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
-                MvsbParams pr{};
-                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
-                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
-                pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
-                pr.ep = (!samp_cfg && s->greedy_only) ? 4u : 1u; pr.L = L;
-                pr.xts[0] = S4; pr.yts = INK_VOCAB;
-                E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
-                W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
-                E.tgs(nparts, 128);
-            } else {
-                const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
-                mvsb({{&m->lm_head, {0, 0}}}, xo, s->b_logits, INK_VOCAB, (!samp_cfg && s->greedy_only) ? 4u : 1u,
-                     nullptr, 0, nil, 0, nil, s->lm_part);
-            }
-            E.use(@"lm_argmax");
-            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
-            E.tgs(L, 1024);
-        }
-        if (samp_cfg) {
-            if (is_tree) {
-                encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 30u, s->samp_out, 0, true);
-            } else {
-                encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 20u, s->samp_out, 0, false);
-                SampP vp = make_samp_p(samp_cfg, INK_VOCAB, L, pos + 1u, 20u, 0, 0, false, ratio_mode ? 1u : 0u, L - 1u);
-                id<MTLBuffer> d_lg_b = (ratio_mode && s->d_lg) ? s->d_lg : s->b_logits;
-                id<MTLBuffer> d_lw_b = (ratio_mode && s->d_samp_law) ? s->d_samp_law : s->samp_law;
-                E.use(@"samp_decide_accept");
-                E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
-                E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.p(vp, 6);
-                E.tgs(1, 32);
-                E.use(@"samp_residual_part");
-                E.b(s->b_logits, 0); E.b(s->samp_law, 1); E.b(d_lg_b, 2); E.b(d_lw_b, 3);
-                E.b(s->b_tokens, 4); E.b(s->samp_out, 5); E.b(s->samp_part, 6); E.p(vp, 7);
-                E.tgs(64, 256);
-                E.use(@"samp_residual_reduce");
-                E.b(s->samp_part, 0); E.b(s->samp_out, 1);
-                E.tgs(1, 64);
+                if (!run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, (!samp_cfg && s->greedy_only) ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+                if (samp_cfg) {
+                    id<MTLCommandBuffer> scb = new_cb(m);
+                    Enc SE{m, [scb computeCommandEncoder], scb, nullptr};
+                    if (is_tree) {
+                        encode_samp_laws(SE, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 30u, s->samp_out, 0, true);
+                    } else {
+                        encode_samp_laws(SE, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, samp_cfg, pos + 1u, 20u, s->samp_out, 0, false);
+                        SampP vp = make_samp_p(samp_cfg, INK_VOCAB, L, pos + 1u, 20u, 0, 0, false, ratio_mode ? 1u : 0u, L - 1u);
+                        id<MTLBuffer> d_lg_b = (ratio_mode && s->d_lg) ? s->d_lg : s->b_logits;
+                        id<MTLBuffer> d_lw_b = (ratio_mode && s->d_samp_law) ? s->d_samp_law : s->samp_law;
+                        SE.use(@"samp_decide_accept");
+                        SE.b(s->b_logits, 0); SE.b(s->samp_law, 1); SE.b(d_lg_b, 2); SE.b(d_lw_b, 3);
+                        SE.b(s->b_tokens, 4); SE.b(s->samp_out, 5); SE.p(vp, 6);
+                        SE.tgs(1, 32);
+                        SE.use(@"samp_residual_part");
+                        SE.b(s->b_logits, 0); SE.b(s->samp_law, 1); SE.b(d_lg_b, 2); SE.b(d_lw_b, 3);
+                        SE.b(s->b_tokens, 4); SE.b(s->samp_out, 5); SE.b(s->samp_part, 6); SE.p(vp, 7);
+                        SE.tgs(64, 256);
+                        SE.use(@"samp_residual_reduce");
+                        SE.b(s->samp_part, 0); SE.b(s->samp_out, 1);
+                        SE.tgs(1, 64);
+                    }
+                    [SE.e endEncoding]; [scb commit]; [scb waitUntilCompleted];
+                    if (scb.status != MTLCommandBufferStatusCompleted) { snprintf(err, errlen, "GPU error in streamed forward sample"); return -1; }
+                    gpu_total += scb.GPUEndTime - scb.GPUStartTime;
+                }
             }
         }
-        if (s->dr) {
-            dspark_tap(E, s, s->b_y, S4, 3, L);
-            if (!is_tree) dspark_inject(E, s, L, pos);
-        }
-        if (!flush_cb(UINT64_MAX)) return -1;
         s->gpu_seconds = gpu_total;
         s->last_pos = s->pos;
         s->last_L = n;
@@ -3938,7 +6121,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
     if (any_lora) ensure_lora_scratch(s, any_lora_gu);
     static const bool force_shortlist_db = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_db = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist_db = n <= MAXB && (all_greedy || force_shortlist_db) && !m->streaming && ok_lm_db && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist_db = n <= MAXB && (all_greedy || force_shortlist_db) && ok_lm_db && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist_db && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, B = MAXB;
@@ -4020,8 +6203,10 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             pr.yts = yts;
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
-            static const int tf_min_l = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 4;
-            if (use_rp && m->has_neural_accel && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
+            const bool use_sg_gemm = !m->has_neural_accel;
+            static const int tf_min_l_env = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 0;
+            const int tf_min_l = tf_min_l_env > 0 ? tf_min_l_env : (use_sg_gemm ? 6 : 4);
+            if (use_rp && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
                 // Deduplicate up to 3 input slots and convert to half + per-32-group sum concurrently.
                 uint32_t slot_map[3] = {0, 0, 0};
                 bool used_in[3] = {false, false, false};
@@ -4059,7 +6244,11 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                     row32 += ((uint32_t)tt.rows() + 31u) / 32u * 32u;
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
-                E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                if (use_sg_gemm) {
+                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                } else {
+                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
                     uint32_t sk = k < n_prep ? k : 0u;
@@ -4067,7 +6256,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                     E.b(s->b_xs, 6 + k, (size_t)sk * 96u * 16u);
                 }
                 E.b(dst_y, 4); E.p(tp, 5);
-                E.tgs2(row32 / 32u, 1, 256);
+                E.tgs2(row32 / 32u, use_sg_gemm ? ((L + 7u) / 8u) : 1u, use_sg_gemm ? 128u : 256u);
                 return;
             }
             if (use_rp) {
@@ -4141,7 +6330,12 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         E.auto_barrier = true;
         E.barrier();
         E.use(k_embed(m->embd.t->type, true));
-        E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
+        if (m->stream_embd) {
+            if (!stage_embd(s, (const int32_t *)s->b_tokens.contents, L)) { snprintf(err, errlen, "token_embd pread failed"); return -1; }
+            E.b(s->embd_tmp, 0); E.b(s->b_hb[cur], 1); E.b(s->embd_seq, 2); E.w(m->embd_norm, 3);
+        } else {
+            E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
+        }
         E.tgs(L, 192);
 
         std::vector<int> blocks, prelude_blocks, bank_blocks;
@@ -4356,7 +6550,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
-            const bool rp_moe = !streamed && m->has_repack_moe;
+            const bool rp_moe = m->has_repack_moe;
             bool has_gu_lora = false;
             if (any_lora_gu) {
                 for (int t = 0; t < n; t++) {
@@ -4375,11 +6569,12 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 }
             }
             MoeParams gp{FF, H, l.gate_up.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                         streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                          0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
             E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, 0, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
+            else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
             else E.w(l.gate_up, 0);
             E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
@@ -4387,11 +6582,12 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
             E.tgs3(maxact, FF / 8, 1, 128);
             MoeParams dp{FF, FF, l.down.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                         streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                          l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
             E.use(k_down_b(l.down.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+            else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
@@ -4439,8 +6635,11 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
         if (use_shortlist_db && m->lm_q2_buf) {
-            E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
-        } else {
+            if (m->stream_lm_head)
+                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+            else
+                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
+        } else if (!m->stream_lm_head) {
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
             if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
@@ -4467,6 +6666,13 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             }
         }
         if (!flush_cb(UINT64_MAX)) return -1;
+        if (m->stream_lm_head) {
+            if (use_shortlist_db && m->lm_q2_buf) {
+                if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head decode_batch"); return -1; }
+            } else {
+                if (!run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, all_greedy ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+            }
+        }
         const float *bl = (const float *)s->b_logits.contents;
         const int32_t *am = (const int32_t *)s->argmax_tok.contents;
         for (int t = 0; t < n; t++) {
@@ -4518,7 +6724,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
     if (any_lora) ensure_lora_scratch(s, any_lora_gu);
     static const bool force_shortlist_fb = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_fb = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_shortlist_fb = total_L <= MAXB && (all_greedy || force_shortlist_fb) && !m->streaming && ok_lm_fb && !getenv("INK_NO_LM_SHORTLIST");
+    const bool use_shortlist_fb = total_L <= MAXB && (all_greedy || force_shortlist_fb) && ok_lm_fb && !getenv("INK_NO_LM_SHORTLIST");
     if (use_shortlist_fb && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)total_L, B = MAXB;
@@ -4600,8 +6806,10 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             pr.yts = yts;
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
-            static const int tf_min_l = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 4;
-            if (use_rp && m->has_neural_accel && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
+            const bool use_sg_gemm = !m->has_neural_accel;
+            static const int tf_min_l_env = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 0;
+            const int tf_min_l = tf_min_l_env > 0 ? tf_min_l_env : (use_sg_gemm ? 6 : 4);
+            if (use_rp && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
                 // Deduplicate up to 3 input slots and convert to half + per-32-group sum concurrently.
                 uint32_t slot_map[3] = {0, 0, 0};
                 bool used_in[3] = {false, false, false};
@@ -4639,7 +6847,11 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                     row32 += ((uint32_t)tt.rows() + 31u) / 32u * 32u;
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
-                E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                if (use_sg_gemm) {
+                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                } else {
+                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
                     uint32_t sk = k < n_prep ? k : 0u;
@@ -4647,7 +6859,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                     E.b(s->b_xs, 6 + k, (size_t)sk * 96u * 16u);
                 }
                 E.b(dst_y, 4); E.p(tp, 5);
-                E.tgs2(row32 / 32u, 1, 256);
+                E.tgs2(row32 / 32u, use_sg_gemm ? ((L + 7u) / 8u) : 1u, use_sg_gemm ? 128u : 256u);
                 return;
             }
             if (use_rp) {
@@ -4718,7 +6930,12 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
         E.auto_barrier = true;
         E.barrier();
         E.use(k_embed(m->embd.t->type, true));
-        E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
+        if (m->stream_embd) {
+            if (!stage_embd(s, (const int32_t *)s->b_tokens.contents, L)) { snprintf(err, errlen, "token_embd pread failed"); return -1; }
+            E.b(s->embd_tmp, 0); E.b(s->b_hb[cur], 1); E.b(s->embd_seq, 2); E.w(m->embd_norm, 3);
+        } else {
+            E.w(m->embd, 0); E.b(s->b_hb[cur], 1); E.b(s->b_tokens, 2); E.w(m->embd_norm, 3);
+        }
         E.tgs(L, 192);
 
         std::vector<int> blocks, prelude_blocks, bank_blocks;
@@ -4943,7 +7160,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                 E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
             const uint32_t maxact = std::min<uint32_t>(128, 8 * L);
-            const bool rp_moe = !streamed && m->has_repack_moe;
+            const bool rp_moe = m->has_repack_moe;
             bool has_gu_lora = false;
             if (any_lora_gu) {
                 for (int t = 0; t < n; t++) {
@@ -4964,11 +7181,12 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                 }
             }
             MoeParams gp{FF, H, l.gate_up.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                         streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                          0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
             E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, 0, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
+            else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+            else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
             else E.w(l.gate_up, 0);
             E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
@@ -4976,11 +7194,12 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
             E.tgs3(maxact, FF / 8, 1, 128);
             MoeParams dp{FF, FF, l.down.row_bytes(),
-                         streamed ? m->slot_stride : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                         streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                          l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
             E.use(k_down_b(l.down.t->type, rp_moe));
-            if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0);
-            else if (rp_moe) E.buf(m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+            else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+            else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
@@ -5033,8 +7252,11 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
         if (use_shortlist_fb && m->lm_q2_buf) {
-            E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
-        } else {
+            if (m->stream_lm_head)
+                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+            else
+                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
+        } else if (!m->stream_lm_head) {
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             uint32_t nparts = (((uint32_t)m->lm_head.rows() + 15) / 16 * 16) / tg_rows;
             if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
@@ -5061,6 +7283,13 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             }
         }
         if (!flush_cb(UINT64_MAX)) return -1;
+        if (m->stream_lm_head) {
+            if (use_shortlist_fb && m->lm_q2_buf) {
+                if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head forward_batch"); return -1; }
+            } else {
+                if (!run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, all_greedy ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+            }
+        }
         const float *bl = (const float *)s->b_logits.contents;
         const int32_t *am = (const int32_t *)s->argmax_tok.contents;
         for (int t = 0; t < n; t++) {
@@ -5085,7 +7314,8 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
 
 // One prefill pass of up to PB tokens with MMA-tiled GEMMs. With all_logits, also computes the
 // logits of every token (for validation); otherwise only the last token's (into ink_logits).
-static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all_logits, char *err, size_t errlen) {
+static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all_logits, char *err, size_t errlen,
+                        bool need_last_logits = true) {
     ink_model *m = s->m;
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = (uint32_t)s->p_cap, S4 = 4 * H;
@@ -5123,18 +7353,26 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         struct In { id<MTLBuffer> b; size_t off; uint32_t ts; };
         auto gemm = [&](const std::vector<std::pair<const T *, std::pair<uint32_t, uint32_t>>> &segs, const In (&x)[3],
                         id<MTLBuffer> y, uint32_t yts, uint32_t ep) {
+            bool use_rp = m->has_repack_dense && ep == 0 && !segs.empty();
+            if (use_rp) for (auto &sg : segs) if (sg.first->rp_off == UINT64_MAX) { use_rp = false; break; }
             PsegParams pr{};
             uint32_t row = 0;
             for (auto &sg : segs) {           // segments start on 64-row tiles
                 const T &tt = *sg.first;
-                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, tt.off()};
+                pr.seg[pr.nseg++] = Seg{row, (uint32_t)tt.rows(), sg.second.first, sg.second.second, use_rp ? tt.rp_off : tt.off()};
                 row += ((uint32_t)tt.rows() + 63) / 64 * 64;
                 pr.cols = (uint32_t)tt.cols(); pr.row_bytes = tt.row_bytes();
             }
             pr.ntok = L; pr.yts = yts; pr.ep = ep;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
-            E.use(pf_gemm(m, @"pf_q8"));
-            W0(0);
+            if (use_rp) {
+                NSString *kn = m->repack_dense_fmt == 1 ? @"pf_dense_rp_q6" : m->repack_dense_fmt == 2 ? @"pf_dense_rp_q4" : @"pf_dense_rp_q8";
+                E.use(pf_gemm(m, kn));
+                E.buf(m->dense_repack_buf, 0, 0);
+            } else {
+                E.use(pf_gemm(m, @"pf_q8"));
+                W0(0);
+            }
             for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
             E.b(y, 4); E.p(pr, 5);
             grid2(row / 64, ttiles, 128);
@@ -5233,20 +7471,23 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
             [cb waitUntilCompleted];
+            if (s->ane) s->ane->wait_idle();
             inflight_cbs.push_back(cb);
+            double flush_gpu = 0.0;
             for (id<MTLCommandBuffer> c : inflight_cbs) {
                 if (c.status != MTLCommandBufferStatusCompleted) {
                     snprintf(err, errlen, "GPU error: %s", c.error.localizedDescription.UTF8String ?: "unknown");
                     return false;
                 }
-                gpu_total += c.GPUEndTime - c.GPUStartTime;
+                flush_gpu += c.GPUEndTime - c.GPUStartTime;
             }
+            gpu_total += flush_gpu;
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
-            if (E.prof) { record_profile(s, prof); prof.names.clear(); }
+            if (E.prof) { record_profile(s, prof, flush_gpu); prof.names.clear(); }
             if (wait_val != UINT64_MAX) {
                 cb = new_cb(m);
                 if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
@@ -5256,6 +7497,109 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             return true;
         };
         const uint32_t dummy_slot = 0;
+
+        // ANE dense prefill offload (FP16 dynamic-weight QKV + out_proj, zero persistent RAM; opt-in via INK_ANE=1):
+        static const bool use_ane_env = getenv("INK_ANE") != nullptr && strcmp(getenv("INK_ANE"), "0") != 0;
+        static const int ane_min_l = getenv("INK_ANE_MIN_L") ? std::max(1, atoi(getenv("INK_ANE_MIN_L"))) : 256;
+        const bool ane_want = use_ane_env && !E.prof && m->has_repack_dense && L >= (uint32_t)ane_min_l && L <= (uint32_t)PB &&
+                              (!all_logits || getenv("INK_ANE_MIN_L") != nullptr);
+        const bool use_ane = ane_want && ensure_ane_dense(s, L);
+        NSString *ane_qw_kn = m->repack_dense_fmt == 1 ? @"ane_pack_w_fp16_rp_q6"
+                            : m->repack_dense_fmt == 2 ? @"ane_pack_w_fp16_rp_q4" : @"ane_pack_w_fp16_rp_q8";
+        auto ane_pack_x = [&](const In &in_x, AneSurf &x_surf, uint32_t K) {
+            AneQuantXP xp{L, s->ane->N, K, in_x.ts, x_surf.stride_b / 2u, 0};
+            E.use(@"ane_pack_x_fp16_t");
+            E.b(in_x.b, 0, in_x.off); E.buf(x_surf.buf, 0, 1); E.p(xp, 2);
+            E.disp(MTLSizeMake((s->ane->N + 31u) / 32u, (K + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+        };
+        auto ane_dense_qkv = [&](const Layer &l, bool global, bool bank, const In (&xin)[3]) -> bool {
+            if (!use_ane || !s->ane || s->ane->failed.load(std::memory_order_acquire)) return false;
+            if (l.q.rp_off == UINT64_MAX || l.rel.rp_off == UINT64_MAX || l.gate.rp_off == UINT64_MAX ||
+                l.sink.rp_off == UINT64_MAX || l.k.rp_off == UINT64_MAX || l.v.rp_off == UINT64_MAX) return false;
+            if (global && (l.k_conv_proj.rp_off == UINT64_MAX || l.v_conv_proj.rp_off == UINT64_MAX)) return false;
+            AneDenseCtx *ane = s->ane;
+            AneQuantWP wp0{};
+            wp0.nseg = 4; wp0.cols = H; wp0.w_stride_h = ane->w0.stride_b / 2u; wp0.total_rows = 6552;
+            wp0.seg[0] = {l.q.rp_off, 0, (uint32_t)l.q.rows()};
+            wp0.seg[1] = {l.rel.rp_off, 3072, (uint32_t)l.rel.rows()};
+            wp0.seg[2] = {l.gate.rp_off, 3456, (uint32_t)l.gate.rows()};
+            wp0.seg[3] = {l.sink.rp_off, 6528, (uint32_t)l.sink.rows()};
+            E.use(ane_qw_kn);
+            E.buf(m->dense_repack_buf, 0, 0); E.buf(ane->w0.buf, 0, 1); E.p(wp0, 2);
+            E.tgs(6552, 128, false);
+            AneQuantWP wp1{};
+            wp1.nseg = global ? 2u : 1u; wp1.cols = H; wp1.w_stride_h = ane->w1.stride_b / 2u; wp1.total_rows = 1056;
+            wp1.seg[0] = {l.k.rp_off, 0, (uint32_t)l.k.rows()};
+            if (global) wp1.seg[1] = {l.k_conv_proj.rp_off, 1024, (uint32_t)l.k_conv_proj.rows()};
+            E.use(ane_qw_kn);
+            E.buf(m->dense_repack_buf, 0, 0); E.buf(ane->w1.buf, 0, 1); E.p(wp1, 2);
+            E.tgs(1056, 128, false);
+            AneQuantWP wp2{};
+            wp2.nseg = global ? 2u : 1u; wp2.cols = H; wp2.w_stride_h = ane->w2.stride_b / 2u; wp2.total_rows = 1056;
+            wp2.seg[0] = {l.v.rp_off, 0, (uint32_t)l.v.rows()};
+            if (global) wp2.seg[1] = {l.v_conv_proj.rp_off, 1024, (uint32_t)l.v_conv_proj.rows()};
+            E.use(ane_qw_kn);
+            E.buf(m->dense_repack_buf, 0, 0); E.buf(ane->w2.buf, 0, 1); E.p(wp2, 2);
+            E.tgs(1056, 128, false);
+            const bool shared_x = !global && !bank;
+            ane_pack_x(xin[0], ane->x0, H);
+            if (!shared_x) {
+                ane_pack_x(xin[1], ane->x1, H);
+                ane_pack_x(xin[2], ane->x2, H);
+            }
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            const uint64_t wait_v = ++ane->ev_val;
+            const uint64_t sig_v = ++ane->ev_val;
+            [cb encodeSignalEvent:ane->ev value:wait_v];
+            [cb commit];
+            inflight_cbs.push_back(cb);
+            bool ok = ane->enqueue(shared_x ? ane->qkv_in_shared : ane->qkv_in_sep, ane->qkv_in_idx,
+                                   ane->qkv_out, ane->qkv_out_idx, ane->qkv_proc, wait_v, sig_v);
+            cb = new_cb(m);
+            if (ok) [cb encodeWaitForEvent:ane->ev value:sig_v];
+            E.cb = cb;
+            if (!E.prof) E.e = [cb computeCommandEncoder];
+            visits_in_cb = 0;
+            kicked_run = false;
+            if (!ok) return false;
+            AneScatterP sp{8664, L, ane->y_qkv.stride_b / 2u, P_END, global ? 2u : 1u, 0};
+            E.use(@"ane_scatter_y");
+            E.buf(ane->y_qkv.buf, 0, 0); E.b(s->p_proj, 1); E.p(sp, 2);
+            E.disp(MTLSizeMake((8664u + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
+            return true;
+        };
+        auto ane_dense_out = [&](const Layer &l) -> bool {
+            if (!use_ane || !s->ane || s->ane->failed.load(std::memory_order_acquire)) return false;
+            if (l.out.rp_off == UINT64_MAX) return false;
+            AneDenseCtx *ane = s->ane;
+            AneQuantWP wp{};
+            wp.nseg = 1; wp.cols = 3072; wp.w_stride_h = ane->w_out.stride_b / 2u; wp.total_rows = H;
+            wp.seg[0] = {l.out.rp_off, 0, (uint32_t)l.out.rows()};
+            E.use(ane_qw_kn);
+            E.buf(m->dense_repack_buf, 0, 0); E.buf(ane->w_out.buf, 0, 1); E.p(wp, 2);
+            E.tgs(H, 128, false);
+            const In xo{s->p_o, 0, 3072};
+            ane_pack_x(xo, ane->x_out, 3072);
+            if (E.e) { [E.e endEncoding]; E.e = nil; }
+            const uint64_t wait_v = ++ane->ev_val;
+            const uint64_t sig_v = ++ane->ev_val;
+            [cb encodeSignalEvent:ane->ev value:wait_v];
+            [cb commit];
+            inflight_cbs.push_back(cb);
+            bool ok = ane->enqueue(ane->out_in, ane->out_in_idx, ane->out_out, ane->out_out_idx, ane->out_proc, wait_v, sig_v);
+            cb = new_cb(m);
+            if (ok) [cb encodeWaitForEvent:ane->ev value:sig_v];
+            E.cb = cb;
+            if (!E.prof) E.e = [cb computeCommandEncoder];
+            visits_in_cb = 0;
+            kicked_run = false;
+            if (!ok) return false;
+            AneScatterP sp{H, L, ane->y_out.stride_b / 2u, H, 0u, 0};
+            E.use(@"ane_scatter_y");
+            E.buf(ane->y_out.buf, 0, 0); E.b(s->p_a, 1); E.p(sp, 2);
+            E.disp(MTLSizeMake((H + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
+            return true;
+        };
 
         // Hardware-synchronized 1-layer-ahead async NVMe prefetch for streamed prefill (L >= 64, >= 256 cache slots):
         // Keeps at most ONE MTLIOCommandBuffer in flight at a time so Metal's internal IO staging pool stays <= ~250 MiB,
@@ -5267,14 +7611,23 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         size_t pf_q_head = 0, pf_next_sv = 0;
         uint32_t all_128[128];
         for (uint32_t e = 0; e < 128; e++) all_128[e] = e;
-        auto enqueue_pf = [&]() {
+        auto compute_belady_dist = [&](size_t cur_vi, int dist[N_LAYERS]) {
+            for (int j = 0; j < N_LAYERS; j++) dist[j] = 1000000;
+            for (size_t k = cur_vi + 1; k < m->schedule.size(); k++) {
+                int lj = m->schedule[k].layer;
+                if (dist[lj] == 1000000) dist[lj] = (int)(k - cur_vi);
+            }
+        };
+        auto enqueue_pf = [&](uint64_t cur_pin_gen = 0) {
             if (!async_pf || pf_next_sv >= streamed_vis.size()) return;
             size_t tvi = streamed_vis[pf_next_sv++];
             int tlayer = m->schedule[tvi].layer;
-            uint64_t kp1 = (pf_q_head < pf_q.size()) ? pf_q[pf_q_head].pin_gen : 0;
+            uint64_t kp1 = cur_pin_gen ? cur_pin_gen : ((pf_q_head < pf_q.size()) ? pf_q[pf_q_head].pin_gen : 0);
+            int bdist[N_LAYERS];
+            compute_belady_dist(tvi, bdist);
             PfSlot ps{};
             ps.vi = tvi;
-            ps.io_wait = ensure_experts(m, tlayer, all_128, 128, ps.slot_map, kp1, 0, &ps.pin_gen, &ps.iocb);
+            ps.io_wait = ensure_experts(m, tlayer, all_128, 128, ps.slot_map, kp1, 0, &ps.pin_gen, &ps.iocb, bdist);
             pf_q.push_back(ps);
         };
         if (async_pf) {
@@ -5285,7 +7638,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
 
         flush_pending_conv(E, s);
         E.use(k_embed(m->embd.t->type, true));
-        E.w(m->embd, 0); E.b(s->p_hb[cur], 1); E.b(s->p_tokens, 2); E.w(m->embd_norm, 3);
+        if (m->stream_embd) {
+            if (!stage_embd(s, (const int32_t *)s->p_tokens.contents, L)) { snprintf(err, errlen, "token_embd pread failed"); return -1; }
+            E.b(s->embd_tmp, 0); E.b(s->p_hb[cur], 1); E.b(s->embd_seq, 2); E.w(m->embd_norm, 3);
+        } else {
+            E.w(m->embd, 0); E.b(s->p_hb[cur], 1); E.b(s->p_tokens, 2); E.w(m->embd_norm, 3);
+        }
         E.tgs(L, 192);
 
         std::vector<int> blocks, prelude_blocks, bank_blocks;
@@ -5323,13 +7681,15 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             } else {
                 for (int k = 0; k < 3; k++) xin[k] = In{s->p_mixed, global ? (size_t)k * H : 0, S4};
             }
-            if (global)
-                gemm({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
-                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
-                     xin, s->p_proj, P_END, 0);
-            else
-                gemm({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
-                      {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->p_proj, P_END, 0);
+            if (!ane_dense_qkv(l, global, bank, xin)) {
+                if (global)
+                    gemm({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                          {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
+                         xin, s->p_proj, P_END, 0);
+                else
+                    gemm({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
+                          {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->p_proj, P_END, 0);
+            }
             if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
                 id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
                 size_t loff[3] = {xin[0].off, xin[1].off, xin[2].off};
@@ -5379,8 +7739,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if ((int)vi == pf_stop) break;
 
             {
-                const In xo[3] = {{s->p_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
-                gemm({{&l.out, {0, 0}}}, xo, s->p_a, H, 0);
+                if (!ane_dense_out(l)) {
+                    const In xo[3] = {{s->p_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
+                    gemm({{&l.out, {0, 0}}}, xo, s->p_a, H, 0);
+                }
                 if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank)
                     E.lora_out(s->lora, s->lora_scale, i, s->p_o, 0, 3072, s->p_a, 0, H, s->p_lora_mid, L);
             }
@@ -5412,14 +7774,30 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 uint32_t slot_map[128] = {0};
                 const bool streamed = !l.pinned;
                 uint64_t async_sig_val = 0;
+                uint64_t cur_pin_gen = 0;
+                uint64_t ssd_wait_after = 0;
                 if (streamed && async_pf) {
                     PfSlot &cur_ps = pf_q[pf_q_head++];
                     memcpy(slot_map, cur_ps.slot_map, sizeof slot_map);
+                    cur_pin_gen = cur_ps.pin_gen;
                     if (cur_ps.iocb) {
-                        // Wait for current layer's IO (which was prefetched during the prior layer's compute)
-                        // so its staging buffer is reclaimed immediately before issuing the next layer's prefetch.
+                        // Commit attention/router work so GPU runs concurrently while waiting for MTLIO staging reclaim.
+                        kick_cb();
                         [cur_ps.iocb waitUntilCompleted];
                         cur_ps.iocb = nil;
+                    } else if (m->ssd_pool && cur_ps.io_wait > 0) {
+                        // Commit attention/router work immediately so GPU stays busy while SsdPool finishes cur_ps,
+                        // and let the MoE CB wait on io_ev directly on-device before CPU enqueues the next layer.
+                        if (E.e) { [E.e endEncoding]; E.e = nil; }
+                        [cb commit];
+                        inflight_cbs.push_back(cb);
+                        cb = new_cb(m);
+                        [cb encodeWaitForEvent:m->io_ev value:cur_ps.io_wait];
+                        E.cb = cb;
+                        if (!E.prof) E.e = [cb computeCommandEncoder];
+                        visits_in_cb = 0;
+                        kicked_run = false;
+                        ssd_wait_after = cur_ps.io_wait;
                     }
                     async_sig_val = ++m->gpu_ev_val;
                 } else if (streamed) {
@@ -5427,31 +7805,40 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     const uint32_t *cnts = (const uint32_t *)s->p_counts.contents;
                     uint32_t active_ids[128]; int nact = 0;
                     for (uint32_t e = 0; e < 128; e++) if (cnts[e] > 0) active_ids[nact++] = e;
-                    uint64_t wait_val = ensure_experts(m, i, active_ids, nact, slot_map);
+                    int bdist[N_LAYERS];
+                    compute_belady_dist(vi, bdist);
+                    uint64_t wait_val = ensure_experts(m, i, active_ids, nact, slot_map, 0, 0, nullptr, nullptr, bdist);
                     cb = new_cb(m);
                     if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                     E.cb = cb;
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                 }
                 static const bool no_pf_rp = getenv("INK_NO_PF_RP") != nullptr;
-                const bool rp_gu_pf = !streamed && m->has_repack_moe && !no_pf_rp && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
+                const bool rp_gu_pf = m->has_repack_moe && (m->streaming || (!no_pf_rp && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS));
+                const bool rp_dn_pf = m->has_repack_moe && m->streaming;
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
                 if (has_gu_lora)
                     E.lora_moe_gu(s->lora, s->lora_scale, i, s->p_y, ffn_off, S4, s->p_lora_mid, s->p_lora_gu, 0, nil, l.router_bias, s->p_ids, 0, true, L);
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(),
-                              streamed ? m->slot_stride : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
+                              streamed ? m->cache_stride_for(i) : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                               B, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
                 E.use(k_gate_up_pf(m, l.gate_up.t->type, rp_gu_pf));
-                if (streamed) E.buf(m->cache_buf, 0, 0);
-                else if (rp_gu_pf) E.buf(m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+                if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
+                else if (rp_gu_pf) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
                 else E.w(l.gate_up, 0);
                 E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                 E.b(has_gu_lora ? s->p_lora_gu : s->p_act, 8);
                 E.tgs_indirect(s->p_args, 0, 128);
-                PmoeParams dp{FF, FF, l.down.row_bytes(), streamed ? m->slot_stride : l.down.row_bytes() * l.down.rows(), B, streamed ? 1u : 0u};
-                E.use(k_down_pf(m, l.down.t->type));
-                if (streamed) E.buf(m->cache_buf, (NSUInteger)m->dn_off, 0); else E.w(l.down, 0);
+                PmoeParams dp{FF, FF, l.down.row_bytes(),
+                              streamed ? m->cache_stride_for(i) : (rp_dn_pf ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
+                              B, streamed ? 1u : 0u};
+                E.use(k_down_pf(m, l.down.t->type, rp_dn_pf));
+                if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                else if (rp_dn_pf) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
+                else E.w(l.down, 0);
                 E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
                 if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                 E.tgs_indirect(s->p_args, 12, 128);
@@ -5462,13 +7849,15 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     [cb encodeSignalEvent:m->gpu_ev value:async_sig_val];
                     [cb commit];
                     inflight_cbs.push_back(cb);
-                    for (uint32_t e = 0; e < 128; e++) m->cache[slot_map[e]].gpu_done = async_sig_val;
+                    const uint32_t pb = m->pool_base[m->dual_cache ? m->layer_pool[i] : 0u];
+                    for (uint32_t e = 0; e < 128; e++) m->cache[pb + slot_map[e]].gpu_done = async_sig_val;
                     cb = new_cb(m);
                     E.cb = cb;
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                     visits_in_cb = 0;
                     kicked_run = false;
-                    enqueue_pf();
+                    if (m->ssd_pool && ssd_wait_after > 0) m->ssd_pool->wait_val(ssd_wait_after);
+                    enqueue_pf(cur_pin_gen);
                 }
                 E.use(@"pf_moe_sum");
                 E.b(s->p_z, 0); E.b(s->p_wts, 1); E.b(s->p_m, 2); E.p(L, 3);
@@ -5488,24 +7877,31 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         }
 
         mixb(blocks, s->p_hb[cur], &m->out_res_query, 1, s->p_y, false, -1, {&m->out_norm}, RI_OUT);
+        const bool pf_stream_sl = m->stream_lm_head && !all_logits && need_last_logits && s->greedy_only && m->lm_q2_buf != nil;
         if (all_logits) {
-            if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
-                PsegParams pr{};
-                pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
-                pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
-                pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1; pr.xts[0] = S4;
-                E.use(pf_gemm(m, @"pf_q6_K"));
-                W0(0); E.b(s->p_y, 1); E.b(s->p_y, 2); E.b(s->p_y, 3); E.b(s->p_logits, 4); E.p(pr, 5);
-                grid2(((uint32_t)m->lm_head.rows() + 63) / 64, ttiles, 128);
-            } else {
-                const In xo[3] = {{s->p_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
-                gemm({{&m->lm_head, {0, 0}}}, xo, s->p_logits, INK_VOCAB, 1);
+            if (!m->stream_lm_head) {
+                if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+                    PsegParams pr{};
+                    pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
+                    pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
+                    pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1; pr.xts[0] = S4;
+                    E.use(pf_gemm(m, @"pf_q6_K"));
+                    W0(0); E.b(s->p_y, 1); E.b(s->p_y, 2); E.b(s->p_y, 3); E.b(s->p_logits, 4); E.p(pr, 5);
+                    grid2(((uint32_t)m->lm_head.rows() + 63) / 64, ttiles, 128);
+                } else {
+                    const In xo[3] = {{s->p_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                    gemm({{&m->lm_head, {0, 0}}}, xo, s->p_logits, INK_VOCAB, 1);
+                }
             }
-        } else {
-            uint32_t nparts = E.lm_head_decode(s->p_y, (size_t)(L - 1) * S4, s->logits, s->lm_part, s->greedy_only ? 4u : 1u);
-            E.use(@"lm_argmax");
-            E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
-            E.tgs(1, 1024);
+        } else if (need_last_logits) {
+            if (pf_stream_sl) {
+                E.lm_head_shortlist_decode(s->p_y, (size_t)(L - 1) * S4, s->logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+            } else if (!m->stream_lm_head) {
+                uint32_t nparts = E.lm_head_decode(s->p_y, (size_t)(L - 1) * S4, s->logits, s->lm_part, s->greedy_only ? 4u : 1u);
+                E.use(@"lm_argmax");
+                E.b(s->lm_part, 0); E.b(s->argmax_tok, 1); E.p(nparts, 2);
+                E.tgs(1, 1024);
+            }
         }
         if (s->dr || s->tap_out) {
             id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((L > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
@@ -5513,6 +7909,17 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if (s->dr) dspark_inject(E, s, L, pos, nullptr, dfeat);
         }
         if (!flush_cb(UINT64_MAX)) return -1;
+        if (m->stream_lm_head) {
+            if (all_logits) {
+                if (!run_streamed_lm_head_full_prefill(s, s->p_y, S4, L, s->p_logits, &gpu_total, err, errlen)) return -1;
+            } else if (need_last_logits) {
+                if (pf_stream_sl) {
+                    if (!finish_streamed_lm_argmax(s, 1u)) { snprintf(err, errlen, "pread failed in streamed lm_head prefill"); return -1; }
+                } else {
+                    if (!run_streamed_lm_head_full_decode(s, s->p_y, (size_t)(L - 1) * S4, s->logits, s->greedy_only ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+                }
+            }
+        }
         s->gpu_seconds = gpu_total;
         if (all_logits) memcpy(all_logits, s->p_logits.contents, (size_t)n * INK_VOCAB * sizeof(float));
         s->pos += n;
@@ -5594,7 +8001,8 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     double gpu = 0;
     for (int i = 0; i < n; i += chunk) {
         int len = std::min(chunk, n - i);
-        if (prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen)) {
+        bool is_last = (i + len >= n);
+        if (prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen, is_last)) {
             release_prefill_scratch(s);
             return -1;
         }
@@ -5933,16 +8341,17 @@ int ink_session_set_drafter(ink_session *s, ink_drafter *d, char *err, size_t er
     s->d_frnn = pbuf(m, (size_t)DRING * H);
     s->d_h = pbuf(m, DBLOCK * H); s->d_a = pbuf(m, DBLOCK * H); s->d_qkv = pbuf(m, DBLOCK * 6144); s->d_q = pbuf(m, DBLOCK * 4096);
     s->d_o = pbuf(m, DBLOCK * 4096); s->d_y = pbuf(m, DBLOCK * H); s->d_gu = pbuf(m, DBLOCK * 18432); s->d_act = pbuf(m, DBLOCK * 9216);
-    s->d_hid = pbuf(m, DBLOCK * H); s->d_base = pbuf(m, (size_t)DBLOCK * INK_VOCAB); s->d_jconst = pbuf(m, DBLOCK * 768);
+    s->d_hid = m->stream_lm_head ? buf(m, DBLOCK * H) : pbuf(m, DBLOCK * H);
+    s->d_base = pbuf(m, (size_t)DBLOCK * INK_VOCAB); s->d_jconst = pbuf(m, DBLOCK * 768);
     s->d_st = buf(m, 12 * 256); s->d_lat = pbuf(m, 2 * 256);
     s->d_lg = buf(m, (size_t)(DBLOCK - 1) * VOCAB_REAL); s->d_part = pbuf(m, 4 * DPARTS); s->d_tok = buf(m, DBLOCK);
     s->d_conf = buf(m, DBLOCK);
     s->d_tpart = pbuf(m, 2 * 12 * DPARTS); s->d_topk = pbuf(m, 2 * 8);
     s->d_tnodes = buf(m, 32 * 8); s->d_front = buf(m, 8);
-    s->d_cand_meta = pbuf(m, (size_t)DBLOCK * 8u);
-    s->d_cand_raw  = pbuf(m, (size_t)DBLOCK * 4096u);
-    s->d_cand_rows = pbuf(m, (size_t)DBLOCK * 2048u);
-    s->d_cand_base = pbuf(m, (size_t)DBLOCK * 2048u);
+    s->d_cand_meta = m->stream_lm_head ? buf(m, (size_t)DBLOCK * 8u) : pbuf(m, (size_t)DBLOCK * 8u);
+    s->d_cand_raw  = m->stream_lm_head ? buf(m, (size_t)DBLOCK * 4096u) : pbuf(m, (size_t)DBLOCK * 4096u);
+    s->d_cand_rows = m->stream_lm_head ? buf(m, (size_t)DBLOCK * 2048u) : pbuf(m, (size_t)DBLOCK * 2048u);
+    s->d_cand_base = m->stream_lm_head ? buf(m, (size_t)DBLOCK * 2048u) : pbuf(m, (size_t)DBLOCK * 2048u);
     s->d_xh = pbuf(m, (size_t)3u * 8u * 9216u);
     s->d_xs = pbuf(m, (size_t)3u * 288u * 8u);
     if (d->is_dflash2) {
@@ -6331,7 +8740,8 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
 }
 
 // Shared DFlash 2 forward backbone + target lm_head + top-16 candidate extraction for draft rows 1..n.
-static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n, bool use_d_shortlist) {
+template <class StreamSplitFn>
+static bool encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n, bool use_d_shortlist, StreamSplitFn &&stream_split) {
     ink_drafter *d = s->dr;
     ink_model *m = s->m;
     auto DW = [&](const T &t, int idx) { E.buf(d->w, t.off(), idx); };
@@ -6344,7 +8754,12 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
 
     // Embed [anchor, MASK, ..., MASK] with target embd + DFlash 2 token_embd_norm.
     E.use(k_embed(m->embd.t->type, true));
-    E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+    if (m->stream_embd) {
+        stage_embd(s, (const int32_t *)s->d_tok.contents, DBLOCK);
+        E.b(s->embd_tmp, 0); E.b(s->d_h, 1); E.b(s->embd_seq, 2); DW(d->tok_norm, 3);
+    } else {
+        E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+    }
     E.tgs(DBLOCK, 192);
 
     const uint32_t lo_min = pos >= 2047u ? pos - 2047u : 0u;
@@ -6524,16 +8939,22 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
         E.use(@"d_q2_plan");
         E.b(s->d_cand_meta, 0);
         E.tgs2(1, (uint32_t)n, 32);
-        DcandParams cp{m->lm_head.off(), 0ull, (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
-        E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
-        E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
-        E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
-        E.tgs2(512, (uint32_t)n, 128);
+        if (m->stream_lm_head) {
+            if (!stream_split(true)) return false;
+        } else {
+            DcandParams cp{m->lm_head.off(), 0ull, (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
+            E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
+            E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+            E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
+            E.tgs2(512, (uint32_t)n, 128);
+        }
         E.use(@"d2_topk16_cand");
         E.b(s->d_cand_meta, 0); E.b(s->d_cand_rows, 1); E.b(s->d_cand_base, 2); E.b(s->d_d2_cids, 3); E.b(s->d_d2_cval, 4);
         E.tgs2(1, (uint32_t)n, 256);
     } else {
-        if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
+        if (m->stream_lm_head) {
+            if (!stream_split(false)) return false;
+        } else if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
             if (n >= 4) {
                 PsegParams pr{};
                 pr.nseg = 1; pr.seg[0] = Seg{0, (uint32_t)m->lm_head.rows(), 0, 0, m->lm_head.off()};
@@ -6563,6 +8984,7 @@ static void encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
         E.b(s->d_base, 0); E.b(s->d_d2_cids, 1); E.b(s->d_d2_cval, 2);
         E.tgs2(1, (uint32_t)n, 1024);
     }
+    return true;
 }
 
 static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cfg *samp_cfg,
@@ -6576,7 +8998,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
     if (samp_cfg && !ensure_samp_bufs(s, err, errlen)) return -1;
     static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
     const bool ok_lm_d = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_d_shortlist = !no_d_shortlist && !logits && !d->use_q8_w2 && !m->streaming && ok_lm_d;
+    const bool use_d_shortlist = !no_d_shortlist && !logits && !d->use_q8_w2 && ok_lm_d;
     if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
     n = std::max(1, std::min(n, (int)DBLOCK - 1));
     @autoreleasepool {
@@ -6601,8 +9023,40 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
             E.e = [cb computeCommandEncoder];
         }
         flush_pending_dspark(E, s);
+        double draft_gpu = 0.0;
+        auto draft_split_lm = [&](bool is_short, const float *w2_b) -> bool {
+            if (use_mtl4) {
+                double gsec = 0.0;
+                if (!E.commit_mtl4(&gsec, err, errlen)) return false;
+                draft_gpu += gsec;
+            } else {
+                [E.e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                    return false;
+                }
+                draft_gpu += cb.GPUEndTime - cb.GPUStartTime;
+                if (E.prof) { record_profile(s, prof, cb.GPUEndTime - cb.GPUStartTime); prof.names.clear(); }
+            }
+            if (is_short) {
+                if (!finish_streamed_d_cand(s, (uint32_t)n, w2_b)) {
+                    snprintf(err, errlen, "pread failed in streamed drafter lm_head"); return false;
+                }
+            } else {
+                if (!run_streamed_lm_head_full_batch(s, s->d_hid, H, H, (uint32_t)n, s->d_base, 0u, &draft_gpu, err, errlen)) return false;
+            }
+            if (use_mtl4) {
+                E.begin_mtl4(s);
+            } else {
+                cb = new_cb(m);
+                E.cb = cb;
+                E.e = profiling ? nil : [cb computeCommandEncoder];
+            }
+            return true;
+        };
         if (d->is_dflash2) {
-            encode_dflash2_backbone(E, s, pos, n, use_d_shortlist);
+            if (!encode_dflash2_backbone(E, s, pos, n, use_d_shortlist,
+                                         [&](bool is_short) { return draft_split_lm(is_short, nullptr); })) return -1;
             if (samp_cfg || logits) {
                 uint32_t nf = (uint32_t)n * VOCAB_REAL;
                 E.use(@"d_fill_neginf");
@@ -6629,7 +9083,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
             if (use_mtl4) {
                 double gsec = 0.0;
                 if (!E.commit_mtl4(&gsec, err, errlen)) return -1;
-                s->gpu_seconds = gsec;
+                s->gpu_seconds = draft_gpu + gsec;
             } else {
                 [E.e endEncoding];
                 [cb commit];
@@ -6638,7 +9092,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
                     snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
                     return -1;
                 }
-                s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+                s->gpu_seconds = draft_gpu + (cb.GPUEndTime - cb.GPUStartTime);
                 if (E.prof) record_profile(s, prof);
             }
             memcpy(out, (const int32_t *)s->d_tok.contents + 1, n * sizeof(int32_t));
@@ -6656,7 +9110,12 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
 
         // block input: normed anchor embedding, then the 7 mask embeddings (disjoint rows -> overlap)
         E.use(k_embed(m->embd.t->type, true));
-        E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+        if (m->stream_embd) {
+            stage_embd(s, (const int32_t *)s->d_tok.contents, 1);
+            E.b(s->embd_tmp, 0); E.b(s->d_h, 1); E.b(s->embd_seq, 2); DW(d->tok_norm, 3);
+        } else {
+            E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+        }
         E.tgs(1, 192, false);
         E.use(@"d_mask_rows");
         DW(d->mask, 0); E.b(s->d_h, 1);
@@ -6728,17 +9187,24 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
                 E.use(@"d_q2_plan");
                 E.b(s->d_cand_meta, 0);
                 E.tgs2(1, (uint32_t)n, 32);
-                DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
-                E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
-                E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
-                E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
-                E.tgs2(512, (uint32_t)n, 128);
+                if (m->stream_lm_head) {
+                    const float *w2b = (const float *)((const uint8_t *)d->w.contents + d->w2_b.off());
+                    if (!draft_split_lm(true, w2b)) return -1;
+                } else {
+                    DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
+                    E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
+                    E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                    E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
+                    E.tgs2(512, (uint32_t)n, 128);
+                }
                 if (samp_cfg) {
                     uint32_t nf = (uint32_t)n * VOCAB_REAL;
                     E.use(@"d_fill_neginf");
                     E.b(s->d_lg, 0); E.p(nf, 1);
                     E.grid1((nf + 3u) >> 2, 256);
                 }
+            } else if (m->stream_lm_head) {
+                if (!draft_split_lm(false, nullptr)) return -1;
             } else if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
                 if (n >= 4) {
                     PsegParams pr{};
@@ -6845,7 +9311,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
     if (anchor < 0 || anchor >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", anchor); return -1; }
     static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
     const bool ok_lm_d = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    const bool use_d_shortlist = !no_d_shortlist && !m->streaming && ok_lm_d;
+    const bool use_d_shortlist = !no_d_shortlist && ok_lm_d;
     if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
     const int D = std::max(1, std::min(max_depth, (int)DBLOCK - 1));
     @autoreleasepool {
@@ -6874,8 +9340,40 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
             E.e = [cb computeCommandEncoder];
         }
         flush_pending_dspark(E, s);
+        double tree_gpu = 0.0;
+        auto tree_split_lm = [&](bool is_short, const float *w2_b) -> bool {
+            if (use_mtl4) {
+                double gsec = 0.0;
+                if (!E.commit_mtl4(&gsec, err, errlen)) return false;
+                tree_gpu += gsec;
+            } else {
+                [E.e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
+                    return false;
+                }
+                tree_gpu += cb.GPUEndTime - cb.GPUStartTime;
+                if (E.prof) { record_profile(s, prof, cb.GPUEndTime - cb.GPUStartTime); prof.names.clear(); }
+            }
+            if (is_short) {
+                if (!finish_streamed_d_cand(s, (uint32_t)D, w2_b)) {
+                    snprintf(err, errlen, "pread failed in streamed tree drafter lm_head"); return false;
+                }
+            } else {
+                if (!run_streamed_lm_head_full_batch(s, s->d_hid, H, H, (uint32_t)D, s->d_base, 0u, &tree_gpu, err, errlen)) return false;
+            }
+            if (use_mtl4) {
+                E.begin_mtl4(s);
+            } else {
+                cb = new_cb(m);
+                E.cb = cb;
+                E.e = profiling ? nil : [cb computeCommandEncoder];
+            }
+            return true;
+        };
         if (d->is_dflash2) {
-            encode_dflash2_backbone(E, s, pos, D, use_d_shortlist);
+            if (!encode_dflash2_backbone(E, s, pos, D, use_d_shortlist,
+                                         [&](bool is_short) { return tree_split_lm(is_short, nullptr); })) return -1;
             D2SelParams sp{};
             sp.prev_off = d->d2_sel_prev.off();
             sp.succ_off = d->d2_sel_next.off();
@@ -6890,7 +9388,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
             if (use_mtl4) {
                 double gsec = 0.0;
                 if (!E.commit_mtl4(&gsec, err, errlen)) return -1;
-                s->gpu_seconds = gsec;
+                s->gpu_seconds = tree_gpu + gsec;
             } else {
                 [E.e endEncoding];
                 [cb commit];
@@ -6899,7 +9397,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
                     snprintf(err, errlen, "GPU error: %s", cb.error.localizedDescription.UTF8String ?: "unknown");
                     return -1;
                 }
-                s->gpu_seconds = cb.GPUEndTime - cb.GPUStartTime;
+                s->gpu_seconds = tree_gpu + (cb.GPUEndTime - cb.GPUStartTime);
                 if (E.prof) record_profile(s, prof);
             }
             const uint32_t nn = std::min<uint32_t>(hfront->n_nodes, (uint32_t)std::min(max_out, 32));
@@ -6917,7 +9415,12 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
         const size_t z3[3] = {0, 0, 0};
 
         E.use(k_embed(m->embd.t->type, true));
-        E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+        if (m->stream_embd) {
+            stage_embd(s, (const int32_t *)s->d_tok.contents, 1);
+            E.b(s->embd_tmp, 0); E.b(s->d_h, 1); E.b(s->embd_seq, 2); DW(d->tok_norm, 3);
+        } else {
+            E.w(m->embd, 0); E.b(s->d_h, 1); E.b(s->d_tok, 2); DW(d->tok_norm, 3);
+        }
         E.tgs(1, 192, false);
         E.use(@"d_mask_rows");
         DW(d->mask, 0); E.b(s->d_h, 1);
@@ -6988,11 +9491,18 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
                 E.use(@"d_q2_plan");
                 E.b(s->d_cand_meta, 0);
                 E.tgs2(1, (uint32_t)D, 32);
-                DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
-                E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
-                E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
-                E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
-                E.tgs2(512, (uint32_t)D, 128);
+                if (m->stream_lm_head) {
+                    const float *w2b = (const float *)((const uint8_t *)d->w.contents + d->w2_b.off());
+                    if (!tree_split_lm(true, w2b)) return -1;
+                } else {
+                    DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
+                    E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
+                    E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                    E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
+                    E.tgs2(512, (uint32_t)D, 128);
+                }
+            } else if (m->stream_lm_head) {
+                if (!tree_split_lm(false, nullptr)) return -1;
             } else if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
                 if (D >= 4) {
                     PsegParams pr{};
@@ -8068,9 +10578,11 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         const Layer &l = m->L[1];
         id<MTLBuffer> xs[3] = {x, x, x};
         size_t xz[3] = {0, 0, 0};
-        char lm_lbl[64];
-        snprintf(lm_lbl, sizeof lm_lbl, "lm_head %s 201024x2304", gguf_type_name(m->lm_head.t->type));
-        run(lm_lbl, (double)m->lm_head.t->size, 20, [&](Enc &E) { E.lm_head_decode(x, 0, y, part, 1); });
+        if (!m->stream_lm_head) {
+            char lm_lbl[64];
+            snprintf(lm_lbl, sizeof lm_lbl, "lm_head %s 201024x2304", gguf_type_name(m->lm_head.t->type));
+            run(lm_lbl, (double)m->lm_head.t->size, 20, [&](Enc &E) { E.lm_head_decode(x, 0, y, part, 1); });
+        }
         run("attn_q Q8_0 3072x2304", (double)l.q.t->size, 200, [&](Enc &E) { E.mvs({{&l.q, {0, 0}}}, xs, xz, y, 0); });
         double proj = (double)(l.q.t->size + l.rel.t->size + l.gate.t->size + l.sink.t->size + l.k.t->size + l.v.t->size);
         run("projections Q8_0 (6 segments)", proj, 200, [&](Enc &E) {
@@ -8101,13 +10613,17 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                 if (!down) {
                     MoeParams gp{FF, H, L.gate_up.row_bytes(), rp_moe ? L.rp_exp_stride : L.gate_up.row_bytes() * L.gate_up.rows(), 0, 0, 0};
                     E.use(kname);
-                    if (rp_moe) [E.e setBuffer:m->repack_buf offset:(NSUInteger)L.gate_up.rp_off atIndex:0]; else E.w(L.gate_up, 0);
+                    if (rp_moe) [E.e setBuffer:(m->streaming ? m->pinned_moe_buf : m->repack_buf) offset:(NSUInteger)L.gate_up.rp_off atIndex:0];
+                    else if (m->streaming) [E.e setBuffer:m->pinned_moe_buf offset:(NSUInteger)L.gate_up.res_off atIndex:0];
+                    else E.w(L.gate_up, 0);
                     E.b(x, 1); E.b(y, 2); E.p(gp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.p(dummy_slot, 6); E.b(y, 7);
                     E.tgs(TOP_K * FF / 8, 128);
                 } else {
                     MoeParams dp{FF, FF, L.down.row_bytes(), rp_moe ? L.rp_exp_stride : L.down.row_bytes() * L.down.rows(), L.ffn_post_conv.off(), 0.4f, 0};
                     E.use(kname);
-                    if (rp_moe) [E.e setBuffer:m->repack_buf offset:(NSUInteger)L.down.rp_off atIndex:0]; else E.w(L.down, 0);
+                    if (rp_moe) [E.e setBuffer:(m->streaming ? m->pinned_moe_buf : m->repack_buf) offset:(NSUInteger)L.down.rp_off atIndex:0];
+                    else if (m->streaming) [E.e setBuffer:m->pinned_moe_buf offset:(NSUInteger)L.down.res_off atIndex:0];
+                    else E.w(L.down, 0);
                     E.b(x, 1); E.b(y, 2); E.p(dp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.b(st, 6); E.b(x, 7);
                     [E.e setBuffer:m->weights offset:0 atIndex:8]; E.p(dummy_slot, 9);
                     E.tgs(H / 8, 128);
@@ -8120,7 +10636,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         cold_type(GGUF_TYPE_Q2_0, true);
         cold_type(GGUF_TYPE_IQ4_NL, true);
         // batched lm_head at several batch sizes
-        {
+        if (!m->stream_lm_head) {
             id<MTLBuffer> xb = buf(m, MAXB * 4 * H), yb = buf(m, (size_t)MAXB * INK_VOCAB);
             const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
             for (uint32_t L : {1u, 4u, 8u, 16u}) {
@@ -8146,7 +10662,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
             }
         }
         // MMA-tiled GEMM (prefill kernel) on lm_head at small token counts, vs the decode matvec above
-        {
+        if (!m->stream_lm_head) {
             id<MTLBuffer> xb = buf(m, PB * 4 * H), yb = buf(m, (size_t)16 * INK_VOCAB);
             const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
             for (uint32_t L : {1u, 8u, 16u}) {

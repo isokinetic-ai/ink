@@ -253,7 +253,11 @@ int main(int argc, char **argv) {
         if (fill > 0) {
             int32_t *ft = malloc((size_t)fill * sizeof *ft);
             for (int i = 0; i < fill; i++) { seed = seed * 1103515245u + 12345u; ft[i] = (int)(seed % 200000); }
+            double pfw0 = now();
             if (ink_prefill(s, ft, fill, NULL, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); free(ft); return 1; }
+            double pfw = now() - pfw0, pfg = ink_last_gpu_seconds(s);
+            fprintf(stderr, "prefill %d tokens: %.2fs wall (%.1f tok/s), %.2fs GPU (%.1f tok/s)\n",
+                    fill, pfw, fill / (pfw > 0 ? pfw : 1e-9), pfg, fill / (pfg > 0 ? pfg : 1e-9));
             free(ft);
         }
         if (save_cache) {
@@ -262,6 +266,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "saved cache (%d tokens) in %.3fs\n", ink_session_pos(s), now() - st0);
         }
         int base_pos = ink_session_pos(s);
+        if (!getenv("INK_BENCH_FULL_LM")) ink_session_set_greedy(s, 1);
         if (ink_decode(s, 1000, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }   // warm-up
         double gpu = 0, wall = now();
         int passes = 0;
