@@ -3152,7 +3152,7 @@ kernel void moe_combine_b(device const float *z [[buffer(0)]], device const floa
     hist[c] = s0; hist[H + c] = s1; hist[2 * H + c] = s2;
     for (uint t = 0; t < mc.L; t++) {
         float m = 0.f;
-        for (uint k = 0; k < 8; k++) m += wts[t * 8 + k] * z[(t * 8 + k) * H + c];
+        for (uint k = 0; k < 8; k++) { float wk = wts[t * 8 + k]; if (wk != 0.f) m += wk * z[(t * 8 + k) * H + c]; }
         float cv;
         if (mc.is_tree) {
             uint ap = mc.anc[t];
@@ -3168,6 +3168,150 @@ kernel void moe_combine_b(device const float *z [[buffer(0)]], device const floa
         hout[t * H + c] = resid[t * H + c] + (cv + m) * p.conv_scale;
     }
     if (!mc.is_tree) { state[c] = s0; state[H + c] = s1; state[2 * H + c] = s2; }
+}
+
+// Single-token combine + post-conv for opt-in route tail-skip decode path (no hist write).
+kernel void moe_combine_1(device const float *z [[buffer(0)]], device const float *wts [[buffer(1)]],
+                          device float *hout [[buffer(2)]], constant MOE &p [[buffer(3)]],
+                          device float *state [[buffer(4)]], device const float *resid [[buffer(5)]],
+                          device const char *Wall [[buffer(6)]], uint c [[thread_position_in_grid]]) {
+    if (c >= H) return;
+    float m = 0.f;
+    for (uint k = 0; k < 8; k++) { float wk = wts[k]; if (wk != 0.f) m += wk * z[k * H + c]; }
+    device const float *cw = (device const float *)(Wall + p.conv_off) + c * 4;
+    float s0 = state[c], s1 = state[H + c], s2 = state[2 * H + c];
+    float cv = cw[0] * s0 + cw[1] * s1 + cw[2] * s2 + cw[3] * m;
+    state[c] = s1; state[H + c] = s2; state[2 * H + c] = m;
+    hout[c] = resid[c] + (cv + m) * p.conv_scale;
+}
+
+// Cold-aware route tail skip (opt-in via INK_TAIL_SKIP): prunes low-weight (and optionally cold-only)
+// tail experts and caps cold misses per visit before spec_check_cache_b / MoE execution.
+struct TailSkipP {
+    uint L;
+    uint layer;
+    uint min_rank;    // 0-based first rank eligible to skip (always >= 1)
+    uint cold_only;   // 1 = only skip experts missing from gpu_slot_of
+    uint renorm;      // 1 = renormalize surviving weights per token to sum to 8.0
+    uint max_miss;    // 0 = no cap, else keep at most max_miss cold experts in this visit
+    float thr8;       // thr * 8.0f
+    float hit_bias;   // optional routing logit bonus for resident experts
+};
+
+kernel void route_group_b_ts(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                             device const int *gpu_slot_of [[buffer(2)]],
+                             device uint *ids [[buffer(3)]], device float *wts [[buffer(4)]],
+                             device uint *counts [[buffer(5)]], device uint *lists [[buffer(6)]],
+                             device uint *active [[buffer(7)]], constant TailSkipP &p [[buffer(8)]],
+                             uint t [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tids[MAXL * 8];
+    threadgroup float twts[MAXL * 8];
+    threadgroup uint cnt[128];
+    device const int *sm = gpu_slot_of + p.layer * 128u;
+    if (sg < p.L) {
+        float sc[4], key[4];
+        for (uint j = 0; j < 4; j++) {
+            uint e = lane + 32u * j;
+            sc[j] = sigm(logits[sg * 128u + e]);
+            float hb = (p.hit_bias > 0.f && sm[e] >= 0) ? p.hit_bias : 0.f;
+            key[j] = sc[j] + bias[e] + hb;
+        }
+        uint li[8]; float lw[8];
+        float total = 0.f;
+        for (uint k = 0; k < 8; k++) {
+            float best = -INFINITY; uint bj = 0;
+            for (uint j = 0; j < 4; j++) if (key[j] > best) { best = key[j]; bj = j; }
+            float top = simd_max(best);
+            uint mine = (best == top) ? (lane + 32u * bj) : 0xFFFFFFFFu;
+            uint win = simd_min(mine);
+            float s = simd_sum((lane == win % 32u) ? sc[win / 32u] : 0.f);
+            if (lane == win % 32u) key[win / 32u] = -INFINITY;
+            li[k] = win; lw[k] = s; total += s;
+        }
+        float norm = 8.f / (total + 1e-20f);
+        for (uint k = 0; k < 8; k++) lw[k] *= norm;
+        if (lane < 8u) {
+            uint e = li[lane];
+            float w = lw[lane];
+            if (lane >= p.min_rank && w <= p.thr8 && (!p.cold_only || sm[e] < 0)) {
+                e = 0xFFFFFFFFu;
+                w = 0.f;
+            }
+            tids[sg * 8u + lane] = e;
+            twts[sg * 8u + lane] = w;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.max_miss > 0u && t == 0u) {
+        float cscore[128];
+        bool is_cold[128];
+        bool prot[128];
+        for (uint e = 0; e < 128u; e++) { cscore[e] = 0.f; is_cold[e] = false; prot[e] = false; }
+        for (uint tok = 0; tok < p.L; tok++) {
+            uint surv = 0u, first_e = 0xFFFFFFFFu;
+            for (uint k = 0; k < 8u; k++) {
+                uint e = tids[tok * 8u + k];
+                if (e < 128u) {
+                    if (surv == 0u) first_e = e;
+                    surv++;
+                    if (sm[e] < 0) {
+                        is_cold[e] = true;
+                        cscore[e] += twts[tok * 8u + k];
+                    }
+                }
+            }
+            if (surv == 1u && first_e < 128u) prot[first_e] = true;
+        }
+        uint ncold = 0u;
+        for (uint e = 0; e < 128u; e++) if (is_cold[e]) ncold++;
+        while (ncold > p.max_miss) {
+            float min_s = INFINITY;
+            uint drop_e = 0xFFFFFFFFu;
+            for (uint e = 0; e < 128u; e++) {
+                if (is_cold[e] && !prot[e] && cscore[e] < min_s) { min_s = cscore[e]; drop_e = e; }
+            }
+            if (drop_e == 0xFFFFFFFFu) break;
+            is_cold[drop_e] = false;
+            ncold--;
+            for (uint tok = 0; tok < p.L; tok++) {
+                uint surv = 0u, last_e = 0xFFFFFFFFu;
+                for (uint k = 0; k < 8u; k++) {
+                    if (tids[tok * 8u + k] == drop_e) {
+                        tids[tok * 8u + k] = 0xFFFFFFFFu;
+                        twts[tok * 8u + k] = 0.f;
+                    } else if (tids[tok * 8u + k] < 128u) {
+                        surv++;
+                        last_e = tids[tok * 8u + k];
+                    }
+                }
+                if (surv == 1u && last_e < 128u) prot[last_e] = true;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < p.L) {
+        float sum = 0.f;
+        for (uint k = 0; k < 8u; k++) sum += twts[t * 8u + k];
+        float scale = (p.renorm && sum > 1e-12f) ? (8.f / sum) : 1.f;
+        for (uint k = 0; k < 8u; k++) {
+            ids[t * 8u + k] = tids[t * 8u + k];
+            wts[t * 8u + k] = twts[t * 8u + k] * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 128u) {
+        uint n = 0;
+        for (uint a = 0; a < p.L * 8u; a++) if (tids[a] == t) lists[t * 128u + n++] = a;
+        counts[t] = n;
+        cnt[t] = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0u) {
+        uint n = 0;
+        for (uint e = 0; e < 128u; e++) if (cnt[e]) active[n++] = e;
+        active[128] = n;
+    }
 }
 
 // ================================================================ Repacked INKX0002 kernels
@@ -3819,12 +3963,18 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
         uint asgn = list[0];
         device const float *xs = act + asgn * p.ff;
         float acc0 = 0.f, acc1 = 0.f;
+        half2 dd = *(device const half2 *)(u2->d[0] + half_ * 2);
+        uint q32 = u2->q[0][b];
         for (uint pp = 0; pp < 9; pp++) {
             float4 xv = *(device const float4 *)(xs + (pp * 2 + half_) * 64 + b * 4);
-            half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
-            uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
-            acc0 += float(dd.x) * dot(q2_unpack4(q16 & 0xFFu), xv);
-            acc1 += float(dd.y) * dot(q2_unpack4(q16 >> 8), xv);
+            half2 cur_d = dd;
+            uint q16 = (q32 >> qsh) & 0xFFFFu;
+            if (pp + 1u < 9u) {
+                dd = *(device const half2 *)(u2->d[pp + 1u] + half_ * 2);
+                q32 = u2->q[pp + 1u][b];
+            }
+            acc0 += float(cur_d.x) * dot(q2_unpack4(q16 & 0xFFu), xv);
+            acc1 += float(cur_d.y) * dot(q2_unpack4(q16 >> 8), xv);
         }
         acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
         if (lane == 0) { z[asgn * H + row0] = acc0; z[asgn * H + row0 + 1] = acc1; }
@@ -3836,9 +3986,15 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
         #pragma unroll
         for (uint i = 0; i < 4; i++) asgn[i] = i < m ? list[base + i] : 0u;
         float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
+        half2 dd = *(device const half2 *)(u2->d[0] + half_ * 2);
+        uint q32 = u2->q[0][b];
         for (uint pp = 0; pp < 9; pp++) {
-            half2 dd = *(device const half2 *)(u2->d[pp] + half_ * 2);
-            uint q16 = (u2->q[pp][b] >> qsh) & 0xFFFFu;
+            half2 cur_d = dd;
+            uint q16 = (q32 >> qsh) & 0xFFFFu;
+            if (pp + 1u < 9u) {
+                dd = *(device const half2 *)(u2->d[pp + 1u] + half_ * 2);
+                q32 = u2->q[pp + 1u][b];
+            }
             float4 w0 = q2_unpack4(q16 & 0xFFu);
             float4 w1 = q2_unpack4(q16 >> 8);
             #pragma unroll
@@ -3846,8 +4002,8 @@ kernel void moe_down_q2_0_b_rp(device const char *W [[buffer(0)]], device const 
                 if (i >= m) break;
                 device const float *xs = act + asgn[i] * p.ff;
                 float4 xv = *(device const float4 *)(xs + (pp * 2 + half_) * 64 + b * 4);
-                acc0[i] += float(dd.x) * dot(w0, xv);
-                acc1[i] += float(dd.y) * dot(w1, xv);
+                acc0[i] += float(cur_d.x) * dot(w0, xv);
+                acc1[i] += float(cur_d.y) * dot(w1, xv);
             }
         }
         #pragma unroll

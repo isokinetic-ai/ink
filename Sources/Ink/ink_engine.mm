@@ -538,6 +538,9 @@ struct ink_model {
     struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; uint64_t gpu_done; };
     int32_t slot_of[N_LAYERS][128];
     uint16_t exp_freq[N_LAYERS][128];
+    uint64_t exp_total[N_LAYERS][128] = {{0}};
+    uint64_t profile_decode_ops = 0;
+    std::string profile_path;
     std::vector<CacheSlot> cache;
     uint64_t lru_clock = 0, pin_gen = 0, freq_ops = 0;
     uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0;
@@ -556,6 +559,78 @@ struct AneQuantWP {
 struct AneQuantXP { uint32_t L; uint32_t N; uint32_t K; uint32_t x_ts; uint32_t x_stride_h; uint32_t pad; };
 struct AneScatterP { uint32_t M; uint32_t L; uint32_t y_stride_h; uint32_t y_ts; uint32_t mode; uint32_t pad; };
 struct AneDenseCtx;
+
+struct TailSkipPHost {
+    uint32_t L;
+    uint32_t layer;
+    uint32_t min_rank;
+    uint32_t cold_only;
+    uint32_t renorm;
+    uint32_t max_miss;
+    float thr8;
+    float hit_bias;
+};
+
+struct TailSkipCfg {
+    bool enabled = false;
+    uint32_t min_rank = 5;   // 0-based (rank=6 -> 5)
+    uint32_t cold_only = 1;
+    uint32_t renorm = 1;
+    uint32_t max_miss = 0;
+    uint32_t v_lo = 0, v_hi = N_VISITS - 1;
+    float thr = 0.08f;
+    float hit_bias = 0.0f;
+};
+
+static const TailSkipCfg &get_tail_skip_cfg() {
+    static const TailSkipCfg cfg = []() {
+        TailSkipCfg c;
+        const char *env = getenv("INK_TAIL_SKIP");
+        if (!env || !*env || !strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "none")) return c;
+        c.enabled = true;
+        if (!strcmp(env, "cold")) {
+            c.cold_only = 1; c.thr = 0.08f; c.min_rank = 5; c.renorm = 1; c.v_lo = 0; c.v_hi = N_VISITS - 1;
+        } else if (!strcmp(env, "cold-agg") || !strcmp(env, "cold2")) {
+            c.cold_only = 1; c.thr = 0.12f; c.min_rank = 4; c.renorm = 1; c.v_lo = 0; c.v_hi = N_VISITS - 1;
+        } else if (!strcmp(env, "turbo")) {
+            c.cold_only = 0; c.thr = 0.08f; c.min_rank = 6; c.renorm = 0; c.v_lo = 30; c.v_hi = 41;
+        } else if (!strcmp(env, "turbo-max")) {
+            c.cold_only = 0; c.thr = 0.08f; c.min_rank = 5; c.renorm = 1; c.v_lo = 0; c.v_hi = N_VISITS - 1;
+        } else {
+            // Custom key=value comma list: thr=0.08,rank=6,cold=1,renorm=1,visits=all|30-41,max_miss=2,bias=0.05
+            std::string s(env);
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t comma = s.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+                size_t eq = tok.find('=');
+                if (eq != std::string::npos) {
+                    std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
+                    if (k == "thr") c.thr = std::max(0.0f, std::min(1.0f, (float)atof(v.c_str())));
+                    else if (k == "rank") c.min_rank = (uint32_t)std::max(1, std::min(7, atoi(v.c_str()) - 1));
+                    else if (k == "cold") c.cold_only = atoi(v.c_str()) ? 1u : 0u;
+                    else if (k == "renorm") c.renorm = atoi(v.c_str()) ? 1u : 0u;
+                    else if (k == "max_miss") c.max_miss = (uint32_t)std::max(0, std::min(16, atoi(v.c_str())));
+                    else if (k == "bias") c.hit_bias = std::max(0.0f, (float)atof(v.c_str()));
+                    else if (k == "visits") {
+                        if (v == "all") { c.v_lo = 0; c.v_hi = N_VISITS - 1; }
+                        else {
+                            size_t dash = v.find('-');
+                            if (dash != std::string::npos) {
+                                c.v_lo = (uint32_t)std::max(0, atoi(v.substr(0, dash).c_str()));
+                                c.v_hi = (uint32_t)std::min(N_VISITS - 1, atoi(v.substr(dash + 1).c_str()));
+                            }
+                        }
+                    }
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
 
 struct ink_session {
     ink_model *m;
@@ -1431,6 +1506,95 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     else m->cache_policy = 1; // default: scan-resistant LFU+LRU (best decode hit rate + Belady prefill)
     m->arc[0].init(m->pool_slots[0]);
     if (m->dual_cache) m->arc[1].init(m->pool_slots[1]);
+
+    // Optional hot-expert frequency profile (.inkp) pre-warming & auto-persistence:
+    if (!getenv("INK_NO_PROFILE")) {
+        const char *pe = getenv("INK_EXPERT_PROFILE");
+        if (!pe) m->profile_path = std::string(path) + ".inkp";
+        else if (*pe && strcmp(pe, "0") && strcmp(pe, "off") && strcmp(pe, "none")) m->profile_path = pe;
+    }
+    if (!m->profile_path.empty() && m->ssd_pool && m->cache_slots > 0 && !getenv("INK_NO_PREWARM")) {
+        struct ProfileFile { char magic[8]; uint64_t hash; uint64_t counts[N_LAYERS][128]; };
+        if (FILE *pf = fopen(m->profile_path.c_str(), "rb")) {
+            ProfileFile pdata{};
+            bool ok = fread(&pdata, sizeof pdata, 1, pf) == 1 &&
+                      memcmp(pdata.magic, "INKP0001", 8) == 0 &&
+                      pdata.hash == m->model_hash;
+            fclose(pf);
+            if (ok) {
+                int32_t *gso = m->gpu_slot_of ? (int32_t *)m->gpu_slot_of.contents : nullptr;
+                const bool use_arc = (m->cache_policy == 2);
+                const int npools = m->dual_cache ? 2 : 1;
+                std::vector<SsdPool::Piece> job;
+                uint32_t prewarmed = 0;
+                uint64_t prewarm_bytes = 0;
+                for (int pool = 0; pool < npools; pool++) {
+                    struct Cand { uint64_t cnt; int layer; int exp; };
+                    std::vector<Cand> cands;
+                    for (int i = 0; i < N_LAYERS; i++) {
+                        if (m->L[i].pinned) continue;
+                        if (m->dual_cache && (int)m->layer_pool[i] != pool) continue;
+                        for (int e = 0; e < 128; e++) {
+                            if (pdata.counts[i][e] > 0) cands.push_back({pdata.counts[i][e], i, e});
+                        }
+                    }
+                    std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
+                        return a.cnt != b.cnt ? a.cnt > b.cnt : (a.layer != b.layer ? a.layer < b.layer : a.exp < b.exp);
+                    });
+                    const uint32_t pbase = m->pool_base[pool];
+                    const uint32_t take = (uint32_t)std::min<size_t>(cands.size(), m->pool_slots[pool]);
+                    if (take == 0) continue;
+                    const uint64_t pstride = m->dual_cache ? m->pool_stride[pool] : m->slot_stride;
+                    uint8_t *buf_base = (uint8_t *)(pool ? m->cache_buf_lg.contents : m->cache_buf.contents);
+                    if (use_arc) m->arc[pool].free_slots.clear();
+                    for (uint32_t s = 0; s < take; s++) {
+                        const int layer = cands[s].layer, e = cands[s].exp;
+                        const uint32_t cs = pbase + s;
+                        m->cache[cs] = ink_model::CacheSlot{(int16_t)layer, (int16_t)e, ++m->lru_clock, 0, 0};
+                        m->slot_of[layer][e] = (int32_t)cs;
+                        if (gso) gso[layer * 128 + e] = (int32_t)s;
+                        // Seed LFU frequency smoothly (2..64) so globally hot experts survive initial cold misses.
+                        uint16_t seed_f = (uint16_t)(2u + ((take - 1u - s) * 62u) / std::max<uint32_t>(1u, take));
+                        m->exp_freq[layer][e] = seed_f;
+                        if (use_arc) m->arc[pool].insert_slot(s, (uint16_t)(layer * 128 + e), /*to_t2=*/true, /*is_scan=*/false);
+                        uint8_t *dst = buf_base + (uint64_t)s * pstride;
+                        if (m->has_sidecar) {
+                            const uint64_t src_off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer];
+                            job.push_back(SsdPool::Piece{m->io_fd, dst, src_off, (size_t)m->sidecar_blob[layer]});
+                            prewarm_bytes += m->sidecar_blob[layer];
+                        } else {
+                            const Layer &l = m->L[layer];
+                            const uint64_t gu_b = l.gate_up.row_bytes() * l.gate_up.rows();
+                            const uint64_t dn_b = l.down.row_bytes() * l.down.rows();
+                            job.push_back(SsdPool::Piece{m->io_fd, dst, l.gate_up.file_off() + (uint64_t)e * gu_b, (size_t)gu_b});
+                            job.push_back(SsdPool::Piece{m->io_fd, dst + m->dn_off, l.down.file_off() + (uint64_t)e * dn_b, (size_t)dn_b});
+                            prewarm_bytes += gu_b + dn_b;
+                        }
+                        prewarmed++;
+                    }
+                    if (use_arc) {
+                        for (uint32_t s = take; s < m->pool_slots[pool]; s++) m->arc[pool].free_slots.push_back(s);
+                    }
+                }
+                if (!job.empty()) {
+                    // Sort by file offset ascending for sequential NVMe read throughput.
+                    std::sort(job.begin(), job.end(), [](const SsdPool::Piece &a, const SsdPool::Piece &b) {
+                        return a.off < b.off;
+                    });
+                    double t0 = SsdPool::mono_s();
+                    uint64_t sig = ++m->io_ev_val;
+                    m->ssd_pool->submit(std::move(job), m->io_ev, sig, nil, 0, nullptr);
+                    m->ssd_pool->wait_val(sig);
+                    if (getenv("INK_PROFILE_LOG")) {
+                        double dt = SsdPool::mono_s() - t0;
+                        fprintf(stderr, "ink: prewarmed %u/%u hot experts (%.1f MB) in %.2fs (%.2f GB/s) from %s\n",
+                                prewarmed, m->cache_slots, prewarm_bytes / 1e6, dt,
+                                dt > 0 ? (prewarm_bytes / 1e9) / dt : 0.0, m->profile_path.c_str());
+                    }
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -1460,7 +1624,11 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
         uint32_t e = eids[k];
         if (e >= 128 || seen[e]) continue;
         seen[e] = true;
-        if (!is_scan && m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
+        if (!is_scan) {
+            if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
+            m->exp_total[layer][e]++;
+            m->profile_decode_ops++;
+        }
         int32_t cs = m->slot_of[layer][e];
         if (cs >= 0) {
             m->cache[cs].pin_gen = m->pin_gen;
@@ -1812,6 +1980,29 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
 
 void ink_model_close(ink_model *m) {
     if (!m) return;
+    if (m->streaming && !m->profile_path.empty() && m->profile_decode_ops >= 4096 && !getenv("INK_PROFILE_READONLY")) {
+        struct ProfileFile { char magic[8]; uint64_t hash; uint64_t counts[N_LAYERS][128]; };
+        ProfileFile pdata{};
+        memcpy(pdata.magic, "INKP0001", 8);
+        pdata.hash = m->model_hash;
+        if (FILE *rf = fopen(m->profile_path.c_str(), "rb")) {
+            ProfileFile prev{};
+            if (fread(&prev, sizeof prev, 1, rf) == 1 &&
+                memcmp(prev.magic, "INKP0001", 8) == 0 && prev.hash == m->model_hash) {
+                for (int i = 0; i < N_LAYERS; i++)
+                    for (int e = 0; e < 128; e++) pdata.counts[i][e] = prev.counts[i][e] >> 1;
+            }
+            fclose(rf);
+        }
+        for (int i = 0; i < N_LAYERS; i++)
+            for (int e = 0; e < 128; e++) pdata.counts[i][e] += m->exp_total[i][e];
+        std::string tmp = m->profile_path + "." + std::to_string(getpid()) + ".tmp";
+        if (FILE *wf = fopen(tmp.c_str(), "wb")) {
+            bool ok = fwrite(&pdata, sizeof pdata, 1, wf) == 1 && fclose(wf) == 0;
+            if (ok) rename(tmp.c_str(), m->profile_path.c_str());
+            else unlink(tmp.c_str());
+        }
+    }
     if (@available(macOS 26.0, *)) {
         if (m->m_res4) {
             id<MTLResidencySet> rs = m->m_res4;
@@ -4687,6 +4878,8 @@ static void apply_spec_hits(ink_model *m, size_t v0, size_t v1, const uint32_t *
                 bits &= bits - 1u;
                 uint32_t e = w * 32u + b;
                 if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
+                m->exp_total[layer][e]++;
+                m->profile_decode_ops++;
                 int32_t cs = m->slot_of[layer][e];
                 if (cs >= 0) {
                     m->cache[cs].lru = ++m->lru_clock;
@@ -4794,20 +4987,25 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
 
         static const bool timing = getenv("INK_STREAM_TIMING") != nullptr;
         static const bool no_hit_overlap = getenv("INK_NO_HIT_OVERLAP") != nullptr;
+        const TailSkipCfg &ts = get_tail_skip_cfg();
         static double st_enc = 0, st_wait = 0, st_ens = 0, st_lm = 0, st_gpu = 0;
         static uint64_t st_toks = 0, st_restarts = 0;
         size_t start_vi = 0;
         bool resume_moe = false;
         uint64_t pending_io_wait = 0;
         uint32_t pending_hit_mask = 0, pending_miss_mask = 0;
+        uint32_t pending_nhit = 0, pending_nmiss = 0;
         std::vector<std::pair<size_t, uint32_t>> bbox_updates;
 
         while (true) {
             double t_iter0 = timing ? SsdPool::mono_s() : 0.0;
             SpecMissHost *sm_hdr = spec_stream ? (SpecMissHost *)s->spec_miss.contents : nullptr;
             static const bool cpu_io_wait = getenv("INK_CPU_IO_WAIT") != nullptr;
+            const bool start_is_ts = ts.enabled && m->gpu_slot_of != nil && start_vi >= ts.v_lo && start_vi <= ts.v_hi;
+            const bool has_hit_miss = start_is_ts ? (pending_nhit > 0 && pending_nmiss > 0 && s->spec_hit_active && s->spec_miss_active)
+                                                  : (pending_hit_mask != 0u && pending_miss_mask != 0u);
             const bool do_hit_overlap = spec_stream && resume_moe && pending_io_wait > 0 && !use_mtl4 && !cpu_io_wait &&
-                                        !no_hit_overlap && pending_hit_mask != 0u && pending_miss_mask != 0u;
+                                        !no_hit_overlap && has_hit_miss;
             if (spec_stream) {
                 if (use_mtl4) {
                     pending_io_wait = 0;
@@ -5016,7 +5214,30 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); E.bytes(rc, sizeof rc, 3);
                     E.tgs(64, 64);
 
-                    if (streamed) {
+                    const bool ts_here = ts.enabled && streamed && m->gpu_slot_of != nil && vi >= ts.v_lo && vi <= ts.v_hi;
+                    if (ts_here) {
+                        TailSkipPHost tsp{1u, (uint32_t)i, ts.min_rank, ts.cold_only, ts.renorm, ts.max_miss, ts.thr * 8.f, ts.hit_bias};
+                        E.use(@"route_group_b_ts");
+                        E.b(s->router, 0); E.w(l.router_bias, 1); E.buf(m->gpu_slot_of, 0, 2);
+                        E.b(s->b_ids, 3); E.b(s->b_wts, 4); E.b(s->b_counts, 5);
+                        E.b(s->b_lists, 6); E.b(s->b_active, 7); E.p(tsp, 8);
+                        E.tgs(1, 128);
+                        if (spec_stream) {
+                            SpecCheckPHost scp{(uint32_t)vi, (uint32_t)i, E.gate_count + 1u, 0u};
+                            E.use(@"spec_check_cache_b");
+                            E.b(s->b_active, 0); E.buf(m->gpu_slot_of, 0, 1);
+                            E.b(s->spec_miss, 2); E.b(s->spec_grids, 3); E.b(s->spec_hits, 4); E.p(scp, 5);
+                            E.tgs(1, 256);
+                        } else {
+                            if (!flush_cb(UINT64_MAX)) return -1;
+                            const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+                            uint64_t wait_val = ensure_experts(m, i, act_ptr, (int)act_ptr[128], slot_map);
+                            cb = new_cb(m);
+                            if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
+                            E.cb = cb;
+                            if (!E.prof) E.e = [cb computeCommandEncoder];
+                        }
+                    } else if (streamed) {
                         if (spec_stream) {
                             SpecCheckPHost scp{(uint32_t)vi, (uint32_t)i, E.gate_count + 1u, 0u};
                             E.use(@"spec_check_cache");
@@ -5038,10 +5259,70 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                         }
                     }
                 }
+                const bool ts_here = ts.enabled && streamed && m->gpu_slot_of != nil && vi >= ts.v_lo && vi <= ts.v_hi;
                 const bool rp_moe = m->has_repack_moe;
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
                 const bool overlap_here = do_hit_overlap && vi == start_vi && streamed && !has_gu_lora;
                 const int nh = next_h();
+                if (ts_here) {
+                    const uint32_t xts1 = (uint32_t)H;
+                    if (overlap_here) {
+                        id<MTLCommandBuffer> hit_cb = new_cb(m);
+                        Enc HE{m, [hit_cb computeCommandEncoder], hit_cb, nullptr};
+                        MoeParams hgp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i), 0, 0, 1u};
+                        HE.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                        HE.buf(m->cache_buf_for(i), 0, 0);
+                        HE.b(ffn_in, 1, ffn_off); HE.b(s->b_act, 2); HE.p(hgp, 3); HE.b(s->b_counts, 4);
+                        HE.b(s->b_lists, 5); HE.b(s->spec_hit_active, 6); HE.p(xts1, 7);
+                        HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
+                        HE.b(s->b_act, 9);
+                        HE.tgs2(pending_nhit, FF / 8, 128);
+                        MoeParams hdp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
+                        HE.use(k_down_b(l.down.t->type, rp_moe));
+                        HE.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                        HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
+                        HE.b(s->spec_hit_active, 6);
+                        HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
+                        HE.tgs2(pending_nhit, H / 8, 128);
+                        [HE.e endEncoding];
+                        [hit_cb commit];
+                        inflight_cbs.push_back(hit_cb);
+                        if (m->spin_pso && m->spin_buf) {
+                            id<MTLCommandBuffer> spin_cb = new_cb(m);
+                            id<MTLComputeCommandEncoder> se = [spin_cb computeCommandEncoder];
+                            uint32_t sp[2] = {(uint32_t)pending_io_wait, 4000000u};
+                            [se setComputePipelineState:m->spin_pso];
+                            [se setBuffer:m->spin_buf offset:0 atIndex:0];
+                            [se setBytes:sp length:sizeof sp atIndex:1];
+                            [se setBuffer:m->spin_buf offset:128 atIndex:2];
+                            [se dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                            [se endEncoding];
+                            [spin_cb commit];
+                        }
+                    }
+                    id<MTLBuffer> act_list_buf = overlap_here ? s->spec_miss_active : s->b_active;
+                    const uint32_t dispatch_act = overlap_here ? pending_nmiss : (uint32_t)TOP_K;
+                    MoeParams gp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i), 0, 0, 1u};
+                    E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                    E.buf(m->cache_buf_for(i), 0, 0);
+                    E.b(ffn_in, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
+                    E.b(s->b_lists, 5); E.b(act_list_buf, 6); E.p(xts1, 7);
+                    if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
+                    else E.bytes(slot_map, sizeof slot_map, 8);
+                    E.b(s->b_act, 9);
+                    E.tgs2(dispatch_act, FF / 8, 128);
+                    MoeParams dp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
+                    E.use(k_down_b(l.down.t->type, rp_moe));
+                    E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                    E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
+                    if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
+                    else E.bytes(slot_map, sizeof slot_map, 7);
+                    E.tgs2(dispatch_act, H / 8, 128);
+                    E.use(@"moe_combine_1");
+                    E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->resid, 5);
+                    E.buf(m->weights, 0, 6);
+                    E.grid1(H);
+                } else {
                 if (overlap_here) {
                     // Run resident HIT experts immediately in parallel with SsdPool pread of missed experts,
                     // then keep GPU clocks awake until SsdPool finishes.
@@ -5104,6 +5385,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 E.tgs(H / 8, 128);
                 if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
                     E.lora_moe_dn_dec(s->lora, s->lora_scale, i, s->act, s->lora_mid, s->hb[nh], cs, s_f, s->router, l.router_bias, l.ffn_post_conv.off(), sconv);
+                }
                 cur = nh;
                 if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, 1);
                 static const int stop_after = getenv("INK_DEBUG_STOP") ? atoi(getenv("INK_DEBUG_STOP")) : -1;
@@ -5166,14 +5448,32 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
             if (!sm_hdr->missed) break;
             st_restarts++;
             double t_ens0 = timing ? SsdPool::mono_s() : 0.0;
+            const bool miss_was_ts = ts.enabled && m->gpu_slot_of != nil && sm_hdr->visit >= ts.v_lo && sm_hdr->visit <= ts.v_hi;
             pending_hit_mask = 0u; pending_miss_mask = 0u;
-            for (uint32_t k = 0; k < 8u; k++) {
-                uint32_t eid = sm_hdr->ids[k];
-                if (eid < 128u && m->slot_of[sm_hdr->layer][eid] >= 0) pending_hit_mask |= (1u << k);
-                else pending_miss_mask |= (1u << k);
-            }
+            pending_nhit = 0u; pending_nmiss = 0u;
             uint32_t dummy_sm[128];
-            pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, sm_hdr->ids, 8, dummy_sm);
+            if (miss_was_ts) {
+                const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+                if (s->spec_hit_active && s->spec_miss_active) {
+                    uint32_t *h_dst = (uint32_t *)s->spec_hit_active.contents;
+                    uint32_t *m_dst = (uint32_t *)s->spec_miss_active.contents;
+                    for (uint32_t k = 0; k < sm_hdr->n_ids; k++) {
+                        uint32_t eid = act_ptr[k];
+                        if (eid < 128u && m->slot_of[sm_hdr->layer][eid] >= 0) h_dst[pending_nhit++] = eid;
+                        else m_dst[pending_nmiss++] = eid;
+                    }
+                    h_dst[128] = pending_nhit;
+                    m_dst[128] = pending_nmiss;
+                }
+                pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, act_ptr, (int)sm_hdr->n_ids, dummy_sm);
+            } else {
+                for (uint32_t k = 0; k < 8u; k++) {
+                    uint32_t eid = sm_hdr->ids[k];
+                    if (eid < 128u && m->slot_of[sm_hdr->layer][eid] >= 0) pending_hit_mask |= (1u << k);
+                    else pending_miss_mask |= (1u << k);
+                }
+                pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, sm_hdr->ids, 8, dummy_sm);
+            }
             if (timing) st_ens += SsdPool::mono_s() - t_ens0;
             start_vi = (size_t)sm_hdr->visit;
             resume_moe = true;
@@ -5739,10 +6039,20 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     uint32_t rp[4] = {128, (uint32_t)H, L, S4};
                     E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
                     E.tgs(32, 128);
-                    E.use(@"route_group_b");
-                    E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
-                    E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(L, 7);
-                    E.tgs(1, std::max<uint32_t>(128, 32 * L));
+                    const TailSkipCfg &ts_b = get_tail_skip_cfg();
+                    if (ts_b.enabled && streamed && m->gpu_slot_of != nil && vi >= ts_b.v_lo && vi <= ts_b.v_hi) {
+                        TailSkipPHost tsp{L, (uint32_t)i, ts_b.min_rank, ts_b.cold_only, ts_b.renorm, ts_b.max_miss, ts_b.thr * 8.f, ts_b.hit_bias};
+                        E.use(@"route_group_b_ts");
+                        E.b(s->b_router, 0); E.w(l.router_bias, 1); E.buf(m->gpu_slot_of, 0, 2);
+                        E.b(s->b_ids, 3); E.b(s->b_wts, 4); E.b(s->b_counts, 5);
+                        E.b(s->b_lists, 6); E.b(s->b_active, 7); E.p(tsp, 8);
+                        E.tgs(1, std::max<uint32_t>(128, 32 * L));
+                    } else {
+                        E.use(@"route_group_b");
+                        E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
+                        E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(L, 7);
+                        E.tgs(1, std::max<uint32_t>(128, 32 * L));
+                    }
                     if (streamed) {
                         if (spec_stream) {
                             SpecCheckPHost scp{(uint32_t)vi, (uint32_t)i, E.gate_count + 1u, 0u};

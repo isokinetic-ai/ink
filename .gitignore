@@ -5,6 +5,7 @@ __pycache__/
 *.gguf.part
 *.inkx
 *.inkkv
+*.inkp
 *.f32
 *.bin
 eval_runs/
