@@ -6,10 +6,11 @@ This document is the transfer-ready engineering blueprint for **Phase 26 (Track 
 
 ## 1. Why Model Re-Encoding Is Required (Measured MacBook Neo Physics)
 
-After Phase 24–25 and Track A (`stream_lm_head`, `KV_Q4`, 4-thread `F_NOCACHE` `SsdPool`, `gpu_awake_wait`, Hit-Overlap, `.inkp` hot-expert pre-warming, 1-barrier `rb`-amortized `EXPDEC` batched MoE, and `INK_TAIL_SKIP`), the current `Inkling-2-Mini-AD-IQ2_M.gguf` (`6.7 GB` of experts across `24 × 128 = 3,072` experts at `2.03–2.74 MB/expert`) reaches:
-- **`L=1` (`bench --n 128`, 2.0 GiB):** `7.5 tok/s` wall / `18.1 tok/s` GPU exact (pre-warmed `.inkp`); `9.1 tok/s` wall / `18.3 tok/s` GPU (`cold` + `.inkp`, 89.1% top-1) to `10.2 tok/s` wall (`cold-agg`, 84.4% top-1).
-- **`Batch-8` / `Batch-16` (`bench --n 128`, 2.0 GiB):** **`12.1 tok/s` wall / `35.9 tok/s` GPU (`223.0 ms/pass`)** exact `Batch-8` and **`13.7 tok/s` wall / `37.6 tok/s` GPU (`425.1 ms/pass`)** exact `Batch-16`; **`21.3 tok/s` wall / `38.8 tok/s` GPU (`206.2 ms/pass`)** on `Batch-8` with `cold-agg` + `.inkp`.
-- **Real `ink-server` 3-prompt chat (`--ctx 4096`, `code`/`math`/`prose`, 2.0–2.3 GiB):** `3.73 → 4.11 tok/s` E2E wall (`4.7–5.2 tok/s` decode, `3.81 tok/pass` on code) with `.inkp` (`0.81 s` pre-warm) + `INK_TAIL_SKIP=cold`.
+After Phase 24–25 and Track A (`stream_lm_head`, `KV_Q4`, 8-thread `F_NOCACHE` `SsdPool`, `ARC` default, `gpu_awake_wait`, full `L=1` + batched Hit-Overlap, wide-tile `L=1` `gate_up`, `.inkp` hot-expert pre-warming, 1-barrier `rb`-amortized `EXPDEC` batched MoE, `INK_TAIL_SKIP`, and W8A16 ANE dense + hybrid MoE prefill), the current `Inkling-2-Mini-AD-IQ2_M.gguf` (`6.7 GB` of experts across `24 × 128 = 3,072` experts at `2.03–2.74 MB/expert`) reaches:
+- **`L=1` (`bench --n 128`, 2.0 GiB):** **`7.8 tok/s` wall / `18.7 tok/s` GPU** exact (`.inkp` + `ARC`); `9.1 tok/s` wall / `18.3 tok/s` GPU (`cold`, 89.1% top-1) to `10.2 tok/s` wall (`cold-agg`, 84.4% top-1).
+- **`Batch-8` / `Batch-16` (`bench --n 128`, 2.0 GiB):** **`12.3 tok/s` wall / `36.1 tok/s` GPU (`221.5 ms/pass`)** exact `Batch-8` and **`14.0 tok/s` wall / `38.7 tok/s` GPU (`414.0 ms/pass`)** exact `Batch-16`; **`21.3 tok/s` wall / `38.8 tok/s` GPU (`206.2 ms/pass`)** on `Batch-8` with `cold-agg` + `.inkp`.
+- **Real `ink-server` 3-prompt chat (`--ctx 4096`, `code`/`math`/`prose`, `2.04 GiB`):** **`4.38 tok/s` E2E wall (`4.9 / 5.8 / 5.1 tok/s` decode, 100% exact `Plain`)** via `ARC` default (+23% over `LFU+LRU`'s `3.56 tok/s`).
+- **Prefill (`512`–`1K` tok):** `8.23–8.37 s` (`61–62 tok/s`) @ 2.0 GiB GPU; at 4.0 GiB, **`INK_ANE=1` (W8A16 dense)** cuts 1K prefill **`15.06 → 13.49 s` wall (+11.6%) / `12.98 → 10.44 s` GPU (`98.1 tok/s`, +24.3%)**, and **`INK_ANE=all` (hybrid GPU+ANE fused MoE)** cuts 512 GPU compute to **`4.04 s` (`126.8 tok/s` GPU, +45.6%)**.
 
 Beyond Track A, `IQ2_M` hits two hard physical limits on the MacBook Neo:
 
@@ -115,6 +116,7 @@ Evaluate two candidate 1.5-bit encodings on the pruned, recovered checkpoint (me
 1. Update `Sources/Ink/ink_engine.mm` and `Sources/Ink/ink_kernels_metal.h`:
    - Parameterize `E_l` (`n_experts[layer]`) and `top_k` in router (`topK` helper), `route_group_b`, `spec_check_cache`, and `INKX0003` loader (100% backwards-compatible with existing 128-expert GGUFs & `INKX0002`!).
    - Add `mvs_q3_rp` / `mvs_b_sg_q3` and `moe_gate_up_1p5_rp` / `moe_down_1p5_rp` (+ FWHT helper if trellis/rotated).
+   - **Unlock zero-sync Hybrid GPU + ANE MoE Prefill (`AneMoeCtx`, `N=128`):** Track A already built and verified `AneDenseCtx` (W8A16 `11.5 TOPS`) and `AneMoeCtx` (W8A16 fused softcapped-SwiGLU MoE, `0.90 ms/expert`, `126.8 tok/s` GPU on 512 tok). Once Track B fits all `56`/`32` experts 100% in RAM (averaging `73–128` tokens/expert!), remove the `p_counts` CPU `flush_cb` by having `pf_plan` statically skip `e < K_ane` for GPU tiles while packing `e = 0..K_ane-1` to ANE (`N=128`) in 1–2 waves with zero CPU sync → targeting **`130–160+ tok/s` wall prefill** on MacBook Neo!
 2. Transfer the packed `~1.6–2.0 GB` Neo model + `~120 MiB` drafter to MacBook Neo and validate against the **Phase 26 Acceptance Gates**:
    - **Footprint:** `phys_footprint ≤ 2.10 GiB` on `ink-server --ctx 4096 --slots 1` (Plain & DFlash 2).
    - **Speed:** **`≥ 25 tok/s` plain** and **`≥ 30–40 tok/s` effective** on real multi-domain `ink-server` chat (`code`, `math`, `prose`).
