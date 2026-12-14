@@ -6,9 +6,9 @@ This document is the transfer-ready engineering blueprint for **Phase 26 (Track 
 
 ## 1. Why Model Re-Encoding Is Required (Measured MacBook Neo Physics)
 
-After Phase 24–25 and Track A (`stream_lm_head`, `KV_Q4`, 4-thread `F_NOCACHE` `SsdPool`, `gpu_awake_wait`, Hit-Overlap, `.inkp` hot-expert pre-warming, `moe_down_q2_0_b_rp` `pp+1` prefetch, and `INK_TAIL_SKIP`), the current `Inkling-2-Mini-AD-IQ2_M.gguf` (`6.7 GB` of experts across `24 × 128 = 3,072` experts at `2.03–2.74 MB/expert`) reaches:
-- **`L=1` (`bench --n 128`, 2.0 GiB):** `7.5 tok/s` wall / `18.1 tok/s` GPU exact (pre-warmed `.inkp`); `8.1 tok/s` wall (`cold`, 89.1% top-1) to `10.2 tok/s` wall (`cold-agg`, 84.4% top-1).
-- **`Batch-8` (`bench --n 128 --batch 8`, 2.0 GiB):** `10.5 tok/s` wall / `32.0 tok/s` GPU exact; `12.7 tok/s` wall (`cold`) to **`19.9 tok/s` wall / `33.9 tok/s` GPU** (`cold-agg` + `.inkp`).
+After Phase 24–25 and Track A (`stream_lm_head`, `KV_Q4`, 4-thread `F_NOCACHE` `SsdPool`, `gpu_awake_wait`, Hit-Overlap, `.inkp` hot-expert pre-warming, 1-barrier `rb`-amortized `EXPDEC` batched MoE, and `INK_TAIL_SKIP`), the current `Inkling-2-Mini-AD-IQ2_M.gguf` (`6.7 GB` of experts across `24 × 128 = 3,072` experts at `2.03–2.74 MB/expert`) reaches:
+- **`L=1` (`bench --n 128`, 2.0 GiB):** `7.5 tok/s` wall / `18.1 tok/s` GPU exact (pre-warmed `.inkp`); `9.1 tok/s` wall / `18.3 tok/s` GPU (`cold` + `.inkp`, 89.1% top-1) to `10.2 tok/s` wall (`cold-agg`, 84.4% top-1).
+- **`Batch-8` / `Batch-16` (`bench --n 128`, 2.0 GiB):** **`12.1 tok/s` wall / `35.9 tok/s` GPU (`223.0 ms/pass`)** exact `Batch-8` and **`13.7 tok/s` wall / `37.6 tok/s` GPU (`425.1 ms/pass`)** exact `Batch-16`; **`21.3 tok/s` wall / `38.8 tok/s` GPU (`206.2 ms/pass`)** on `Batch-8` with `cold-agg` + `.inkp`.
 - **Real `ink-server` 3-prompt chat (`--ctx 4096`, `code`/`math`/`prose`, 2.0–2.3 GiB):** `3.73 → 4.11 tok/s` E2E wall (`4.7–5.2 tok/s` decode, `3.81 tok/pass` on code) with `.inkp` (`0.81 s` pre-warm) + `INK_TAIL_SKIP=cold`.
 
 Beyond Track A, `IQ2_M` hits two hard physical limits on the MacBook Neo:
@@ -16,9 +16,9 @@ Beyond Track A, `IQ2_M` hits two hard physical limits on the MacBook Neo:
 | Measured Wall on MacBook Neo (A18 Pro, 8 GB) | Measured Limit | Current `IQ2_M` @ 2.0 GiB | Budget Needed for **30 tok/s** (`33.3 ms/tok`) |
 |---|---:|---:|---:|
 | **NVMe SSD bandwidth (`F_NOCACHE` 4-thr `pread`)** | `1.52–1.84 GB/s` | `132–180 MB/tok` exact (`56–97 MB/tok` w/ `INK_TAIL_SKIP`) → `31–98 ms/tok` I/O | **`0 MB/tok` (100% RAM-resident)** or `≤ 20 MB/tok` (`>97%` hits) |
-| **5-core Apple9 GPU DRAM bandwidth (realized)** | `~35–42 GB/s` | `~1.58 GB/tok` (`L=1`: `780 MB` MoE + `660 MB` Q4 dense + `140 MB` `lm_q2`) → **`18.1 tok/s` GPU** (`33.9 tok/s` GPU on Batch-8) | **`≤ 1.0–1.1 GB/tok` (`L=1` → 25–30 tok/s)** + **DFlash 2 (`2.5–3.5 t/p` → 40–60+ tok/s)** |
+| **5-core Apple9 GPU DRAM bandwidth (realized)** | `~35–42 GB/s` | `~1.58 GB/tok` (`L=1`: `780 MB` MoE + `660 MB` Q4 dense + `140 MB` `lm_q2`) → **`18.1 tok/s` GPU** (**`35.9–38.8 tok/s` GPU** on Batch-8/16) | **`≤ 1.0–1.1 GB/tok` (`L=1` → 25–30 tok/s)** + **DFlash 2 (`2.5–3.5 t/p` → 40–60+ tok/s)** |
 
-**Key takeaway:** The 5-core A18 Pro GPU is *already* capable of **`32–34 tok/s`** on `Batch-8` today (`235.9 ms/pass`). The sole blocker to **30+ tok/s wall** at **~2.0 GiB** is that `IQ2_M`'s `6.7 GB` of experts exceed our `1.29 GiB` expert budget by **5.2×** (forcing NVMe streaming and keeping per-expert size at `2.03–2.74 MB`).
+**Key takeaway:** The 5-core A18 Pro GPU is *already* capable of **`36–39 tok/s`** on `Batch-8`/`Batch-16` today (`206–223 ms/pass` on `Batch-8`, `425 ms/pass` on `Batch-16`). The sole blocker to **30+ tok/s wall** at **~2.0 GiB** is that `IQ2_M`'s `6.7 GB` of experts exceed our `1.29 GiB` expert budget by **5.2×** (forcing NVMe streaming and keeping per-expert size at `2.03–2.74 MB`).
 
 ---
 

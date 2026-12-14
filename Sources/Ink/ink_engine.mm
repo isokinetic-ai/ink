@@ -893,6 +893,12 @@ static NSString *k_gate_up_b(uint32_t type, bool rp = false) {
     if (rp) return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b_rp" : @"moe_gate_up_q4_K_b_rp";
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
+static uint32_t k_gate_up_b_y(uint32_t type, bool rp, uint32_t ff) {
+    return (rp && type == GGUF_TYPE_IQ2_XXS) ? (ff / 64) : (ff / 8);
+}
+static uint32_t k_gate_up_b_t(uint32_t type, bool rp) {
+    return (rp && type == GGUF_TYPE_IQ2_XXS) ? 256u : 128u;
+}
 static NSString *k_gate_up_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
         if (type == GGUF_TYPE_IQ2_XXS) {
@@ -924,6 +930,9 @@ static NSString *k_down_b(uint32_t type, bool rp = false) {
     if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_b";
     if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b";
     return @"moe_down_b";
+}
+static uint32_t k_down_b_y(uint32_t type, bool rp, uint32_t h) {
+    return (rp && type == GGUF_TYPE_Q2_0) ? (h / 64) : (h / 8);
 }
 static NSString *k_down_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
@@ -5276,14 +5285,14 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                         HE.b(s->b_lists, 5); HE.b(s->spec_hit_active, 6); HE.p(xts1, 7);
                         HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
                         HE.b(s->b_act, 9);
-                        HE.tgs2(pending_nhit, FF / 8, 128);
+                        HE.tgs2(pending_nhit, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
                         MoeParams hdp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
                         HE.use(k_down_b(l.down.t->type, rp_moe));
                         HE.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                         HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                         HE.b(s->spec_hit_active, 6);
                         HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                        HE.tgs2(pending_nhit, H / 8, 128);
+                        HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), 128);
                         [HE.e endEncoding];
                         [hit_cb commit];
                         inflight_cbs.push_back(hit_cb);
@@ -5310,14 +5319,14 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
                     else E.bytes(slot_map, sizeof slot_map, 8);
                     E.b(s->b_act, 9);
-                    E.tgs2(dispatch_act, FF / 8, 128);
+                    E.tgs2(dispatch_act, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
                     MoeParams dp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
                     E.use(k_down_b(l.down.t->type, rp_moe));
                     E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                     E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
                     if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                     else E.bytes(slot_map, sizeof slot_map, 7);
-                    E.tgs2(dispatch_act, H / 8, 128);
+                    E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), 128);
                     E.use(@"moe_combine_1");
                     E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->resid, 5);
                     E.buf(m->weights, 0, 6);
@@ -6085,14 +6094,14 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     HE.b(s->b_lists, 5); HE.b(s->spec_hit_active, 6); HE.p(S4, 7);
                     HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
                     HE.b(s->b_act, 9);
-                    HE.tgs2(pending_nhit, FF / 8, 128);
+                    HE.tgs2(pending_nhit, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
                     MoeParams hdp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
                     HE.use(k_down_b(l.down.t->type, rp_moe));
                     HE.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                     HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                     HE.b(s->spec_hit_active, 6);
                     HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                    HE.tgs2(pending_nhit, H / 8, 128);
+                    HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), 128);
                     [HE.e endEncoding];
                     [hit_cb commit];
                     inflight_cbs.push_back(hit_cb);
@@ -6127,7 +6136,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 8);
                 else E.p(dummy_slot, 8);
                 E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
-                E.tgs2(dispatch_act, FF / 8, 128);
+                E.tgs2(dispatch_act, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
                 MoeParams dp{FF, FF, l.down.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                              l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
@@ -6140,7 +6149,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 7);
                 else E.p(dummy_slot, 7);
-                E.tgs2(dispatch_act, H / 8, 128);
+                E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), 128);
                 if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
                     E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
                 const int nh = next_h();
@@ -6890,7 +6899,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
             E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
-            E.tgs3(maxact, FF / 8, 1, 128);
+            E.tgs3(maxact, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), 1, k_gate_up_b_t(l.gate_up.t->type, rp_moe));
             MoeParams dp{FF, FF, l.down.row_bytes(),
                          streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                          l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
@@ -6901,7 +6910,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, H / 8, 1, 128);
+            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, 128);
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
@@ -7502,7 +7511,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
             E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
-            E.tgs3(maxact, FF / 8, 1, 128);
+            E.tgs3(maxact, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), 1, k_gate_up_b_t(l.gate_up.t->type, rp_moe));
             MoeParams dp{FF, FF, l.down.row_bytes(),
                          streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                          l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
@@ -7513,7 +7522,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, H / 8, 1, 128);
+            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, 128);
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
