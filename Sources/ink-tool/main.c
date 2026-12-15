@@ -22,15 +22,15 @@ static double now(void) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink-tool info MODEL.gguf [--dense q8|q6|q4|off] [--auto-pack]\n"
-                    "       ink-tool pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4]\n"
+    fprintf(stderr, "usage: ink-tool info MODEL.gguf [--dense q8|q6|q4|q3|off] [--auto-pack]\n"
+                    "       ink-tool pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4|q3]\n"
                     "       ink-tool index MODEL.gguf DIR [--out suffix.inks] [--cap 262144] [--max-files 2000]\n"
-                    "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off]\n"
-                    "       ink-tool bench MODEL.gguf [--n 64] [--fill N] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
-                    "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|off]\n"
-                    "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|off] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off]\n"
+                    "       ink-tool bench MODEL.gguf [--n 64] [--fill N] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|q3|off]\n"
+                    "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--save-cache P] [--load-cache P]\n"
                     "       ink-tool draft MODEL.gguf --dspark|--dflash D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n"
-                    "       ink-tool taps MODEL.gguf --in seqs.bin --out taps.bin [--ctx N] [--dense q8|q6|q4|off] [--argmax]\n"
+                    "       ink-tool taps MODEL.gguf --in seqs.bin --out taps.bin [--ctx N] [--dense q8|q6|q4|q3|off] [--argmax]\n"
                     "       ink-tool tokenize MODEL.gguf --in texts.bin --out seqs.bin\n");
     return 2;
 }
@@ -74,6 +74,7 @@ int main(int argc, char **argv) {
             if (!strcmp(v, "q8") || !strcmp(v, "8")) dense_bits = 8;
             else if (!strcmp(v, "q6") || !strcmp(v, "6")) dense_bits = 6;
             else if (!strcmp(v, "q4") || !strcmp(v, "4")) dense_bits = 4;
+            else if (!strcmp(v, "q3") || !strcmp(v, "3")) dense_bits = 3;
             else if (!strcmp(v, "off") || !strcmp(v, "none") || !strcmp(v, "raw")) dense_bits = -1;
             else return usage();
         }

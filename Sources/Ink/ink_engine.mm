@@ -89,6 +89,7 @@ struct T {                        // a tensor in the mapped file (or packed resi
     const gguf_tensor *t = nullptr;
     uint64_t res_off = 0;         // byte offset inside m->weights (equals t->offset when mmap-resident)
     uint64_t rp_off = UINT64_MAX; // byte offset inside m->repack_buf (INKX0002 kernel-order layout)
+    int16_t rbias_layer = -1;     // >= 0 for router_bias (routes to padded 128-entry router_bias_buf when pruned)
     uint64_t off() const { return res_off; }
     uint64_t file_off() const { return t->offset; }
     uint64_t rows() const { return t->ne[1]; }
@@ -115,9 +116,9 @@ struct InkxHeader {
     uint64_t layer_off[N_LAYERS];
     uint64_t expert_stride[N_LAYERS];
 };
-// Kernel-order repacked sidecar (.inkx v2): repacked dense Q8_0 + repacked 16 KB-aligned MoE experts.
+// Kernel-order repacked sidecar (.inkx v2/v3): repacked dense + repacked 16 KB-aligned MoE experts.
 struct Inkx2Header {
-    char magic[8];                // "INKX0002"
+    char magic[8];                // "INKX0002" or "INKX0003"
     uint64_t gguf_size;
     uint64_t dn_off;
     uint64_t blob_bytes[N_LAYERS];
@@ -127,8 +128,14 @@ struct Inkx2Header {
     uint64_t dn_bytes[N_LAYERS];
     uint64_t dense_off[N_LAYERS][9];   // q, k, v, rel, gate, sink, out, k_conv_proj, v_conv_proj
     uint64_t dense_bytes[N_LAYERS][9];
-    uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw)
+    uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw), 3 = Q3_1 (4.0 bpw)
     uint32_t pad;
+};
+struct Inkx3Header {
+    Inkx2Header v2;                    // magic = "INKX0003"
+    uint16_t n_experts[N_LAYERS];      // per-layer surviving expert count (<= 128)
+    uint32_t top_k;                    // active experts per token (4, 6, or 8)
+    uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis)
 };
 // Drafter kernel-order repacked sidecar (.inkx): contiguous [r32][st][8] backbone matrices (q8/q6/q4_step4).
 // Selector codebooks and norms stay in the source GGUF so packing --dense q4 preserves Q8_0/Q6_K selector accuracy.
@@ -489,6 +496,10 @@ struct ink_model {
     id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
     dispatch_semaphore_t sem4 = nil;
     Layer L[N_LAYERS];
+    uint32_t n_experts[N_LAYERS] = {128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128};
+    uint32_t top_k = TOP_K;
+    bool is_pruned = false;
+    id<MTLBuffer> router_bias_buf = nil; // [N_LAYERS][128] FP32 router bias padded with -INFINITY for e >= n_experts[i]
     T embd, embd_norm, out_res_query, out_norm, lm_head;
     std::vector<Visit> schedule;
     // SSD streaming (active when INK_RAM_MB or INK_CACHE_MB triggers selective pinning)
@@ -731,6 +742,7 @@ struct ink_drafter {
     T tok_norm, mask, out_norm, mix, mix_norm, joint_w, joint_b, w1, w2, w2_b;
     // DFlash 2 (5 sliding-window layers, two-tap dynamic conv, rank-256 top-16 candidate path selector)
     D2Layer L2[5];
+    uint32_t d2_n_layers = 5;
     T d2_fc, d2_enc_norm, d2_sel_hid, d2_sel_prev, d2_sel_next;
     uint32_t d2_mask_tok = 200056;
     uint32_t d2_sel_type = 0;  // 0 = Q8_0, 1 = Q4_K, 2 = Q6_K
@@ -810,13 +822,22 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
               W(l.gate_up, ANY, "blk.%d.ffn_gate_up_exps.weight", i) && W(l.down, ANY, "blk.%d.ffn_down_exps.weight", i) &&
               W(l.ffn_post_conv, F32, "blk.%d.ffn_post_conv.weight", i);
         if (!ok) return false;
-        const bool gu_ok = l.gate_up.t->type == GGUF_TYPE_Q4_K || l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
-        const bool dn_ok = l.down.t->type == GGUF_TYPE_Q5_0 || l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL;
+        const bool gu_ok = l.gate_up.t->type == GGUF_TYPE_Q4_K || l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5;
+        const bool dn_ok = l.down.t->type == GGUF_TYPE_Q5_0 || l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL || l.down.t->type == GGUF_TYPE_TQ1_5;
         if (!gu_ok || !dn_ok) {
-            snprintf(err, errlen, "blk.%d experts are %s/%s; supported: Q4_K|IQ2_XXS / Q5_0|Q2_0|IQ4_NL", i,
+            snprintf(err, errlen, "blk.%d experts are %s/%s; supported: Q4_K|IQ2_XXS|TQ1_5 / Q5_0|Q2_0|IQ4_NL|TQ1_5", i,
                      gguf_type_name(l.gate_up.t->type), gguf_type_name(l.down.t->type));
             return false;
         }
+        uint64_t ne_exp = l.gate_up.t->ne[2];
+        if (ne_exp < 1 || ne_exp > 128 || l.down.t->ne[2] != ne_exp || l.router.rows() != ne_exp || l.router_bias.t->ne[0] != ne_exp) {
+            snprintf(err, errlen, "blk.%d inconsistent expert count (%llu/%llu/%llu/%llu)", i,
+                     ne_exp, l.down.t->ne[2], l.router.rows(), l.router_bias.t->ne[0]);
+            return false;
+        }
+        m->n_experts[i] = (uint32_t)ne_exp;
+        l.router_bias.rbias_layer = (int16_t)i;
+        if (ne_exp != 128) m->is_pruned = true;
         if (i >= LOOP_START && i < LOOP_END) {
             ok &= W(l.loop_msg_query, F32, "blk.%d.loop_msg_query.weight", i);
             for (int c = 0; c < 4; c++)
@@ -890,21 +911,28 @@ static NSString *k_embed(uint32_t type, bool batched) {
     return batched ? @"embed_norm_b" : @"embed_norm";
 }
 static NSString *k_gate_up(uint32_t type, bool rp = false) {
-    if (rp) return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_rp" : @"moe_gate_up_q4_K_rp";
+    if (rp) {
+        if (type == GGUF_TYPE_TQ1_5) return @"moe_gate_up_tq15_rp";
+        return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_rp" : @"moe_gate_up_q4_K_rp";
+    }
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs" : @"moe_gate_up_q4_K";
 }
 static NSString *k_gate_up_b(uint32_t type, bool rp = false) {
-    if (rp) return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b_rp" : @"moe_gate_up_q4_K_b_rp";
+    if (rp) {
+        if (type == GGUF_TYPE_TQ1_5) return @"moe_gate_up_tq15_b_rp";
+        return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b_rp" : @"moe_gate_up_q4_K_b_rp";
+    }
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
 static uint32_t k_gate_up_b_y(uint32_t type, bool rp, uint32_t ff) {
-    return (rp && type == GGUF_TYPE_IQ2_XXS) ? (ff / 64) : (ff / 8);
+    return (rp && (type == GGUF_TYPE_IQ2_XXS || type == GGUF_TYPE_TQ1_5)) ? (ff / 64) : (ff / 8);
 }
 static uint32_t k_gate_up_b_t(uint32_t type, bool rp) {
-    return (rp && type == GGUF_TYPE_IQ2_XXS) ? 256u : 128u;
+    return (rp && (type == GGUF_TYPE_IQ2_XXS || type == GGUF_TYPE_TQ1_5)) ? 256u : 128u;
 }
 static NSString *k_gate_up_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (type == GGUF_TYPE_TQ1_5) return pf_gemm(m, @"pf_gate_up_tq15_rp");
         if (type == GGUF_TYPE_IQ2_XXS) {
             int mode = pf_mode(m);
             if (mode == 2) return @"pf_gate_up_iq2_xxs_rp_fast";
@@ -917,6 +945,7 @@ static NSString *k_gate_up_pf(const ink_model *m, uint32_t type, bool rp = false
 }
 static NSString *k_down(uint32_t type, bool rp = false) {
     if (rp) {
+        if (type == GGUF_TYPE_TQ1_5) return @"moe_down_tq15_rp";
         if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_rp";
         if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_rp";
         return @"moe_down_q5_0_rp";
@@ -927,6 +956,7 @@ static NSString *k_down(uint32_t type, bool rp = false) {
 }
 static NSString *k_down_b(uint32_t type, bool rp = false) {
     if (rp) {
+        if (type == GGUF_TYPE_TQ1_5) return @"moe_down_tq15_b_rp";
         if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_b_rp";
         if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b_rp";
         return @"moe_down_q5_0_b_rp";
@@ -936,10 +966,11 @@ static NSString *k_down_b(uint32_t type, bool rp = false) {
     return @"moe_down_b";
 }
 static uint32_t k_down_b_y(uint32_t type, bool rp, uint32_t h) {
-    return (rp && (type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_IQ4_NL)) ? (h / 64) : (h / 8);
+    return (rp && (type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_IQ4_NL || type == GGUF_TYPE_TQ1_5)) ? (h / 64) : (h / 8);
 }
 static NSString *k_down_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (type == GGUF_TYPE_TQ1_5) return pf_gemm(m, @"pf_down_tq15_rp");
         if (type == GGUF_TYPE_Q2_0) return pf_gemm(m, @"pf_down_q2_0_rp");
         if (type == GGUF_TYPE_IQ4_NL) return pf_gemm(m, @"pf_down_iq4_nl_rp");
         return pf_gemm(m, @"pf_down_q5_0_rp");
@@ -999,6 +1030,7 @@ static void init_mtl4(ink_model *m) {
         if (m->cache_buf) [rset addAllocation:m->cache_buf];
         if (m->cache_buf_lg) [rset addAllocation:m->cache_buf_lg];
         if (m->gpu_slot_of) [rset addAllocation:m->gpu_slot_of];
+        if (m->router_bias_buf) [rset addAllocation:m->router_bias_buf];
         [rset commit];
         [q4 addResidencySet:rset];
         m->q4 = q4; m->alloc4[0] = al0; m->alloc4[1] = al1; m->cb4[0] = cb0; m->cb4[1] = cb1;
@@ -1073,7 +1105,8 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         int sfd = open(sc_path.c_str(), O_RDONLY);
         if (sfd < 0) return;
         if (pread_all(sfd, &hdr2, sizeof hdr2, 0) &&
-            memcmp(hdr2.magic, "INKX0002", 8) == 0 && hdr2.gguf_size == m->f.size) {
+            (memcmp(hdr2.magic, "INKX0002", 8) == 0 || memcmp(hdr2.magic, "INKX0003", 8) == 0) &&
+            hdr2.gguf_size == m->f.size) {
             has_inkx2 = true;
         } else if (pread_all(sfd, &hdr1, sizeof hdr1, 0) &&
                    memcmp(hdr1.magic, "INKX0001", 8) == 0 && hdr1.gguf_size == m->f.size) {
@@ -1083,8 +1116,8 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     };
     probe_sidecar();
     if (auto_pack && !no_sidecar) {
-        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
-        bool matched = has_inkx2 && (dense_bits == 0 || (hdr2.dense_fmt <= 2 ? hdr2.dense_fmt : 0u) == wfmt);
+        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
+        bool matched = has_inkx2 && (dense_bits == 0 || (hdr2.dense_fmt <= 3 ? hdr2.dense_fmt : 0u) == wfmt);
         if (!matched) {
             int pack_bits = dense_bits > 0 ? dense_bits : 8;
             if (ink_pack_sidecar_ex(path, sc_path.c_str(), pack_bits, err, errlen) != 0) return false;
@@ -1097,14 +1130,14 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     bool dense_from_inkx2 = false;
     uint32_t rp_dense_fmt = 0;
     if (has_inkx2 && dense_bits >= 0) {
-        uint32_t hfmt = hdr2.dense_fmt <= 2 ? hdr2.dense_fmt : 0u;
-        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+        uint32_t hfmt = hdr2.dense_fmt <= 3 ? hdr2.dense_fmt : 0u;
+        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
         use_repack_dense = true;
         if (dense_bits == 0 || hfmt == wfmt) { rp_dense_fmt = hfmt; dense_from_inkx2 = true; }
         else { rp_dense_fmt = wfmt; dense_from_inkx2 = false; }
     } else if (dense_bits > 0) {
         use_repack_dense = true;
-        rp_dense_fmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+        rp_dense_fmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
     }
     const bool use_stream_embd = (getenv("INK_NO_STREAM_EMBD") == nullptr);
     const bool ok_lm_stream = (m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0) &&
@@ -1133,7 +1166,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         if (has_inkx2) {
             layer_pinned_dn_off[i] = align_up(gu, 64);
             layer_pinned_stride[i] = align_up(layer_pinned_dn_off[i] + dn, 64);
-            layer_exp_bytes[i] = 128ull * layer_pinned_stride[i];
+            layer_exp_bytes[i] = (uint64_t)m->n_experts[i] * layer_pinned_stride[i];
         } else {
             layer_pinned_dn_off[i] = 0;
             layer_pinned_stride[i] = 0;
@@ -1168,10 +1201,18 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         uint64_t avail = budget > dense_bytes + kv_headroom ? budget - dense_bytes - kv_headroom : min_cache;
         uint64_t total_exp = 0;
         for (int i = 0; i < N_LAYERS; i++) total_exp += layer_exp_bytes[i];
-        if (avail >= total_exp && m->f.size <= max_buf) {
+        // Compact pruned models (e.g. Neo 2GB: ~1.52 GiB MoE + ~0.36 GiB dense + ~0.14 GiB lm_q2)
+        // need zero cache/SsdPool staging when pinned 24/24, so pin all 24 layers whenever they fit!
+        const bool compact_all_fit = m->is_pruned && (total_exp + dense_bytes + sl_reserve <= budget + (64ull << 20));
+        if ((avail >= total_exp || compact_all_fit) && total_exp <= max_pinned_moe_buf) {
             for (int i = 0; i < N_LAYERS; i++) m->L[i].pinned = true;
-            return true;   // everything fits in RAM and within maxBufferLength, fall back to zero-copy mmap
-        }
+            // If raw GGUF would exceed the RAM budget (e.g. Neo 2GB with streamed lm_head/embd + q3 dense),
+            // stay in compact resident mode (24/24 layers pinned, 0 cache slots, 0 SSD streaming!).
+            if (m->f.size <= budget && m->f.size <= max_buf && !use_stream_lm && !use_stream_embd) {
+                return true;
+            }
+            cache_budget = 0;
+        } else {
         std::vector<int> order;
         for (int i = LOOP_START; i < LOOP_END; i++) order.push_back(i);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return layer_exp_bytes[a] < layer_exp_bytes[b]; });
@@ -1203,11 +1244,12 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         }
         cache_budget = avail > pinned_bytes ? std::max<uint64_t>(avail - pinned_bytes, min_cache) : min_cache;
         cache_budget = std::min<uint64_t>(cache_budget, max_pinned_moe_buf);
+        }
     }
 
     uint32_t n_streamed = 0;
     for (int i = 0; i < N_LAYERS; i++) if (!m->L[i].pinned) n_streamed++;
-    if (n_streamed == 0 && m->f.size <= max_buf) return true;
+    if (n_streamed == 0 && m->f.size <= max_buf && !use_stream_lm && !use_stream_embd) return true;
     m->n_pinned_layers = N_LAYERS - n_streamed;
     m->streaming = true;
     // Check if streamed layers have significantly different expert sizes (e.g. IQ2_M: Q2_0 2.03 MiB vs IQ4_NL 2.74 MiB).
@@ -1390,7 +1432,8 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             std::vector<uint8_t> tmp_layer;
             for (int i = 0; i < N_LAYERS; i++) {
                 if (!m->L[i].pinned) continue;
-                const uint64_t lbytes = 128ull * hdr2.expert_stride[i];
+                const uint64_t ne_i = m->n_experts[i];
+                const uint64_t lbytes = ne_i * hdr2.expert_stride[i];
                 tmp_layer.resize((size_t)lbytes);
                 if (!pread_all(sfd, tmp_layer.data(), (size_t)lbytes, hdr2.layer_off[i])) {
                     close(sfd); snprintf(err, errlen, "pread failed for inkx2 layer %d", i); return false;
@@ -1400,7 +1443,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                 const uint64_t gu_b = hdr2.gu_bytes[i], dn_b = hdr2.dn_bytes[i];
                 const uint64_t s_stride = hdr2.expert_stride[i], s_dnoff = hdr2.dn_off;
                 const uint64_t d_stride = layer_pinned_stride[i], d_dnoff = layer_pinned_dn_off[i];
-                for (uint64_t e = 0; e < 128; e++) {
+                for (uint64_t e = 0; e < ne_i; e++) {
                     memcpy(ldst + e * d_stride, lsrc + e * s_stride, (size_t)gu_b);
                     memcpy(ldst + e * d_stride + d_dnoff, lsrc + e * s_stride + s_dnoff, (size_t)dn_b);
                 }
@@ -1856,6 +1899,7 @@ static int parse_dense_env(void) {
     if (!strcmp(e, "q8") || !strcmp(e, "8")) return 8;
     if (!strcmp(e, "q6") || !strcmp(e, "6")) return 6;
     if (!strcmp(e, "q4") || !strcmp(e, "4")) return 4;
+    if (!strcmp(e, "q3") || !strcmp(e, "3")) return 3;
     return 0;
 }
 
@@ -1869,9 +1913,10 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
     bool ok = false;
     if (fstat(sfd, &st) == 0 && (size_t)st.st_size > sizeof hdr &&
         pread_all(sfd, &hdr, sizeof hdr, 0) &&
-        memcmp(hdr.magic, "INKX0002", 8) == 0 && hdr.gguf_size == m->f.size) {
-        uint32_t hfmt = hdr.dense_fmt <= 2 ? hdr.dense_fmt : 0;
-        uint32_t wfmt = want_dense_bits == 6 ? 1 : want_dense_bits == 4 ? 2 : 0;
+        (memcmp(hdr.magic, "INKX0002", 8) == 0 || memcmp(hdr.magic, "INKX0003", 8) == 0) &&
+        hdr.gguf_size == m->f.size) {
+        uint32_t hfmt = hdr.dense_fmt <= 3 ? hdr.dense_fmt : 0;
+        uint32_t wfmt = want_dense_bits == 6 ? 1 : want_dense_bits == 4 ? 2 : want_dense_bits == 3 ? 3 : 0;
         if (out_hdr_matched) *out_hdr_matched = (want_dense_bits == 0 || hfmt == wfmt);
         size_t rlen = ((size_t)st.st_size + page - 1) / page * page;
         void *base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, sfd, 0);
@@ -1917,8 +1962,8 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
 ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char *err, size_t errlen) {
     @autoreleasepool {
         int dense_bits = (opts && opts->dense_bits != 0) ? opts->dense_bits : parse_dense_env();
-        if (dense_bits != 0 && dense_bits != -1 && dense_bits != 8 && dense_bits != 6 && dense_bits != 4) {
-            snprintf(err, errlen, "unsupported dense_bits=%d (expected 0, -1, 8, 6, or 4)", dense_bits);
+        if (dense_bits != 0 && dense_bits != -1 && dense_bits != 8 && dense_bits != 6 && dense_bits != 4 && dense_bits != 3) {
+            snprintf(err, errlen, "unsupported dense_bits=%d (expected 0, -1, 8, 6, 4, or 3)", dense_bits);
             return nullptr;
         }
         const bool auto_pack = (opts && opts->auto_pack) || (getenv("INK_AUTO_PACK") && atoi(getenv("INK_AUTO_PACK")) != 0);
@@ -1978,8 +2023,28 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
             // If explicit dense repacking was requested and not already satisfied by a matching sidecar,
             // repack dense on the fly in RAM (~190-330 ms parallelized across CPU cores, zero extra disk space).
             if (!m->has_repack_dense && dense_bits > 0) {
-                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : 0;
+                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
                 if (!repack_dense_in_memory(m, wfmt, err, errlen)) { ink_model_close(m); return nullptr; }
+            }
+        }
+        if (m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5 && !m->has_repack_moe) {
+            snprintf(err, errlen, "TQ1_5 model requires a packed .inkx sidecar (run: ink-tool pack %s --dense q3)", path);
+            ink_model_close(m); return nullptr;
+        }
+        // Build 12 KB padded router_bias buffer ([N_LAYERS][128] FP32, -INFINITY for pruned slots e >= n_experts[i])
+        if (m->is_pruned) {
+            m->router_bias_buf = [m->dev newBufferWithLength:(NSUInteger)(N_LAYERS * 128 * sizeof(float))
+                                                    options:MTLResourceStorageModeShared];
+            if (m->router_bias_buf) {
+                float *dst = (float *)m->router_bias_buf.contents;
+                const uint8_t *wbase = (const uint8_t *)m->weights.contents;
+                for (int i = 0; i < N_LAYERS; i++) {
+                    const size_t boff = m->streaming ? (size_t)m->L[i].router_bias.res_off : (size_t)m->L[i].router_bias.off();
+                    const float *src = (const float *)(wbase + boff);
+                    uint32_t ne = m->n_experts[i];
+                    for (uint32_t e = 0; e < 128; e++)
+                        dst[i * 128 + e] = (e < ne) ? src[e] : -1e30f;
+                }
             }
         }
         m->queue = [m->dev newCommandQueue];
@@ -2041,6 +2106,7 @@ void ink_model_close(ink_model *m) {
     m->repack_buf = nil;
     m->pinned_moe_buf = nil;
     m->lm_q2_buf = nil;
+    m->router_bias_buf = nil;
     if (m->embd_fd >= 0) { close(m->embd_fd); m->embd_fd = -1; }
     if (m->lm_nocache_fd >= 0) { close(m->lm_nocache_fd); m->lm_nocache_fd = -1; }
     if (m->repack_base) { munmap(m->repack_base, m->repack_size); m->repack_base = nullptr; }
@@ -2050,11 +2116,12 @@ void ink_model_close(ink_model *m) {
     delete m;
 }
 
-static const char *dense_fmt_name(uint32_t f) { return f == 1 ? "q6" : f == 2 ? "q4" : "q8"; }
-static NSString *k_mvs_rp(uint32_t f) { return f == 1 ? @"mvs_q6_rp" : f == 2 ? @"mvs_q4_rp" : @"mvs_q8_rp"; }
+static const char *dense_fmt_name(uint32_t f) { return f == 1 ? "q6" : f == 2 ? "q4" : f == 3 ? "q3" : "q8"; }
+static NSString *k_mvs_rp(uint32_t f) { return f == 1 ? @"mvs_q6_rp" : f == 2 ? @"mvs_q4_rp" : f == 3 ? @"mvs_q3_rp" : @"mvs_q8_rp"; }
 static NSString *k_mvs_b_rp(uint32_t f, uint32_t L) {
     if (f == 1) return L <= 4 ? @"mvs_b_q6_rp_4" : L <= 8 ? @"mvs_b_q6_rp_8" : @"mvs_b_q6_rp_16";
     if (f == 2) return L <= 4 ? @"mvs_b_q4_rp_4" : L <= 8 ? @"mvs_b_q4_rp_8" : @"mvs_b_q4_rp_16";
+    if (f == 3) return L <= 4 ? @"mvs_b_q3_rp_4" : L <= 8 ? @"mvs_b_q3_rp_8" : @"mvs_b_q3_rp_16";
     return L <= 4 ? @"mvs_b_rp_4" : L <= 8 ? @"mvs_b_rp_8" : @"mvs_b_rp_16";
 }
 
@@ -2125,22 +2192,31 @@ namespace {
 struct q8_step4_h    { _Float16 d[4][8]; uint32_t q[4][32][2]; };
 struct q6_step4_h    { _Float16 d[4][8]; uint32_t qlo[4][32]; uint16_t qhi[4][32]; };
 struct q4_step4_h    { _Float16 d[4][8]; _Float16 m[4][8]; uint32_t q[4][32]; };
+struct q3_step4_h    { _Float16 d[4][8]; _Float16 m[4][8]; uint16_t ql[4][32]; uint8_t qh[4][32]; };
 struct iq2_unit4_h   { _Float16 d[9][4]; uint32_t pad[2]; uint32_t q[9][4][8][2]; };
 struct q2_unit2_h    { _Float16 d[9][4]; uint32_t pad[2]; uint32_t q[9][16]; };
 struct iq4nl_unit2_h { _Float16 d[36][2]; uint32_t q[36][4][2]; };
 struct q4k_sb4_h     { uint32_t hd[4][4]; uint32_t qs[4][16][2]; };
 struct q5_unit2_h    { _Float16 d[36][2]; uint32_t qh[36][2]; uint32_t q[36][4][2]; };
+struct tq15_gu_unit4_h { _Float16 d[18][4]; uint32_t b[18][4][6]; };
+struct tq15_dn_unit4_h { _Float16 d[9][4]; uint32_t pad[2]; uint32_t b[9][4][6]; };
 static_assert(sizeof(q8_step4_h) == 1088 && sizeof(q6_step4_h) == 832 && sizeof(q4_step4_h) == 640 &&
+              sizeof(q3_step4_h) == 512 &&
               sizeof(iq2_unit4_h) == 2384 && sizeof(q2_unit2_h) == 656 &&
-              sizeof(iq4nl_unit2_h) == 1296 && sizeof(q4k_sb4_h) == 576 && sizeof(q5_unit2_h) == 1584, "repack layout sizes");
+              sizeof(iq4nl_unit2_h) == 1296 && sizeof(q4k_sb4_h) == 576 && sizeof(q5_unit2_h) == 1584 &&
+              sizeof(tq15_gu_unit4_h) == 1872 && sizeof(tq15_dn_unit4_h) == 944, "repack layout sizes");
 
 uint64_t dense_tile_bytes(uint32_t dense_fmt) {
-    return dense_fmt == 1 ? sizeof(q6_step4_h) : dense_fmt == 2 ? sizeof(q4_step4_h) : sizeof(q8_step4_h);
+    return dense_fmt == 1 ? sizeof(q6_step4_h) : dense_fmt == 2 ? sizeof(q4_step4_h) : dense_fmt == 3 ? sizeof(q3_step4_h) : sizeof(q8_step4_h);
 }
 
 uint64_t repacked_expert_bytes(uint32_t qtype, bool down) {
-    if (!down) return qtype == GGUF_TYPE_IQ2_XXS ? (uint64_t)(FF / 2) * sizeof(iq2_unit4_h)
-                                                  : (uint64_t)(FF / 2) * 9ull * sizeof(q4k_sb4_h);
+    if (!down) {
+        if (qtype == GGUF_TYPE_TQ1_5) return (uint64_t)(FF / 2) * sizeof(tq15_gu_unit4_h);
+        return qtype == GGUF_TYPE_IQ2_XXS ? (uint64_t)(FF / 2) * sizeof(iq2_unit4_h)
+                                          : (uint64_t)(FF / 2) * 9ull * sizeof(q4k_sb4_h);
+    }
+    if (qtype == GGUF_TYPE_TQ1_5) return (uint64_t)(H / 4) * sizeof(tq15_dn_unit4_h);
     if (qtype == GGUF_TYPE_Q2_0) return (uint64_t)(H / 2) * sizeof(q2_unit2_h);
     if (qtype == GGUF_TYPE_IQ4_NL) return (uint64_t)(H / 2) * sizeof(iq4nl_unit2_h);
     return (uint64_t)(H / 2) * sizeof(q5_unit2_h);
@@ -2267,6 +2343,62 @@ void repack_q8_to_q4(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t c
     }
 }
 
+void repack_q8_to_q3(const uint8_t *src, uint8_t *dst, uint64_t rows, uint64_t cols, bool tile32 = false) {
+    const uint64_t rb = (cols / 32) * 34, nst = cols / 256, nr4 = rows / 4;
+    q3_step4_h *out = (q3_step4_h *)dst;
+    for (uint64_t r4 = 0; r4 < nr4; r4++) {
+        for (uint64_t st = 0; st < nst; st++) {
+            uint64_t ti = tile32 ? (((r4 >> 3) * nst + st) * 8u + (r4 & 7u)) : (r4 * nst + st);
+            q3_step4_h &tl = out[ti];
+            for (uint64_t r = 0; r < 4; r++) {
+                for (uint64_t b = 0; b < 8; b++) {
+                    const uint8_t *bk = src + (r4 * 4 + r) * rb + (st * 8 + b) * 34;
+                    _Float16 d8h; memcpy(&d8h, bk, 2);
+                    float d8 = (float)d8h, w[32], wmin = 1e30f, wmax = -1e30f;
+                    const int8_t *qs = (const int8_t *)(bk + 2);
+                    for (int i = 0; i < 32; i++) {
+                        w[i] = d8 * (float)qs[i];
+                        if (w[i] < wmin) wmin = w[i];
+                        if (w[i] > wmax) wmax = w[i];
+                    }
+                    float mn = wmin, d = (wmax - wmin) / 7.f;
+                    for (int it = 0; it < 3; it++) {
+                        float inv = d > 0.f ? 1.f / d : 0.f;
+                        float sq = 0.f, sw = 0.f;
+                        int q[32];
+                        for (int i = 0; i < 32; i++) {
+                            int v = (int)lrintf((w[i] - mn) * inv);
+                            if (v < 0) v = 0; else if (v > 7) v = 7;
+                            q[i] = v; sq += (float)v; sw += w[i];
+                        }
+                        float qm = sq * (1.f / 32.f), wm = sw * (1.f / 32.f);
+                        float num = 0.f, den = 0.f;
+                        for (int i = 0; i < 32; i++) {
+                            float dq = (float)q[i] - qm;
+                            num += dq * (w[i] - wm); den += dq * dq;
+                        }
+                        if (den > 0.f) { d = num / den; mn = wm - d * qm; }
+                    }
+                    _Float16 dh = (_Float16)d, mh = (_Float16)mn;
+                    tl.d[r][b] = dh; tl.m[r][b] = mh;
+                    float sc = (float)dh, m0 = (float)mh, inv = sc > 0.f ? 1.f / sc : 0.f;
+                    for (uint64_t part = 0; part < 4; part++) {
+                        uint16_t lo = 0; uint8_t hi = 0;
+                        for (int k = 0; k < 8; k++) {
+                            int v = (int)lrintf((w[part * 8 + k] - m0) * inv);
+                            if (v < 0) v = 0; else if (v > 7) v = 7;
+                            lo |= (uint16_t)((v & 3) << (2 * k));
+                            hi |= (uint8_t)(((v >> 2) & 1) << k);
+                        }
+                        tl.ql[r][b * 4 + part] = lo;
+                        tl.qh[r][b * 4 + part] = hi;
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void dequant_q6k_256(const uint8_t *bk, float out[256]) {
     const uint8_t *ql = bk;
     const uint8_t *qh = bk + 128;
@@ -2384,12 +2516,31 @@ static void repack_dense_any(uint32_t src_type, const uint8_t *src, uint8_t *dst
         repack_q8_to_q6(src, dst, rows, cols, tile32);
     } else if (dense_fmt == 2) {
         repack_q8_to_q4(src, dst, rows, cols, tile32);
+    } else if (dense_fmt == 3) {
+        repack_q8_to_q3(src, dst, rows, cols, tile32);
     } else {
         repack_q8_0(src, dst, rows, cols, tile32);
     }
 }
 
 void repack_gate_up_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
+    if (qtype == GGUF_TYPE_TQ1_5) {
+        const uint64_t rb = 18 * 26;
+        tq15_gu_unit4_h *out = (tq15_gu_unit4_h *)dst;
+        for (uint64_t u = 0; u < FF / 2; u++) {
+            uint64_t j = u * 2;
+            uint64_t rows[4] = {j, j + 1, FF + j, FF + j + 1};
+            tq15_gu_unit4_h &un = out[u];
+            for (uint64_t sb = 0; sb < 18; sb++) {
+                for (uint64_t r = 0; r < 4; r++) {
+                    const uint8_t *bk = src + rows[r] * rb + sb * 26;
+                    memcpy(&un.d[sb][r], bk, 2);
+                    memcpy(un.b[sb][r], bk + 2, 24);
+                }
+            }
+        }
+        return;
+    }
     if (qtype == GGUF_TYPE_IQ2_XXS) {
         const uint64_t rb = 9 * 66;
         iq2_unit4_h *out = (iq2_unit4_h *)dst;
@@ -2429,6 +2580,23 @@ void repack_gate_up_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
 }
 
 void repack_down_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
+    if (qtype == GGUF_TYPE_TQ1_5) {
+        const uint64_t rb = 9 * 26;
+        tq15_dn_unit4_h *out = (tq15_dn_unit4_h *)dst;
+        for (uint64_t u = 0; u < H / 4; u++) {
+            uint64_t r0 = u * 4;
+            tq15_dn_unit4_h &un = out[u];
+            un.pad[0] = un.pad[1] = 0;
+            for (uint64_t sb = 0; sb < 9; sb++) {
+                for (uint64_t r = 0; r < 4; r++) {
+                    const uint8_t *bk = src + (r0 + r) * rb + sb * 26;
+                    memcpy(&un.d[sb][r], bk, 2);
+                    memcpy(un.b[sb][r], bk + 2, 24);
+                }
+            }
+        }
+        return;
+    }
     if (qtype == GGUF_TYPE_Q2_0) {
         const uint64_t rb = 18 * 18;
         q2_unit2_h *out = (q2_unit2_h *)dst;
@@ -2525,6 +2693,7 @@ static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, 
             uint8_t *dst = dst_base + tp->rp_off;
             if (dense_fmt == 1) repack_q8_to_q6(src, dst, tp->rows(), tp->cols());
             else if (dense_fmt == 2) repack_q8_to_q4(src, dst, tp->rows(), tp->cols());
+            else if (dense_fmt == 3) repack_q8_to_q3(src, dst, tp->rows(), tp->cols());
             else repack_q8_0(src, dst, tp->rows(), tp->cols());
         }
     });
@@ -2541,7 +2710,7 @@ static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char 
     const gguf_kv *bs = gguf_find_kv(f, "dflash.block_size");
     const bool is_dflash2 = gguf_find(f, "selector_hidden.weight") != nullptr;
     if (is_dflash2) {
-        if (!bc || bc->v.u != 5 || !bs || bs->v.u != DBLOCK) {
+        if (!bc || bc->v.u < 1 || bc->v.u > 5 || !bs || bs->v.u != DBLOCK) {
             snprintf(err, errlen, "unexpected DFlash 2 drafter shape"); return -1;
         }
     } else {
@@ -2570,9 +2739,9 @@ static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char 
         if (!push("fc.weight") || !push("selector_hidden.weight")) return -1;
         const char *lns[9] = {"attn_conv_proj", "attn_q", "attn_k", "attn_v", "attn_output",
                               "ffn_conv_proj", "ffn_gate", "ffn_up", "ffn_down"};
-        for (int i = 0; i < 5; i++) {
+        for (uint64_t i = 0; i < bc->v.u; i++) {
             for (const char *ln : lns) {
-                snprintf(nm, sizeof nm, "blk.%d.%s.weight", i, ln);
+                snprintf(nm, sizeof nm, "blk.%llu.%s.weight", (unsigned long long)i, ln);
                 if (!push(nm)) return -1;
             }
         }
@@ -2641,7 +2810,8 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
     if (dense_bits == 8) dense_fmt = 0;
     else if (dense_bits == 6) dense_fmt = 1;
     else if (dense_bits == 4) dense_fmt = 2;
-    else { snprintf(err, errlen, "unsupported --dense %d (expected 8, 6, or 4)", dense_bits); return -1; }
+    else if (dense_bits == 3) dense_fmt = 3;
+    else { snprintf(err, errlen, "unsupported --dense %d (expected 8, 6, 4, or 3)", dense_bits); return -1; }
     ink_model *m = new ink_model();
     if (gguf_open(&m->f, gguf_path, err, errlen) != 0) { delete m; return -1; }
     const gguf_kv *arch = gguf_find_kv(&m->f, "general.architecture");
@@ -2658,14 +2828,18 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
     fcntl(ofd, F_NOCACHE, 1);
     uint64_t gu_max = 0;
     for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, repacked_expert_bytes(m->L[i].gate_up.t->type, false));
-    Inkx2Header hdr{};
-    memcpy(hdr.magic, "INKX0002", 8);
+    Inkx3Header hdr3{};
+    Inkx2Header &hdr = hdr3.v2;
+    memcpy(hdr.magic, m->is_pruned ? "INKX0003" : "INKX0002", 8);
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
     hdr.dense_fmt = dense_fmt;
+    for (int i = 0; i < N_LAYERS; i++) hdr3.n_experts[i] = (uint16_t)m->n_experts[i];
+    hdr3.top_k = m->top_k;
+    hdr3.expert_fmt = (m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5) ? 1u : 0u;
     uint64_t cur = INKX_ALIGN;
     const uint64_t tbytes = dense_tile_bytes(dense_fmt);
-    // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4).
+    // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4 / q3_step4).
     for (int i = 0; i < N_LAYERS; i++) {
         Layer &l = m->L[i];
         T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
@@ -2687,7 +2861,7 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
         hdr.blob_bytes[i] = hdr.dn_off + hdr.dn_bytes[i];
         hdr.expert_stride[i] = align_up(hdr.blob_bytes[i], INKX_ALIGN);
         hdr.layer_off[i] = cur;
-        cur += 128ull * hdr.expert_stride[i];
+        cur += (uint64_t)m->n_experts[i] * hdr.expert_stride[i];
     }
     auto fail = [&](const char *msg) {
         snprintf(err, errlen, "%s", msg);
@@ -2695,7 +2869,8 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
         return -1;
     };
     std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
-    memcpy(hbuf.data(), &hdr, sizeof hdr);
+    if (m->is_pruned) memcpy(hbuf.data(), &hdr3, sizeof hdr3);
+    else memcpy(hbuf.data(), &hdr, sizeof hdr);
     if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) return fail("header write failed");
 
     // Repack all 24 layers' dense attention tensors in parallel, then write sequentially in one pass.
@@ -2714,17 +2889,19 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
                 uint8_t *dst = dbase + (hp->dense_off[i][d] - INKX_ALIGN);
                 if (dense_fmt == 1) repack_q8_to_q6(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
                 else if (dense_fmt == 2) repack_q8_to_q4(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
+                else if (dense_fmt == 3) repack_q8_to_q3(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
                 else repack_q8_0(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
             }
         });
         if (!pwrite_all(ofd, dense_buf.data(), dense_buf.size(), INKX_ALIGN)) return fail("dense write failed");
     }
 
-    // Repack each layer's 128 experts in parallel into a single layer buffer, then write sequentially.
+    // Repack each layer's surviving experts in parallel into a single layer buffer, then write sequentially.
     std::vector<uint8_t> layer_buf;
     const uint8_t *fbase = m->f.base;
     for (int i = 0; i < N_LAYERS; i++) {
         const Layer &l = m->L[i];
+        const uint64_t ne_i = m->n_experts[i];
         const uint64_t gu_b = l.gate_up.row_bytes() * l.gate_up.rows();
         const uint64_t dn_b = l.down.row_bytes() * l.down.rows();
         const uint64_t stride = hdr.expert_stride[i];
@@ -2732,9 +2909,9 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
         const uint32_t gu_type = l.gate_up.t->type, dn_type = l.down.t->type;
         const uint8_t *gu_base = fbase + l.gate_up.file_off();
         const uint8_t *dn_base = fbase + l.down.file_off();
-        layer_buf.assign((size_t)(128ull * stride), 0);
+        layer_buf.assign((size_t)(ne_i * stride), 0);
         uint8_t *lbase = layer_buf.data();
-        dispatch_apply(128, q, ^(size_t e) {
+        dispatch_apply((size_t)ne_i, q, ^(size_t e) {
             uint8_t *eb = lbase + (uint64_t)e * stride;
             repack_gate_up_expert(gu_type, gu_base + (uint64_t)e * gu_b, eb);
             repack_down_expert(dn_type, dn_base + (uint64_t)e * dn_b, eb + dn_off);
@@ -3635,8 +3812,8 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
         if (need_d) {
             if (s->dr->is_dflash2) {
                 // DFlash 2: all 5 layers are 2048-slot sliding rings (fixed 22.3 MiB, never needs growth)
-                s->d_K = pbuf(m, (size_t)(5u * DRING) * DKV_SLOT_FLOATS);
-                s->d_V = pbuf(m, (size_t)(5u * DRING) * DKV_SLOT_FLOATS);
+                s->d_K = pbuf(m, (size_t)(s->dr->d2_n_layers * DRING) * DKV_SLOT_FLOATS);
+                s->d_V = pbuf(m, (size_t)(s->dr->d2_n_layers * DRING) * DKV_SLOT_FLOATS);
                 if (!s->d_K || !s->d_V) {
                     if (err && errlen) snprintf(err, errlen, "cannot allocate DFlash 2 KV cache");
                     return false;
@@ -4058,6 +4235,10 @@ struct Enc {
         }
     }
     void w(const T &t, int idx) {
+        if (t.rbias_layer >= 0 && m->router_bias_buf) {
+            buf(m->router_bias_buf, (size_t)t.rbias_layer * 128u * sizeof(float), idx);
+            return;
+        }
         if (e4) {
             if (@available(macOS 26.0, *)) [(id<MTL4ArgumentTable>)at4 setAddress:w_gpu + t.off() atIndex:idx];
         } else {
@@ -5509,7 +5690,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
 
                     // MoE router
                     E.use(@"mv_f32");
-                    uint32_t rc[2] = {128, (uint32_t)H};
+                    uint32_t rc[2] = {m->n_experts[i], (uint32_t)H};
                     E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); E.bytes(rc, sizeof rc, 3);
                     E.tgs(64, 64);
 
@@ -5626,7 +5807,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 const bool dn_ov_here = overlap_here && rp_moe && !has_dn_lora &&
                                         pending_hit_mask != 0u && pending_miss_mask != 0u &&
                                         (l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL);
-                const bool gu_wide = rp_moe && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS;
+                const bool gu_wide = rp_moe && (l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5);
                 if (overlap_here) {
                     // Run resident HIT experts immediately in parallel with SsdPool pread of missed experts,
                     // then keep GPU clocks awake until SsdPool finishes.
@@ -6054,9 +6235,9 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
                 if (use_sg_gemm) {
-                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_sg_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
                 } else {
-                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_tf_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
                 }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
@@ -6366,7 +6547,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     }
 
                     E.use(@"mv_f32_b");
-                    uint32_t rp[4] = {128, (uint32_t)H, L, S4};
+                    uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
                     E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
                     E.tgs(32, 128);
                     const TailSkipCfg &ts_b = get_tail_skip_cfg();
@@ -6885,9 +7066,9 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
                 if (use_sg_gemm) {
-                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_sg_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
                 } else {
-                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_tf_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
                 }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
@@ -7171,7 +7352,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             }
 
             E.use(@"mv_f32_b");
-            uint32_t rp[4] = {128, (uint32_t)H, L, S4};
+            uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
             E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
             E.tgs(32, 128);
             E.use(@"route_group_b");
@@ -7488,9 +7669,9 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
                 if (use_sg_gemm) {
-                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_sg_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
                 } else {
-                    E.use(m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_tf_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
                 }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
@@ -7781,7 +7962,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             }
 
             E.use(@"mv_f32_b");
-            uint32_t rp[4] = {128, (uint32_t)H, L, S4};
+            uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
             E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
             E.tgs(32, 128);
             E.use(@"route_group_b");
@@ -8006,7 +8187,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             pr.ntok = L; pr.yts = yts; pr.ep = ep;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             if (use_rp) {
-                NSString *kn = m->repack_dense_fmt == 1 ? @"pf_dense_rp_q6" : m->repack_dense_fmt == 2 ? @"pf_dense_rp_q4" : @"pf_dense_rp_q8";
+                NSString *kn = m->repack_dense_fmt == 1 ? @"pf_dense_rp_q6" : m->repack_dense_fmt == 2 ? @"pf_dense_rp_q4" : m->repack_dense_fmt == 3 ? @"pf_dense_rp_q3" : @"pf_dense_rp_q8";
                 E.use(pf_gemm(m, kn));
                 E.buf(m->dense_repack_buf, 0, 0);
             } else {
@@ -8158,8 +8339,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                                   (!all_logits || getenv("INK_ANE_MOE") != nullptr);
         const bool use_ane_moe = ane_moe_want && ensure_ane_moe(s, ane_moe_n);
         NSString *ane_qw_kn = ane_use_w8a16
-            ? (m->repack_dense_fmt == 1 ? @"ane_pack_w_i8_rp_q6" : m->repack_dense_fmt == 2 ? @"ane_pack_w_i8_rp_q4" : @"ane_pack_w_i8_rp_q8")
-            : (m->repack_dense_fmt == 1 ? @"ane_pack_w_fp16_rp_q6" : m->repack_dense_fmt == 2 ? @"ane_pack_w_fp16_rp_q4" : @"ane_pack_w_fp16_rp_q8");
+            ? (m->repack_dense_fmt == 1 ? @"ane_pack_w_i8_rp_q6" : m->repack_dense_fmt == 2 ? @"ane_pack_w_i8_rp_q4" : m->repack_dense_fmt == 3 ? @"ane_pack_w_i8_rp_q3" : @"ane_pack_w_i8_rp_q8")
+            : (m->repack_dense_fmt == 1 ? @"ane_pack_w_fp16_rp_q6" : m->repack_dense_fmt == 2 ? @"ane_pack_w_fp16_rp_q4" : m->repack_dense_fmt == 3 ? @"ane_pack_w_fp16_rp_q3" : @"ane_pack_w_fp16_rp_q8");
         auto ane_pack_x = [&](const In &in_x, AneSurf &x_surf, uint32_t K) {
             AneQuantXP xp{L, s->ane->N, K, in_x.ts, x_surf.stride_b / 2u, 0};
             E.use(@"ane_pack_x_fp16_t");
@@ -8417,7 +8598,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
 
             // MoE: router (GEMM), routing + per-expert lists, tile plan, grouped GEMMs, weighted sum, post conv
             {
-                uint32_t rp[2] = {L, S4};
+                uint32_t rp[3] = {L, S4, m->n_experts[i]};
                 E.use(@"pf_router");
                 E.w(l.router, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_router, 2); E.bytes(rp, sizeof rp, 3);
                 grid2(2, ttiles, 128);
@@ -8471,8 +8652,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                 }
                 static const bool no_pf_rp = getenv("INK_NO_PF_RP") != nullptr;
-                const bool rp_gu_pf = m->has_repack_moe && (m->streaming || (!no_pf_rp && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS));
-                const bool rp_dn_pf = m->has_repack_moe && m->streaming;
+                const bool rp_gu_pf = m->has_repack_moe && (m->streaming || l.gate_up.t->type == GGUF_TYPE_TQ1_5 || (!no_pf_rp && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS));
+                const bool rp_dn_pf = m->has_repack_moe && (m->streaming || l.down.t->type == GGUF_TYPE_TQ1_5);
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
                 const bool has_dn_lora = s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank;
                 const bool ane_moe_here = use_ane_moe && s->ane_moe && !s->ane_moe->failed.load(std::memory_order_acquire) &&
@@ -8638,6 +8819,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 } else {
                 if (has_gu_lora)
                     E.lora_moe_gu(s->lora, s->lora_scale, i, s->p_y, ffn_off, S4, s->p_lora_mid, s->p_lora_gu, 0, nil, l.router_bias, s->p_ids, 0, true, L);
+                if (l.gate_up.t->type == GGUF_TYPE_TQ1_5) {
+                    uint32_t st_y = S4;
+                    E.use(@"fwht128_rows");
+                    E.b(s->p_y, 0, ffn_off); E.p(st_y, 1);
+                    E.tgs2(18, L, 32);
+                }
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(),
                               streamed ? m->cache_stride_for(i) : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                               B, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
@@ -8650,6 +8837,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                 E.b(has_gu_lora ? s->p_lora_gu : s->p_act, 8);
                 E.tgs_indirect(s->p_args, 0, 128);
+                if (l.down.t->type == GGUF_TYPE_TQ1_5) {
+                    uint32_t st_a = FF;
+                    E.use(@"fwht128_rows");
+                    E.b(s->p_act, 0); E.p(st_a, 1);
+                    E.tgs2(9, 8u * L, 32);
+                }
                 PmoeParams dp{FF, FF, l.down.row_bytes(),
                               streamed ? m->cache_stride_for(i) : (rp_dn_pf ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                               B, streamed ? 1u : 0u};
@@ -8840,7 +9033,7 @@ static std::vector<T *> collect_drafter_backbone_mats(ink_drafter *d) {
     if (d->is_dflash2) {
         mats.push_back(&d->d2_fc);
         mats.push_back(&d->d2_sel_hid);
-        for (int i = 0; i < 5; i++) {
+        for (uint32_t i = 0; i < d->d2_n_layers; i++) {
             D2Layer &l = d->L2[i];
             mats.push_back(&l.attn_conv_proj); mats.push_back(&l.q); mats.push_back(&l.k); mats.push_back(&l.v);
             mats.push_back(&l.out); mats.push_back(&l.ffn_conv_proj);
@@ -8959,10 +9152,11 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
         const uint32_t Q8 = GGUF_TYPE_Q8_0, F32 = GGUF_TYPE_F32, BF = GGUF_TYPE_BF16;
         if (is_d2) {
             d->is_dflash2 = true;
-            if (!bc || bc->v.u != 5 || !bs || bs->v.u != DBLOCK) {
-                snprintf(err, errlen, "unexpected DFlash 2 shape (expected 5 layers, block_size 8)");
+            if (!bc || bc->v.u < 1 || bc->v.u > 5 || !bs || bs->v.u != DBLOCK) {
+                snprintf(err, errlen, "unexpected DFlash 2 shape (expected 1..5 layers, block_size 8)");
                 return fail();
             }
+            d->d2_n_layers = (uint32_t)bc->v.u;
             if (const gguf_kv *mk = gguf_find_kv(&d->f, "tokenizer.ggml.mask_token_id")) d->d2_mask_tok = (uint32_t)mk->v.u;
             if (const gguf_kv *rt = gguf_find_kv(&d->f, "dflash.rope.freq_base")) d->d2_rope_theta = rt->v.f;
             if (const gguf_kv *sc = gguf_find_kv(&d->f, "dflash.final_logit_softcapping")) d->d2_softcap = sc->v.f;
@@ -8995,7 +9189,7 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
                 d->d2_sel_type = (st == GGUF_TYPE_Q4_K) ? 1u : (st == GGUF_TYPE_Q6_K) ? 2u : 0u;
             }
             char n[96];
-            for (int i = 0; i < 5 && ok; i++) {
+            for (uint32_t i = 0; i < d->d2_n_layers && ok; i++) {
                 D2Layer &l = d->L2[i];
                 auto W = [&](T &dst, const char *nm, uint32_t type, uint64_t ne0, uint64_t ne1) {
                     snprintf(n, sizeof n, "blk.%d.%s.weight", i, nm);
@@ -9491,45 +9685,30 @@ static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, cons
                     E.tgs(sl, 192);
                 }
             }
-            // 2) Project K/V for all 5 layers from inp_g (layers 0..2 then 3..4) and store into 5x2048 rings
-            if (fused_kv) {
-                dmm_pre(E, s, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
-                               {&d->L2[1].k, 0, 2048}, {&d->L2[1].v, 0, 3072},
-                               {&d->L2[2].k, 0, 4096}, {&d->L2[2].v, 0, 5120}}, s->d_kvp, 6144, sl);
-                D2KvcParams kp0{{d->L2[0].k_norm.off(), d->L2[1].k_norm.off(), d->L2[2].k_norm.off()},
-                                spos, DRING, 0u, 6144u, d->d2_rope_theta, 0u};
-                E.use(@"d2_kctx_post");
-                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp0, 4);
-                E.tgs3(8, 3, sl, 128);
-
-                dmm_pre(E, s, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
-                               {&d->L2[4].k, 0, 2048}, {&d->L2[4].v, 0, 3072}}, s->d_kvp, 4096, sl);
-                D2KvcParams kp1{{d->L2[3].k_norm.off(), d->L2[4].k_norm.off(), 0ull},
-                                spos, DRING, 3u, 4096u, d->d2_rope_theta, 0u};
-                E.use(@"d2_kctx_post");
-                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp1, 4);
-                E.tgs3(8, 2, sl, 128);
-            } else {
+            // 2) Project K/V for all d2_n_layers (layers 0..2, plus 3..4 when d2_n_layers > 3)
+            const uint32_t nl = d->d2_n_layers;
+            auto run_kv_grp = [&](uint32_t l0, uint32_t cnt) {
+                D2KvcParams kp{{0, 0, 0}, spos, DRING, l0, cnt * 2048u, d->d2_rope_theta, 0u};
+                for (uint32_t li = 0; li < cnt; li++) kp.knorm_off[li] = d->L2[l0 + li].k_norm.off();
                 id<MTLBuffer> xg[3] = {s->d_ctx, nil, nil};
                 const size_t xgo[3] = {inp_g_off, 0, 0};
                 const uint32_t xgts[3] = {H, H, H};
-                dmm(E, s, {{&d->L2[0].k, 0, 0}, {&d->L2[0].v, 0, 1024},
-                              {&d->L2[1].k, 0, 2048}, {&d->L2[1].v, 0, 3072},
-                              {&d->L2[2].k, 0, 4096}, {&d->L2[2].v, 0, 5120}}, xg, xgo, xgts, s->d_kvp, 6144, sl);
-                D2KvcParams kp0{{d->L2[0].k_norm.off(), d->L2[1].k_norm.off(), d->L2[2].k_norm.off()},
-                                spos, DRING, 0u, 6144u, d->d2_rope_theta, 0u};
+                if (cnt == 3u) {
+                    if (fused_kv) dmm_pre(E, s, {{&d->L2[l0].k, 0, 0}, {&d->L2[l0].v, 0, 1024}, {&d->L2[l0+1].k, 0, 2048}, {&d->L2[l0+1].v, 0, 3072}, {&d->L2[l0+2].k, 0, 4096}, {&d->L2[l0+2].v, 0, 5120}}, s->d_kvp, 6144, sl);
+                    else          dmm(E, s,     {{&d->L2[l0].k, 0, 0}, {&d->L2[l0].v, 0, 1024}, {&d->L2[l0+1].k, 0, 2048}, {&d->L2[l0+1].v, 0, 3072}, {&d->L2[l0+2].k, 0, 4096}, {&d->L2[l0+2].v, 0, 5120}}, xg, xgo, xgts, s->d_kvp, 6144, sl);
+                } else if (cnt == 2u) {
+                    if (fused_kv) dmm_pre(E, s, {{&d->L2[l0].k, 0, 0}, {&d->L2[l0].v, 0, 1024}, {&d->L2[l0+1].k, 0, 2048}, {&d->L2[l0+1].v, 0, 3072}}, s->d_kvp, 4096, sl);
+                    else          dmm(E, s,     {{&d->L2[l0].k, 0, 0}, {&d->L2[l0].v, 0, 1024}, {&d->L2[l0+1].k, 0, 2048}, {&d->L2[l0+1].v, 0, 3072}}, xg, xgo, xgts, s->d_kvp, 4096, sl);
+                } else {
+                    if (fused_kv) dmm_pre(E, s, {{&d->L2[l0].k, 0, 0}, {&d->L2[l0].v, 0, 1024}}, s->d_kvp, 2048, sl);
+                    else          dmm(E, s,     {{&d->L2[l0].k, 0, 0}, {&d->L2[l0].v, 0, 1024}}, xg, xgo, xgts, s->d_kvp, 2048, sl);
+                }
                 E.use(@"d2_kctx_post");
-                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp0, 4);
-                E.tgs3(8, 3, sl, 128);
-
-                dmm(E, s, {{&d->L2[3].k, 0, 0}, {&d->L2[3].v, 0, 1024},
-                              {&d->L2[4].k, 0, 2048}, {&d->L2[4].v, 0, 3072}}, xg, xgo, xgts, s->d_kvp, 4096, sl);
-                D2KvcParams kp1{{d->L2[3].k_norm.off(), d->L2[4].k_norm.off(), 0ull},
-                                spos, DRING, 3u, 4096u, d->d2_rope_theta, 0u};
-                E.use(@"d2_kctx_post");
-                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp1, 4);
-                E.tgs3(8, 2, sl, 128);
-            }
+                E.b(s->d_kvp, 0); E.b(s->d_K, 1); E.b(s->d_V, 2); E.buf(d->w, 0, 3); E.p(kp, 4);
+                E.tgs3(8, cnt, sl, 128);
+            };
+            run_kv_grp(0u, std::min<uint32_t>(nl, 3u));
+            if (nl > 3u) run_kv_grp(3u, nl - 3u);
         }
         return;
     }
@@ -9596,7 +9775,7 @@ static bool encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
         E.b(s->d_h, 0); E.b(s->d_a, 1); DW(d->L2[0].attn_norm, 2); E.b(s->d_xh, 3); E.b(s->d_xs, 4);
         E.tgs(DBLOCK, 256);
 
-        for (uint32_t li = 0; li < 5; li++) {
+        for (uint32_t li = 0; li < d->d2_n_layers; li++) {
             const D2Layer &l = d->L2[li];
             // Attention block: conv_proj -> conv0_xh -> qkv -> qk_post -> attn_xh -> out -> conv1_norm_xh(ffn_norm)
             dmm_pre(E, s, {{&l.attn_conv_proj, 0, 0}}, s->d_d2_dyn, 576, DBLOCK);
@@ -9648,7 +9827,7 @@ static bool encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
             E.tgs2(6912u / 256u, DBLOCK, 256);
             dmm_pre(E, s, {{&l.down, 0, 0}}, s->d_y, H, DBLOCK);
             {
-                const bool last_l = (li == 4u);
+                const bool last_l = (li + 1u == d->d2_n_layers);
                 D2ConvNormParams cnp{l.ffn_conv_base.off(),
                                      last_l ? d->out_norm.off() : d->L2[li + 1u].attn_norm.off(),
                                      DBLOCK, last_l ? 1u : 0u};
@@ -9660,7 +9839,7 @@ static bool encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
         }
         dmm_pre(E, s, {{&d->d2_sel_hid, 0, 0}}, s->d_d2_gate, 256, (uint32_t)n);
     } else {
-        for (uint32_t li = 0; li < 5; li++) {
+        for (uint32_t li = 0; li < d->d2_n_layers; li++) {
             const D2Layer &l = d->L2[li];
             // Attention block: norm -> conv_proj -> conv(side 0) -> qkv -> qk_post -> attn -> out -> conv(side 1) -> add
             norm(s->d_h, s->d_a, l.attn_norm);
@@ -10518,9 +10697,10 @@ ink_checkpoint *ink_session_checkpoint(ink_session *s, char *err, size_t errlen)
             const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
             const size_t copy_bytes = (size_t)cp->d_slide_slots * d_row_bytes;
             if (cp->d_is_dflash2) {
-                cp->d_slide_K = pbuf(m, (size_t)5u * cp->d_slide_slots * DKV_SLOT_FLOATS);
-                cp->d_slide_V = pbuf(m, (size_t)5u * cp->d_slide_slots * DKV_SLOT_FLOATS);
-                for (size_t li = 0; li < 5u; li++) {
+                const size_t dnl = s->dr ? (size_t)s->dr->d2_n_layers : 5u;
+                cp->d_slide_K = pbuf(m, dnl * cp->d_slide_slots * DKV_SLOT_FLOATS);
+                cp->d_slide_V = pbuf(m, dnl * cp->d_slide_slots * DKV_SLOT_FLOATS);
+                for (size_t li = 0; li < dnl; li++) {
                     const size_t src_off = li * (size_t)DRING * d_row_bytes;
                     const size_t dst_off = li * copy_bytes;
                     [blit copyFromBuffer:s->d_K sourceOffset:src_off toBuffer:cp->d_slide_K destinationOffset:dst_off size:copy_bytes];
@@ -10620,7 +10800,8 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
             const size_t d_row_bytes = DKV_SLOT_FLOATS * 4u;
             const size_t copy_bytes = (size_t)cp->d_slide_slots * d_row_bytes;
             if (cp->d_is_dflash2) {
-                for (size_t li = 0; li < 5u; li++) {
+                const size_t dnl = s->dr ? (size_t)s->dr->d2_n_layers : 5u;
+                for (size_t li = 0; li < dnl; li++) {
                     const size_t src_off = li * copy_bytes;
                     const size_t dst_off = li * (size_t)DRING * d_row_bytes;
                     [blit copyFromBuffer:cp->d_slide_K sourceOffset:src_off toBuffer:s->d_K destinationOffset:dst_off size:copy_bytes];
@@ -10719,7 +10900,7 @@ int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, in
         hdr.off_drafter = cur;
         if (has_dr) {
             if (s->dr->is_dflash2) {
-                const uint64_t d_one_bytes = 5ull * (uint64_t)d_slide * d_row_bytes;
+                const uint64_t d_one_bytes = (uint64_t)s->dr->d2_n_layers * (uint64_t)d_slide * d_row_bytes;
                 cur += align_up(2ull * d_one_bytes, INKX_ALIGN);
             } else {
                 const uint64_t d_one_bytes = (2ull * d_slide + (uint64_t)s->pos) * d_row_bytes;
@@ -10812,7 +10993,7 @@ int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, in
                 const uint64_t d_slide_bytes = (uint64_t)d_slide * d_row_bytes;
                 for (int is_v = 0; is_v < 2; is_v++) {
                     id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
-                    for (uint64_t li = 0; li < 5ull; li++) {
+                    for (uint64_t li = 0; li < (uint64_t)s->dr->d2_n_layers; li++) {
                         if (!dump_slice(b, li * (uint64_t)DRING * d_row_bytes, d_slide_bytes, foff)) return fail("failed writing DFlash 2 KV");
                         foff += d_slide_bytes;
                     }
@@ -11005,7 +11186,7 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
                 foff = hdr.off_drafter;
                 for (int is_v = 0; is_v < 2; is_v++) {
                     id<MTLBuffer> b = is_v ? s->d_V : s->d_K;
-                    for (uint64_t li = 0; li < 5ull; li++) {
+                    for (uint64_t li = 0; li < (uint64_t)s->dr->d2_n_layers; li++) {
                         if (!enqueue_io(b, li * (uint64_t)DRING * d_row_bytes, d_slide_bytes, foff)) return -1;
                         foff += d_slide_bytes;
                     }

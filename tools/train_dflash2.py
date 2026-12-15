@@ -194,32 +194,95 @@ def load_gguf_tensor(f, data_off: int, info: Tuple[Tuple[int, ...], int, int], m
     return arr.reshape(shape)
 
 
-def export_dflash2_gguf(base_gguf_path: str, out_gguf_path: str, weights: Dict[str, np.ndarray]):
-    """Clone header from base Q8_0 DFlash 2 GGUF and write updated F32/Q8_0 tensors at exact offsets."""
-    data_off, tensors = parse_gguf_header(base_gguf_path)
-    with open(base_gguf_path, "rb") as fb:
-        header_bytes = fb.read(data_off)
-    # Compute total file size
-    max_end = data_off
-    for name, (dims, ttype, rel_off) in tensors.items():
+def export_dflash2_gguf(base_gguf_path: str, out_gguf_path: str, weights: Dict[str, np.ndarray], num_layers: int = N_LAYERS):
+    """Clone header from base Q8_0 DFlash 2 GGUF (updating block_count if slimmed) and write F32/Q8_0 tensors."""
+    if num_layers == N_LAYERS:
+        data_off, tensors = parse_gguf_header(base_gguf_path)
+        with open(base_gguf_path, "rb") as fb:
+            header_bytes = fb.read(data_off)
+        max_end = data_off
+        for name, (dims, ttype, rel_off) in tensors.items():
+            nelem = int(np.prod(dims))
+            nbytes = nelem * 4 if ttype == 0 else (nelem // 32) * 34
+            max_end = max(max_end, data_off + rel_off + nbytes)
+        tmp_path = out_gguf_path + ".tmp"
+        with open(tmp_path, "wb") as fo:
+            fo.write(header_bytes)
+            if max_end > len(header_bytes):
+                fo.seek(max_end - 1)
+                fo.write(b"\x00")
+            for name, (dims, ttype, rel_off) in tensors.items():
+                arr = weights[name]
+                fo.seek(data_off + rel_off)
+                if ttype == 0:
+                    fo.write(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+                elif ttype == 8:
+                    fo.write(quantize_q8_0(arr))
+                else:
+                    raise ValueError(f"Base GGUF tensor {name} has type {ttype}; expected F32(0) or Q8_0(8)")
+        os.replace(tmp_path, out_gguf_path)
+        return
+
+    # Slimmed GGUF writer (e.g. 3-layer Neo drafter): copy all KVs updating dflash.block_count, keep only present tensors
+    with open(base_gguf_path, "rb") as f:
+        magic, ver, n_t, n_kv = struct.unpack("<4sIQQ", f.read(24))
+        assert magic == b"GGUF"
+        align = 32
+        raw_kvs = []
+        for _ in range(n_kv):
+            k = _gguf_read_str(f)
+            vt = struct.unpack("<I", f.read(4))[0]
+            p0 = f.tell()
+            _gguf_skip_val(f, vt)
+            p1 = f.tell()
+            f.seek(p0)
+            vb = f.read(p1 - p0)
+            if k == "general.alignment" and vt == 4:
+                align = struct.unpack("<I", vb)[0]
+            if k == "dflash.block_count" and vt == 4:
+                vb = struct.pack("<I", num_layers)
+            raw_kvs.append((k, vt, vb))
+        kept = []
+        for _ in range(n_t):
+            name = _gguf_read_str(f)
+            nd = struct.unpack("<I", f.read(4))[0]
+            dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+            ttype, _ = struct.unpack("<IQ", f.read(12))
+            if name in weights:
+                kept.append((name, dims, ttype))
+
+    def pstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    out_t = []
+    cur = 0
+    for name, dims, ttype in kept:
         nelem = int(np.prod(dims))
         nbytes = nelem * 4 if ttype == 0 else (nelem // 32) * 34
-        max_end = max(max_end, data_off + rel_off + nbytes)
+        cur = (cur + align - 1) // align * align
+        out_t.append((name, dims, ttype, cur, nbytes))
+        cur += nbytes
+
+    hdr = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(out_t), len(raw_kvs)))
+    for k, vt, vb in raw_kvs:
+        hdr += pstr(k) + struct.pack("<I", vt) + vb
+    for name, dims, ttype, rel_off, _ in out_t:
+        hdr += pstr(name) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", ttype, rel_off)
+    doff = (len(hdr) + align - 1) // align * align
+    hdr += b"\x00" * (doff - len(hdr))
+
     tmp_path = out_gguf_path + ".tmp"
     with open(tmp_path, "wb") as fo:
-        fo.write(header_bytes)
-        if max_end > len(header_bytes):
-            fo.seek(max_end - 1)
-            fo.write(b"\x00")
-        for name, (dims, ttype, rel_off) in tensors.items():
+        fo.write(hdr)
+        for name, dims, ttype, rel_off, nbytes in out_t:
+            pad = (doff + rel_off) - fo.tell()
+            if pad > 0:
+                fo.write(b"\x00" * pad)
             arr = weights[name]
-            fo.seek(data_off + rel_off)
-            if ttype == 0:
-                fo.write(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
-            elif ttype == 8:
-                fo.write(quantize_q8_0(arr))
-            else:
-                raise ValueError(f"Base GGUF tensor {name} has type {ttype}; expected F32(0) or Q8_0(8)")
+            raw = np.ascontiguousarray(arr, dtype=np.float32).tobytes() if ttype == 0 else quantize_q8_0(arr)
+            assert len(raw) == nbytes
+            fo.write(raw)
     os.replace(tmp_path, out_gguf_path)
 
 
@@ -404,8 +467,9 @@ class DFlash2Layer(nn.Module):
 
 
 class DFlash2Model(nn.Module):
-    def __init__(self):
+    def __init__(self, num_layers: int = N_LAYERS):
         super().__init__()
+        self.num_layers = num_layers
         self.tok_norm = mx.ones((H,), dtype=mx.float32)
         self.out_norm = mx.ones((H,), dtype=mx.float32)
         self.fc = QLinear(4 * H, H)
@@ -413,7 +477,7 @@ class DFlash2Model(nn.Module):
         self.sel_hid = QLinear(H, SEL_RANK)
         self.sel_prev = mx.zeros((VOCAB_REAL, SEL_RANK), dtype=mx.bfloat16)
         self.sel_next = mx.zeros((VOCAB_REAL, SEL_RANK), dtype=mx.bfloat16)
-        self.layers = [DFlash2Layer() for _ in range(N_LAYERS)]
+        self.layers = [DFlash2Layer() for _ in range(num_layers)]
 
     def forward_blocks(
         self,
@@ -442,7 +506,7 @@ class DFlash2Model(nn.Module):
         gate = self.sel_hid(hid, qat_q4)                  # [B, 7, 256]
         return hid, gate
 
-    def load_from_gguf(self, path: str, train_selector: bool = False):
+    def load_from_gguf(self, path: str, train_selector: bool = False, src_layer_indices: Optional[List[int]] = None):
         data_off, tensors = parse_gguf_header(path)
         with open(path, "rb") as f:
             def ld(name, dtype=mx.float32, max_rows=None):
@@ -456,8 +520,9 @@ class DFlash2Model(nn.Module):
             self.sel_hid.weight = ld("selector_hidden.weight")
             self.sel_prev = ld("selector_predecessor.weight", sel_dt, max_rows=VOCAB_REAL)
             self.sel_next = ld("selector_successor.weight", sel_dt, max_rows=VOCAB_REAL)
+            src_ids = src_layer_indices if src_layer_indices is not None else list(range(len(self.layers)))
             for i, l in enumerate(self.layers):
-                p = f"blk.{i}"
+                p = f"blk.{src_ids[i]}"
                 l.attn_norm = ld(f"{p}.attn_norm.weight", mx.float32)
                 l.attn_conv_base = ld(f"{p}.attn_conv_base", mx.float32)
                 l.attn_conv_proj.weight = ld(f"{p}.attn_conv_proj.weight")
@@ -769,6 +834,7 @@ def main():
     ap.add_argument("--mode", choices=["full", "adapters"], default="full", help="full: fc+5 layers+sel_hid+norms; adapters: fc+enc_norm+sel_hid+out_norm")
     ap.add_argument("--train-selector", action="store_true", help="Also train sparse 200K selector codebooks")
     ap.add_argument("--qat", choices=["none", "q4"], default="none", help="Straight-through QAT on backbone")
+    ap.add_argument("--num-layers", type=int, default=N_LAYERS, help="Student DFlash 2 layer count (e.g. 3 for compact Neo drafter)")
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--min-pos", type=int, default=24, help="Minimum anchor position (skip system/prompt header)")
     ap.add_argument("--use-argmax", action="store_true", help="Use target prefill argmax instead of sequence tokens (for off-policy corpora)")
@@ -780,10 +846,11 @@ def main():
     mx.random.seed(args.seed)
 
     embd_table, lm_head = load_target_embd_and_lmhead(args.target)
-    model = DFlash2Model()
+    model = DFlash2Model(num_layers=args.num_layers)
     t0 = time.time()
-    model.load_from_gguf(args.drafter, train_selector=args.train_selector)
-    print(f"Loaded DFlash 2 drafter from {args.drafter} in {time.time() - t0:.2f}s", flush=True)
+    src_ids = [0, 2, 4] if args.num_layers == 3 else list(range(args.num_layers))
+    model.load_from_gguf(args.drafter, train_selector=args.train_selector, src_layer_indices=src_ids)
+    print(f"Loaded {args.num_layers}-layer DFlash 2 drafter from {args.drafter} (init layers {src_ids}) in {time.time() - t0:.2f}s", flush=True)
 
     train_seqs = load_taps_file(args.train_taps)
     val_seqs = load_taps_file(args.val_taps) if args.val_taps else train_seqs[:max(1, len(train_seqs) // 10)]
@@ -920,8 +987,8 @@ def main():
                 print(f"  -> New best VAL: {best_tpp:.3f} tok/pass!", flush=True)
 
     final_w = best_weights if best_weights is not None else model.to_gguf_dict()
-    print(f"Exporting Q8_0 GGUF -> {args.out} (best val={best_tpp:.3f} tok/pass)...", flush=True)
-    export_dflash2_gguf(args.drafter, args.out, final_w)
+    print(f"Exporting {args.num_layers}-layer Q8_0 GGUF -> {args.out} (best val={best_tpp:.3f} tok/pass)...", flush=True)
+    export_dflash2_gguf(args.drafter, args.out, final_w, num_layers=args.num_layers)
     print(f"Done! Wrote {args.out} ({os.path.getsize(args.out) / (1024*1024):.1f} MiB)", flush=True)
 
 
