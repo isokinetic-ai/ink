@@ -517,6 +517,10 @@ struct ink_model {
     id<MTLBuffer> dense_repack_buf = nil;
     id<MTLBuffer> pinned_moe_buf = nil;  // pinned MoE experts in streaming mode (separate from weights to stay <= maxBufferLength)
     id<MTLBuffer> lm_q2_buf = nil;      // optional 2-bit/blk32 lm_head shortlist screen (138 MiB, lazy-built for greedy)
+    id<MTLBuffer> lm_head_buf = nil;    // optional clean mmap slice of lm_head only (compact mmap resident mode)
+    void *lm_head_mmap = nullptr;
+    size_t lm_head_mmap_len = 0;
+    id<MTLBuffer> lm_buf() const { return lm_head_buf ? lm_head_buf : weights; }
     int embd_fd = -1;                   // cached-I/O fd for on-demand token_embd & lm_head candidate streaming
     int lm_nocache_fd = -1;             // F_NOCACHE fd for chunked full lm_head streaming (eval / stochastic)
     bool stream_embd = false;           // true: token_embd omitted from weights and staged per pass
@@ -968,6 +972,10 @@ static NSString *k_down_b(uint32_t type, bool rp = false) {
 static uint32_t k_down_b_y(uint32_t type, bool rp, uint32_t h) {
     return (rp && (type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_IQ4_NL || type == GGUF_TYPE_TQ1_5)) ? (h / 64) : (h / 8);
 }
+static uint32_t k_down_b_thr(uint32_t type, bool rp) {
+    (void)type; (void)rp;
+    return 128u;
+}
 static NSString *k_down_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
         if (type == GGUF_TYPE_TQ1_5) return pf_gemm(m, @"pf_down_tq15_rp");
@@ -1027,6 +1035,7 @@ static void init_mtl4(ink_model *m) {
         if (m->repack_buf) [rset addAllocation:m->repack_buf];
         if (m->pinned_moe_buf) [rset addAllocation:m->pinned_moe_buf];
         if (m->lm_q2_buf) [rset addAllocation:m->lm_q2_buf];
+        if (m->lm_head_buf) [rset addAllocation:m->lm_head_buf];
         if (m->cache_buf) [rset addAllocation:m->cache_buf];
         if (m->cache_buf_lg) [rset addAllocation:m->cache_buf_lg];
         if (m->gpu_slot_of) [rset addAllocation:m->gpu_slot_of];
@@ -2026,6 +2035,92 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
                 uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
                 if (!repack_dense_in_memory(m, wfmt, err, errlen)) { ink_model_close(m); return nullptr; }
             }
+            // Compact mmap-resident mode: when a sidecar already supplies all repacked dense + MoE weights,
+            // drop the dead multi-GB raw GGUF Metal mapping (keeping only ~63 MiB of norms/convs/routers in
+            // m->weights, a clean page-aligned mmap slice of Q6_K lm_head for zero-stall GPU shortlist, and
+            // streaming token_embd from fd). Cuts Neo-2GB Metal working set from 4.78 GB -> ~2.1 GiB,
+            // keeping Metal 4 active and leaving ample headroom for DFlash2-QAT on 8 GB Macs.
+            const uint64_t ws = (uint64_t)m->dev.recommendedMaxWorkingSetSize;
+            const bool want_compact = m->has_repack_moe && m->has_repack_dense && !getenv("INK_NO_COMPACT_GGUF") &&
+                (m->is_pruned || (ws > 0 && (ws <= (6144ull << 20) || (m->f.size + m->repack_size) > ws * 6 / 10)));
+            if (want_compact) {
+                const bool use_stream_embd = (getenv("INK_NO_STREAM_EMBD") == nullptr);
+                const bool ok_lm_stream = (m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0) &&
+                                          ((size_t)m->lm_head.rows() % 4 == 0) && ((size_t)m->lm_head.cols() % 256 == 0);
+                // Prefer a clean page-aligned mmap slice of lm_head (~380 MB Q6_K, 0 dirty RAM, 0.08 ms GPU cand)
+                // over CPU pread streaming unless INK_STREAM_LM=1 is explicitly requested.
+                bool mapped_lm_slice = false;
+                if (m->lm_head.t->type == GGUF_TYPE_Q6_K && !getenv("INK_STREAM_LM")) {
+                    size_t lm_p0 = (size_t)m->lm_head.file_off() & ~(page - 1);
+                    size_t lm_delta = (size_t)m->lm_head.file_off() - lm_p0;
+                    size_t lm_mlen = (lm_delta + (size_t)m->lm_head.t->size + page - 1) / page * page;
+                    void *lbase = mmap(nullptr, lm_mlen, PROT_READ, MAP_PRIVATE, m->f.fd, (off_t)lm_p0);
+                    if (lbase != MAP_FAILED) {
+                        id<MTLBuffer> lbuf = [m->dev newBufferWithBytesNoCopy:lbase length:lm_mlen
+                                                                      options:MTLResourceStorageModeShared deallocator:nil];
+                        if (lbuf) {
+                            m->lm_head_mmap = lbase;
+                            m->lm_head_mmap_len = lm_mlen;
+                            m->lm_head_buf = lbuf;
+                            m->lm_head.res_off = lm_delta;
+                            mapped_lm_slice = true;
+                        } else {
+                            munmap(lbase, lm_mlen);
+                        }
+                    }
+                }
+                const bool use_stream_lm = !mapped_lm_slice && ok_lm_stream && !getenv("INK_NO_STREAM_LM") && !getenv("INK_NO_LM_SHORTLIST");
+                if (use_stream_embd || use_stream_lm) {
+                    m->embd_fd = open(path, O_RDONLY);
+                    if (m->embd_fd >= 0) {
+                        if (use_stream_embd) {
+                            m->stream_embd = true;
+                            m->embd_file_off = m->embd.file_off();
+                            m->embd_row_bytes = m->embd.row_bytes();
+                        }
+                        if (use_stream_lm) {
+                            m->stream_lm_head = true;
+                            m->lm_head_file_off = m->lm_head.file_off();
+                            m->lm_head_row_bytes = m->lm_head.row_bytes();
+                            m->lm_nocache_fd = open(path, O_RDONLY);
+                            if (m->lm_nocache_fd >= 0) fcntl(m->lm_nocache_fd, F_NOCACHE, 1);
+                        }
+                    }
+                }
+                std::vector<T *> res;
+                collect_dense_tensors(m, res, m->stream_embd, /*skip_repack_dense=*/true, m->stream_lm_head || mapped_lm_slice);
+                uint64_t cur_off = 0;
+                for (T *tp : res) {
+                    cur_off = align_up(cur_off, 64);
+                    tp->res_off = cur_off;
+                    cur_off += tp->t->size;
+                }
+                uint64_t w_bytes = align_up(cur_off, 4096);
+                id<MTLBuffer> cw = [m->dev newBufferWithLength:(NSUInteger)w_bytes options:MTLResourceStorageModeShared];
+                if (cw) {
+                    uint8_t *dst = (uint8_t *)cw.contents;
+                    for (T *tp : res) memcpy(dst + tp->res_off, m->f.base + tp->t->offset, (size_t)tp->t->size);
+                    if (m->stream_lm_head) {
+                        build_lm_q2_from_fd(m, m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd, m->lm_head_file_off);
+                    }
+                    m->weights = cw;
+                    m->resident_bytes = w_bytes + m->repack_size +
+                        (m->dense_in_ram && m->dense_repack_buf ? (uint64_t)m->dense_repack_buf.length : 0ull) +
+                        (m->lm_head_buf ? (uint64_t)m->lm_head_buf.length : 0ull) +
+                        (m->lm_q2_buf ? (uint64_t)m->lm_q2_buf.length : 0ull);
+                    if (m->f.base) { munmap((void *)m->f.base, m->f.size); m->f.base = nullptr; }
+                    if (m->f.fd > 0) { close(m->f.fd); m->f.fd = -1; }
+                } else {
+                    for (T *tp : res) tp->res_off = tp->t->offset;
+                    m->lm_head.res_off = m->lm_head.t->offset;
+                    m->lm_head_buf = nil;
+                    if (m->lm_head_mmap) { munmap(m->lm_head_mmap, m->lm_head_mmap_len); m->lm_head_mmap = nullptr; }
+                    m->stream_embd = false;
+                    m->stream_lm_head = false;
+                    if (m->embd_fd >= 0) { close(m->embd_fd); m->embd_fd = -1; }
+                    if (m->lm_nocache_fd >= 0) { close(m->lm_nocache_fd); m->lm_nocache_fd = -1; }
+                }
+            }
         }
         if (m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5 && !m->has_repack_moe) {
             snprintf(err, errlen, "TQ1_5 model requires a packed .inkx sidecar (run: ink-tool pack %s --dense q3)", path);
@@ -2106,6 +2201,8 @@ void ink_model_close(ink_model *m) {
     m->repack_buf = nil;
     m->pinned_moe_buf = nil;
     m->lm_q2_buf = nil;
+    m->lm_head_buf = nil;
+    if (m->lm_head_mmap) { munmap(m->lm_head_mmap, m->lm_head_mmap_len); m->lm_head_mmap = nullptr; }
     m->router_bias_buf = nil;
     if (m->embd_fd >= 0) { close(m->embd_fd); m->embd_fd = -1; }
     if (m->lm_nocache_fd >= 0) { close(m->lm_nocache_fd); m->lm_nocache_fd = -1; }
@@ -2182,7 +2279,10 @@ size_t ink_memory_report(const ink_model *m, char *out, size_t outlen) {
             snprintf(rptag, sizeof rptag, ", inkx2 + in-ram dense=%s", dense_fmt_name(m->repack_dense_fmt));
         else if (m && m->has_repack_dense)
             snprintf(rptag, sizeof rptag, ", in-ram dense=%s", dense_fmt_name(m->repack_dense_fmt));
-        n = snprintf(out, outlen, "memory: %.2f GiB phys_footprint (full mmap resident%s)\n", phys_gb, rptag);
+        n = snprintf(out, outlen, "memory: %.2f GiB phys_footprint (%s mmap resident%s%s%s)\n",
+                     phys_gb, (m && !m->f.base) ? "compact" : "full", rptag,
+                     (m && m->stream_embd) ? ", embd=streamed" : "",
+                     (m && m->stream_lm_head) ? ", lm=streamed" : (m && m->lm_head_buf) ? ", lm=mmap" : "");
     }
     return n > 0 ? (size_t)n : 0;
 }
@@ -3739,7 +3839,8 @@ static void refresh_res4(ink_session *s) {
 
 static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, char *err, size_t errlen) {
     ink_model *m = s->m;
-    const uint32_t align_step = m->streaming ? 512u : 1024u;
+    const bool tight_mem = m->streaming || m->stream_lm_head || m->lm_head_buf != nil;
+    const uint32_t align_step = tight_mem ? 512u : 1024u;
     const uint32_t max_cap = (uint32_t)align_up((uint64_t)s->max_ctx, align_step);
     const bool need_kv = needed_end > s->kv_cap;
     const bool need_d = s->dr != nullptr && (s->dr->is_dflash2 ? (!s->d_K || !s->d_V) : (needed_end + DBLOCK + MAXB > s->d_slots));
@@ -3765,7 +3866,7 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
         };
 
         if (need_kv) {
-            const uint32_t init_cap = m->streaming ? 512u : 4096u;
+            const uint32_t init_cap = tight_mem ? 512u : 4096u;
             uint32_t target = s->kv_cap == 0
                 ? std::max<uint32_t>(std::min<uint32_t>((uint32_t)s->max_ctx, init_cap), needed_end)
                 : std::max<uint32_t>(s->kv_cap * 2u, needed_end);
@@ -3872,7 +3973,8 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     ink_session *s = new ink_session();
     s->m = m;
     s->max_ctx = max_ctx;
-    s->kv_fmt = select_kv_fmt(m->streaming && max_ctx >= 512);
+    const bool tight_mem = m->streaming || m->stream_lm_head || m->lm_head_buf != nil;
+    s->kv_fmt = select_kv_fmt(tight_mem && max_ctx >= 512);
     if (const char *sp = getenv("INK_KV_SPARSE")) {
         int k = atoi(sp);
         if (k > 0) s->kv_sparse_k = (uint32_t)std::min(k, 200);
@@ -3939,7 +4041,7 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
         s->lm_x_shared = buf(m, (size_t)MAXB * H);
         if (!s->lm_cand_buf || !s->lm_x_shared) { snprintf(err, errlen, "cannot allocate streamed lm_head buffers"); delete s; return nullptr; }
     }
-    if (!ensure_kv_cap(s, (uint32_t)std::min(max_ctx, m->streaming ? 512 : 4096), 1u, err, errlen)) { delete s; return nullptr; }
+    if (!ensure_kv_cap(s, (uint32_t)std::min(max_ctx, tight_mem ? 512 : 4096), 1u, err, errlen)) { delete s; return nullptr; }
     refresh_res4(s);
     return s;
 }
@@ -4313,7 +4415,7 @@ struct Enc {
             pr.ep = ep;
             uint32_t nparts = (pr.total_rows / 4 + 3) / 4;
             use(@"lm_head_q6_K");
-            buf(m->weights, 0, 0);
+            buf(m->lm_buf(), 0, 0);
             b(x, 1, xoff); b(logits, 2); b(part, 3); p(pr, 4);
             tgs(nparts, 128);
             return nparts;
@@ -4359,7 +4461,7 @@ struct Enc {
         pr.seg[0] = Seg{0, rows, 0, 0, m->lm_head.off()};
         pr.cols = cols; pr.total_rows = rows; pr.row_bytes = m->lm_head.row_bytes(); pr.ep = 4u;
         use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"lm_head_q6_K_cand" : @"lm_head_q8_0_cand");
-        buf(m->weights, 0, 0); b(x, 1, xoff); buf(scratch, META_OFF, 2); buf(scratch, CAND_OFF, 3);
+        buf(m->lm_buf(), 0, 0); b(x, 1, xoff); buf(scratch, META_OFF, 2); buf(scratch, CAND_OFF, 3);
         buf(scratch, CPART_OFF, 4); p(pr, 5);
         tgs_indirect(scratch, META_OFF + 12u, 128);
         use(@"lm_argmax_cand");
@@ -4373,7 +4475,7 @@ struct Enc {
         static const bool no_q2_tc = getenv("INK_NO_Q2_TC") != nullptr;
         const uint32_t rows = (uint32_t)m->lm_head.rows();
         const uint32_t cols = (uint32_t)m->lm_head.cols();
-        const bool use_tc = !no_q2_tc && (m->has_neural_accel ? (L >= 4) : (L >= 8));
+        const bool use_tc = !no_q2_tc && (L >= 4);
         uint32_t sp[4] = {rows, cols, L, xts};
         uint32_t nparts;
         if (use_tc) {
@@ -4427,7 +4529,7 @@ struct Enc {
         for (uint32_t t = 0; t < L; t++) {
             size_t soff = (size_t)t * 32768u;
             use(ck);
-            buf(m->weights, 0, 0); b(x, 1, (size_t)t * xts); buf(scratch, soff, 2); buf(scratch, soff + 64u, 3);
+            buf(m->lm_buf(), 0, 0); b(x, 1, (size_t)t * xts); buf(scratch, soff, 2); buf(scratch, soff + 64u, 3);
             buf(scratch, soff + 16384u, 4); p(pr, 5);
             tgs_indirect(scratch, soff + 12u, 128, false);
         }
@@ -4836,7 +4938,7 @@ static void ensure_lm_q2(ink_model *m) {
     const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
     id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
     if (!b) return;
-    quantize_lm_q2_rows((Q2LmStep4Host *)b.contents, (const uint8_t *)m->weights.contents + m->lm_head.off(),
+    quantize_lm_q2_rows((Q2LmStep4Host *)b.contents, (const uint8_t *)m->lm_buf().contents + m->lm_head.off(),
                         0, rows, cols, m->lm_head.row_bytes(), is_q6);
     m->lm_q2_buf = b;
     if (@available(macOS 26.0, *)) {
@@ -5763,7 +5865,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                         HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                         HE.b(s->spec_hit_active, 6);
                         HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                        HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), 128);
+                        HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
                         [HE.e endEncoding];
                         [hit_cb commit];
                         inflight_cbs.push_back(hit_cb);
@@ -5797,7 +5899,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
                     if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                     else E.bytes(slot_map, sizeof slot_map, 7);
-                    E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), 128);
+                    E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
                     E.use(@"moe_combine_1");
                     E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->resid, 5);
                     E.buf(m->weights, 0, 6);
@@ -5872,11 +5974,31 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     E.b(s->act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
                     if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 6);
                     else E.bytes(slot_map, sizeof slot_map, 6);
-                    E.tgs(H / 8, 128);
+                    const bool dn_wide = rp_moe && (l.down.t->type == GGUF_TYPE_TQ1_5);
+                if (dn_wide) E.tgs(H / 32, 256);
+                else E.tgs(H / 8, 128);
                     E.use(@"moe_combine_1_r");
                     E.b(s->b_z, 0); E.b(s->router, 1); E.w(l.router_bias, 2); E.b(s->hb[nh], 3);
                     E.p(dp, 4); E.b(cs, 5, s_f); E.b(s->resid, 6); E.buf(m->weights, 0, 7);
                     E.tgs((H + 127u) / 128u, 128);
+                } else if (rp_moe && l.down.t->type == GGUF_TYPE_TQ1_5) {
+                    MoeParams dp{FF, FF, l.down.row_bytes(),
+                                 streamed ? m->cache_stride_for(i) : l.rp_exp_stride,
+                                 l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
+                    E.use(@"moe_down_tq15_rp_z");
+                    if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                    else E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+                    E.b(s->act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
+                    if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 6);
+                    else if (streamed) E.bytes(slot_map, sizeof slot_map, 6);
+                    else E.p(dummy_slot, 6);
+                    E.tgs2(TOP_K, H / 64, 256);
+                    E.use(@"moe_combine_1_r");
+                    E.b(s->b_z, 0); E.b(s->router, 1); E.w(l.router_bias, 2); E.b(s->hb[nh], 3);
+                    E.p(dp, 4); E.b(cs, 5, s_f); E.b(s->resid, 6); E.buf(m->weights, 0, 7);
+                    E.tgs((H + 127u) / 128u, 128);
+                    if (has_dn_lora)
+                        E.lora_moe_dn_dec(s->lora, s->lora_scale, i, s->act, s->lora_mid, s->hb[nh], cs, s_f, s->router, l.router_bias, l.ffn_post_conv.off(), sconv);
                 } else {
                 MoeParams dp{FF, FF, l.down.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
@@ -6603,7 +6725,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                     HE.b(s->spec_hit_active, 6);
                     HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                    HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), 128);
+                    HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
                     [HE.e endEncoding];
                     [hit_cb commit];
                     inflight_cbs.push_back(hit_cb);
@@ -6651,7 +6773,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 7);
                 else E.p(dummy_slot, 7);
-                E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), 128);
+                E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
                 if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
                     E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
                 const int nh = next_h();
@@ -6694,7 +6816,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     pr.ep = (!samp_cfg && s->greedy_only) ? 4u : 1u; pr.L = L;
                     pr.xts[0] = S4; pr.yts = INK_VOCAB;
                     E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
-                    W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
+                    E.buf(m->lm_buf(), 0, 0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
                     E.tgs(nparts, 128);
                 } else {
                     const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
@@ -7412,7 +7534,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, 128);
+            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(l.down.t->type, rp_moe));
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
@@ -7470,7 +7592,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
                 pr.ep = all_greedy ? 4u : 1u; pr.L = L; pr.xts[0] = S4; pr.yts = INK_VOCAB;
                 E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
-                W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
+                E.buf(m->lm_buf(), 0, 0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
                 E.tgs(nparts, 128);
             } else {
                 const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
@@ -8024,7 +8146,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, 128);
+            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(l.down.t->type, rp_moe));
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
@@ -8087,7 +8209,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                 pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
                 pr.ep = all_greedy ? 4u : 1u; pr.L = L; pr.xts[0] = S4; pr.yts = INK_VOCAB;
                 E.use(L <= 4 ? @"lm_head_q6_K_b_4" : L <= 8 ? @"lm_head_q6_K_b_8" : @"lm_head_q6_K_b_16");
-                W0(0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
+                E.buf(m->lm_buf(), 0, 0); E.b(s->b_y, 1); E.b(s->b_logits, 2); E.b(s->lm_part, 3); E.p(pr, 4);
                 E.tgs(nparts, 128);
             } else {
                 const In xo[3] = {{s->b_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
@@ -8899,7 +9021,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                     pr.ntok = L; pr.yts = INK_VOCAB; pr.ep = 1; pr.xts[0] = S4;
                     E.use(pf_gemm(m, @"pf_q6_K"));
-                    W0(0); E.b(s->p_y, 1); E.b(s->p_y, 2); E.b(s->p_y, 3); E.b(s->p_logits, 4); E.p(pr, 5);
+                    E.buf(m->lm_buf(), 0, 0); E.b(s->p_y, 1); E.b(s->p_y, 2); E.b(s->p_y, 3); E.b(s->p_logits, 4); E.p(pr, 5);
                     grid2(((uint32_t)m->lm_head.rows() + 63) / 64, ttiles, 128);
                 } else {
                     const In xo[3] = {{s->p_y, 0, S4}, {nil, 0, 0}, {nil, 0, 0}};
@@ -9943,7 +10065,7 @@ static bool encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
         } else {
             DcandParams cp{m->lm_head.off(), 0ull, (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
             E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
-            E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+            E.buf(m->lm_buf(), 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
             E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
             E.tgs2(512, (uint32_t)n, 128);
         }
@@ -9960,7 +10082,7 @@ static bool encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
                 pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                 pr.ntok = (uint32_t)n; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
                 E.use((!m->has_neural_accel && n <= 8) ? @"d_q6_tc_m8" : @"d_q6_tc");
-                E.buf(m->weights, 0, 0);
+                E.buf(m->lm_buf(), 0, 0);
                 E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
                 E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
             } else {
@@ -9970,7 +10092,7 @@ static bool encode_dflash2_backbone(Enc &E, ink_session *s, uint32_t pos, int n,
                 pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
                 pr.ep = 0; pr.L = (uint32_t)n; pr.xts[0] = H; pr.yts = INK_VOCAB;
                 E.use(@"lm_head_q6_K_b_4");
-                E.buf(m->weights, 0, 0);
+                E.buf(m->lm_buf(), 0, 0);
                 E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.p(pr, 4);
                 E.tgs(pr.total_rows / 16, 128);
             }
@@ -10192,7 +10314,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
                 } else {
                     DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
                     E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
-                    E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                    E.buf(m->lm_buf(), 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
                     E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
                     E.tgs2(512, (uint32_t)n, 128);
                 }
@@ -10211,7 +10333,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
                     pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                     pr.ntok = (uint32_t)n; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
                     E.use((!m->has_neural_accel && n <= 8) ? @"d_q6_tc_m8" : @"d_q6_tc");
-                    E.buf(m->weights, 0, 0);
+                    E.buf(m->lm_buf(), 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
                     E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
                 } else {
@@ -10221,7 +10343,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
                     pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
                     pr.ep = 0; pr.L = (uint32_t)n; pr.xts[0] = H; pr.yts = INK_VOCAB;
                     E.use(@"lm_head_q6_K_b_4");
-                    E.buf(m->weights, 0, 0);
+                    E.buf(m->lm_buf(), 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.p(pr, 4);
                     E.tgs(pr.total_rows / 16, 128);
                 }
@@ -10496,7 +10618,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
                 } else {
                     DcandParams cp{m->lm_head.off(), d->w2_b.off(), (uint32_t)m->lm_head.cols(), (uint32_t)m->lm_head.row_bytes()};
                     E.use(m->lm_head.t->type == GGUF_TYPE_Q6_K ? @"d_q6_cand" : @"d_q8_cand");
-                    E.buf(m->weights, 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
+                    E.buf(m->lm_buf(), 0, 0); E.b(s->d_hid, 1, H); E.buf(d->w, 0, 2);
                     E.b(s->d_cand_meta, 3); E.b(s->d_cand_raw, 4); E.b(s->d_cand_rows, 5); E.b(s->d_cand_base, 6); E.p(cp, 7);
                     E.tgs2(512, (uint32_t)D, 128);
                 }
@@ -10509,7 +10631,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
                     pr.cols = (uint32_t)m->lm_head.cols(); pr.row_bytes = m->lm_head.row_bytes();
                     pr.ntok = (uint32_t)D; pr.yts = INK_VOCAB; pr.ep = 0; pr.xts[0] = H;
                     E.use((!m->has_neural_accel && D <= 8) ? @"d_q6_tc_m8" : @"d_q6_tc");
-                    E.buf(m->weights, 0, 0);
+                    E.buf(m->lm_buf(), 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.b(s->d_base, 4); E.p(pr, 5);
                     E.tgs(((uint32_t)m->lm_head.rows() + 63) / 64, 128);
                 } else {
@@ -10519,7 +10641,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
                     pr.total_rows = ((uint32_t)m->lm_head.rows() + 15) / 16 * 16;
                     pr.ep = 0; pr.L = (uint32_t)D; pr.xts[0] = H; pr.yts = INK_VOCAB;
                     E.use(@"lm_head_q6_K_b_4");
-                    E.buf(m->weights, 0, 0);
+                    E.buf(m->lm_buf(), 0, 0);
                     E.b(s->d_hid, 1, H); E.b(s->d_base, 2); E.b(s->d_base, 3); E.p(pr, 4);
                     E.tgs(pr.total_rows / 16, 128);
                 }
@@ -11627,7 +11749,9 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
                     else E.w(L.down, 0);
                     E.b(x, 1); E.b(y, 2); E.p(dp, 3); E.b(lr, 4); E.w(L.router_bias, 5); E.b(st, 6); E.b(x, 7);
                     [E.e setBuffer:m->weights offset:0 atIndex:8]; E.p(dummy_slot, 9);
-                    E.tgs(H / 8, 128);
+                    const bool dn_wide = rp_moe && (l.down.t->type == GGUF_TYPE_TQ1_5);
+                if (dn_wide) E.tgs(H / 32, 256);
+                else E.tgs(H / 8, 128);
                 }
             });
         };

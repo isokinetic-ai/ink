@@ -300,3 +300,27 @@ Measured on the same 8 GB MacBook Neo at `INK_RAM_MB=2048 --dense q4` (`1.98–2
   - Per-row symmetric INT8 weights × FP16 activations (`ane_pack_w_i8_rp_{q8,q6,q4}`, `qkv = 3.57 ms`, `out = 1.10–1.30 ms`, half IOSurface RAM, `0 MB` persistent) cuts 4 GB **1K-tok prefill** `15.06 → 13.49 s` wall (**+11.6% wall**, `75.9 tok/s`) and `12.98 → 10.44 s` GPU (**+24.3% GPU**, `98.1 tok/s`), and **512-tok prefill** `6.99 → 6.60 s` wall (`77.6 tok/s`) / `5.88 → 4.73 s` GPU (`108.1 tok/s`) with 5/5 top-1 exact match (`0.012` log-prob delta).
   - Concurrent 4-slot W8A16 fused MoE expert (`AneMoeCtx`, exact Inkling softcapped SwiGLU MIL, `0.90 ms/expert`, 5/5 top-1 exact match) pushes 512-tok GPU compute to **`4.04 s` (`126.8 tok/s` GPU, +45.6% GPU vs GPU-only)**; ready for zero-sync static expert partitioning once Track B eliminates NVMe streaming during prefill.
 - **Next (Phase 26 / Track B on M5 Max):** Reaching **30+ tok/s wall at ~2.0 GiB** requires offline model re-encoding (layer-adaptive expert pruning + `~1.5 bpw` experts + `q3_step4` dense + compact `~120 MiB` DFlash 2) so all experts fit 100% resident in RAM. See the transfer-ready blueprint in [NEO_2GB_PLAN.md](NEO_2GB_PLAN.md).
+
+### MacBook Neo Track B Results (`Inkling-2-Mini-Neo-2GB.gguf` — `TQ1_5` 1.625 bpw + `Q3` Dense + Compact Mmap)
+
+Measured on the same 8 GB MacBook Neo (`AGXMetalG17P`, 5-core `Apple9` GPU, `recommendedMaxWorkingSetSize = 5.33 GiB`) using the Track B pruned `56`/`32`-expert `TQ1_5` + `Q3` dense `INKX0003` model (`1.80 GB` `.inkx` + `2.98 GB` `.gguf`, 100% RAM-resident with zero SSD expert streaming) and `Inkling-2-Mini-Neo-2GB-DFlash2-QAT-Q8_0.gguf` (`234 MB` `.inkx`):
+
+| Benchmark (MacBook Neo, 8 GB, `Neo-2GB`) | Track B Baseline (`edfbd95`) | **Apple9-Optimized (`compact mmap` + `half4`/`tg_lut[512]`)** | Speedup |
+|---|---:|---:|---:|
+| **Model open** | `0.18 s` | **`0.05 – 0.09 s`** | **~3× faster** |
+| **`L=1` decode (`n=64`, wall / GPU)** | `14.3 / 14.4 tok/s` (`70.0 / 69.5 ms`) | **`18.2–19.0 / 18.6–19.3 tok/s` (`52.5–55.1 / 51.7–53.8 ms`)** | **+33% (+4.3× vs 2 GiB `IQ2_M`)** |
+| **`Batch-4` (`n=64`, wall / GPU)** | `19.9 tok/s` (`200.9 ms/pass`) | **`30.0 / 30.3 tok/s` (`132.0 ms/pass`)** | **+52%** |
+| **`Batch-6` (`n=60`, wall / GPU)** | — | **`32.9 / 33.2 tok/s` (`180.9 ms/pass`)** | — |
+| **`Batch-8` (`n=64`, wall / GPU)** | `24.3 tok/s` (`328.8 ms/pass`) | **`37.1 / 37.5 tok/s` (`213.1 ms/pass`)** | **+54%** |
+| **`Batch-16` (`n=64`, wall / GPU)** | `26.4 tok/s` (`605.5 ms/pass`) | **`42.7 / 43.1 tok/s` (`371.1 ms/pass`)** | **+63%** |
+| **`Prefill 512` GPU (wall / GPU)** | `55.4 / 80.7 tok/s` (`9.25 / 6.35 s`) | **`65.2–67.2 / 87.7–89.5 tok/s` (`7.62–7.85 / 5.72–5.84 s`)** | **+21% wall** |
+| **`Prefill 512` `INK_ANE=1` W8A16 (wall / GPU)** | `67.3 / 104.7 tok/s` (`7.61 / 4.89 s`) | **`72.8 / 110.7 tok/s` (`7.03 / 4.63 s`)** | **+31% vs GPU baseline** |
+| **`Gen 128` `DFlash2-QAT` (`ink-tool`, GPU)** | **OOM** (`kIOGPUCommandBufferCallbackErrorOutOfMemory`) | **`29.1–30.9 tok/s` GPU (`4.13–4.41 tok/pass`)** | **Unblocked + fast** |
+| **3-Domain `ink-server --ctx 4096` Plain** | — | **`15.7 tok/s` decode / `13.9 tok/s` wall (`777 MB` dirty `phys_footprint` / `799 MB` peak)** | **+3.6× vs 2 GiB `IQ2_M` (`4.38 tok/s`)** |
+| **3-Domain `ink-server --ctx 4096` `--dflash`** | **OOM** | **`14.9–16.2 tok/s` decode (`896 MB` dirty `phys_footprint` / `922 MB` peak)** | **Zero OOM** |
+
+- **Compact mmap-resident mode + clean `lm_head` mmap slice (`Sources/Ink/ink_engine.mm`):** When a repacked `.inkx` sidecar supplies both dense and MoE weights, drops the dead multi-GB raw GGUF Metal buffer (compacting only `~63 MiB` of norms/convs/routers into `m->weights`, streaming `token_embd` on demand, and clean-mmapping ONLY the `380 MB` `Q6_K` `lm_head` slice into `m->lm_head_buf`), keeping Metal 4 active, cutting Neo-2GB Metal working set from `4.78 GB → ~2.1 GiB`, eliminating `DFlash2-QAT` Metal OOM, and reducing `L=1` wall-vs-GPU overhead to `0.8 ms/tok` (`0.35 GiB` dirty `phys_footprint` in `bench`, `777–896 MB` in `ink-server --ctx 4096`).
+- **Apple9 `TQ1_5` & `Q3` kernel optimizations (`Sources/Ink/ink_kernels_metal.h`):**
+  - Pre-negated 2 KB `threadgroup uint tg_lut[512]` (1-instruction LUT lookup, zero sign-flip branches/XOR, verified +4–12% over `constant` memory on `Batch-8`/`Batch-16` and +12% on prefill), `threadgroup half4` FWHT-128 activations + native FP16 `dot(half4, half4)`, pre-issued 4-row bitfield loads with a single `if (cross)` branch, 4-token amortization (`sx[4][576]` / `sa[4][288]`) in batched MoE, and split-expert `moe_down_tq15_rp_z` (`grid=(8, H/64)`, `4.25 KB` TG mem, 1 barrier total) + `moe_combine_1_r`.
+  - Native 32-bit `0x64006400u` FP16 `half4` `q3_unpack8_h` in `mvs_q3_rp` (`L=1`), `mvs_b_q3_rp_t` (`L=2..16`), and `mvs_b_sg_q3` (restoring **100% bit-for-bit `L=1 == Batch-4 == Batch-8` parity** on `eval` and cutting `mvs_q3_rp` −28.5% to DRAM bandwidth), plus enabling `lm_head_q2_tc_b_8` at `L >= 4` on Apple9 (−14 ms/pass on `L=5..7`).
+  - Verified zero regression on `Inkling-2-Mini-AD-IQ2_M.gguf` (`eval` bit-for-bit identical).
