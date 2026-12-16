@@ -1,7 +1,7 @@
 // ink: command-line driver for the engine, for checks and benchmarks.
 //   ink info MODEL.gguf
 //   ink eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32]
-//   ink bench MODEL.gguf [--n 64] [--fill N]     (INK_PROFILE=1 for a per-kernel breakdown)
+//   ink bench MODEL.gguf [--n 64] [--fill N [--in TEXT] [--repeat R]]     (INK_PROFILE=1 for a per-kernel breakdown)
 //   ink eval ... --batch B                        (batched forward, B tokens per pass)
 //   ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf]   (greedy; K = draft length)
 //   ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--prefill] --dump drafts.bin
@@ -26,7 +26,7 @@ static int usage(void) {
                     "       ink-tool pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4|q3]\n"
                     "       ink-tool index MODEL.gguf DIR [--out suffix.inks] [--cap 262144] [--max-files 2000]\n"
                     "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off]\n"
-                    "       ink-tool bench MODEL.gguf [--n 64] [--fill N] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool bench MODEL.gguf [--n 64] [--fill N [--in TEXT] [--repeat R]] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
                     "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|q3|off]\n"
                     "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--save-cache P] [--load-cache P]\n"
                     "       ink-tool draft MODEL.gguf --dspark|--dflash D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n"
@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     const char *tokens_arg = NULL, *dump = NULL, *dspark = NULL, *out_path = NULL, *in_path = NULL, *lora_path = NULL, *index_dir = NULL;
     const char *save_cache = NULL, *load_cache = NULL;
     float lora_scale = 1.0f;
-    int ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0, want_argmax = 0;
+    int repeat = 1, ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0, want_argmax = 0;
     int idx_cap = 262144, idx_max_files = 2000;
     int arg0 = 3;
     if (!strcmp(cmd, "index") && argc >= 4 && argv[3][0] != '-') { index_dir = argv[3]; arg0 = 4; }
@@ -83,6 +83,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--load-cache") && i + 1 < argc) load_cache = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--n") && i + 1 < argc) bench_n = gen_n = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fill") && i + 1 < argc) fill = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec = atoi(argv[++i]);
@@ -97,6 +98,8 @@ int main(int argc, char **argv) {
         else return usage();
     }
 
+    if (repeat < 1 || (repeat > 1 && (strcmp(cmd, "bench") || fill < 1 || load_cache))) return usage();
+    if (!strcmp(cmd, "bench") && in_path && fill < 1) return usage();
     char err[512] = {0};
     double t0 = now();
     if (!strcmp(cmd, "pack")) {
@@ -253,12 +256,34 @@ int main(int argc, char **argv) {
         unsigned seed = 7;
         if (fill > 0) {
             int32_t *ft = malloc((size_t)fill * sizeof *ft);
-            for (int i = 0; i < fill; i++) { seed = seed * 1103515245u + 12345u; ft[i] = (int)(seed % 200000); }
-            double pfw0 = now();
-            if (ink_prefill(s, ft, fill, NULL, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); free(ft); return 1; }
-            double pfw = now() - pfw0, pfg = ink_last_gpu_seconds(s);
-            fprintf(stderr, "prefill %d tokens: %.2fs wall (%.1f tok/s), %.2fs GPU (%.1f tok/s)\n",
-                    fill, pfw, fill / (pfw > 0 ? pfw : 1e-9), pfg, fill / (pfg > 0 ? pfg : 1e-9));
+            if (!ft) return 1;
+            if (in_path) {
+                FILE *f = fopen(in_path, "rb");
+                if (!f) { perror(in_path); return 1; }
+                if (fseek(f, 0, SEEK_END)) return 1;
+                long len = ftell(f);
+                if (len <= 0 || fseek(f, 0, SEEK_SET)) return 1;
+                char *text = malloc((size_t)len);
+                if (!text || fread(text, 1, (size_t)len, f) != (size_t)len) return 1;
+                fclose(f);
+                ink_tokenizer *tok = ink_tokenizer_open(path, err, sizeof err);
+                if (!tok) { fprintf(stderr, "ink: %s\n", err); return 1; }
+                int count = ink_tokenize(tok, text, (size_t)len, 0, ft, fill);
+                ink_tokenizer_free(tok);
+                free(text);
+                if (count < fill) { fprintf(stderr, "ink: need %d tokens, got %d\n", fill, count); return 1; }
+            } else {
+                for (int i = 0; i < fill; i++) { seed = seed * 1103515245u + 12345u; ft[i] = (int)(seed % 200000); }
+            }
+            for (int r = 0; r < repeat; r++) {
+                if (r) ink_session_reset(s);
+                double pfw0 = now();
+                if (ink_prefill(s, ft, fill, NULL, err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); free(ft); return 1; }
+                double pfw = now() - pfw0, pfg = ink_last_gpu_seconds(s);
+                if (repeat > 1) fprintf(stderr, "run %d/%d argmax %d ", r + 1, repeat, ink_argmax(s));
+                fprintf(stderr, "prefill %d tokens: %.2fs wall (%.1f tok/s), %.2fs GPU (%.1f tok/s)\n",
+                        fill, pfw, fill / (pfw > 0 ? pfw : 1e-9), pfg, fill / (pfg > 0 ? pfg : 1e-9));
+            }
             free(ft);
         }
         if (save_cache) {

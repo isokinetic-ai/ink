@@ -4826,15 +4826,6 @@ inline half4 tq15_unpack4_tg512(threadgroup const uint *tg_lut, uint win12) {
     return half4(as_type<half2>(tg_lut[win12 >> 3u]), as_type<half2>(tg_lut[win12 & 0x1FFu]));
 }
 
-inline float4 tq15_unpack4_thr_tg(threadgroup const uint *tg_lut, thread const uint *b, uint lane) {
-    uint bit_pos = 186u - 6u * lane;
-    uint w0 = bit_pos >> 5u, sh = bit_pos & 31u;
-    uint win12 = b[w0] >> sh;
-    if (sh > 20u) win12 |= b[(w0 == 5u) ? 0u : (w0 + 1u)] << ((32u - sh) & 31u);
-    win12 &= 0xFFFu;
-    return float4(tq15_unpack4_tg512(tg_lut, win12));
-}
-
 // Exact normalized Sylvester FWHT-128 in registers across 1 SIMD group (32 lanes x float4 = 128 floats).
 inline float4 fwht128_sg(float4 v, uint lane) {
     float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
@@ -5521,7 +5512,7 @@ struct WIQ4NL {
 // which run on the shader ALUs (16 TFLOPS on M5 Max). Threadgroup tiles Wt[64][WS], Xt[32][WS].
 template <typename WL, typename XL>
 inline void gemm_tile(thread const WL &wl, thread const XL &xl, uint K, threadgroup float *Wt, threadgroup float *Xt,
-                      uint tid, uint sg, thread simdgroup_float8x8 *acc) {
+                      uint tid, uint sg, thread simdgroup_float8x8 *acc, uint valid) {
     for (uint k = 0; k < 8; k++) acc[k] = simdgroup_float8x8(0.f);
     typename WL::Raw wr; typename XL::Raw xr;
     wl.fetch(wr, tid, 0); xl.fetch(xr, tid, 0);
@@ -5537,7 +5528,9 @@ inline void gemm_tile(thread const WL &wl, thread const XL &xl, uint K, threadgr
             simdgroup_float8x8 b0, b1;
             simdgroup_load(b0, Wt + (sg * 16) * WS + kk * 8, WS, ulong2(0, 0), true);
             simdgroup_load(b1, Wt + (sg * 16 + 8) * WS + kk * 8, WS, ulong2(0, 0), true);
+            #pragma unroll
             for (uint tt = 0; tt < 4; tt++) {
+                if (tt * 8u >= valid) continue;
                 simdgroup_float8x8 a;
                 simdgroup_load(a, Xt + tt * 8 * WS + kk * 8, WS);
                 simdgroup_multiply_accumulate(acc[tt], a, b0, acc[tt]);
@@ -5617,14 +5610,14 @@ constexpr inline uint tgf_for(uint mode) {
     return mode == PF_FAST ? (PT * PR) : mode == PF_EXACT ? 3072u : TGF;
 }
 template <uint MODE, typename WL, typename XL>
-inline void gemm_run(thread const WL &wl, thread const XL &xl, uint K, threadgroup float *sm, uint tid, uint sg) {
+inline void gemm_run(thread const WL &wl, thread const XL &xl, uint K, threadgroup float *sm, uint tid, uint sg, uint valid = PT) {
     if constexpr (MODE == PF_EXACT) {
         gemm_tile_tc<true>(wl, xl, K, sm, tid);
     } else if constexpr (MODE == PF_FAST) {
         gemm_tile_tc<false>(wl, xl, K, sm, tid);
     } else {
         simdgroup_float8x8 acc[8];
-        gemm_tile(wl, xl, K, sm, sm + PR * WS, tid, sg, acc);
+        gemm_tile(wl, xl, K, sm, sm + PR * WS, tid, sg, acc, valid);
         gemm_store(acc, sm, sg);
     }
 }
@@ -6317,48 +6310,50 @@ PF_INST(pf_down_q2_0_rp, device const char *, device const float *, device float
 PF_INST(pf_down_iq4_nl_rp, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
 PF_INST(pf_down_q5_0_rp, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
 
+// Four successive 12-bit indices overlap by six bits. Each thread needs
+// just 30 bits, starting at bit 168, 144, ..., 0 of a circular 192-bit row.
+struct TQ15Tile {
+    half d;
+    uint bits;
+    void load(half scale, device const uint *b, uint tid, uint k0) {
+        uint group = ((k0 & 127u) >> 4) + (tid & 1u);
+        uint pos = 168u - 24u * group;
+        uint word = pos >> 5, shift = pos & 31u;
+        uint lo = b[word], hi = b[word == 5u ? 0u : word + 1u];
+        bits = (lo >> shift) | (shift ? hi << ((32u - shift) & 31u) : 0u);
+        d = scale;
+    }
+    void expand(thread float *v, threadgroup const uint *lut) const {
+        #pragma unroll
+        for (uint j = 0; j < 4; j++) {
+            uint index = (bits >> (18u - 6u * j)) & 0xfffu;
+            float4 f = float4(tq15_unpack4_tg512(lut, index)) * float(d);
+            v[4 * j + 0] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
+        }
+    }
+};
 struct WTQ15GluRp {
     device const tq15_gu_unit4 *We; uint j0; threadgroup const uint *tg_lut;
-    struct Raw { half d; uint b[6]; };
+    typedef TQ15Tile Raw;
+    void deq(thread float *v, thread const Raw &r, uint, uint) const { r.expand(v, tg_lut); }
     void fetch(thread Raw &r, uint tid, uint k0) const {
         uint i = tid >> 1;
         uint j = j0 + (i & 31u);
         uint rr = ((i >= 32u) ? 2u : 0u) + (j & 1u);
         device const tq15_gu_unit4 *u4 = We + (j >> 1);
         uint sb = k0 >> 7;
-        r.d = u4->d[sb][rr];
-        #pragma unroll
-        for (uint w = 0; w < 6; w++) r.b[w] = u4->b[sb][rr][w];
-    }
-    void deq(thread float *v, thread const Raw &r, uint tid, uint k0) const {
-        uint l0 = ((k0 & 127u) >> 2) + (tid & 1u) * 4u;
-        float d = float(r.d);
-        #pragma unroll
-        for (uint j = 0; j < 4; j++) {
-            float4 f = tq15_unpack4_thr_tg(tg_lut, r.b, l0 + j) * d;
-            v[4 * j + 0] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
-        }
+        r.load(u4->d[sb][rr], u4->b[sb][rr], tid, k0);
     }
 };
 struct WTQ15DnRp {
     device const tq15_dn_unit4 *We; uint row0; threadgroup const uint *tg_lut;
-    struct Raw { half d; uint b[6]; };
+    typedef TQ15Tile Raw;
+    void deq(thread float *v, thread const Raw &r, uint, uint) const { r.expand(v, tg_lut); }
     void fetch(thread Raw &r, uint tid, uint k0) const {
         uint row = row0 + (tid >> 1);
         device const tq15_dn_unit4 *u4 = We + (row >> 2);
         uint rr = row & 3u, sb = k0 >> 7;
-        r.d = u4->d[sb][rr];
-        #pragma unroll
-        for (uint w = 0; w < 6; w++) r.b[w] = u4->b[sb][rr][w];
-    }
-    void deq(thread float *v, thread const Raw &r, uint tid, uint k0) const {
-        uint l0 = ((k0 & 127u) >> 2) + (tid & 1u) * 4u;
-        float d = float(r.d);
-        #pragma unroll
-        for (uint j = 0; j < 4; j++) {
-            float4 f = tq15_unpack4_thr_tg(tg_lut, r.b, l0 + j) * d;
-            v[4 * j + 0] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
-        }
+        r.load(u4->d[sb][rr], u4->b[sb][rr], tid, k0);
     }
 };
 template <uint MODE>
@@ -6382,7 +6377,7 @@ kernel void pf_gate_up_tq15_rp(device const char *W [[buffer(0)]], device const 
     device const uint *list = lists + e * p.cap;
     WTQ15GluRp wl{(device const tq15_gu_unit4 *)(W + ulong((p.use_map & 1u) ? slot_map[e] : e) * p.expert_stride), j0, tg_lut};
     XGather xl{x, p.xts, list, start, n, 8};
-    gemm_run<MODE>(wl, xl, H, sm, tid, sg);
+    gemm_run<MODE>(wl, xl, H, sm, tid, sg, n - start);
     for (uint i = tid; i < PT * 32; i += 128) {
         uint t = i / 32, u = i % 32;
         if (start + t >= n) continue;
@@ -6412,7 +6407,7 @@ kernel void pf_down_tq15_rp(device const char *W [[buffer(0)]], device const flo
     device const uint *list = lists + e * p.cap;
     WTQ15DnRp wl{(device const tq15_dn_unit4 *)(W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride), row0, tg_lut};
     XGather xl{act, p.ff, list, start, n, 1};
-    gemm_run<MODE>(wl, xl, p.ff, sm, tid, sg);
+    gemm_run<MODE>(wl, xl, p.ff, sm, tid, sg, n - start);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
         if (start + t < n) z[list[start + t] * H + row0 + r] = sm[t * 64 + r];

@@ -331,3 +331,81 @@ Measured on the same 8 GB MacBook Neo (`AGXMetalG17P`, 5-core `Apple9` GPU, `rec
 - **Concurrent Hybrid GPU+ANE `TQ1_5` MoE Prefill (auto-enabled on `Neo-2GB` for `L >= 256`, `INK_ANE=0` to disable):**
   - `ane_pack_moe_gu_tq15_rp` packs `TQ1_5` gate/up weights directly in the FWHT-128 rotated domain (zero outliers → lower INT8 quantization error, sharing rotated `s->p_y` with GPU), while `ane_pack_moe_dn_tq15_rp` applies exact in-register inverse `fwht128_sg` so the existing fused W8A16 `AneMoeCtx` softcapped-SwiGLU MIL graph runs unmodified (`16/16` exact greedy token match on 256-token prefill).
   - 8-slot (`2×4`) ping-pong double-buffered `AneMoeCtx` (`N=128` default on pruned models) with separate `ev_pack` (GPU→ANE) and `ev` (ANE→ANE/GPU) `MTLSharedEvent`s streams waves continuously on ANE while GPU executes remaining light experts (`fwht128_act_tiles` rotates only GPU tiles), and keeps compiled ANE contexts warm across turns in compact-mmap mode (`INK_ANE_TRANSIENT=1` to release immediately). Cuts 4K prefill from **`55.68 s → 30.32 s` (`131.9 tok/s` wall, +83.6%)** and warm 763-tok `ink-server` prefill from **`9.70 s → 7.36 s` (`104 tok/s`, +31.8%)** at `935 MB` dirty `phys_footprint`.
+
+### Neo-2GB hybrid prefill above 512 tokens
+
+On Apple A18 Pro with a resident pruned TQ1_5 model, default hybrid prefill now pairs complete 512-token passes. Each pair shares a 1,024-token dense graph and packs up to 256 assignments per ANE expert batch. Attention and expert selection retain their original 512-token boundaries. The final partial pair uses the previous schedule. A 1,601-token call therefore runs 1,024 + 512 + 65. Set `INK_PF_CHUNK=512` to reduce memory use or reproduce the old schedule. Forcing 1,024 explicitly also widens partial pairs and can change their results.
+
+The original wide experiment ranked experts by total assignments across 1,024 tokens. This moved some assignments between W8A16 on the ANE and TQ1_5 on Metal, changing 200,057 of 200,058 final logits and the fifth greedy token on the README prompt. The corrected planner counts assignments separately for each half, applies the same thresholds and tie breaks, then batches assignments for each backend. This restored all 200,058 logits byte for byte and matched all 12 greedy tokens tested.
+
+Metal packs weights for the ANE and handles the remaining assignments. Its TQ1_5 prefill kernels load a circular 30-bit window for each four overlapping indices and skip empty eight-token blocks in FP32 matrix multiplies.
+
+Run both configurations with the same text. The first run includes first-use costs. Later runs reset session state and keep the ANE graphs warm. Timing excludes tokenization, model open and decode. The command reports the next greedy token ID for each pass. Repeated runs cannot be combined with a loaded KV cache.
+
+```sh
+model=models/Inkling-2-Mini-Neo-2GB.gguf
+INK_ANE_LOG=1 INK_PF_CHUNK=512 .build/release/ink-tool bench "$model" --fill 1024 --in README.md --repeat 3 --n 1
+INK_ANE_LOG=1 .build/release/ink-tool bench "$model" --fill 1024 --in README.md --repeat 3 --n 1
+python3 tools/check_neo_prefill.py "$model"
+```
+
+The regression check verifies ANE graph sizes and compares serialized session state including logits, convolution history and KV data. It uses README text for 1,024 tokens and deterministic synthetic inputs for the other lengths.
+
+| Release build, README prompt | First pass (s) | Warm passes (s) | Warm tok/s |
+|---|---:|---:|---:|
+| Hybrid, forced 512 | 11.60 | 8.71, 9.20 | 114.3 |
+| Hybrid, paired default | 8.70 | 5.69, 5.42 | 184.3 |
+
+Warm throughput rose 61% in this comparison. Both runs produced identical cache files. In the initial wide experiment, process peak footprint rose from 703 to 937 MiB.
+
+#### Earlier measurements before the routing fix
+
+A18 Pro, first 1,024 tokens of README.md, separate processes in measurement order. The previous engine was linked to the same benchmark driver. All runs used hybrid dense and MoE offload with the default expert cap. Warm throughput divides 2,048 tokens by both warm wall times combined.
+
+| Engine | Chunk | First pass (s) | Warm passes (s) | Warm tok/s |
+|---|---:|---:|---:|---:|
+| Previous | 512 | 11.54 | 9.04, 9.03 | 113.3 |
+| Experimental combined ranking | 1024 | 8.59 | 5.15, 4.69 | 208.1 |
+| Previous, INK_PF=fast | 512 | 10.15 | 8.58, 9.69 | 112.1 |
+| Updated Metal kernels | 512 | 11.71 | 9.82, 7.56 | 117.8 |
+
+Timings varied substantially. An earlier sweep on the same prompt saw 5.63 s warm on the previous hybrid engine and 4.63 s wide at the default cap. Explicit caps of 16 and 24 did not beat the default on this prompt. A separate comparison with 82.84 s and 317.98 s stalls was excluded. These are prefill measurements only. No sustained decode or server TTFT speedup was measured.
+
+#### ANE work distribution on the README prompt
+
+`INK_ANE_LOG=1` reports routed assignments, batches and Metal tiles per pass. In a temporary comparison build, one session ran the paired default once to warm up, then each row twice in forward and reverse order with `INK_ANE=all INK_PF_CHUNK=1024`. The combined ranking switch was diagnostic only. All rows used the same dense ANE graph and 256-row MoE graph. Wall times varied, and release builds overlapped part of this diagnostic. Use these timings to check the direction of a tuning change.
+
+| Expert policy | ANE rows of 393,216 | ANE batches | Metal tiles | Warm wall seconds |
+|---|---:|---:|---:|---:|
+| Combined ranking | 379,326 | 2,323 | 739 | 5.73, 6.95 |
+| Cap 56 | 387,785 | 2,565 | 528 | 6.50, 6.33 |
+| Paired default | 380,303 | 2,439 | 813 | 5.15, 6.51 |
+| Cap 44 | 387,446 | 2,555 | 535 | 6.16, 6.41 |
+| Cap 28 | 362,529 | 2,189 | 1,482 | 5.96, 6.23 |
+
+The default routed 96.7% of assignments to the ANE and filled 60.9% of available batch rows. Neither metric measures ANE busy time. More offload gave no consistent throughput benefit here. After the same four generated tokens, the default gave `.` 19.75% probability and `cd` 16.84%, while combined ranking gave them 17.12% and 19.46%. The next token in the source text was `make`. This example demonstrates sensitivity of greedy decoding to routing, and cannot establish a general quality difference.
+
+#### Adaptive ANE batches for paired Neo prefill
+
+For paired passes the default now runs each expert in full 256-row batches followed by the smallest available graph that fits the remainder (64, 128 or 256). The planner groups requests by width after assigning work to Metal and the ANE. All graphs reuse the same eight packed weight slots and shared events. Each smaller graph adds its own FP16 input and output surfaces, together 13.5 MiB across eight slots. If a smaller graph fails to load, its jobs fall back to the next available size. Set `INK_ANE_ADAPT=0` for fixed 256-row batches while retaining paired passes. An explicit `INK_ANE_MOE_N` still selects a fixed width.
+
+On the same 1,024-token README prompt, 380,303 assignments went to the ANE and Metal handled 813 tiles in both modes. Adaptive dispatch used 515 small, 518 medium and 1,406 full batches. Total capacity dropped from 624,384 to 459,200 rows, reducing padding by 67.7% and raising fill from 60.9% to 82.8%. Final logits matched the original 512-token reference byte for byte and all 12 greedy continuation tokens matched.
+
+For a warm comparison a temporary driver kept all three graphs resident, reset one session before each prefill, warmed up once and alternated fixed (F) and adaptive (A) in FA AF AF FA order without profiling.
+
+| Mode | Warm wall seconds in run order | Aggregate tok/s |
+|---|---|---:|
+| Fixed | 6.173, 10.103, 9.015, 7.172 | 126.2 |
+| Adaptive | 5.671, 6.219, 7.792, 6.807 | 154.6 |
+
+Adaptive won all four adjacent pairs. Aggregate throughput rose 22.6%, or 10.3% excluding the pair with the slowest fixed pass. The wide variation limits precision. Compare within this run, since the earlier 512 vs 1,024 measurements used different machine conditions.
+
+```sh
+model=models/Inkling-2-Mini-Neo-2GB.gguf
+for adapt in 0 1; do
+    INK_ANE_ADAPT=$adapt INK_ANE_LOG=1 .build/release/ink-tool bench "$model" \
+        --fill 1024 --in README.md --repeat 3 --n 1
+done
+```
+
+In separate release processes with the same README input, one prefill and one timed decode token, `/usr/bin/time -l` reported 982,402,248 bytes peak with fixed batches and 997,016,776 bytes with adaptive batches (+13.9 MiB). First prefill took 8.74 and 8.16 seconds respectively. The cache check passed at 1,024, 1,601 and 2,048 tokens, with all three widths exercised on each input.
