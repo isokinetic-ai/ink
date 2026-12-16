@@ -4854,6 +4854,19 @@ kernel void fwht128_rows(device float *buf [[buffer(0)]], constant uint &stride 
     p[lane] = fwht128_sg(p[lane], lane);
 }
 
+// In-place FWHT-128 on MoE activation rows belonging to a GPU tile slice (grid = (9, 32, gn), threads = 32).
+kernel void fwht128_act_tiles(device float *act [[buffer(0)]], device const uint *counts [[buffer(1)]],
+                              device const uint *lists [[buffer(2)]], device const uint2 *tiles [[buffer(3)]],
+                              constant uint &cap [[buffer(4)]],
+                              uint3 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint2 tl = tiles[tgp.z];
+    uint e = tl.x, s0 = tl.y, t = tgp.y;
+    if (s0 + t >= counts[e]) return;
+    uint asgn = lists[e * cap + s0 + t];
+    device float4 *p = (device float4 *)(act + ulong(asgn) * 1152u + tgp.x * 128u);
+    p[lane] = fwht128_sg(p[lane], lane);
+}
+
 // Wide-tile L=1 repacked TQ1_5 MoE gate/up: 8 SGs/TG (256 thr), 4.5 KB half4 sx + 2 KB tg_lut[512], grid=(8, FF/64).
 kernel void moe_gate_up_tq15_rp(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                                 device float *act [[buffer(2)]], constant MOE &p [[buffer(3)]],
@@ -11950,6 +11963,117 @@ kernel void ane_pack_moe_dn_iq4_rp(device const char *W [[buffer(0)]],
         *(threadgroup float4 *)(row_buf + ib * 32u + part * 4u) = lo;
         *(threadgroup float4 *)(row_buf + ib * 32u + 16u + part * 4u) = hi;
         float4 a4 = max(abs(lo), abs(hi));
+        amax = max(amax, max(max(a4.x, a4.y), max(a4.z, a4.w)));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) sg_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    float inv_sc = rmax > 1e-12f ? (127.0f / rmax) : 0.0f;
+    if (tid == 0u) s_out[ulong(tg) * p.s_stride_h] = half((rmax > 1e-12f ? (rmax / 127.0f) : 0.0f) * 64.0f);
+    device char4 *wo4 = (device char4 *)(w_out + ulong(tg) * p.w_stride_b);
+    for (uint c4 = tid; c4 < 288u; c4 += 128u) {
+        float4 v = *(threadgroup float4 *)(row_buf + (c4 << 2));
+        float4 q = clamp(rint(v * inv_sc), -127.0f, 127.0f);
+        wo4[c4] = char4(int(q.x), int(q.y), int(q.z), int(q.w));
+    }
+}
+
+// Pack TQ1_5 gate/up expert weights into W8A16 IOSurface (stays in FWHT-128 rotated domain matching rotated p_y).
+kernel void ane_pack_moe_gu_tq15_rp(device const char *W [[buffer(0)]],
+                                    constant uint *slot_map [[buffer(1)]],
+                                    device char *w_out [[buffer(2)]],
+                                    device half *s_out [[buffer(3)]],
+                                    constant AneMoePackWP &p [[buffer(4)]],
+                                    uint tg [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= 2u * 1152u) return;
+    uint tid = sg * 32u + lane;
+    uint j2 = (tg >= 1152u ? (tg - 1152u) : tg) >> 1;
+    uint r = (tg >= 1152u ? 2u : 0u) + (tg & 1u);
+    device const char *We = W + ulong(p.use_map ? slot_map[p.eid] : p.eid) * p.expert_stride;
+    device const tq15_gu_unit4 *u4 = (device const tq15_gu_unit4 *)We + j2;
+    threadgroup float row_buf[2304];
+    threadgroup uint tg_lut[512];
+    threadgroup float sg_max[4];
+    ushort2 lu0 = TQ15_LUT_U16[tid], lu1 = TQ15_LUT_U16[tid + 128u];
+    uint pk0 = uint(lu0.x) | (uint(lu0.y) << 16);
+    uint pk1 = uint(lu1.x) | (uint(lu1.y) << 16);
+    tg_lut[tid] = pk0; tg_lut[tid + 256u] = pk0 ^ 0x80008000u;
+    tg_lut[tid + 128u] = pk1; tg_lut[tid + 384u] = pk1 ^ 0x80008000u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint bit_pos = 186u - 6u * lane;
+    const uint w0 = bit_pos >> 5u, sh = bit_pos & 31u;
+    const uint w1 = (w0 == 5u) ? 0u : (w0 + 1u);
+    const uint rsh = (32u - sh) & 31u;
+    const bool cross = (sh > 20u);
+    float amax = 0.0f;
+    for (uint sb = sg; sb < 18u; sb += 4u) {
+        float d = float(u4->d[sb][r]);
+        device const uint *bp = u4->b[sb][r];
+        uint win12 = bp[w0] >> sh;
+        if (cross) win12 |= bp[w1] << rsh;
+        win12 &= 0xFFFu;
+        float4 w = float4(tq15_unpack4_tg512(tg_lut, win12)) * d;
+        *(threadgroup float4 *)(row_buf + sb * 128u + lane * 4u) = w;
+        float4 a4 = abs(w);
+        amax = max(amax, max(max(a4.x, a4.y), max(a4.z, a4.w)));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) sg_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    float inv_sc = rmax > 1e-12f ? (127.0f / rmax) : 0.0f;
+    if (tid == 0u) s_out[ulong(tg) * p.s_stride_h] = half((rmax > 1e-12f ? (rmax / 127.0f) : 0.0f) * 64.0f);
+    device char4 *wo4 = (device char4 *)(w_out + ulong(tg) * p.w_stride_b);
+    for (uint c4 = tid; c4 < 576u; c4 += 128u) {
+        float4 v = *(threadgroup float4 *)(row_buf + (c4 << 2));
+        float4 q = clamp(rint(v * inv_sc), -127.0f, 127.0f);
+        wo4[c4] = char4(int(q.x), int(q.y), int(q.z), int(q.w));
+    }
+}
+
+// Pack TQ1_5 down expert weights into W8A16 IOSurface, applying inverse FWHT-128 in registers
+// so fused ANE SwiGLU activations (in standard unrotated space) multiply exact W_dn = W_dn_rot @ H_128.
+kernel void ane_pack_moe_dn_tq15_rp(device const char *W [[buffer(0)]],
+                                    constant uint *slot_map [[buffer(1)]],
+                                    device char *w_out [[buffer(2)]],
+                                    device half *s_out [[buffer(3)]],
+                                    constant AneMoePackWP &p [[buffer(4)]],
+                                    uint tg [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= H) return;
+    uint tid = sg * 32u + lane;
+    uint r = tg & 3u;
+    device const char *We = W + ulong(p.use_map ? slot_map[p.eid] : p.eid) * p.expert_stride;
+    device const tq15_dn_unit4 *u4 = (device const tq15_dn_unit4 *)We + (tg >> 2);
+    threadgroup float row_buf[1152];
+    threadgroup uint tg_lut[512];
+    threadgroup float sg_max[4];
+    ushort2 lu0 = TQ15_LUT_U16[tid], lu1 = TQ15_LUT_U16[tid + 128u];
+    uint pk0 = uint(lu0.x) | (uint(lu0.y) << 16);
+    uint pk1 = uint(lu1.x) | (uint(lu1.y) << 16);
+    tg_lut[tid] = pk0; tg_lut[tid + 256u] = pk0 ^ 0x80008000u;
+    tg_lut[tid + 128u] = pk1; tg_lut[tid + 384u] = pk1 ^ 0x80008000u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint bit_pos = 186u - 6u * lane;
+    const uint w0 = bit_pos >> 5u, sh = bit_pos & 31u;
+    const uint w1 = (w0 == 5u) ? 0u : (w0 + 1u);
+    const uint rsh = (32u - sh) & 31u;
+    const bool cross = (sh > 20u);
+    float amax = 0.0f;
+    for (uint sb = sg; sb < 9u; sb += 4u) {
+        float d = float(u4->d[sb][r]);
+        device const uint *bp = u4->b[sb][r];
+        uint win12 = bp[w0] >> sh;
+        if (cross) win12 |= bp[w1] << rsh;
+        win12 &= 0xFFFu;
+        float4 w_rot = float4(tq15_unpack4_tg512(tg_lut, win12)) * d;
+        float4 w = fwht128_sg(w_rot, lane);
+        *(threadgroup float4 *)(row_buf + sb * 128u + lane * 4u) = w;
+        float4 a4 = abs(w);
         amax = max(amax, max(max(a4.x, a4.y), max(a4.z, a4.w)));
     }
     amax = simd_max(amax);

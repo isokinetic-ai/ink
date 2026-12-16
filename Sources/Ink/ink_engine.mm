@@ -3506,9 +3506,11 @@ struct AneDenseCtx {
     }
 };
 
-// Transient 4-slot W8A16 Fused MoE Expert ANE context (runs concurrently with GPU MoE prefill; 0 MB steady-state RAM).
+// Transient 8-slot (2x4 ping-pong double-buffered) W8A16 Fused MoE Expert ANE context
+// (runs continuously back-to-back concurrently with GPU MoE prefill; 0 MB steady-state RAM).
 struct AneMoeCtx {
-    static constexpr uint32_t SLOTS = 4;
+    static constexpr uint32_t WAVE = 4;
+    static constexpr uint32_t SLOTS = 8;
     struct Slot {
         AneSurf wgu, sgu, wdn, sdn, x, y;
         NSArray *in_objs = nil, *out_objs = nil;
@@ -3521,8 +3523,10 @@ struct AneMoeCtx {
     bool ready = false;
     std::atomic<bool> failed{false};
     id model = nil;
-    id<MTLSharedEvent> ev = nil;
+    id<MTLSharedEvent> ev = nil;       // ANE -> ANE / ANE -> GPU completion event
+    id<MTLSharedEvent> ev_pack = nil;  // GPU -> ANE wave-pack ready event (eliminates inter-wave ANE bubbles)
     uint64_t ev_val = 0;
+    uint64_t pack_val = 0;
     std::mutex mu;
     std::condition_variable cv;
     int inflight = 0;
@@ -3542,7 +3546,7 @@ struct AneMoeCtx {
         }
         model = nil; proc = nil; in_idx = out_idx = nil;
         for (uint32_t k = 0; k < SLOTS; k++) slots[k].release();
-        ev = nil; ev_val = 0; N = 0; ready = false;
+        ev = nil; ev_pack = nil; ev_val = 0; pack_val = 0; N = 0; ready = false;
         failed.store(false, std::memory_order_relaxed);
     }
     ~AneMoeCtx() { release(); }
@@ -3553,8 +3557,9 @@ struct AneMoeCtx {
         const AneApi &a = get_ane_api();
         if (!a.ok) return false;
         ev = [dev newSharedEvent];
-        if (!ev || ![(id)ev respondsToSelector:NSSelectorFromString(@"eventPort")]) { release(); return false; }
-        ev_val = 0; N = n_bucket;
+        ev_pack = [dev newSharedEvent];
+        if (!ev || !ev_pack || ![(id)ev respondsToSelector:NSSelectorFromString(@"eventPort")]) { release(); return false; }
+        ev_val = 0; pack_val = 0; N = n_bucket;
         for (uint32_t k = 0; k < SLOTS; k++) {
             auto &sl = slots[k];
             if (!sl.wgu.create(dev, a.cSurf, 2304, 2304, true) || !sl.sgu.create(dev, a.cSurf, 2304, 1, false) ||
@@ -3690,19 +3695,21 @@ struct AneMoeCtx {
         }
     }
 
-    bool enqueue_slot(uint32_t si, uint64_t wait_v, uint64_t sig_v) {
+    bool enqueue_slot(uint32_t si, uint64_t pack_wait_v, uint64_t ane_wait_v, uint64_t sig_v) {
         if (!ready || si >= SLOTS || failed.load(std::memory_order_acquire)) return false;
         const AneApi &a = get_ane_api();
         {
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait(lk, [&] { return inflight < 8; });
+            cv.wait(lk, [&] { return inflight < 12; });
             inflight++;
         }
         @autoreleasepool {
             @try {
-                id we = [a.cWait waitEventWithValue:wait_v sharedEvent:ev eventType:0];
+                NSMutableArray *waits = [NSMutableArray arrayWithCapacity:2];
+                if (pack_wait_v > 0) [waits addObject:[a.cWait waitEventWithValue:pack_wait_v sharedEvent:ev_pack eventType:0]];
+                if (ane_wait_v > 0)  [waits addObject:[a.cWait waitEventWithValue:ane_wait_v  sharedEvent:ev      eventType:0]];
                 id se = [a.cSig signalEventWithValue:sig_v symbolIndex:0 eventType:0 sharedEvent:ev];
-                id evs = [a.cEvs sharedEventsWithSignalEvents:@[se] waitEvents:@[we]];
+                id evs = [a.cEvs sharedEventsWithSignalEvents:@[se] waitEvents:waits];
                 id req = [a.cReq requestWithInputs:slots[si].in_objs inputIndices:in_idx outputs:slots[si].out_objs outputIndices:out_idx
                                      weightsBuffer:nil perfStats:nil procedureIndex:proc sharedEvents:evs transactionHandle:nil];
                 if (!req) {
@@ -3773,7 +3780,7 @@ static bool ensure_ane_moe(ink_session *s, uint32_t n_bucket) {
 }
 
 static void release_prefill_scratch(ink_session *s) {
-    release_ane_dense(s);
+    if (s->m->streaming || getenv("INK_ANE_TRANSIENT")) release_ane_dense(s);
     if (getenv("INK_DEBUG_DIR")) return;
     s->p_cap = 0;
     s->p_tokens = nil;
@@ -8447,17 +8454,20 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         //   INK_ANE=all     : W8A16 dense + concurrent hybrid GPU/ANE fused MoE (default K=32 heaviest experts)
         //   INK_ANE_MOE=<K> : concurrent hybrid GPU/ANE fused MoE with up to K experts/layer (INK_ANE_MOE_MIN, INK_ANE_MOE_N)
         static const char *ane_env = getenv("INK_ANE");
-        static const bool use_ane_env = ane_env != nullptr && strcmp(ane_env, "0") != 0;
-        static const bool ane_use_w8a16 = !(ane_env && strcmp(ane_env, "fp16") == 0);
+        const bool auto_ane_all = (ane_env == nullptr && getenv("INK_ANE_MOE") == nullptr &&
+                                   !m->has_neural_accel && m->is_pruned && !m->streaming);
+        const bool use_ane_env = (ane_env != nullptr && strcmp(ane_env, "0") != 0) || auto_ane_all;
+        const bool ane_use_w8a16 = !(ane_env && strcmp(ane_env, "fp16") == 0);
         static const int ane_min_l = getenv("INK_ANE_MIN_L") ? std::max(1, atoi(getenv("INK_ANE_MIN_L"))) : 256;
-        static const int ane_moe_k_env = getenv("INK_ANE_MOE") ? atoi(getenv("INK_ANE_MOE"))
-                                       : ((ane_env && strcmp(ane_env, "all") == 0) ? 32 : 0);
+        const int ane_moe_k_env = getenv("INK_ANE_MOE") ? atoi(getenv("INK_ANE_MOE"))
+                                : (((ane_env && strcmp(ane_env, "all") == 0) || auto_ane_all) ? 36 : 0);
         static const uint32_t ane_moe_min = getenv("INK_ANE_MOE_MIN") ? (uint32_t)std::max(1, atoi(getenv("INK_ANE_MOE_MIN"))) : 16u;
-        static const uint32_t ane_moe_n = (getenv("INK_ANE_MOE_N") && atoi(getenv("INK_ANE_MOE_N")) >= 128) ? 128u : 64u;
+        static const uint32_t ane_moe_n_env = getenv("INK_ANE_MOE_N") ? (uint32_t)atoi(getenv("INK_ANE_MOE_N")) : 0u;
+        const uint32_t ane_moe_n = (ane_moe_n_env >= 128u) ? 128u : (ane_moe_n_env > 0u) ? 64u : ((m->is_pruned && L >= 256u) ? 128u : 64u);
         const bool ane_want = use_ane_env && !E.prof && m->has_repack_dense && L >= (uint32_t)ane_min_l && L <= (uint32_t)PB &&
                               (!all_logits || getenv("INK_ANE_MIN_L") != nullptr);
         const bool use_ane = ane_want && ensure_ane_dense(s, L, ane_use_w8a16);
-        const bool ane_moe_want = ane_moe_k_env > 0 && !E.prof && m->has_repack_moe && L >= 128u && L <= (uint32_t)PB &&
+        const bool ane_moe_want = ane_moe_k_env > 0 && !E.prof && m->has_repack_moe && L >= (uint32_t)(auto_ane_all ? 256u : 128u) && L <= (uint32_t)PB &&
                                   (!all_logits || getenv("INK_ANE_MOE") != nullptr);
         const bool use_ane_moe = ane_moe_want && ensure_ane_moe(s, ane_moe_n);
         NSString *ane_qw_kn = ane_use_w8a16
@@ -8780,8 +8790,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 const bool has_dn_lora = s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank;
                 const bool ane_moe_here = use_ane_moe && s->ane_moe && !s->ane_moe->failed.load(std::memory_order_acquire) &&
                                           m->has_repack_moe && !has_gu_lora && !has_dn_lora &&
-                                          l.gate_up.t->type == GGUF_TYPE_IQ2_XXS &&
-                                          (l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL);
+                                          (l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5) &&
+                                          (l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL || l.down.t->type == GGUF_TYPE_TQ1_5);
                 if (ane_moe_here) {
                     // Flush router/route CB so p_counts is ready on CPU for hybrid GPU/ANE expert split.
                     if (streamed && async_pf) {
@@ -8810,8 +8820,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     std::vector<AneJob> ane_jobs;
                     AneMoeCtx *am = s->ane_moe;
                     int picked = 0;
+                    // On pruned models (e.g. 56 core / 32 outer), cap default K at ~87% of layer experts
+                    // so GPU stays busy alongside ANE on smaller outer layers (unless INK_ANE_MOE is explicit).
+                    const int k_cap = (getenv("INK_ANE_MOE") != nullptr || !m->is_pruned)
+                        ? ane_moe_k_env
+                        : std::min<int>(ane_moe_k_env, (int)(m->n_experts[i] * 7u / 8u));
                     for (const auto &ec : heavy) {
-                        if (picked >= ane_moe_k_env) break;
+                        if (picked >= k_cap) break;
                         is_ane[ec.eid] = true;
                         picked++;
                         for (uint32_t s0 = 0; s0 < ec.cnt; s0 += am->N)
@@ -8833,7 +8848,17 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     NSUInteger gu_off = streamed ? 0 : (NSUInteger)l.gate_up.rp_off;
                     id<MTLBuffer> dn_buf = streamed ? m->cache_buf_for(i) : (m->streaming ? m->pinned_moe_buf : m->repack_buf);
                     NSUInteger dn_off = streamed ? (NSUInteger)m->dn_off : (NSUInteger)l.down.rp_off;
-                    NSString *dn_pack_kn = (l.down.t->type == GGUF_TYPE_Q2_0) ? @"ane_pack_moe_dn_q2_rp" : @"ane_pack_moe_dn_iq4_rp";
+                    NSString *gu_pack_kn = (l.gate_up.t->type == GGUF_TYPE_TQ1_5) ? @"ane_pack_moe_gu_tq15_rp" : @"ane_pack_moe_gu_iq2_rp";
+                    NSString *dn_pack_kn = (l.down.t->type == GGUF_TYPE_TQ1_5) ? @"ane_pack_moe_dn_tq15_rp"
+                                         : (l.down.t->type == GGUF_TYPE_Q2_0) ? @"ane_pack_moe_dn_q2_rp" : @"ane_pack_moe_dn_iq4_rp";
+                    const bool is_tq15_gu = (l.gate_up.t->type == GGUF_TYPE_TQ1_5);
+                    const bool is_tq15_dn = (l.down.t->type == GGUF_TYPE_TQ1_5);
+                    if (is_tq15_gu) {
+                        uint32_t st_y = S4;
+                        E.use(@"fwht128_rows");
+                        E.b(s->p_y, 0, ffn_off); E.p(st_y, 1);
+                        E.tgs2(18, L, 32);
+                    }
                     PmoeParams gp{FF, S4, l.gate_up.row_bytes(), gu_stride, B, streamed ? 1u : 0u};
                     PmoeParams dp{FF, FF, l.down.row_bytes(), dn_stride, B, streamed ? 1u : 0u};
                     auto encode_gpu_slice = [&](uint32_t g0, uint32_t g1) {
@@ -8846,6 +8871,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                         E.b(s->p_act, 8);
                         E.tgs2(gn, 36, 128);
+                        if (is_tq15_dn) {
+                            E.use(@"fwht128_act_tiles");
+                            E.b(s->p_act, 0); E.b(s->p_counts, 1); E.b(s->p_lists, 2);
+                            E.buf(s->p_tiles, (NSUInteger)g0 * 8u, 3); E.p(cap, 4);
+                            E.tgs3(9, 32, gn, 32);
+                        }
                         E.use(k_down_pf(m, l.down.t->type, true));
                         E.buf(dn_buf, dn_off, 0);
                         E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5);
@@ -8853,12 +8884,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                         E.tgs2(gn, 36, 128);
                     };
-                    auto pack_wave = [&](size_t j0, size_t jn) {
+                    auto pack_wave = [&](uint32_t bank, size_t j0, size_t jn) {
                         for (size_t k = 0; k < jn; k++) {
                             const AneJob &aj = ane_jobs[j0 + k];
-                            auto &sl = am->slots[k];
+                            auto &sl = am->slots[bank * AneMoeCtx::WAVE + k];
                             AneMoePackWP gup{aj.eid, streamed ? 1u : 0u, sl.wgu.stride_b, sl.sgu.stride_b / 2u, gu_stride};
-                            E.use(@"ane_pack_moe_gu_iq2_rp");
+                            E.use(gu_pack_kn);
                             E.buf(gu_buf, gu_off, 0);
                             if (streamed) E.bytes(slot_map, sizeof slot_map, 1); else E.p(dummy_slot, 1);
                             E.buf(sl.wgu.buf, 0, 2); E.buf(sl.sgu.buf, 0, 3); E.p(gup, 4);
@@ -8875,10 +8906,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             E.disp(MTLSizeMake((am->N + 31u) / 32u, (H + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
                         }
                     };
-                    auto scatter_wave = [&](size_t j0, size_t jn) {
+                    auto scatter_wave = [&](uint32_t bank, size_t j0, size_t jn) {
                         for (size_t k = 0; k < jn; k++) {
                             const AneJob &aj = ane_jobs[j0 + k];
-                            auto &sl = am->slots[k];
+                            auto &sl = am->slots[bank * AneMoeCtx::WAVE + k];
                             AneMoeXP sp{aj.eid, aj.s0, aj.cnt, am->N, B, S4, sl.y.stride_b / 2u, 0u};
                             E.use(@"ane_scatter_moe_z");
                             E.buf(sl.y.buf, 0, 0); E.b(s->p_lists, 1); E.b(s->p_z, 2); E.p(sp, 3);
@@ -8888,27 +8919,42 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     if (ane_jobs.empty()) {
                         encode_gpu_slice(0, g_total);
                     } else {
-                        const size_t nwaves = (ane_jobs.size() + AneMoeCtx::SLOTS - 1u) / AneMoeCtx::SLOTS;
-                        auto launch_ane = [&](size_t jn, uint64_t wait_v) -> uint64_t {
-                            uint64_t prev_v = wait_v;
+                        const size_t nwaves = (ane_jobs.size() + AneMoeCtx::WAVE - 1u) / AneMoeCtx::WAVE;
+                        std::vector<uint64_t> wave_sig(nwaves, 0);
+                        auto launch_ane = [&](uint32_t bank, size_t jn, uint64_t pack_v, uint64_t prev_ane_v) -> uint64_t {
+                            uint64_t cur_v = prev_ane_v;
                             for (size_t k = 0; k < jn; k++) {
                                 uint64_t sv = ++am->ev_val;
-                                if (!am->enqueue_slot((uint32_t)k, prev_v, sv)) return 0;
-                                prev_v = sv;
+                                uint64_t pw = (k == 0) ? pack_v : 0u;
+                                uint64_t aw = (k == 0) ? prev_ane_v : cur_v;
+                                if (!am->enqueue_slot(bank * AneMoeCtx::WAVE + (uint32_t)k, pw, aw, sv)) return 0;
+                                cur_v = sv;
                             }
-                            return prev_v;
+                            return cur_v;
                         };
-                        // Prologue: pack wave 0, signal ANE, commit so ANE starts immediately.
-                        size_t j0 = 0, jn = std::min<size_t>(AneMoeCtx::SLOTS, ane_jobs.size());
-                        pack_wave(j0, jn);
+                        // Ping-pong prologue: pack wave 0 -> bank 0 and wave 1 -> bank 1 immediately so ANE
+                        // streams continuously across waves with zero GPU-pack idle gaps!
+                        size_t jn0 = std::min<size_t>(AneMoeCtx::WAVE, ane_jobs.size());
+                        pack_wave(0u, 0u, jn0);
                         if (E.e) { [E.e endEncoding]; E.e = nil; }
-                        uint64_t w_wait = ++am->ev_val;
-                        [cb encodeSignalEvent:am->ev value:w_wait];
+                        uint64_t pv0 = ++am->pack_val;
+                        [cb encodeSignalEvent:am->ev_pack value:pv0];
                         [cb commit]; inflight_cbs.push_back(cb);
-                        uint64_t wave_sig = launch_ane(jn, w_wait);
+                        wave_sig[0] = launch_ane(0u, jn0, pv0, 0u);
                         cb = new_cb(m); E.cb = cb; E.e = [cb computeCommandEncoder];
+                        if (nwaves > 1u) {
+                            size_t jn1 = std::min<size_t>(AneMoeCtx::WAVE, ane_jobs.size() - AneMoeCtx::WAVE);
+                            pack_wave(1u, AneMoeCtx::WAVE, jn1);
+                            if (E.e) { [E.e endEncoding]; E.e = nil; }
+                            uint64_t pv1 = ++am->pack_val;
+                            [cb encodeSignalEvent:am->ev_pack value:pv1];
+                            [cb commit]; inflight_cbs.push_back(cb);
+                            wave_sig[1] = launch_ane(1u, jn1, pv1, wave_sig[0]);
+                            cb = new_cb(m); E.cb = cb; E.e = [cb computeCommandEncoder];
+                        }
                         for (size_t w = 0; w < nwaves; w++) {
-                            // Run GPU's own MoE tiles concurrently while ANE executes wave w!
+                            const uint32_t bank = (uint32_t)(w & 1u);
+                            // Run GPU's own MoE tiles concurrently while ANE executes wave w (+ w+1)!
                             uint32_t g0 = (uint32_t)((w * g_total) / nwaves);
                             uint32_t g1 = (uint32_t)(((w + 1u) * g_total) / nwaves);
                             if (g1 > g0) {
@@ -8919,20 +8965,20 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             } else if (E.e) {
                                 [E.e endEncoding]; E.e = nil;
                             }
-                            if (wave_sig > 0) [cb encodeWaitForEvent:am->ev value:wave_sig];
+                            if (wave_sig[w] > 0) [cb encodeWaitForEvent:am->ev value:wave_sig[w]];
                             E.e = [cb computeCommandEncoder];
-                            size_t cj0 = w * AneMoeCtx::SLOTS;
-                            size_t cjn = std::min<size_t>(AneMoeCtx::SLOTS, ane_jobs.size() - cj0);
-                            scatter_wave(cj0, cjn);
-                            if (w + 1u < nwaves) {
-                                size_t nj0 = (w + 1u) * AneMoeCtx::SLOTS;
-                                size_t njn = std::min<size_t>(AneMoeCtx::SLOTS, ane_jobs.size() - nj0);
-                                pack_wave(nj0, njn);
+                            size_t cj0 = w * AneMoeCtx::WAVE;
+                            size_t cjn = std::min<size_t>(AneMoeCtx::WAVE, ane_jobs.size() - cj0);
+                            scatter_wave(bank, cj0, cjn);
+                            if (w + 2u < nwaves) {
+                                size_t nj0 = (w + 2u) * AneMoeCtx::WAVE;
+                                size_t njn = std::min<size_t>(AneMoeCtx::WAVE, ane_jobs.size() - nj0);
+                                pack_wave(bank, nj0, njn);
                                 if (E.e) { [E.e endEncoding]; E.e = nil; }
-                                uint64_t nw_wait = ++am->ev_val;
-                                [cb encodeSignalEvent:am->ev value:nw_wait];
+                                uint64_t npv = ++am->pack_val;
+                                [cb encodeSignalEvent:am->ev_pack value:npv];
                                 [cb commit]; inflight_cbs.push_back(cb);
-                                wave_sig = launch_ane(njn, nw_wait);
+                                wave_sig[w + 2u] = launch_ane(bank, njn, npv, wave_sig[w + 1u]);
                                 cb = new_cb(m); E.cb = cb; E.e = [cb computeCommandEncoder];
                             }
                         }
