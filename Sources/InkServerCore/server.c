@@ -55,6 +55,7 @@ static int32_t *g_counts;  // per-token counts scratch (scheduler thread only), 
 
 typedef struct {
     int have_dec_ms;   // 0 = unset, 1 = measured single-slot ink_decode, 2 = bootstrapped from batch
+    int neo;
     int has_na;        // 1 = Apple10+ Neural Accelerators (M5+), 0 = M1-M4
     double dec_ms_ema;
     double draft_ms_ema;
@@ -76,6 +77,7 @@ static void spec_cal_init(const ink_model *m) {
     int na = ink_model_has_neural_accel(m);
     memset(&g_cal, 0, sizeof g_cal);
     g_cal.has_na = na;
+    g_cal.neo = ink_model_is_neo_hybrid(m);
     g_cal.draft_ms_ema = na ? 3.0 : 13.0;
     memcpy(g_cal.extra, na ? kM5 : kM4, sizeof g_cal.extra);
     g_cal.rank_hit[0] = g_cal.rank_pred[0] = 4.f;
@@ -858,6 +860,8 @@ static int on_token(gen_ctx *g, int32_t t) {
 typedef struct {
     int prompt, cached, completion;
     int passes, drafted, accepted, batched_steps;
+    int d2_passes, d2_drafted, d2_accepted, d2_hits;
+    int root_alternates, root_recovered, root_missed;
     double prefill_s, decode_s;
     kvcache_stats kv;
 } gen_stats;
@@ -992,6 +996,16 @@ static void slot_track_channel(active_slot *a, int32_t tok) {
     }
 }
 
+static void record_acceptance(req_job *j, int from_lookup, int nd, int acc) {
+    j->st.accepted += acc;
+    if (g_dflash2 && !from_lookup) {
+        j->st.d2_passes++;
+        j->st.d2_drafted += nd;
+        j->st.d2_accepted += acc;
+        j->st.d2_hits += acc > 0;
+    }
+}
+
 static void slot_observe_suffix(active_slot *a, int nd, int acc) {
     if (nd <= 0) return;
     float obs = (float)acc / (float)nd;
@@ -1123,6 +1137,11 @@ static int pick_suffix_draft(const ink_suffix_cache *local_sc, const ink_suffix_
     return best_m - 1;
 }
 
+static void neo_draft_miss(active_slot *a) {
+    a->cooldown = 1 << a->backoff;
+    if (a->backoff < 3) a->backoff++;
+}
+
 static void slot_step_single_spec(active_slot *a, int spec_k) {
     req_job *j = a->job;
     char err[512] = "";
@@ -1133,9 +1152,12 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     batch[0] = a->next;
     t_par[0] = -1;
     int nd = 0, from_lookup = 0, is_tree_step = 0;
+    ink_tree_node pool[32];
+    int nn = 0;
     const int use_gpu_stoch = is_gpu_stoch(j);
     const int allow_tree = (j->sp.temperature <= 0.f || (use_gpu_stoch && getenv("INK_STOCH_TREE") != NULL)) && !j->gram && !getenv("INK_NO_TREE");
     const int use_tree = g_drafter && allow_tree;
+    const int neo = g_cal.neo && g_dflash2 && use_tree && is_fast_greedy(j);
     const ink_sample_cfg scfg = use_gpu_stoch ? make_gpu_samp_cfg(j) : (ink_sample_cfg){0};
     const int use_suffix = !getenv("INK_NO_SUFFIX");
     int used_dspark_ratio = 0;
@@ -1161,11 +1183,26 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 int lk = lookup_draft(a->hist, a->n_hist, max_draft, batch + 1, 3);
                 if (lk >= 2) sf_nd = lk;
             }
-            if (sf_nd > 0) {
+            // Keep strong copies free. Let a weak suffix compete with the
+            // neural draft, but still use it during DFlash cooldown.
+            const int compete = neo && use_suffix && sf_nd > 0 && t_conf[1] < 0.89f && !a->cooldown;
+            if (sf_nd > 0 && !compete) {
                 nd = sf_nd;
                 from_lookup = 1;
                 is_tree_step = sf_tree;
             } else if (a->cooldown == 0 && pos + 2 <= g_ctx && use_tree) {
+                int32_t sf_batch[16], sf_par[16];
+                float sf_rate = 0.f;
+                if (compete) {
+                    float mass[16] = {1.f}, expected = 1.f;
+                    for (int i = 1; i <= sf_nd; i++) {
+                        mass[i] = mass[t_par[i]] * t_conf[i];
+                        expected += mass[i];
+                    }
+                    sf_rate = expected / (1.f + g_cal.extra[1 + sf_nd]);
+                    memcpy(sf_batch, batch, (1 + sf_nd) * sizeof *batch);
+                    memcpy(sf_par, t_par, (1 + sf_nd) * sizeof *t_par);
+                }
                 int ch = a->cur_ch;
                 int want_d = g_dflash2
                     ? (a->backoff >= 2 ? 6 : ((int)ceilf(a->ch_depth[ch]) + 4))
@@ -1173,12 +1210,17 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 if (want_d < (g_dflash2 ? 4 : 3)) want_d = g_dflash2 ? 4 : 3;
                 if (want_d > max_draft) want_d = max_draft;
                 if (want_d < 1) want_d = 1;
-                ink_tree_node pool[32];
                 double dt0 = now_s();
-                int nn = ink_draft_tree(a->s, a->next, want_d, pool, 32, err, sizeof err);
+                nn = ink_draft_tree(a->s, a->next, want_d, pool, 32, err, sizeof err);
                 if (nn < 0) { slot_retire(a, -1, err); return; }
                 double dr_ms = (now_s() - dt0) * 1e3;
-                g_cal.draft_ms_ema = 0.7 * g_cal.draft_ms_ema + 0.3 * dr_ms;
+                // First draft can include lazy construction of the LM shortlist.
+                if (!neo || dr_ms < 4 * g_cal.draft_ms_ema)
+                    g_cal.draft_ms_ema = 0.7 * g_cal.draft_ms_ema + 0.3 * dr_ms;
+                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.28f : 0.45f);
+                // Amortize the draft over all verified rows, including a
+                // single-row fallback. The draft has already been paid for.
+                float cost = neo ? dr_ratio : 0.f;
                 float cal_q[32];
                 cal_q[0] = 1.f;
                 for (int i = 1; i < nn; i++) {
@@ -1197,7 +1239,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                     : (1 + (max_draft < nn - 1 ? max_draft : nn - 1));
                 if (!g_dflash2 && max_m > 8) max_m = 8;
                 if (pos + max_m > g_ctx) max_m = g_ctx - pos;
-                float gain = 0.f, best_gain = 0.f, best_rate = 1.0f;
+                float gain = 0.f, best_gain = 0.f, best_rate = 1.f / (1.f + cost);
                 int best_m = 1, cur_m = 1;
                 for (int k = 1; k < max_m; k++) {
                     float bq = -1.f; int bi = -1;
@@ -1214,15 +1256,22 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                     t_conf[cur_m] = pool[bi].conf;
                     cur_m++;
                     gain += bq;
-                    float rate = (1.0f + gain) / (1.0f + g_cal.extra[cur_m]);
+                    float rate = (1.0f + gain) / (1.0f + g_cal.extra[cur_m] + cost);
                     if (rate > best_rate) { best_rate = rate; best_gain = gain; best_m = cur_m; }
                 }
                 nd = best_m - 1;
                 is_tree_step = nd > 0;
-                float dr_ratio = (g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) ? (float)(g_cal.draft_ms_ema / g_cal.dec_ms_ema) : (g_cal.has_na ? 0.28f : 0.45f);
                 float full_rate = (1.0f + best_gain) / (1.0f + g_cal.extra[best_m] + dr_ratio);
                 a->ch_rate[ch] = 0.65f * a->ch_rate[ch] + 0.35f * full_rate;
-                if (nd == 0 || a->ch_rate[ch] < 1.03f) {
+                if (compete && sf_rate > (1.f + best_gain) / (1.f + g_cal.extra[best_m])) {
+                    nd = sf_nd;
+                    from_lookup = 1;
+                    is_tree_step = sf_tree;
+                    memcpy(batch, sf_batch, (1 + nd) * sizeof *batch);
+                    memcpy(t_par, sf_par, (1 + nd) * sizeof *t_par);
+                } else if (neo) {
+                    if (!nd) neo_draft_miss(a);
+                } else if (nd == 0 || a->ch_rate[ch] < 1.03f) {
                     a->cooldown = 1 << (a->backoff < 4 ? a->backoff : 4);
                     if (a->backoff < 5) a->backoff++;
                 } else if (full_rate < 0.92f) {
@@ -1308,6 +1357,18 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         }
     }
     if (a->cooldown > 0) a->cooldown--;
+    if (neo && is_tree_step) {
+        // Attention reduces eight keys at a time. A sibling that shifts
+        // a path into another block changes rounding vs serial decode.
+        int depth[16] = {0};
+        for (int i = 1; i <= nd; i++) {
+            depth[i] = depth[t_par[i]] + 1;
+            if ((pos + i) / 8 != (pos + depth[i]) / 8) {
+                nd = i - 1;
+                break;
+            }
+        }
+    }
 
     // Prune draft tokens at the first grammatically invalid token before wasting verify compute.
     if (nd > 0 && j->gram) {
@@ -1355,7 +1416,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         }
         j->st.passes++;
         j->st.drafted += nd;
-        j->st.accepted += acc;
+        record_acceptance(j, from_lookup, nd, acc);
         if (from_lookup) slot_observe_suffix(a, nd, acc);
         if (used_dspark_ratio) {
             int ch = a->cur_ch;
@@ -1427,6 +1488,21 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 }
                 if (batch[c] == pred && matched < 0) matched = c;
             }
+            // The root prediction is already known. Score unverified options
+            // against it without another target pass or any change to sampling.
+            if (!cur_node && neo && !from_lookup) {
+                for (int c = 1; c <= nd; c++)
+                    if (!t_par[c] && t_rank[c]) j->st.root_alternates++;
+                if (matched > 0 && t_rank[matched]) j->st.root_recovered++;
+                if (matched < 0) {
+                    for (int i = 1; i < nn; i++) {
+                        if (!pool[i].parent && pool[i].rank && pool[i].token == pred) {
+                            j->st.root_missed++;
+                            break;
+                        }
+                    }
+                }
+            }
             if (matched < 0) break;
             acc++;
             a->gen[a->n_gen++] = pred;
@@ -1439,9 +1515,14 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
             pred = use_gpu_tree ? tree_samp[cur_node] : sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[cur_node], NULL);
         }
-        j->st.accepted += acc;
+        record_acceptance(j, from_lookup, nd, acc);
         if (from_lookup) slot_observe_suffix(a, nd, acc);
         else a->ch_depth[a->cur_ch] = 0.75f * a->ch_depth[a->cur_ch] + 0.25f * (float)acc;
+        if (neo && !from_lookup) {
+            // Observed acceptance supersedes the pre-verification prediction.
+            if (acc == nd || acc >= 3) a->backoff = a->cooldown = 0;
+            else if (!acc) neo_draft_miss(a);
+        }
         if (ink_rollback_tree(a->s, path, n_keep, err, sizeof err)) { slot_retire(a, -1, err); return; }
         if (stopped) { slot_retire(a, 0, NULL); return; }
         a->next = pred;
@@ -1464,7 +1545,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     if (!stopped && acc == nd) {
         pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[nd], j->gram);
     }
-    j->st.accepted += acc;
+    record_acceptance(j, from_lookup, nd, acc);
     if (from_lookup) slot_observe_suffix(a, nd, acc);
     if (ink_rollback(a->s, 1 + acc, err, sizeof err)) { slot_retire(a, -1, err); return; }
     if (stopped) { slot_retire(a, 0, NULL); return; }
@@ -2066,7 +2147,7 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     ink_grammar_free(gram);
     if (g.state == ST_TOOL && rc == 0) finish_tool(&g);   // tool call cut off by max_tokens
     if (g.n_tools && !strcmp(g.finish ? g.finish : "", "stop")) g.finish = "tool_calls";
-    char saved[64] = "", extra[128] = "";
+    char saved[64] = "", extra[320] = "";
     if (st.kv.saved) snprintf(saved, sizeof saved, ", %d saved to disk in %.0f ms", st.kv.saved, st.kv.save_s * 1e3);
     if (st.drafted > 0 && st.passes > 0 && st.batched_steps > 0)
         snprintf(extra, sizeof extra, ", spec %d/%d acc, %d batched", st.accepted, st.drafted, st.batched_steps);
@@ -2074,6 +2155,17 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
         snprintf(extra, sizeof extra, ", spec %d/%d acc, %.2f tok/pass", st.accepted, st.drafted, (double)st.completion / st.passes);
     else if (st.batched_steps > 0)
         snprintf(extra, sizeof extra, ", %d batched", st.batched_steps);
+    if (g_dflash2 && st.drafted > 0) {
+        size_t len = strlen(extra);
+        snprintf(extra + len, sizeof extra - len, ", dflash2 %d/%d acc, %d/%d first hits, lookup %d/%d acc",
+                 st.d2_accepted, st.d2_drafted, st.d2_hits, st.d2_passes,
+                 st.accepted - st.d2_accepted, st.drafted - st.d2_drafted);
+    }
+    if (st.root_alternates || st.root_missed) {
+        size_t len = strlen(extra);
+        snprintf(extra + len, sizeof extra - len, ", root alternatives %d/%d hit, %d omitted matches",
+                 st.root_recovered, st.root_alternates, st.root_missed);
+    }
     fprintf(stderr, "%s: prompt %d tokens (%d from %s cache in %.0f ms%s), prefill %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s%s), %s%s\n",
             g.id, st.prompt, st.cached, st.kv.source ? st.kv.source : "no", st.kv.restore_s * 1e3,
             saved, st.prefill_s, st.prefill_s > 0 ? (st.prompt - st.cached) / st.prefill_s : 0,
@@ -2473,6 +2565,7 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     g_model = ink_model_open_ex(path, &mopts, eb, el);
     if (!g_model) goto fail;
     spec_cal_init(g_model);
+    ink_model_prepare_server(g_model, cfg->dspark_path != NULL);
     if (cfg->dspark_path) {
         g_drafter = ink_drafter_open(g_model, cfg->dspark_path, eb, el);
         if (!g_drafter) goto fail;

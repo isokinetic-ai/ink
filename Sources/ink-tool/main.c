@@ -345,7 +345,10 @@ int main(int argc, char **argv) {
                 if (ink_decode(s, toks[i], err, sizeof err)) { fprintf(stderr, "ink: %s\n", err); return 1; }
         }
         FILE *df = dump ? fopen(dump, "wb") : NULL;
-        float *lg = malloc((size_t)7 * 200058 * sizeof(float));
+        if (dump && !df) { perror(dump); return 1; }
+        // Requesting full logits bypasses the serving shortlist.
+        float *lg = df ? malloc((size_t)7 * 200058 * sizeof(float)) : NULL;
+        if (df && !lg) { fclose(df); return 1; }
         int anchors = 0, acc_total = 0;
         double dgpu = 0;
         for (int at = start; at + 8 <= n; at += every) {

@@ -332,6 +332,173 @@ Measured on the same 8 GB MacBook Neo (`AGXMetalG17P`, 5-core `Apple9` GPU, `rec
   - `ane_pack_moe_gu_tq15_rp` packs `TQ1_5` gate/up weights directly in the FWHT-128 rotated domain (zero outliers → lower INT8 quantization error, sharing rotated `s->p_y` with GPU), while `ane_pack_moe_dn_tq15_rp` applies exact in-register inverse `fwht128_sg` so the existing fused W8A16 `AneMoeCtx` softcapped-SwiGLU MIL graph runs unmodified (`16/16` exact greedy token match on 256-token prefill).
   - 8-slot (`2×4`) ping-pong double-buffered `AneMoeCtx` (`N=128` default on pruned models) with separate `ev_pack` (GPU→ANE) and `ev` (ANE→ANE/GPU) `MTLSharedEvent`s streams waves continuously on ANE while GPU executes remaining light experts (`fwht128_act_tiles` rotates only GPU tiles), and keeps compiled ANE contexts warm across turns in compact-mmap mode (`INK_ANE_TRANSIENT=1` to release immediately). Cuts 4K prefill from **`55.68 s → 30.32 s` (`131.9 tok/s` wall, +83.6%)** and warm 763-tok `ink-server` prefill from **`9.70 s → 7.36 s` (`104 tok/s`, +31.8%)** at `935 MB` dirty `phys_footprint`.
 
+### Neo-2GB single-token decode audit (A18 Pro, baseline `3eb3161`)
+
+Run `INK_PROFILE=1 .build/release/ink-tool bench models/Inkling-2-Mini-Neo-2GB.gguf --n 32` for kernel shares. Use separate unprofiled runs for wall time. At short context, gate/up took 36.3% of profiled time, Q3 dense 29.4%, down 20.1%, and the vocabulary screen 6.4%. The unprofiled baseline spent only 0.8–1.2 ms/token outside GPU time in the 96-token runs.
+
+**Experiment left out of the default path.** Each resident MoE pass repeats top-8 selection in 144 gate/up and 288 down threadgroups. Computing the IDs once in a separate SIMD group and sharing them via `b_ids` preserved byte-identical logits for `eval --tokens 1,2,3,42,1234,987,16,9988`. In order, unprofiled `bench --n 96` wall times were 51.94 (shared), 54.48 (baseline), 56.74 (baseline), 57.36 (shared) ms/token. The 1.7% mean reduction was smaller than run-to-run variation and reversed in the second pair. Both builds reported 0.35 GiB footprint.
+
+**Packed TQ1_5 decode experiments.** Both gate/up and down changed together. Each measured variant matched the eight-token logit dump above byte for byte. Times are mean wall ms/token for each build within the same run sequence. B denotes baseline and V denotes variant.
+
+| Change | Tokens/run | Order | Baseline | Variant |
+|---|---:|---|---:|---:|
+| Load 24 words cooperatively, shuffle both sides of each field | 48 | BVVB | 53.40 | 64.99 |
+| Build eight overlapping 30-bit windows per row, four shuffles per lane | 48 | BVVB | 53.65 | 56.36 |
+| Original loads, unroll subblock loop by three | 64 | VBBVBVVB | 61.02 | 60.46 |
+
+Both shuffle versions regressed. Unrolling reduced mean latency by 0.9%, but individual pairs changed direction and the baseline drifted from 57.59 to 63.87 ms/token. Retain the original kernels. A separate experiment could stage the gate/up input FWHT once per pass since all 144 groups transform the same vector. Preserve the half conversion point and compare full logits.
+
+### Isolated Neo gate/up and down profiles
+
+On the A18 Pro, `INK_PROFILE=1 .build/release/ink-tool bench models/Inkling-2-Mini-Neo-2GB.gguf --n 96` attributed 33.8% to gate/up and 18.5% to down (4,656 dispatches each including warm-up). The profiler disables Metal 4 encoding, separates dispatches and scales timestamp deltas to command-buffer duration. Use these shares for orientation only.
+
+Build and run the independent diagnostic from the repository root.
+
+```sh
+clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation tools/neo_profile.mm -o /tmp/neo-profile
+/tmp/neo-profile models/Inkling-2-Mini-Neo-2GB.gguf.inkx > /tmp/neo-profile.csv
+```
+
+Each sample divides GPU command-buffer time by 16 serial dispatches, one per layer using the first eight real experts, fixed synthetic logits and sine-wave activations. Two warm-up rounds precede 40 shuffled rounds. Original median times were 396.2 µs gate/up and 200.3 µs down. The gate/up projection processes twice as many weights (8 × 2304 × 2304 versus 8 × 2304 × 1152). Both take about 9.4 ps per logical weight in aggregate.
+
+| Diagnostic change | Gate/up | Down |
+|---|---:|---:|
+| Reuse only 16 four-row blocks per expert | +2.4% | +0.5% |
+| Direct expert IDs | 0.0% | −1.0% |
+| Bypass FWHT | −0.4% | −0.2% |
+| Ignore fields crossing word boundaries | −7.8% | −9.1% |
+| Fold both indices into one lookup and duplicate the half pair | −20.4% | −19.1% |
+| Replace codebook decode with a replicated scaled scalar | −31.3% | −34.0% |
+| Process 9/18 or 5/9 inner iterations | −49.0% | −42.2% |
+
+Values are medians of 100 × (probe / original − 1) within each round. The one-lookup probe was faster in 35/40 gate/up and 36/40 down rounds. Probes intentionally change results and can change compiler scheduling, register use and arithmetic. Effects overlap and cannot be added. These timings implicate the inner unpack/lookup/dot sequence, especially codebook expansion. They do not distinguish threadgroup bank conflicts, instruction throughput, occupancy or stalls. Smaller weight footprints alone showed no consistent win. The earlier FWHT staging idea has low priority given this result.
+
+### Exact TQ1_5 lookup layouts on A18 Pro
+
+Recompile the harness above and run `/tmp/neo-profile models/Inkling-2-Mini-Neo-2GB.gguf.inkx --lut`. The first untimed round compares all 16 layers of each isolated kernel output byte for byte against the original. The table generator checks the sign identities for all 4,096 windows. For window w the original uses two 32-bit pairs indexed by w >> 3 and w & 511. Bit 11 flips only the first pair's two signs. Thus 2,048 entries of eight bytes plus an XOR on the first word recover the full table exactly.
+
+Median paired dispatch latency changes relative to the original 512-entry threadgroup table, three runs of 40 rounds each. The first two runs preceded the addition of the output check.
+
+| Layout | Gate/up (%) | Down (%) |
+|---|---:|---:|
+| full, 4096 constant entries | +34.4 / +41.1 / +34.2 | +34.0 / +34.1 / +34.0 |
+| constant512, two constant reads | +15.3 / +15.1 / +16.3 | +13.1 / +12.8 / +13.0 |
+| tg256, two reads plus signs | 0.0 / 0.0 / −0.7 | +0.5 / +0.4 / −1.4 |
+| tg2048, one threadgroup read plus signs | −0.7 / −1.6 / −3.2 | −6.6 / −6.1 / −7.4 |
+
+Temporary engine builds applying each layout to both kernels and tg2048 to down alone matched the baseline 12,865,536-byte logits dump for `eval --tokens 1,2,3,42,1234,987,16,9988,33000,117,740,200,999,55,98765,1337` (SHA-256 `e6c35c8df170ba1062779bfcf056440ebe47ba5f326e6fe645542a8f0962324c`). Down-only tg2048 won three of four adjacent pairs in `bench --n 64` (BDDBDBBD, B baseline, D down-only). Mean wall latency fell from 60.27 to 59.50 ms/token. Baseline ranged from 54.19 to 63.12 ms/token, so retain the production default pending more precise end-to-end measurement.
+
+### TQ1_5 2,048-entry table initialization on A18 Pro
+
+Rebuild the diagnostic above and use `NEO_SEED=42 /tmp/neo-profile models/Inkling-2-Mini-Neo-2GB.gguf.inkx --init`. Seeds 42, 17, 91, 123 and 206 give 200 shuffled rounds. These are median paired **whole-dispatch latency changes** against tg2048, with identical inner decode arithmetic. Timings include initialization and the rest of each projection.
+
+| Initialization | Gate/up | Down |
+|---|---:|---:|
+| unrolled, explicit unroll of the original copy | −0.07% | −0.02% |
+| wide, copy two entries per store | −0.83% | −1.54% |
+| pairs, synthesize from 512 packed pairs | −0.95% | −2.25% |
+| wide_pairs, synthesize two entries per store | −1.05% | −3.27% |
+
+For thread t and iteration i, adjacent entries 2t + 512i and 2t + 512i + 1 share a high pair indexed by (t >> 2) + 64i. Load the two low pairs once per thread, then emit four uint4 stores. This retains the 16 KiB threadgroup table. The variant beat tg2048 in 123/200 gate/up and 136/200 down rounds, with lower median latency in four and five runs respectively. Relative to the production 512-entry kernel it reduced paired median latency 3.35% and 9.62%. The pairs-only variant was slightly better for gate/up versus production, so the gate/up ranking depends on the comparison.
+
+All variants matched the production kernel output bytes for each of 16 layers in both projections. Using the same 16-token eval sequence above, all four new initializers, tg2048 and the two separate wide_pairs gate-only and down-only builds matched the production logit dump and SHA-256 above. Engine changes were temporary. No end-to-end throughput estimate is inferred from these dispatch measurements.
+
+### Neo wide_pairs in greedy generation
+
+A temporary comparison build compiled both production and wide_pairs pipelines in one Metal library. Three sessions shared the model and independently decoded the same plain-text prompt using the production greedy shortlist. Each session warmed up for four tokens, then generated 96 timed tokens. All six session orders occurred four times per prompt in matched blocks of four tokens. Timing includes ink_decode and ink_argmax, excludes prefill, and uses no per-kernel profiler. All generated token IDs matched, including warm-up. This fixed-length test continued regardless of stop tokens.
+
+| Wall tokens/s | Production | Down only | Both | Both vs production |
+|---|---:|---:|---:|---:|
+| Python merge | 17.08 | 17.36 | 17.79 | +4.12% |
+| Cycling math | 15.62 | 15.89 | 16.30 | +4.39% |
+| Lighthouse story | 15.08 | 15.20 | 15.66 | +3.81% |
+| All 288 timed tokens per mode | 15.89 | 16.10 | 16.54 | +4.10% |
+
+Both kernels together won 67/72 blocks (62.95 → 60.47 ms/token wall, 62.60 → 60.08 ms/token GPU). Down only won 57/72 (+1.35% aggregate throughput). Each prompt ran at a different point in the test, so compare configurations within rows.
+
+A separate localhost /v1/chat/completions test used ink-server with one slot, context 4096, temperature zero, and the same three prompts with chat formatting. Four process launches ran production, both, both, production. Each had an untimed eight-token warm-up then three 48-token responses. All response choices matched by SHA-256 per prompt. Across six requests per mode the logged decode throughput rose from 16.10 to 16.35 tok/s (+1.6%, based on rounded server logs). Client latency including prefill averaged 4.200 vs 4.171 s (−0.7%). The first production run beat the first optimized run, while the second optimized run beat the final production run. This sample does not establish a repeatable request-level improvement. Production sources and release binaries were restored.
+
+### Neo default after verification
+
+Single-token TQ1_5 gate/up and split down now use the 2,048-entry table on Metal devices named `Apple A18 Pro` with at least 21 KiB of threadgroup memory. The production initializer derives both signs directly from the canonical 256-entry codebook and writes two entries at a time. It needs no generated constant table or model repack. Other devices retain the 512-entry path. Batched and prefill kernels are unchanged.
+
+The `--init` diagnostic now includes `neo_default` alongside the historical `wide_pairs` prototype and 512-entry baseline. With seed 314, both production helpers matched the baseline outputs on all 16 layers. Fresh pre-change and default release binaries produced byte-identical full logits on the 16-token sequence above and 64 additional tokens from Python `random.Random(314).sample(range(200000), 64)`. The latter dump was 51,462,144 bytes with SHA-256 `377aa67f50d088136bf086f094beb7f6e75226b716ff19733003cdbc3785c814`.
+
+### Neo-2GB greedy DFlash2 and suffix verification
+
+On A18 Pro with the resident Neo-2GB model, a single active greedy server request can now compare weak suffix matches with DFlash2. Strong suffix matches still skip the neural draft. When a draft has already run, the server includes its cost for every candidate width, including single-token fallback. Verified misses trigger backoff and a fully accepted proposal clears it. In one initial trace the old policy spent 63 of 112 passes in cooldown without verifying a proposal and discarded another 15 drafts after running the drafter.
+
+The batched TQ1_5 Metal kernels specialize the inner loop for one to four assignments per expert tile. Greedy Neo tree verification keeps the single-token projection arithmetic at six or more rows. The server also trims trees where a sibling would push a path into a different eight-key attention block. Both changes address observed greedy output drift. Explicitly setting `INK_TARGET_TF_MINL` overrides the projection choice.
+
+| Server configuration | Code tok/s | Math tok/s | Story tok/s | Aggregate decode tok/s | Including prefill tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 15.61 | 14.68 | 15.13 | 15.13 | 12.08 |
+| Previous suffix + DFlash2 | 15.80 | 15.76 | 16.00 | 15.85 | 12.67 |
+| Revised suffix + DFlash2 | 17.27 | 17.66 | 19.60 | 18.12 | 14.19 |
+
+Release builds, context 4096, one slot, QAT Q8_0 draft, temperature zero. Each process ran an eight-token warmup followed by three 64-token chat requests. The order was revised, previous, plain, previous, revised. Rates use total tokens divided by total time, with decode times taken from server logs. The previous build included per-pass timing logs. All six revised replies matched plain response choices and token counts. Previous math and story replies diverged, so those comparisons include differences in generated work. These short prompts do not exercise the wide ANE prefill path.
+
+```bash
+python3 tools/check_neo_decode.py models/*Neo-2GB.gguf models/*Neo*DFlash*.gguf
+```
+
+#### DFlash2 capture and acceptance checks
+
+The Neo QAT draft declares `dflash.target_layers = [5, 23, 41, 48]`. The first three features are the residual inputs to zero-based visits 5, 23 and 41 of the unrolled target. Ink captures them just after visits 4, 22 and 40. The fourth feature is the normalized output consumed by the LM head. Packing and loading check any declared list against these four slots. Older files without the key still use the fixed layout.
+
+For a diagnostic replay, the three 96-token greedy continuations from the decode check supplied 45 anchors each, spaced two tokens apart. Each anchor used the preceding context and allowed seven predictions. The sum of consecutive correct top choices across 135 anchors was 442 with the declared taps, 416 one visit earlier and 398 one visit later, holding the final norm fixed. Disabling the vocabulary shortlist or fused drafter kernels independently gave 442 each. Repacking the QAT draft backbone to Q8 gave 447. These are overlapping samples of three replies, so use them to check wiring, not to estimate throughput.
+
+In server logs, `dflash2` counts accepted tokens over verified neural rows, including unused siblings in the denominator. `first hits` counts passes accepting at least one proposal, including a matching alternate branch. `lookup` covers suffix and fallback prompt copies. The decode check excludes warmup and reports accepted tokens per neural verification. A higher fraction can come from checking fewer rows, so compare all three metrics alongside wall time. With no `--dump`, `ink-tool draft` uses the normal shortlist. Dumping logits requires the full head.
+
+For greedy Neo DFlash2 trees, `root alternatives` counts matches among verified alternatives to the top first token. `omitted matches` counts passes where no verified first token matched but an unverified alternative in the draft pool did. The target already supplies the first prediction, so neither counter requires extra inference. They exclude suffix copies and passes without tree verification.
+
+On six 96-token prompts, the hybrid scheduler advanced on 122 of 144 neural passes. Seven advances came from 20 verified alternatives. Of the 22 misses, 11 had a matching alternative in the pool. That is an upper bound on recoverable first hits at those positions. Verifying more siblings can displace deeper continuations. In a paired trial, recalibrating from all proposed children of visited parents and skipping incompatible attention blocks during selection gave 115 of 139 first hits and 15.51 tok/s versus 15.84 tok/s for the existing scheduler. Both produced identical response choices. In a separate paired trial, retrying immediately after one miss and clearing backoff on any hit improved first hits from 81.9% to 84.1% and accepted tokens per verification from 1.99 to 2.21. Decode fell from 15.29 to 14.79 tok/s. These short runs show variability even between baseline runs. The scheduler stays unchanged.
+
+```bash
+python3 tools/check_dflash2_taps.py
+python3 tools/check_neo_decode.py models/*Neo-2GB.gguf models/*Neo*DFlash*.gguf --tokens 96
+python3 tools/check_neo_decode.py models/*Neo-2GB.gguf models/*Neo*DFlash*.gguf --tokens 96 --holdout
+```
+
+For a throughput comparison, add `--baseline-server /path/to/previous/ink-server` to both decode commands. This runs both binaries with the same draft and suffix settings and reverses their order for the holdout set. The default comparison checks plain greedy output. Both modes compare reply choices and completion counts and exclude warmup from aggregate throughput.
+
+#### Neo greedy tree verification
+
+On A18 Pro, five-, six- and eight-row Q3 trees prepare each dense input once per projection. Each group of eight values contributes two half-precision vectors and one FP32 sum in the same order as the original projection. The prepared inputs reuse the existing dense scratch buffer. This path covers greedy DFlash2 and suffix trees on resident Neo models. Other widths retain the original kernel. The scheduler, attention block guard, stochastic sampling and ANE prefill are unchanged.
+
+The fixed-work check rotates binary trees of two through eight rows through the same positions and commits only the root. It reports GPU and wall time for the target forward pass, excluding drafting, rollback and the first warmup round. Build a copy against each release library, then compare columns 1, 2 and 5 for exact greedy prediction matches. The synthetic token stream isolates verification cost and does not measure acceptance.
+
+```bash
+swift build -c release
+clang++ -std=c++17 -O3 -I Sources/Ink/include tools/bench_neo_tree.cc \
+  .build/release/libInk.a -framework Metal -framework Foundation -framework IOSurface -o /tmp/bench_neo_tree
+/tmp/bench_neo_tree models/*Neo-2GB.gguf 6 > /tmp/neo_tree.csv
+```
+
+In a same-process comparison, alternating the original and specialized projections over six measured rounds reduced median paired GPU time by 14.0% at five rows, 8.9% at six and 5.6% at eight. A separate release comparison ran the original, prototype, prototype and original with six measured rounds per process. Across five through eight rows, total GPU time fell from 12.03 to 10.85 seconds. The seven-row prototype regressed by 3.3% and the smaller trees had much less consistent gains. The final dispatch limits specialization to the three widths above. Device speed varied substantially across processes, so use paired measurements and check the server separately.
+
+The final build matched all 210 argmax IDs across 42 fixed trees and all six 96-token greedy replies against the saved hybrid server. With an eight-token warmup per process and reversed order on the holdout, client throughput including prefill was 9.21 → 10.10 tok/s. The first set measured 9.62 → 9.91 and the holdout 8.83 → 10.31. One baseline server timer exceeded the client duration, so there is no valid combined decode-only rate. Device variability and the small sample limit the throughput estimate.
+
+### Neo-2GB server startup and sparse prefill
+
+On A18 Pro with the resident pruned TQ1_5 sidecar, the server now reads one byte per mapped sidecar page in the background during startup. With a drafter and a mapped LM head it also builds the existing 138 MiB Q2 shortlist early. Only the inference thread publishes the completed buffer to Metal. This brings forward CPU work, SSD reads and memory use, including on an idle server. Set `INK_NO_READ_AHEAD=1` to restore lazy startup. The OS can reclaim clean mapped pages, so the benefit depends on memory pressure.
+
+For FP32 Metal prefill tiles with up to eight assignments, each SIMD group stages its own inputs and synchronizes locally within the reduction loop. The larger tiles and ANE scheduling stay unchanged. The 40-token prefill cache matched the previous build byte for byte.
+
+TTFT measures HTTP request to first nonempty content or reasoning delta, excluding server launch, idle time and empty role chunks. Both versions used one slot, 4096 context, the same DFlash2 QAT Q8_0 drafter, suffix lookup and greedy generation. Each process handled a 35-token code prompt followed by a 36-token story prompt. The baseline included the preceding greedy draft scheduling improvements.
+
+| Time after listening | Previous first request | Revised first request | Revised mean reduction |
+| --- | ---: | ---: | ---: |
+| Immediate, one pair | 3.481 s | 3.151 s | 9.5% |
+| Four seconds idle, two pairs in opposite orders | 3.912 / 3.869 s | 1.908 / 3.543 s | 29.9% |
+
+For the immediate pair, process launch to first text fell from 4.063 to 3.754 seconds. The two idle trials varied substantially. These results measure startup latency and give no estimate of sustained decode speed.
+
+```bash
+python3 tools/check_neo_decode.py models/*Neo-2GB.gguf models/*Neo*DFlash*.gguf --ttft-idle 0
+python3 tools/check_neo_decode.py models/*Neo-2GB.gguf models/*Neo*DFlash*.gguf --ttft-idle 4
+```
+
 ### Neo-2GB hybrid prefill above 512 tokens
 
 On Apple A18 Pro with a resident pruned TQ1_5 model, default hybrid prefill now pairs complete 512-token passes. Each pair shares a 1,024-token dense graph and packs up to 256 assignments per ANE expert batch. Attention and expert selection retain their original 512-token boundaries. The final partial pair uses the previous schedule. A 1,601-token call therefore runs 1,024 + 512 + 65. Set `INK_PF_CHUNK=512` to reduce memory use or reproduce the old schedule. Forcing 1,024 explicitly also widens partial pairs and can change their results.

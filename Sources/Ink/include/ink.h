@@ -35,6 +35,10 @@ void ink_model_close(ink_model *model);
 size_t ink_model_describe(const ink_model *model, char *out, size_t outlen);
 // Returns 1 if the Metal device has hardware Neural Accelerators (Apple10 / M5+), else 0 (M1-M4).
 int ink_model_has_neural_accel(const ink_model *model);
+// Resident repacked TQ1_5 model on MacBook Neo.
+int ink_model_is_neo_hybrid(const ink_model *model);
+// Start optional asynchronous read-ahead before admitting server requests.
+void ink_model_prepare_server(ink_model *model, int draft);
 
 // A decoding session: per-visit KV caches and conv states for up to max_ctx tokens.
 ink_session *ink_session_new(ink_model *model, int max_ctx, char *err, size_t errlen);

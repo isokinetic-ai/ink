@@ -511,6 +511,9 @@ struct ink_model {
     bool dense_in_ram = false;
     uint32_t repack_dense_fmt = 0;     // 0 = Q8, 1 = Q6, 2 = Q4_1
     int repack_fd = -1;
+    dispatch_group_t read_ahead = nullptr;
+    dispatch_group_t shortlist_build = nullptr;
+    id<MTLBuffer> pending_shortlist = nil;
     void *repack_base = nullptr;
     size_t repack_size = 0;
     id<MTLBuffer> repack_buf = nil;
@@ -995,6 +998,9 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     if (@available(macOS 27.0, *)) opts.languageVersion = MTLLanguageVersion4_1;     // persistent kernels + Metal 4.1 tensor ops
     else if (@available(macOS 26.0, *)) opts.languageVersion = MTLLanguageVersion4_0;
     else { snprintf(err, errlen, "ink needs macOS 26 (Metal 4 tensor ops)"); return false; }
+    // MacBook Neo: the larger L=1 table plus gate/up scratch needs just over 20.5 KiB.
+    if ([m->dev.name isEqualToString:@"Apple A18 Pro"] && m->dev.maxThreadgroupMemoryLength >= 21 * 1024)
+        opts.preprocessorMacros = @{@"INK_NEO_TQ15": @1};
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
     if (!lib) { snprintf(err, errlen, "Metal compile failed: %s", e.localizedDescription.UTF8String); return false; }
     m->lib = lib;
@@ -2155,6 +2161,9 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
 
 void ink_model_close(ink_model *m) {
     if (!m) return;
+    // Both background jobs read mappings owned by this model.
+    if (m->read_ahead) dispatch_group_wait(m->read_ahead, DISPATCH_TIME_FOREVER);
+    if (m->shortlist_build) dispatch_group_wait(m->shortlist_build, DISPATCH_TIME_FOREVER);
     if (m->streaming && !m->profile_path.empty() && m->profile_decode_ops >= 4096 && !getenv("INK_PROFILE_READONLY")) {
         struct ProfileFile { char magic[8]; uint64_t hash; uint64_t counts[N_LAYERS][128]; };
         ProfileFile pdata{};
@@ -2804,12 +2813,37 @@ static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, 
     return true;
 }
 
+// Inkling numbers inputs to unrolled visits, plus the normalized final
+// residual. A different capture contract can have an identical fc shape.
+static bool validate_dflash2_taps(const gguf_file *f, char *err, size_t errlen) {
+    const gguf_kv *kv = gguf_find_kv(f, "dflash.target_layers");
+    if (!kv) return true; // Legacy drafts use the fixed Inkling layout.
+    constexpr uint32_t expected[] = {DTAP0 + 1, DTAP1 + 1, DTAP2 + 1, N_VISITS};
+    if (kv->type != 9 || kv->arr_len != 4 ||
+        (kv->arr_type != 4 && kv->arr_type != 5 && kv->arr_type != 10 && kv->arr_type != 11)) {
+        snprintf(err, errlen, "DFlash 2: dflash.target_layers must contain four 32- or 64-bit integers");
+        return false;
+    }
+    const size_t width = kv->arr_type >= 10 ? 8 : 4;
+    for (size_t i = 0; i < 4; ++i) {
+        uint64_t id = 0;
+        memcpy(&id, kv->arr_data + i * width, width); // GGUF metadata may be unaligned.
+        if (id != expected[i]) {
+            snprintf(err, errlen, "DFlash 2: dflash.target_layers[%zu] is %llu, expected %u for Inkling",
+                     i, (unsigned long long)id, expected[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
 static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char *out_path,
                                 uint32_t dense_fmt, char *err, size_t errlen) {
     const gguf_kv *bc = gguf_find_kv(f, "dflash.block_count");
     const gguf_kv *bs = gguf_find_kv(f, "dflash.block_size");
     const bool is_dflash2 = gguf_find(f, "selector_hidden.weight") != nullptr;
     if (is_dflash2) {
+        if (!validate_dflash2_taps(f, err, errlen)) return -1;
         if (!bc || bc->v.u < 1 || bc->v.u > 5 || !bs || bs->v.u != DBLOCK) {
             snprintf(err, errlen, "unexpected DFlash 2 drafter shape"); return -1;
         }
@@ -3052,6 +3086,8 @@ static bool neo_hybrid_model(const ink_model *m) {
            m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5 &&
            [m->dev.name isEqualToString:@"Apple A18 Pro"];
 }
+
+int ink_model_is_neo_hybrid(const ink_model *m) { return m && neo_hybrid_model(m); }
 
 static void ensure_prefill_scratch(ink_session *s, size_t P) {
     ink_model *m = s->m;
@@ -4982,23 +5018,59 @@ static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off) {
     }
 }
 
+static id<MTLBuffer> build_resident_shortlist(ink_model *m) {
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const bool is_q8 = m->lm_head.t->type == GGUF_TYPE_Q8_0;
+    if (!is_q6 && !is_q8) return nil;
+    if (getenv("INK_NO_LM_SHORTLIST")) return nil;
+    const size_t rows = (size_t)m->lm_head.rows(), cols = (size_t)m->lm_head.cols();
+    if (rows % 4 != 0 || cols % 256 != 0) return nil;
+    const size_t ng4 = rows / 4, nsb = cols / 256;
+    const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
+    id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (!b) return nil;
+    quantize_lm_q2_rows((Q2LmStep4Host *)b.contents, (const uint8_t *)m->lm_buf().contents + m->lm_head.off(),
+                        0, rows, cols, m->lm_head.row_bytes(), is_q6);
+    return b;
+}
+
+void ink_model_prepare_server(ink_model *m, int draft) {
+    if (!m || !neo_hybrid_model(m) || !m->repack_base || m->read_ahead || getenv("INK_NO_READ_AHEAD")) return;
+    // Fault in clean sidecar pages concurrently with drafter and cache setup.
+    // Requests can run immediately. Only model teardown waits for these reads.
+    m->read_ahead = dispatch_group_create();
+    auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_group_async(m->read_ahead, queue, ^{
+        const size_t page = getpagesize(), chunk = 4u << 20;
+        const size_t len = m->repack_size;
+        auto base = (const volatile uint8_t *)m->repack_base;
+        dispatch_apply((len + chunk - 1) / chunk, queue, ^(size_t i) {
+            for (size_t j = i * chunk; j < std::min(len, (i + 1) * chunk); j += page) (void)base[j];
+        });
+    });
+    if (draft && m->lm_head_mmap && !getenv("INK_NO_DSPARK_SHORTLIST")) {
+        // Keep the result private until the inference thread needs the first
+        // shortlist. Only that thread updates the live Metal residency set.
+        m->shortlist_build = dispatch_group_create();
+        dispatch_group_async(m->shortlist_build, queue, ^{
+            @autoreleasepool { m->pending_shortlist = build_resident_shortlist(m); }
+        });
+    }
+}
+
 static void ensure_lm_q2(ink_model *m) {
     if (m->stream_lm_head) {
         if (!m->lm_q2_buf) build_lm_q2_from_fd(m, m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd, m->lm_head_file_off);
         return;
     }
-    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
-    const bool is_q8 = m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    if (m->lm_q2_buf || (!is_q6 && !is_q8)) return;
-    if (getenv("INK_NO_LM_SHORTLIST")) return;
-    const size_t rows = (size_t)m->lm_head.rows(), cols = (size_t)m->lm_head.cols();
-    if (rows % 4 != 0 || cols % 256 != 0) return;
-    const size_t ng4 = rows / 4, nsb = cols / 256;
-    const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
-    id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (m->lm_q2_buf) return;
+    if (m->shortlist_build) {
+        dispatch_group_wait(m->shortlist_build, DISPATCH_TIME_FOREVER);
+        m->shortlist_build = nullptr;
+    }
+    id<MTLBuffer> b = m->pending_shortlist ?: build_resident_shortlist(m);
+    m->pending_shortlist = nil;
     if (!b) return;
-    quantize_lm_q2_rows((Q2LmStep4Host *)b.contents, (const uint8_t *)m->lm_buf().contents + m->lm_head.off(),
-                        0, rows, cols, m->lm_head.row_bytes(), is_q6);
     m->lm_q2_buf = b;
     if (@available(macOS 26.0, *)) {
         if (m->m_res4) {
@@ -6258,6 +6330,17 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     for (int i = 0; i < n; i++)
         if (tokens[i] < 0 || tokens[i] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[i]); return -1; }
     const bool is_tree = parent != nullptr;
+    // Wide SG projections round differently from single-token decode. Avoid
+    // changing the greedy target when a Neo verification tree reaches six rows.
+    const bool neo_verify = is_tree && s->greedy_only && neo_hybrid_model(m);
+    // Only specialize widths with repeatable savings on the A18 Pro. Pipeline
+    // availability also covers devices with a smaller threadgroup memory limit.
+    NSString *q3_tree = nil;
+    if (neo_verify && m->repack_dense_fmt == 3 && s->b_xh && m->pso[@"q3_prepare_tree"]) {
+        if (n == 5) q3_tree = @"q3_tree_5";
+        if (n == 6) q3_tree = @"q3_tree_6";
+        if (n == 8) q3_tree = @"q3_tree_8";
+    }
     uint32_t t_depth[16] = {0}, t_mask[16] = {0}, t_anc[16] = {0};
     if (is_tree) {
         if (parent[0] != -1) { snprintf(err, errlen, "tree root parent[0] must be -1"); return -1; }
@@ -6377,7 +6460,8 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             const bool use_sg_gemm = !m->has_neural_accel;
             static const int tf_min_l_env = getenv("INK_TARGET_TF_MINL") ? atoi(getenv("INK_TARGET_TF_MINL")) : 0;
             const int tf_min_l = tf_min_l_env > 0 ? tf_min_l_env : (use_sg_gemm ? 6 : 4);
-            if (use_rp && !no_target_tf && (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
+            if (use_rp && !no_target_tf && (!neo_verify || tf_min_l_env > 0) &&
+                (int)L >= tf_min_l && L <= 16u && s->b_xh && s->b_xs) {
                 // Deduplicate up to 3 input slots and convert to half + per-32-group sum concurrently.
                 uint32_t slot_map[3] = {0, 0, 0};
                 bool used_in[3] = {false, false, false};
@@ -6438,13 +6522,32 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 return;
             }
             if (use_rp) {
-                E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
+                // Reuse the dense scratch buffer for Q3Input blocks (two half4s
+                // and one float per lane). Each used input is prepared once.
+                const size_t slot_bytes = (pr.cols / 256u) * L * 32u * (8u * sizeof(uint16_t) + sizeof(float));
+                const bool prepare = q3_tree && 3 * slot_bytes <= s->b_xh.length;
+                size_t offsets[3] = {};
+                if (prepare) {
+                    for (uint32_t k = 0; k < 3; ++k) {
+                        if (!x[k].b) continue;
+                        if (k && x[k].b == x[0].b && x[k].off == x[0].off && x[k].ts == x[0].ts) continue;
+                        offsets[k] = slot_bytes * k;
+                        E.use(@"q3_prepare_tree");
+                        E.b(x[k].b, 0, x[k].off); E.buf(s->b_xh, offsets[k], 1); E.p(x[k].ts, 2);
+                        E.tgs2(pr.cols / 256u, L, 32);
+                    }
+                }
+                E.use(prepare ? q3_tree : k_mvs_b_rp(m->repack_dense_fmt, L));
                 E.buf(m->dense_repack_buf, 0, 0);
-                for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
+                for (int k = 0; k < 3; k++) {
+                    if (prepare) E.buf(s->b_xh, offsets[k], 1 + k);
+                    else E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
+                }
                 E.b(y, 4); E.b(state ? state : y, 5, soff); E.b(resid ? resid : y, 6); E.b(yout ? yout : y, 7);
                 E.p(pr, 8); E.b(hist ? hist : y, 9, hoff);
                 W0(10);
-                E.tgs(row / tg_rows, 128);
+                // Four SIMD groups per threadgroup. Match the rows per group in Q3_TREE.
+                E.tgs(row / (prepare && L == 8 ? 16u : tg_rows), 128);
                 return;
             }
             E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
@@ -9456,6 +9559,7 @@ ink_drafter *ink_drafter_open(ink_model *m, const char *path, char *err, size_t 
         };
         const uint32_t Q8 = GGUF_TYPE_Q8_0, F32 = GGUF_TYPE_F32, BF = GGUF_TYPE_BF16;
         if (is_d2) {
+            if (!validate_dflash2_taps(&d->f, err, errlen)) return fail();
             d->is_dflash2 = true;
             if (!bc || bc->v.u < 1 || bc->v.u > 5 || !bs || bs->v.u != DBLOCK) {
                 snprintf(err, errlen, "unexpected DFlash 2 shape (expected 1..5 layers, block_size 8)");
