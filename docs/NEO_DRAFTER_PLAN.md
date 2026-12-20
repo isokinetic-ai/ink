@@ -1,0 +1,129 @@
+# MacBook Neo DFlash 2 Drafter Training Plan (M5 Max → MacBook Neo)
+
+Transfer-ready training blueprint for closing the remaining gap from **~20–22 tok/s → 28–35+ tok/s** effective decode at **~2.0 GiB footprint** on **8 GB MacBook Neo (Apple A18 Pro)** by training a higher-acceptance, ANE-INT4-matched DFlash 2 drafter on **Apple M5 Max (128 GB)**.
+
+---
+
+## 1. Current Baseline on MacBook Neo (`2cf50a0`)
+
+All engine-side optimizations on MacBook Neo are landed and verified (`100%` exact greedy parity on 6/6 prompts and `105/105` `bench_neo_tree` argmax IDs):
+
+| Metric | Measured on MacBook Neo (`2cf50a0`) |
+|---|---|
+| Target model | `models/Inkling-2-Mini-Neo-2GB.gguf` + `.inkx` (`1.8G`, `TQ1_5` 56/32 experts + `Q3` dense) |
+| Current drafter | `models/Inkling-2-Mini-Neo-2GB-DFlash2-QAT-Q8_0.gguf` + `.inkx` (5-layer, `234 MB` Q4_1 / `184 MB` ANE INT4) |
+| Plain target decode | `~15.7 tok/s` real chat (`~18.5–19.0 tok/s` `L=1` bench) |
+| Target tree verify (`bench_neo_tree`) | `L=2: 71 ms`, `L=3: 84 ms`, `L=4: 99 ms`, `L=5: 119 ms`, `L=6: 133 ms`, `L=7: 156 ms`, `L=8: 176 ms` |
+| Draft latency (Stage 3 ANE W4A16 + Q2 shortlist) | **`14.5–15.6 ms`** hot (`5.5–6.6 ms` ANE 5-layer INT4 backbone + `6.08 ms` `d_q2_tc_screen_m8` + `~2.5 ms` GPU attn/cand/select) |
+| Real 6-prompt acceptance (`check_neo_decode.py`) | **`72–74%` row accept**, **`~1.95–2.20` accepted tokens / draft verification** (`~2.4–2.9 tok/pass` w/ suffix lookup) |
+| Real 6-prompt decode throughput | **`20.7–22.0 tok/s` cool / `19.7 tok/s` warm** (`0.83 GiB` `phys_footprint` in `ink-tool`, `~0.92 GiB` in `ink-server`) |
+
+### Exact Speed Math to Reach `30+ tok/s` on MacBook Neo
+Because `AneDFlash2Ctx` + zero-LUT Q2 shortlist already brought drafting down to **`14.5–15.6 ms`** (and **`~12.2 ms`** for a 3-layer drafter), throughput is now dominated by **accepted tokens per draft verification**:
+
+| Accepted / Draft (`+1` bonus = `tok/pass`) | Verify Width `L` | Est. Round Time (`T_draft + T_verify`) | Projected Neo Effective Decode |
+|---:|---:|---:|---:|
+| `2.0` (`3.0 tok/pass`) — **Today** | `L=4` | `15 + 99 = 114 ms` (plus missed passes) | `~20–22 tok/s` |
+| `2.6` (`3.6 tok/pass`) | `L=4..5` | `14 + 109 = 123 ms` | **`~29 tok/s`** |
+| `3.0` (`4.0 tok/pass`) | `L=5` | `14 + 119 = 133 ms` | **`~30–32 tok/s`** |
+| `3.5` (`4.5 tok/pass`) | `L=5..6` | `14 + 126 = 140 ms` | **`~32–35 tok/s`** |
+| `4.0` (`5.0 tok/pass`) | `L=6` | `14 + 133 = 147 ms` | **`~34–37 tok/s`** |
+
+**Key Trade-Off Rule (5-Layer vs. 3-Layer):**
+- `AneDFlash2Ctx` in [ink_engine.mm](file:///Users/byronellis/Sources/ink/Sources/Ink/ink_engine.mm) already supports arbitrary **`1..5` layers** out of the box (`pre0` + `mid1..mid(L-1)` + `post_last`, dynamically read from GGUF `blk.<i>`).
+- Cutting `5 → 3` layers saves `~2.3 ms/draft` (`14.8 → ~12.5 ms`, worth `~+0.4–0.5 tok/s`) and `~72 MB` ANE weight memory (`184 → 112 MB`).
+- By contrast, **each `+0.5` accepted tokens/draft is worth `+3.5–4.5 tok/s`**.
+- **Decision rule:** Train **both 5-layer and 3-layer** on M5 Max; only ship 3-layer if its held-out acceptance stays within **`≤ 0.15` accepted tokens/draft** of 5-layer.
+
+---
+
+## 2. Root-Cause Diagnosis of Current Low Acceptance (`~1.95–2.20` acc/draft)
+
+Auditing [gen_dflash2_data.py](file:///Users/byronellis/Sources/ink/tools/gen_dflash2_data.py) and [train_dflash2.py](file:///Users/byronellis/Sources/ink/tools/train_dflash2.py) reveals **five specific bottlenecks** limiting the current `Neo-2GB` drafter:
+
+1. **Severe under-data (`54` train prompts / `~20K` tokens):**
+   `tools/gen_dflash2_data.py` currently has only `64` hardcoded prompts (`54` train, `10` val, `max_tokens=384`). Fine-tuning `~370M` drafter parameters on `54` sequences causes heavy overfitting and poor generalization on creative prose (`story`, `train`) and diverse coding/math continuations.
+2. **Stale teacher anchor in `--loss kl_anchor`:**
+   `train_dflash2.py` anchors `65%` of the loss (`1 - alpha = 0.65`) to the **old frozen BF16 drafter trained on the unpruned 128-expert FP16 target** — *not* to `Inkling-2-Mini-Neo-2GB.gguf`'s actual logit distribution. Because `Neo-2GB` has pruned experts (`56/32`) and `1.625`-bit weights, its distribution shifted from the unpruned model; anchoring `65%` to the old drafter actively fights adaptation to `Neo-2GB`.
+3. **Quantization mismatch with A18 Pro ANE (`--qat q4` ≠ `AneDFlash2Ctx` `W4A16`):**
+   `train_dflash2.py --qat q4` simulates **group-32 affine Q4 (`q4_step4`)**, whereas Stage 3 runs the drafter backbone on A18 Pro ANE using **per-channel symmetric MSE-clipped INT4** (`q ∈ [-7, 7]`, one FP16 scale per output row on `q, k, v, out, gate, up, down`, with `attn_conv_proj`, `ffn_conv_proj`, `sel_hid` in per-channel INT8). Naive post-training quantization to per-channel INT4 drops SQNR to `18.5–19.3 dB` (vs. `22.1 dB` Q4_1), costing `~0.2–0.4` tok/pass on harder creative prompts (`story`/`train`). Training with exact **`--qat ane_w4`** eliminates this gap completely.
+4. **Suboptimal position weighting & frozen selector codebooks:**
+   `train_dflash2.py` defaults to `decay_gamma = 0.25` (flat across all 7 positions) and freezes `sel_prev`/`sel_next`. On MacBook Neo, `kNeo` verifies **`L = 2..5`** (`positions 1..4` matter most), and `check_neo_decode.py` reports `11–14` missed passes per 3 prompts where an unverified root alternative matched the target. Sharpening `decay_gamma` (`0.35–0.45`) and fine-tuning the selector head/codebooks at low LR improves both chain length and top-2 root accuracy.
+5. **No direct target top-K distillation signal:**
+   One-hot CE only supervises the argmax token. `ink_extract_taps` in [ink_engine.mm](file:///Users/byronellis/Sources/ink/Sources/Ink/ink_engine.mm) (`line 9961`) *already computes full `logits[n, INK_VOCAB]`* of `Inkling-2-Mini-Neo-2GB.gguf` during `--argmax` tap extraction — saving the exact target **top-32 `(id, logit)`** per token (`192 B/tok`, `<1.1%` of tap size) unlocks exact **Target-Logit Top-K KL Distillation** (`KL(P_neo_target || P_drafter)`).
+
+---
+
+## 3. Step-by-Step Execution Plan on M5 Max (128 GB)
+
+### Step D1 — Upgrade Data & Training Pipeline (`~30 min` coding on M5 Max)
+
+1. **Add optional `--topk 32` target logit dump to `ink-tool taps` (`INKT0002`):**
+   - In [ink_engine.mm](file:///Users/byronellis/Sources/ink/Sources/Ink/ink_engine.mm) (`ink_extract_taps`) and [main.c](file:///Users/byronellis/Sources/ink/Sources/ink-tool/main.c) (`cmd == "taps"`):
+     - Keep `INKT0001` 100% backwards-compatible; when `--topk K` (e.g. `32`) is passed, write `INKT0002` header `(magic, n_seqs, has_am, topk)` and per token write `int32_t top_ids[K]` + `uint16_t top_logits_f16[K]` extracted directly from `logits.data()` (already computed in `ink_prefill`!).
+     - Cost: only `192 B/tok` (`~96 MB` for `500K` tokens).
+2. **Add `--qat ane_w4` + Target Top-K KL loss to [train_dflash2.py](file:///Users/byronellis/Sources/ink/tools/train_dflash2.py):**
+   - Implement `fake_quant_ane_w4(w)` matching `AneDFlash2Ctx::pack_int4_pc` in [ink_engine.mm](file:///Users/byronellis/Sources/ink/Sources/Ink/ink_engine.mm) **exactly**:
+     - Per-output-row symmetric INT4 (`[-7, 7]`) with MSE-optimal clip ratio (or fast fixed/search clip `c ∈ [0.80, 1.0]` over `max(|w_row|)` -> `s = fp16(c * amax / 7.0)`), applied to `q, k, v, out, gate, up, down`.
+     - Per-output-row symmetric INT8 (`[-127, 127]`) STE on `attn_conv_proj, ffn_conv_proj, sel_hid` (matching `AneDFlash2Ctx`).
+     - Keep `fc` in `fake_quant_q4_g32` (since `flush_pending_dspark` runs `d2_fc` on GPU Q4_1!).
+     - Add an eval line `[VAL (ANE-W4)]` alongside `VAL (BF16)` and `VAL (Q4)` so every checkpoint reports **exact A18 Pro ANE-W4 simulated `tok/pass` and per-position acceptance `pos[0..6]`**!
+   - Implement `--loss target_kl` (when `INKT0002` top-K logits are present):
+     - Softmax over target's top-32 softcapped logits `P_T = softmax(cap(z_T) / T)` (`T = 1.0`, plus optional `0.2 * CE(argmax)` hard anchor).
+     - Compute `KL(P_T || P_drafter)` on the top-32 union (or full vocab via target's exact top-32 probabilities + drafter `log_softmax` over full vocab — exact forward KL on the top-32 mass, which covers `>99%` of probability mass!).
+     - Keep top-16 candidate selector CE (`sel_weight = 0.5`, plus optional teacher-forced + 1-step self-conditioned selector loss).
+     - Remove dependence on the stale unpruned BF16 reference drafter!
+   - Also verify `eval` reports **both**:
+     - Greedy chain `tok/pass` (`pos_acc[0..6]`)
+     - **Top-2 root recall** (matches `kNeo` root branching in [server.c](file:///Users/byronellis/Sources/ink/Sources/InkServerCore/server.c))
+
+### Step D2 — Generate Large Multi-Domain On-Policy Corpus from `Neo-2GB` (`~30–45 min` on M5 Max)
+
+> **CRITICAL:** Every rollout MUST be generated on-policy by **`Inkling-2-Mini-Neo-2GB.gguf`** itself (not FP16/Q8_0 Inkling!), and MUST be **strictly disjoint** from the 6 evaluation prompts in [check_neo_decode.py](file:///Users/byronellis/Sources/ink/tools/check_neo_decode.py) (`code`, `math`, `story`, `cache`, `squares`, `train`).
+
+1. Build a **`1,200–2,000` prompt corpus** (`prompts_neo_d2.jsonl`, `~500K–800K` tokens at `max_tokens=384..512`) balanced across domains:
+   - **30% Coding & Systems** (Python, C/C++, Swift, Rust, TypeScript, SQL, debugging, refactoring, algorithms)
+   - **25% Math & Step-by-Step Reasoning** (algebra, probability, combinatorics, calculus, word problems — matching `thinking` traces)
+   - **25% Creative Prose, Dialogue & General Chat** (short fiction, descriptive writing, essays, summaries — specifically targeting `story` and `train`, where current acceptance is lowest at `1.8–2.2 tok/pass`!)
+   - **10% Structured Output / JSON / Tool Calling** (schemas, configs, API responses, function-call JSON)
+   - **10% Long-Context / Multi-Turn Continuations** (`512–1536` token contexts so DFlash 2 context cross-attention stays sharp past position 512)
+   - Reserve **60 balanced prompts** (`15` code, `15` math, `15` prose, `15` structured/long) as a fixed held-out `val.tapsbin` (`~25K` tokens).
+2. Run `tools/gen_dflash2_data.py` on M5 Max with `--model models/Inkling-2-Mini-Neo-2GB.gguf --drafter models/Inkling-2-Mini-Neo-2GB-DFlash2-QAT-Q8_0.gguf --concurrency 4..8 --max-tokens 512` (using `--topk 32` in `ink-tool taps`).
+   - Mix **80% greedy (`temperature=0`) + 20% mild sampling (`temperature=0.6`)** on-policy rollouts so the drafter generalizes beyond greedy modes while staying razor-sharp on greedy decode.
+
+### Step D3 — Disciplined Ablation Sweep on M5 Max (`~2–3 hours` total)
+
+Initialize from the best pre-trained 5-layer FP16/Q8_0 DFlash 2 checkpoint (NOT from an already over-quantized checkpoint if the clean base Q8_0 drafter is available on M5 Max; verify Step 0 `VAL (ANE-W4)` first!).
+
+| Run | Layers | Init | QAT Mode | Loss | Key Hyperparams | Goal |
+|---|---|---|---|---|---|---|
+| **Baseline Check** | 5 | Current `Neo-2GB-DFlash2-QAT-Q8_0` | eval-only | — | `--eval-only` | Record exact Step-0 `VAL (BF16 / Q4 / ANE-W4)` on the 60-prompt val set |
+| **Run A (Primary 5L)** | 5 | Base 5L Q8_0 | `ane_w4` | `target_kl` + `0.2 CE` | `steps=1500–2500`, `blocks_per_seq=32`, `grad_accum=4`, `lr=1.5e-4`, `decay_gamma=0.35`, `sel_weight=0.5` | **Maximize acceptance** with zero ANE-W4 quantization loss (`184 MB`, `~14.5 ms/draft`) |
+| **Run A+Sel (Stage 2)** | 5 | Best Run A | `ane_w4` | `target_kl` + `0.2 CE` | `+500 steps`, `--train-selector`, `lr=3e-5` (backbone) / `1e-5` (selector) | Test whether unfreezing `sel_prev`/`sel_next` lifts `tok/pass` & root top-2 recall |
+| **Run B (Compact 3L)** | 3 | `[0, 2, 4]` from Run A | `ane_w4` | `target_kl` + `0.2 CE` | `steps=2000`, `lr=2e-4`, `decay_gamma=0.35` | Compact **`~112 MB` ANE / `~12.2 ms/draft`** candidate; compare `tok/pass` vs Run A |
+| **Run C (Mid 4L, optional)** | 4 | `[0, 1, 3, 4]` from Run A | `ane_w4` | `target_kl` + `0.2 CE` | Only if Run B drops `>0.25` acc/draft below Run A | Middle ground (`~148 MB` ANE / `~13.4 ms/draft`) |
+
+**Tips for M5 Max Training:**
+- Keep **FP32 master weights + BF16 matmuls** (already standard in `train_dflash2.py`).
+- Watch `VAL (ANE-W4)` every `50` steps — save best checkpoint by **`VAL (ANE-W4)` `tok/pass`** (NOT train loss!).
+- Check per-domain `VAL (ANE-W4)` (code / math / prose / JSON) to ensure creative prose improves alongside code & math.
+- Note on `AneDFlash2Ctx` cache keys: `AneDFlash2Ctx` hashes the quantized weight blob into `~/Library/Caches/ink-ane/ink_d2_w4_<nl>_<hash>`, so dropping in a new `.gguf` automatically compiles and caches a fresh ANE model without stale-cache collisions!
+
+### Step D4 — Pack & Transfer Back to MacBook Neo
+
+1. Export the top 1–2 winners (best 5-layer AND best 3-layer if within `0.15–0.20` acc/draft) as `Q8_0` GGUFs:
+   - `models/Inkling-2-Mini-Neo-2GB-DFlash2-v2-5L-Q8_0.gguf`
+   - `models/Inkling-2-Mini-Neo-2GB-DFlash2-v2-3L-Q8_0.gguf` (if competitive)
+2. Pack companion GPU `.inkx` (`INKD0001 --dense q4`, needed for `d2_fc` + `L2[i].k/v` context KV projection and `INK_NO_ANE_D2=1` fallback):
+   ```bash
+   .build/release/ink-tool pack models/Inkling-2-Mini-Neo-2GB-DFlash2-v2-5L-Q8_0.gguf --dense q4
+   ```
+   *(Verify `ink-tool pack` supports `num_layers != 5` before packing a 3-layer GGUF — `collect_drafter_backbone_mats` already uses `d->d2_n_layers` dynamically!)*
+3. Copy the `.gguf` + `.gguf.inkx` back to MacBook Neo and run the exact Stage 3 acceptance gates:
+   - `python3 tools/check_dflash2_taps.py` (`11/11` pass)
+   - Paired AB + BA `python3 tools/check_neo_decode.py --tokens 96 --baseline-server /tmp/ink-server-stage2` on **both standard (`code`, `math`, `story`) and `--holdout` (`cache`, `squares`, `train`)**:
+     - **Parity:** `6/6` exact greedy match (`plain == hybrid`).
+     - **Acceptance target:** **`≥ 3.0` accepted tokens / draft verification** (`≥ 3.8–4.0 tok/pass` overall).
+     - **Throughput target:** **`27–32+ tok/s`** effective decode on MacBook Neo (`~12–15 ms` draft on ANE W4A16).
+     - **Footprint gate:** `phys_footprint ≤ 2.0 GiB` in `ink-server --ctx 4096 --slots 1` (`≤ 0.95 GiB` dirty resident).
+   - If the new drafter changes optimal draft length/branching (higher acceptance makes `L=5..6` profitable more often!), re-verify `kNeo` depth thresholds in [server.c](file:///Users/byronellis/Sources/ink/Sources/InkServerCore/server.c) on MacBook Neo after transferring.
