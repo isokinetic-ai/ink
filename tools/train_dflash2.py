@@ -16,6 +16,7 @@ Features:
 """
 
 import argparse
+import json
 import math
 import os
 import struct
@@ -289,21 +290,47 @@ def export_dflash2_gguf(base_gguf_path: str, out_gguf_path: str, weights: Dict[s
 # ------------------------------------------------------------------ Tap Dataset Reader (INKT0001)
 
 def load_taps_file(path: str) -> List[Dict[str, np.ndarray]]:
+    """Zero-copy memmap reader for INKT0001 tap files (handles 10+ GB datasets instantaneously)."""
+    mm = np.memmap(path, dtype=np.uint8, mode="r")
+    assert bytes(mm[:8]) == b"INKT0001", f"{path}: bad magic {bytes(mm[:8])!r}"
+    n_seqs, has_am = struct.unpack_from("<II", mm, 8)
+    off = 16
     seqs = []
-    with open(path, "rb") as f:
-        magic = f.read(8)
-        assert magic == b"INKT0001", f"{path}: bad magic {magic!r}"
-        n_seqs, has_am = struct.unpack("<II", f.read(8))
-        for _ in range(n_seqs):
-            slen = struct.unpack("<I", f.read(4))[0]
-            toks = np.frombuffer(f.read(slen * 4), dtype=np.int32).copy()
-            am = np.frombuffer(f.read(slen * 4), dtype=np.int32).copy() if has_am else None
-            taps = np.frombuffer(f.read(slen * 9216 * 2), dtype=np.float16).copy().reshape(slen, 9216)
-            seqs.append({"tokens": toks, "argmax": am, "taps": taps})
+    for _ in range(n_seqs):
+        slen = struct.unpack_from("<I", mm, off)[0]
+        off += 4
+        toks = np.ndarray((slen,), dtype=np.int32, buffer=mm, offset=off).copy()
+        off += slen * 4
+        am = None
+        if has_am:
+            am = np.ndarray((slen,), dtype=np.int32, buffer=mm, offset=off).copy()
+            off += slen * 4
+        taps = np.ndarray((slen, 9216), dtype=np.float16, buffer=mm, offset=off)
+        off += slen * 9216 * 2
+        seqs.append({"tokens": toks, "argmax": am, "taps": taps, "_mm": mm})
     return seqs
 
 
-# ------------------------------------------------------------------ Exact MLX DFlash 2 Model + Q4 STE QAT
+def load_val_domains(val_taps_path: Optional[str], val_meta_path: Optional[str], n_val: int) -> Optional[List[str]]:
+    meta = val_meta_path
+    if not meta and val_taps_path:
+        cand = os.path.join(os.path.dirname(os.path.abspath(val_taps_path)), "val_meta.jsonl")
+        if os.path.isfile(cand):
+            meta = cand
+    if not meta or not os.path.isfile(meta):
+        return None
+    domains = []
+    with open(meta, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            domains.append(str(obj.get("domain", "other")))
+    return domains if len(domains) == n_val else None
+
+
+# ------------------------------------------------------------------ Exact MLX DFlash 2 Model + Q4 / ANE-W4 STE QAT
 
 def rms_norm(x: mx.array, w: mx.array, eps: float = RMS_EPS) -> mx.array:
     xf = x.astype(mx.float32)
@@ -322,6 +349,46 @@ def fake_quant_q4_g32(w: mx.array) -> mx.array:
     q = mx.clip(mx.round((wf - wmin) * inv), 0.0, 15.0)
     wq = (q * scale + wmin).reshape(orig_shape).astype(w.dtype)
     # Straight-through estimator: forward uses wq, backward passes gradient to w
+    return w + mx.stop_gradient(wq - w)
+
+
+def fake_quant_ane_w8(w: mx.array) -> mx.array:
+    """Per-output-row symmetric INT8 [-127, 127] with FP16 scale matching AneDFlash2Ctx::emit_quant_mat(use_int8=true)."""
+    wf = w.astype(mx.float32)
+    am = mx.max(mx.abs(mx.stop_gradient(wf)), axis=-1, keepdims=True)
+    sh = mx.maximum(am / 127.0, 1e-7).astype(mx.float16).astype(mx.float32)
+    inv = mx.where(sh > 0.0, 1.0 / sh, 0.0)
+    q = mx.clip(mx.round(wf * inv), -127.0, 127.0)
+    wq = (q * sh).astype(w.dtype)
+    return w + mx.stop_gradient(wq - w)
+
+
+def compute_ane_w4_scale(w: mx.array) -> mx.array:
+    """Exact 13-point MSE clip search matching AneDFlash2Ctx::emit_quant_mat(use_int8=false) in ink_engine.mm."""
+    wf = mx.stop_gradient(w).astype(mx.float32)
+    am = mx.max(mx.abs(wf), axis=-1, keepdims=True)
+    best_err = mx.full(am.shape, 1e30, dtype=mx.float32)
+    best_sc = mx.maximum(am / 7.5, 1e-7)
+    for k in range(13):
+        alpha = 1.0 - 0.04 * float(k)
+        sc = mx.maximum(am * (alpha / 7.5), 1e-7)
+        inv = 1.0 / sc
+        q = mx.clip(mx.round(wf * inv), -8.0, 7.0)
+        e = wf - q * sc
+        err = mx.sum(e * e, axis=-1, keepdims=True)
+        better = err < best_err
+        best_err = mx.where(better, err, best_err)
+        best_sc = mx.where(better, sc, best_sc)
+    return best_sc.astype(mx.float16).astype(mx.float32)
+
+
+def fake_quant_ane_w4(w: mx.array, cached_scale: Optional[mx.array] = None) -> mx.array:
+    """Per-output-row symmetric MSE-clipped INT4 [-8, 7] STE matching AneDFlash2Ctx::emit_quant_mat(use_int8=false)."""
+    sh = cached_scale if cached_scale is not None else compute_ane_w4_scale(w)
+    wf = w.astype(mx.float32)
+    inv = mx.where(sh > 0.0, 1.0 / sh, 0.0)
+    q = mx.clip(mx.round(wf * inv), -8.0, 7.0)
+    wq = (q * sh).astype(w.dtype)
     return w + mx.stop_gradient(wq - w)
 
 
@@ -368,8 +435,15 @@ class QLinear(nn.Module):
         super().__init__()
         self.weight = mx.zeros((out_dim, in_dim), dtype=mx.float32)
 
-    def __call__(self, x: mx.array, qat_q4: bool = False) -> mx.array:
-        w = fake_quant_q4_g32(self.weight) if qat_q4 else self.weight
+    def __call__(self, x: mx.array, quant_mode: str = "none", cached_scale: Optional[mx.array] = None) -> mx.array:
+        if quant_mode == "q4":
+            w = fake_quant_q4_g32(self.weight)
+        elif quant_mode == "ane_w4":
+            w = fake_quant_ane_w4(self.weight, cached_scale=cached_scale)
+        elif quant_mode == "ane_w8":
+            w = fake_quant_ane_w8(self.weight)
+        else:
+            w = self.weight
         return mx.matmul(x, w.astype(x.dtype).T)
 
 
@@ -392,13 +466,15 @@ class DFlash2Layer(nn.Module):
         self.up = QLinear(H, FF)
         self.down = QLinear(FF, H)
 
-    def project_ctx_kv(self, ctx: mx.array, ctx_pos: mx.array, qat_q4: bool) -> Tuple[mx.array, mx.array]:
+    def project_ctx_kv(self, ctx: mx.array, ctx_pos: mx.array, qat_mode: str) -> Tuple[mx.array, mx.array]:
         # ctx: [S, H], ctx_pos: [S] -> K, V: [S, 8, 128]
+        # Note: dspark_inject runs on GPU with INKD0001 --dense q4 even when live backbone runs on ANE W4!
+        kv_qm = "q4" if qat_mode in ("q4", "ane_w4") else "none"
         S = ctx.shape[0]
-        kc = self.k(ctx, qat_q4).reshape(S, N_KV_HEADS, HEAD_DIM)
+        kc = self.k(ctx, kv_qm).reshape(S, N_KV_HEADS, HEAD_DIM)
         kc = rms_norm(kc, self.k_norm)
         kc = apply_neox_rope(kc, ctx_pos)
-        vc = self.v(ctx, qat_q4).reshape(S, N_KV_HEADS, HEAD_DIM)
+        vc = self.v(ctx, kv_qm).reshape(S, N_KV_HEADS, HEAD_DIM)
         return kc, vc
 
     def __call__(
@@ -408,17 +484,21 @@ class DFlash2Layer(nn.Module):
         kc_all: mx.array,     # [S, 8, 128]
         vc_all: mx.array,     # [S, 8, 128]
         ctx_pos: mx.array,    # [S] int32
-        qat_q4: bool = False,
+        qat_mode: str = "none",
+        ane_scales: Optional[Dict[str, mx.array]] = None,
     ) -> mx.array:
         B, D, _ = h.shape
         S = kc_all.shape[0]
+        conv_qm = "ane_w8" if qat_mode == "ane_w4" else qat_mode
+        lin_qm = qat_mode
+        sc = ane_scales or {}
         # 1. Attention block
         a = rms_norm(h, self.attn_norm)
-        dyn = self.attn_conv_proj(a, qat_q4)
+        dyn = self.attn_conv_proj(a, conv_qm)
         y = d2_conv_block(a, dyn, self.attn_conv_base.astype(a.dtype), side=0)
-        q = self.q(y, qat_q4).reshape(B, D, N_Q_HEADS, HEAD_DIM)
-        kl = self.k(y, qat_q4).reshape(B, D, N_KV_HEADS, HEAD_DIM)
-        vl = self.v(y, qat_q4).reshape(B, D, N_KV_HEADS, HEAD_DIM)
+        q = self.q(y, lin_qm, sc.get("q")).reshape(B, D, N_Q_HEADS, HEAD_DIM)
+        kl = self.k(y, lin_qm, sc.get("k")).reshape(B, D, N_KV_HEADS, HEAD_DIM)
+        vl = self.v(y, lin_qm, sc.get("v")).reshape(B, D, N_KV_HEADS, HEAD_DIM)
         q = rms_norm(q, self.q_norm)
         kl = rms_norm(kl, self.k_norm)
         bpos = anchors[:, None] + mx.arange(D, dtype=mx.int32)[None, :]  # [B, D]
@@ -451,17 +531,17 @@ class DFlash2Layer(nn.Module):
         o = mx.matmul(p_ctx, vc_g) + mx.matmul(p_live, vl_g)             # [B, 8, 4, D, 128]
         o = o.transpose(0, 3, 1, 2, 4).reshape(B, D, 4096)
 
-        oa = self.out(o, qat_q4)
+        oa = self.out(o, lin_qm, sc.get("out"))
         h = h + d2_conv_block(oa, dyn, self.attn_conv_base.astype(oa.dtype), side=1)
 
         # 2. FFN block
         a = rms_norm(h, self.ffn_norm)
-        dyn = self.ffn_conv_proj(a, qat_q4)
+        dyn = self.ffn_conv_proj(a, conv_qm)
         y = d2_conv_block(a, dyn, self.ffn_conv_base.astype(a.dtype), side=0)
-        g = self.gate(y, qat_q4)
-        u = self.up(y, qat_q4)
+        g = self.gate(y, lin_qm, sc.get("gate"))
+        u = self.up(y, lin_qm, sc.get("up"))
         act = nn.silu(g) * u
-        da = self.down(act, qat_q4)
+        da = self.down(act, lin_qm, sc.get("down"))
         h = h + d2_conv_block(da, dyn, self.ffn_conv_base.astype(da.dtype), side=1)
         return h
 
@@ -479,31 +559,49 @@ class DFlash2Model(nn.Module):
         self.sel_next = mx.zeros((VOCAB_REAL, SEL_RANK), dtype=mx.bfloat16)
         self.layers = [DFlash2Layer() for _ in range(num_layers)]
 
+    def compute_ane_scales(self) -> List[Dict[str, mx.array]]:
+        """Precompute exact per-row MSE-optimal FP16 INT4 scales for all ANE-W4 matrices."""
+        scales = []
+        flat = []
+        for layer in self.layers:
+            d = {}
+            for name in ("q", "k", "v", "out", "gate", "up", "down"):
+                s = compute_ane_w4_scale(getattr(layer, name).weight)
+                d[name] = s
+                flat.append(s)
+            scales.append(d)
+        mx.eval(*flat)
+        return scales
+
     def forward_blocks(
         self,
         taps: mx.array,          # [S, 4*H] bfloat16/float16
         anchors: mx.array,       # [B] int32 anchor positions in [1, S - DBLOCK]
         anchor_toks: mx.array,   # [B] int32 token at anchor position
         embd_table: mx.array,    # [VOCAB_REAL, H] frozen target embedding
-        qat_q4: bool = False,
+        qat_mode: str = "none",
+        ane_scales: Optional[List[Dict[str, mx.array]]] = None,
     ) -> Tuple[mx.array, mx.array]:
         """Returns (hid[B, DBLOCK-1, H], gate[B, DBLOCK-1, 256]) for draft positions 1..7."""
         S = taps.shape[0]
         B = anchors.shape[0]
         ctx_pos = mx.arange(S, dtype=mx.int32)
-        ctx = rms_norm(self.fc(taps, qat_q4), self.enc_norm)  # [S, H]
+        fc_qm = "q4" if qat_mode in ("q4", "ane_w4") else "none"
+        sel_qm = "ane_w8" if qat_mode == "ane_w4" else qat_mode
+        ctx = rms_norm(self.fc(taps, fc_qm), self.enc_norm)  # [S, H]
 
         # Build block token IDs [anchor, MASK, ..., MASK]: [B, 8]
         masks = mx.full((B, DBLOCK - 1), MASK_TOK, dtype=mx.int32)
         btoks = mx.concatenate([anchor_toks[:, None], masks], axis=1)  # [B, 8]
         h = rms_norm(embd_table[btoks], self.tok_norm)                 # [B, 8, H]
 
-        for layer in self.layers:
-            kc, vc = layer.project_ctx_kv(ctx, ctx_pos, qat_q4)
-            h = layer(h, anchors, kc, vc, ctx_pos, qat_q4=qat_q4)
+        for li, layer in enumerate(self.layers):
+            kc, vc = layer.project_ctx_kv(ctx, ctx_pos, qat_mode)
+            l_sc = ane_scales[li] if ane_scales is not None else None
+            h = layer(h, anchors, kc, vc, ctx_pos, qat_mode=qat_mode, ane_scales=l_sc)
 
         hid = rms_norm(h[:, 1:, :], self.out_norm)        # [B, 7, H]
-        gate = self.sel_hid(hid, qat_q4)                  # [B, 7, 256]
+        gate = self.sel_hid(hid, sel_qm)                  # [B, 7, 256]
         return hid, gate
 
     def load_from_gguf(self, path: str, train_selector: bool = False, src_layer_indices: Optional[List[int]] = None):
@@ -597,10 +695,12 @@ def dflash2_loss(
     lm_head: mx.array,
     pos_weights: mx.array,     # [7] float32 decay weights
     sel_weight: float = 0.5,
-    qat_q4: bool = False,
+    qat_mode: str = "none",
+    ane_scales: Optional[List[Dict[str, mx.array]]] = None,
 ) -> Tuple[mx.array, mx.array, mx.array]:
-    B = anchors.shape[0]
-    hid, gate = model.forward_blocks(taps, anchors, anchor_toks, embd_table, qat_q4=qat_q4)  # [B,7,H], [B,7,256]
+    hid, gate = model.forward_blocks(
+        taps, anchors, anchor_toks, embd_table, qat_mode=qat_mode, ane_scales=ane_scales
+    )  # [B,7,H], [B,7,256]
     # Unary logits [B, 7, V]
     logits = mx.matmul(hid, lm_head.T).astype(mx.float32)
 
@@ -610,18 +710,14 @@ def dflash2_loss(
     base_loss = mx.mean(mx.sum(unary_ce * pos_weights[None, :], axis=-1) / mx.sum(pos_weights))
 
     # 2. Top-16 candidate selector CE (replace miss policy so target is always in top-16)
-    # Use stop_gradient on candidate indices, keep gradient through unary logits + gate + selector
     logits_sg = mx.stop_gradient(logits)
     top_idx = mx.argpartition(-logits_sg, kth=SEL_TOPK - 1, axis=-1)[..., :SEL_TOPK]  # [B, 7, 16]
-    # Replace last slot with target_toks if target not already in top_idx
     in_top = mx.any(top_idx == target_toks[:, :, None], axis=-1)                     # [B, 7]
-    # Find index of minimum logit inside top_idx to replace on miss
     top_vals_sg = mx.take_along_axis(logits_sg, top_idx, axis=-1)                    # [B, 7, 16]
     min_slot = mx.argmin(top_vals_sg, axis=-1, keepdims=True)                        # [B, 7, 1]
     slot_arange = mx.arange(SEL_TOPK, dtype=mx.int32)[None, None, :]
     repl_mask = (~in_top[:, :, None]) & (slot_arange == min_slot)
     cids = mx.where(repl_mask, target_toks[:, :, None], top_idx)                     # [B, 7, 16]
-    # Target position inside cids [B, 7]
     sel_target = mx.argmax((cids == target_toks[:, :, None]).astype(mx.int32), axis=-1)
 
     u_c = mx.take_along_axis(logits, cids, axis=-1)                                  # [B, 7, 16]
@@ -638,6 +734,85 @@ def dflash2_loss(
     return total, base_loss, sel_loss
 
 
+def dflash2_target_kl_loss(
+    model: DFlash2Model,
+    taps: mx.array,            # [S, 9216]
+    anchors: mx.array,         # [B] int32
+    anchor_toks: mx.array,     # [B] int32
+    prev_toks: mx.array,       # [B, 7] int32
+    target_toks: mx.array,     # [B, 7] int32
+    embd_table: mx.array,
+    lm_head: mx.array,
+    pos_weights: mx.array,     # [7] float32 decay weights
+    sel_weight: float = 0.5,
+    ce_weight: float = 0.2,
+    kl_temp: float = 1.0,
+    qat_mode: str = "none",
+    ane_scales: Optional[List[Dict[str, mx.array]]] = None,
+) -> Tuple[mx.array, mx.array, mx.array]:
+    """
+    Direct Target-Model Full-Vocab KL Distillation + Hard CE Anchor + Top-16 Conditional Selector KL/CE:
+      - Reconstructs exact 200,058-vocab softcapped logits of the quantized target model directly
+        from tap3 (`taps[:, 3*H:4*H] @ lm_head.T`), with ZERO dependence on any stale reference drafter.
+      - Unary loss: KL(P_target || P_drafter) + ce_weight * CE(drafter, target_toks)
+      - Selector loss: KL(P_target[cids] || P_sel[cids]) + ce_weight * CE(sel, sel_target)
+    """
+    hid, gate = model.forward_blocks(
+        taps, anchors, anchor_toks, embd_table, qat_mode=qat_mode, ane_scales=ane_scales
+    )
+    logits = mx.matmul(hid, lm_head.T).astype(mx.float32)  # [B, 7, V]
+    s_cap = SOFTCAP * mx.tanh(logits / SOFTCAP)
+    s_logp = nn.log_softmax(s_cap / kl_temp, axis=-1)
+
+    # Exact target softcapped distribution at positions anchors + 0..6 (predicting anchors + 1..7)
+    t_idx = anchors[:, None] + mx.arange(DBLOCK - 1, dtype=mx.int32)[None, :]
+    t_raw = mx.matmul(taps[t_idx, 3 * H:4 * H], lm_head.T).astype(mx.float32)
+    t_cap = mx.stop_gradient(SOFTCAP * mx.tanh(t_raw / SOFTCAP))
+    t_logp = mx.stop_gradient(nn.log_softmax(t_cap / kl_temp, axis=-1))
+    t_p = mx.stop_gradient(mx.exp(t_logp))
+    # Split sum(t_p * (t_logp - s_logp)) so backward only retains t_p (not t_logp)
+    t_neg_ent = mx.stop_gradient(mx.sum(t_p * t_logp, axis=-1))
+    kl_u = (t_neg_ent - mx.sum(t_p * s_logp, axis=-1)) * (kl_temp * kl_temp)
+
+    if ce_weight > 0.0:
+        ce_u = nn.losses.cross_entropy(s_cap, target_toks, reduction="none")
+        u_per_pos = kl_u + ce_weight * ce_u
+    else:
+        u_per_pos = kl_u
+    w_sum = mx.sum(pos_weights)
+    unary_loss = mx.mean(mx.sum(u_per_pos * pos_weights[None, :], axis=-1) / w_sum)
+
+    # Top-16 candidate pool from student unary logits (with target replace-min-on-miss)
+    logits_sg = mx.stop_gradient(logits)
+    top_idx = mx.argpartition(-logits_sg, kth=SEL_TOPK - 1, axis=-1)[..., :SEL_TOPK]
+    in_top = mx.any(top_idx == target_toks[:, :, None], axis=-1)
+    min_slot = mx.argmin(mx.take_along_axis(logits_sg, top_idx, axis=-1), axis=-1, keepdims=True)
+    slot_ar = mx.arange(SEL_TOPK, dtype=mx.int32)[None, None, :]
+    cids = mx.where((~in_top[:, :, None]) & (slot_ar == min_slot), target_toks[:, :, None], top_idx)
+    sel_target = mx.argmax((cids == target_toks[:, :, None]).astype(mx.int32), axis=-1)
+
+    u_c = mx.take_along_axis(logits, cids, axis=-1)
+    p_emb = model.sel_prev[prev_toks].astype(mx.float32)
+    s_emb = model.sel_next[cids].astype(mx.float32)
+    corr = mx.sum((p_emb * gate.astype(mx.float32))[:, :, None, :] * s_emb, axis=-1)
+    stu_scores = SOFTCAP * mx.tanh((u_c + corr) / SOFTCAP)
+    stu_c_logp = nn.log_softmax(stu_scores / kl_temp, axis=-1)
+
+    t_c = mx.stop_gradient(mx.take_along_axis(t_cap, cids, axis=-1))
+    t_c_logp = mx.stop_gradient(nn.log_softmax(t_c / kl_temp, axis=-1))
+    t_c_p = mx.stop_gradient(mx.exp(t_c_logp))
+    kl_s = mx.sum(t_c_p * (t_c_logp - stu_c_logp), axis=-1) * (kl_temp * kl_temp)
+    if ce_weight > 0.0:
+        ce_s = nn.losses.cross_entropy(stu_scores, sel_target, reduction="none")
+        s_per_pos = kl_s + ce_weight * ce_s
+    else:
+        s_per_pos = kl_s
+    sel_loss = mx.mean(mx.sum(s_per_pos * pos_weights[None, :], axis=-1) / w_sum)
+
+    total = unary_loss + sel_weight * sel_loss
+    return total, unary_loss, sel_loss
+
+
 def dflash2_kl_anchor_loss(
     model: DFlash2Model,
     ref_model: DFlash2Model,   # frozen BF16 base drafter (KL anchor)
@@ -651,34 +826,22 @@ def dflash2_kl_anchor_loss(
     pos_weights: mx.array,     # [7] float32 decay weights
     alpha_target: float = 0.35,
     sel_weight: float = 0.5,
-    qat_q4: bool = False,
+    qat_mode: str = "none",
+    ane_scales: Optional[List[Dict[str, mx.array]]] = None,
 ) -> Tuple[mx.array, mx.array, mx.array]:
-    """
-    KL-Anchored Speculative Distillation Loss:
-      (1 - alpha) * [KL(Q_ref_BF16 || Q_stu) + sel_weight * KL(Q_ref_sel || Q_stu_sel)]
-      + alpha     * [TV(P_target || Q_stu)   + sel_weight * TV(P_target_sel || Q_stu_sel)] * 3.0
-
-    Why this works:
-      - P_target is reconstructed directly from tap3 (taps[:, 6912:9216] @ lm_head.T),
-        giving exact 200K-vocab soft target probabilities of the quantized target model.
-      - Total Variation (1 - sum min(P, Q)) maximizes the exact speculative decoding
-        acceptance rate without Forward-KL's logit-flattening bias.
-      - The frozen BF16 base drafter KL anchor prevents small-data forgetting and supplies
-        dense 200K-vocab + top-16 selector supervision for Q4 STE QAT.
-    """
-    # Frozen BF16 reference drafter
-    ref_hid, ref_gate = ref_model.forward_blocks(taps, anchors, anchor_toks, embd_table, qat_q4=False)
+    """Legacy KL-Anchored Speculative Distillation Loss (kept for ablation comparison)."""
+    ref_hid, ref_gate = ref_model.forward_blocks(taps, anchors, anchor_toks, embd_table, qat_mode="none")
     ref_logits = mx.stop_gradient(mx.matmul(ref_hid, lm_head.T).astype(mx.float32))
     ref_cap = mx.stop_gradient(SOFTCAP * mx.tanh(ref_logits / SOFTCAP))
     ref_gate = mx.stop_gradient(ref_gate.astype(mx.float32))
 
-    # Student drafter (BF16 or Q4 STE)
-    hid, gate = model.forward_blocks(taps, anchors, anchor_toks, embd_table, qat_q4=qat_q4)
+    hid, gate = model.forward_blocks(
+        taps, anchors, anchor_toks, embd_table, qat_mode=qat_mode, ane_scales=ane_scales
+    )
     logits = mx.matmul(hid, lm_head.T).astype(mx.float32)
     s_cap = SOFTCAP * mx.tanh(logits / SOFTCAP)
     s_logp = nn.log_softmax(s_cap, axis=-1)
 
-    # Top-16 candidate pool from student unary logits (with target replace)
     logits_sg = mx.stop_gradient(logits)
     top_idx = mx.argpartition(-logits_sg, kth=SEL_TOPK - 1, axis=-1)[..., :SEL_TOPK]
     in_top = mx.any(top_idx == target_toks[:, :, None], axis=-1)
@@ -697,7 +860,6 @@ def dflash2_kl_anchor_loss(
     ref_corr = mx.stop_gradient(mx.sum((p_emb * ref_gate)[:, :, None, :] * s_emb, axis=-1))
     ref_scores = mx.stop_gradient(SOFTCAP * mx.tanh((ref_u_c + ref_corr) / SOFTCAP))
 
-    # 1. Anchor KL (unary + top-16 selector)
     ref_logp = nn.log_softmax(ref_cap, axis=-1)
     ref_p = mx.exp(ref_logp)
     kl_u = mx.sum(ref_p * (ref_logp - s_logp), axis=-1)
@@ -710,7 +872,6 @@ def dflash2_kl_anchor_loss(
     anchor_s = mx.mean(mx.sum(kl_s * pos_weights[None, :], axis=-1) / mx.sum(pos_weights))
     anchor_loss = anchor_u + sel_weight * anchor_s
 
-    # 2. Quantized-target Total Variation adaptation (exact speculative acceptance overlap)
     if alpha_target > 0.0:
         t_idx = anchors[:, None] + mx.arange(DBLOCK - 1, dtype=mx.int32)[None, :]
         t_raw = mx.matmul(taps[t_idx, 3 * H:4 * H], lm_head.T).astype(mx.float32)
@@ -733,6 +894,22 @@ def dflash2_kl_anchor_loss(
     return total, anchor_loss, target_loss
 
 
+T_USER = 200000
+T_MODEL = 200001
+
+
+def assistant_start_pos(toks: np.ndarray, min_pos: int) -> int:
+    """Return the first generated assistant token index (after the final <|message_user|> ... <|message_model|>)."""
+    user_idxs = np.where(toks == T_USER)[0]
+    if len(user_idxs) > 0:
+        last_user = int(user_idxs[-1])
+        model_idxs = np.where(toks[last_user + 1:] == T_MODEL)[0]
+        if len(model_idxs) > 0:
+            # First generated token after <|message_model|> (and <|content_thinking|>/<|content_text|>)
+            return max(min_pos, last_user + 1 + int(model_idxs[0]) + 1)
+    return min_pos
+
+
 def evaluate_acceptance(
     model: DFlash2Model,
     seqs: List[Dict[str, np.ndarray]],
@@ -740,55 +917,78 @@ def evaluate_acceptance(
     lm_head: mx.array,
     stride: int = 8,
     min_pos: int = 24,
-    qat_q4: bool = False,
+    qat_mode: str = "none",
     use_argmax: bool = False,
-) -> Dict[str, float]:
-    """Exact greedy chain acceptance simulation (d2_select_chain) over held-out sequences."""
+    domains: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """Exact greedy chain acceptance simulation (d2_select_chain) + top-2 root recall + per-domain metrics."""
+    ane_scales = model.compute_ane_scales() if qat_mode == "ane_w4" else None
     tot_blocks = 0
     tot_acc_chain = 0
     pos_hits = np.zeros(DBLOCK - 1, dtype=np.int64)
     unary_top16_hits = 0
     unary_tot = 0
+    root_top2_hits = 0
+    dom_stats: Dict[str, List[int]] = {}  # domain -> [blocks, acc_sum, root2_sum]
 
-    for seq in seqs:
+    for si, seq in enumerate(seqs):
         toks = seq["tokens"]
         am = seq["argmax"]
         S = len(toks)
-        if S <= min_pos + DBLOCK:
+        lo = assistant_start_pos(toks, min_pos)
+        if S <= lo + DBLOCK:
             continue
-        anchor_list = list(range(min_pos, S - DBLOCK, stride))
+        anchor_list = list(range(lo, S - DBLOCK, stride))
         if not anchor_list:
             continue
+        dom = domains[si] if domains is not None else None
         taps_mx = mx.array(seq["taps"], dtype=mx.bfloat16)
-        anchors_mx = mx.array(np.array(anchor_list, dtype=np.int32))
-        anchor_toks_mx = mx.array(toks[anchor_list].astype(np.int32))
-        hid, gate = model.forward_blocks(taps_mx, anchors_mx, anchor_toks_mx, embd_table, qat_q4=qat_q4)
-        logits = mx.matmul(hid, lm_head.T).astype(mx.float32)  # [B, 7, V]
-        top_idx = mx.argpartition(-logits, kth=SEL_TOPK - 1, axis=-1)[..., :SEL_TOPK]  # [B, 7, 16]
-        top_val = mx.take_along_axis(logits, top_idx, axis=-1)
-        mx.eval(top_idx, top_val, gate)
 
-        cids_np = np.array(top_idx)     # [B, 7, 16]
-        uval_np = np.array(top_val)     # [B, 7, 16]
-        gate_np = np.array(gate.astype(mx.float32))  # [B, 7, 256]
+        # Chunk anchor evaluation so long val sequences stay bounded in VRAM
+        cids_chunks = []
+        uval_chunks = []
+        gate_chunks = []
+        for a0 in range(0, len(anchor_list), 64):
+            sub = anchor_list[a0:a0 + 64]
+            anchors_mx = mx.array(np.array(sub, dtype=np.int32))
+            anchor_toks_mx = mx.array(toks[sub].astype(np.int32))
+            hid, gate = model.forward_blocks(
+                taps_mx, anchors_mx, anchor_toks_mx, embd_table, qat_mode=qat_mode, ane_scales=ane_scales
+            )
+            logits = mx.matmul(hid, lm_head.T).astype(mx.float32)  # [b, 7, V]
+            top_idx = mx.argpartition(-logits, kth=SEL_TOPK - 1, axis=-1)[..., :SEL_TOPK]
+            top_val = mx.take_along_axis(logits, top_idx, axis=-1)
+            mx.eval(top_idx, top_val, gate)
+            cids_chunks.append(np.array(top_idx))
+            uval_chunks.append(np.array(top_val))
+            gate_chunks.append(np.array(gate.astype(mx.float32)))
 
-        # Run autoregressive greedy path selection matching d2_select_chain
+        cids_np = np.concatenate(cids_chunks, axis=0)
+        uval_np = np.concatenate(uval_chunks, axis=0)
+        gate_np = np.concatenate(gate_chunks, axis=0)
+
+        # Run autoregressive greedy path selection matching d2_select_chain, plus root top-2 tracking
         B = len(anchor_list)
-        prev = np.array([toks[a] for a in anchor_list], dtype=np.int32)  # [B]
+        prev = np.array([toks[a] for a in anchor_list], dtype=np.int32)
         preds = np.zeros((B, DBLOCK - 1), dtype=np.int32)
+        root_top2 = np.zeros((B, 2), dtype=np.int32)
         for k in range(DBLOCK - 1):
-            p_emb = np.array(model.sel_prev[mx.array(prev)].astype(mx.float32))        # [B, 256]
-            s_emb = np.array(model.sel_next[mx.array(cids_np[:, k, :])].astype(mx.float32))  # [B, 16, 256]
+            p_emb = np.array(model.sel_prev[mx.array(prev)].astype(mx.float32))
+            s_emb = np.array(model.sel_next[mx.array(cids_np[:, k, :])].astype(mx.float32))
             corr = np.einsum("bd,bkd->bk", p_emb * gate_np[:, k, :], s_emb)
             raw = uval_np[:, k, :] + corr
             sc = SOFTCAP * np.tanh(raw / SOFTCAP)
-            best_j = np.argmax(sc, axis=-1)
+            if k == 0:
+                order = np.argsort(-sc, axis=-1)
+                root_top2[:, 0] = cids_np[np.arange(B), 0, order[:, 0]]
+                root_top2[:, 1] = cids_np[np.arange(B), 0, order[:, 1]]
+                best_j = order[:, 0]
+            else:
+                best_j = np.argmax(sc, axis=-1)
             prev = cids_np[np.arange(B), k, best_j]
             preds[:, k] = prev
 
         for bi, a in enumerate(anchor_list):
-            # On-policy rollouts: toks[a+1+k] is the exact target continuation (consistent for greedy & sampled).
-            # Off-policy text (--use-argmax): use target prefill argmax am[a+k].
             gt = [int(am[a + k]) if (use_argmax and am is not None) else int(toks[a + 1 + k]) for k in range(DBLOCK - 1)]
             acc = 0
             for k in range(DBLOCK - 1):
@@ -801,17 +1001,47 @@ def evaluate_acceptance(
                     pos_hits[k] += 1
                 else:
                     break
+            r2 = 1 if (gt[0] == root_top2[bi, 0] or gt[0] == root_top2[bi, 1]) else 0
+            root_top2_hits += r2
             tot_acc_chain += acc
             tot_blocks += 1
+            if dom is not None:
+                ds = dom_stats.setdefault(dom, [0, 0, 0])
+                ds[0] += 1
+                ds[1] += acc
+                ds[2] += r2
 
     mean_acc = tot_acc_chain / max(tot_blocks, 1)
+    by_domain = {
+        d: {
+            "blocks": v[0],
+            "tok_per_pass": 1.0 + v[1] / max(v[0], 1),
+            "mean_acc": v[1] / max(v[0], 1),
+            "root_top2": v[2] / max(v[0], 1),
+        }
+        for d, v in sorted(dom_stats.items())
+    }
     return {
         "blocks": tot_blocks,
         "tok_per_pass": 1.0 + mean_acc,
         "mean_acc": mean_acc,
         "top16_recall": unary_top16_hits / max(unary_tot, 1),
+        "root_top2_recall": root_top2_hits / max(tot_blocks, 1),
         "pos_acc": (pos_hits / max(tot_blocks, 1)).tolist(),
+        "by_domain": by_domain,
     }
+
+
+def format_val_line(step_str: str, tag: str, m: Dict[str, object]) -> str:
+    s = (f"[{step_str}] VAL ({tag:6s}): {m['tok_per_pass']:.3f} tok/pass "
+         f"(acc={m['mean_acc']:.3f}, top16={m['top16_recall']*100:.1f}%, "
+         f"root2={m['root_top2_recall']*100:.1f}%, "
+         f"pos={[round(x, 2) for x in m['pos_acc']]})")
+    by_d = m.get("by_domain") or {}
+    if by_d:
+        parts = [f"{d}={v['mean_acc']:.2f}({v['tok_per_pass']:.2f})" for d, v in by_d.items()]
+        s += "\n             domains: " + "  ".join(parts)
+    return s
 
 
 def main():
@@ -820,6 +1050,7 @@ def main():
     ap.add_argument("--drafter", required=True, help="Base DFlash 2 Q8_0 GGUF to fine-tune")
     ap.add_argument("--train-taps", required=True, help="Training INKT0001 taps file from ink-tool taps")
     ap.add_argument("--val-taps", default=None, help="Validation INKT0001 taps file")
+    ap.add_argument("--val-meta", default=None, help="Optional val_meta.jsonl for per-domain val metrics")
     ap.add_argument("--out", default=None, help="Output fine-tuned Q8_0 GGUF path")
     ap.add_argument("--steps", type=int, default=200, help="Optimizer steps")
     ap.add_argument("--blocks-per-seq", type=int, default=16, help="Random 8-token blocks sampled per sequence step")
@@ -829,17 +1060,25 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--decay-gamma", type=float, default=0.25, help="Exponential position decay gamma")
     ap.add_argument("--sel-weight", type=float, default=0.5, help="Weight on top-16 selector loss")
-    ap.add_argument("--loss", choices=["kl_anchor", "ce"], default="kl_anchor", help="Training objective (kl_anchor recommended)")
-    ap.add_argument("--alpha", type=float, default=0.35, help="Target TV adaptation weight in kl_anchor loss (0 = pure self-distill QAT)")
-    ap.add_argument("--mode", choices=["full", "adapters"], default="full", help="full: fc+5 layers+sel_hid+norms; adapters: fc+enc_norm+sel_hid+out_norm")
+    ap.add_argument("--ce-weight", type=float, default=0.2, help="Hard CE weight in target_kl loss")
+    ap.add_argument("--kl-temp", type=float, default=1.0, help="Distillation temperature in target_kl loss")
+    ap.add_argument("--loss", choices=["target_kl", "kl_anchor", "ce"], default="target_kl",
+                    help="Training objective (target_kl recommended)")
+    ap.add_argument("--alpha", type=float, default=0.35, help="Target TV adaptation weight in legacy kl_anchor loss")
+    ap.add_argument("--mode", choices=["full", "adapters"], default="full",
+                    help="full: fc+layers+sel_hid+norms; adapters: fc+enc_norm+sel_hid+out_norm")
     ap.add_argument("--train-selector", action="store_true", help="Also train sparse 200K selector codebooks")
-    ap.add_argument("--qat", choices=["none", "q4"], default="none", help="Straight-through QAT on backbone")
+    ap.add_argument("--selector-lr-scale", type=float, default=0.33,
+                    help="LR multiplier for sel_prev/sel_next when --train-selector is set")
+    ap.add_argument("--qat", choices=["none", "q4", "ane_w4"], default="none",
+                    help="Straight-through QAT mode (ane_w4 matches MacBook Neo Stage 3 ANE INT4 + GPU Q4)")
     ap.add_argument("--num-layers", type=int, default=N_LAYERS, help="Student DFlash 2 layer count (e.g. 3 for compact Neo drafter)")
-    ap.add_argument("--eval-every", type=int, default=25)
+    ap.add_argument("--src-layers", default=None, help="Comma-separated source layer indices to init from (e.g. '0,2,4' or '0,1,3,4')")
+    ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--min-pos", type=int, default=24, help="Minimum anchor position (skip system/prompt header)")
-    ap.add_argument("--use-argmax", action="store_true", help="Use target prefill argmax instead of sequence tokens (for off-policy corpora)")
+    ap.add_argument("--use-argmax", action="store_true", help="Use target prefill argmax instead of sequence tokens")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--eval-only", action="store_true", help="Evaluate base drafter and exit (parity / baseline check)")
+    ap.add_argument("--eval-only", action="store_true", help="Evaluate drafter (BF16, Q4, ANE-W4) and exit")
     args = ap.parse_args()
 
     rng = np.random.default_rng(args.seed)
@@ -848,24 +1087,46 @@ def main():
     embd_table, lm_head = load_target_embd_and_lmhead(args.target)
     model = DFlash2Model(num_layers=args.num_layers)
     t0 = time.time()
-    src_ids = [0, 2, 4] if args.num_layers == 3 else list(range(args.num_layers))
+    if args.src_layers:
+        src_ids = [int(x) for x in args.src_layers.split(",")]
+        assert len(src_ids) == args.num_layers, f"--src-layers length {len(src_ids)} != --num-layers {args.num_layers}"
+    else:
+        _, hdr_tensors = parse_gguf_header(args.drafter)
+        src_n_layers = sum(1 for k in hdr_tensors if k.endswith(".attn_norm.weight") and k.startswith("blk."))
+        if src_n_layers == args.num_layers:
+            src_ids = list(range(args.num_layers))
+        elif args.num_layers == 3 and src_n_layers >= 5:
+            src_ids = [0, 2, 4]
+        elif args.num_layers == 4 and src_n_layers >= 5:
+            src_ids = [0, 1, 3, 4]
+        else:
+            src_ids = list(range(args.num_layers))
     model.load_from_gguf(args.drafter, train_selector=args.train_selector, src_layer_indices=src_ids)
     print(f"Loaded {args.num_layers}-layer DFlash 2 drafter from {args.drafter} (init layers {src_ids}) in {time.time() - t0:.2f}s", flush=True)
 
     train_seqs = load_taps_file(args.train_taps)
     val_seqs = load_taps_file(args.val_taps) if args.val_taps else train_seqs[:max(1, len(train_seqs) // 10)]
+    val_domains = load_val_domains(args.val_taps, args.val_meta, len(val_seqs))
     print(f"Loaded {len(train_seqs)} train seqs ({sum(len(s['tokens']) for s in train_seqs)} toks), "
-          f"{len(val_seqs)} val seqs ({sum(len(s['tokens']) for s in val_seqs)} toks)", flush=True)
+          f"{len(val_seqs)} val seqs ({sum(len(s['tokens']) for s in val_seqs)} toks)"
+          + (f", domains={sorted(set(val_domains))}" if val_domains else ""), flush=True)
 
-    qat_q4 = (args.qat == "q4")
-    base_metrics = evaluate_acceptance(model, val_seqs, embd_table, lm_head, min_pos=args.min_pos, qat_q4=False, use_argmax=args.use_argmax)
-    print(f"[Step    0] VAL (BF16): {base_metrics['tok_per_pass']:.3f} tok/pass "
-          f"(acc={base_metrics['mean_acc']:.3f}, top16={base_metrics['top16_recall']*100:.1f}%, "
-          f"pos={[round(x, 2) for x in base_metrics['pos_acc']]})", flush=True)
-    q4_m = evaluate_acceptance(model, val_seqs, embd_table, lm_head, min_pos=args.min_pos, qat_q4=True, use_argmax=args.use_argmax)
-    print(f"[Step    0] VAL (Q4)  : {q4_m['tok_per_pass']:.3f} tok/pass "
-          f"(acc={q4_m['mean_acc']:.3f}, top16={q4_m['top16_recall']*100:.1f}%, "
-          f"pos={[round(x, 2) for x in q4_m['pos_acc']]})", flush=True)
+    qat_mode = args.qat
+    base_metrics = evaluate_acceptance(
+        model, val_seqs, embd_table, lm_head, min_pos=args.min_pos, qat_mode="none",
+        use_argmax=args.use_argmax, domains=val_domains
+    )
+    print(format_val_line("Step    0", "BF16", base_metrics), flush=True)
+    q4_m = evaluate_acceptance(
+        model, val_seqs, embd_table, lm_head, min_pos=args.min_pos, qat_mode="q4",
+        use_argmax=args.use_argmax, domains=val_domains
+    )
+    print(format_val_line("Step    0", "Q4", q4_m), flush=True)
+    ane_m = evaluate_acceptance(
+        model, val_seqs, embd_table, lm_head, min_pos=args.min_pos, qat_mode="ane_w4",
+        use_argmax=args.use_argmax, domains=val_domains
+    )
+    print(format_val_line("Step    0", "ANE-W4", ane_m), flush=True)
     if args.eval_only:
         return
 
@@ -876,14 +1137,19 @@ def main():
         print("Adapter mode: training fc + enc_norm + sel_hid + out_norm only", flush=True)
     elif not args.train_selector:
         model.freeze(keys=["sel_prev", "sel_next"], recurse=False)
-        print("Full dense mode: frozen sparse 200K selector codebooks (sel_prev, sel_next); training fc + 5 layers + sel_hid + norms", flush=True)
+        print(f"Full dense mode: frozen sparse 200K selector codebooks; training fc + {args.num_layers} layers + sel_hid + norms", flush=True)
+    else:
+        print(f"Full + selector mode: training all weights (selector LR scale = {args.selector_lr_scale})", flush=True)
 
     ref_model = None
     if args.loss == "kl_anchor":
         ref_model = DFlash2Model()
         ref_model.load_from_gguf(args.drafter, train_selector=False)
         ref_model.freeze()
-        print(f"Loaded frozen BF16 reference drafter for KL-anchored distillation (alpha={args.alpha:.2f})", flush=True)
+        print(f"Loaded frozen BF16 reference drafter for legacy KL-anchored distillation (alpha={args.alpha:.2f})", flush=True)
+    elif args.loss == "target_kl":
+        print(f"Direct Target-KL distillation (ce_weight={args.ce_weight:.2f}, T={args.kl_temp:.2f}, "
+              f"sel_weight={args.sel_weight:.2f}, decay_gamma={args.decay_gamma:.2f}, qat={qat_mode})", flush=True)
 
     pos_weights = mx.array([math.exp(-args.decay_gamma * k) for k in range(DBLOCK - 1)], dtype=mx.float32)
 
@@ -894,59 +1160,83 @@ def main():
         return args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     optimizer = optim.AdamW(learning_rate=lr_at(0), weight_decay=args.weight_decay)
+    sel_optimizer = (
+        optim.AdamW(learning_rate=lr_at(0) * args.selector_lr_scale, weight_decay=args.weight_decay)
+        if (args.train_selector and args.selector_lr_scale != 1.0) else None
+    )
 
-    def loss_fn(model, taps, anchors, anchor_toks, prev_toks, target_toks):
+    def loss_fn(model, taps, anchors, anchor_toks, prev_toks, target_toks, ane_scales):
+        if args.loss == "target_kl":
+            tot, u_l, s_l = dflash2_target_kl_loss(
+                model, taps, anchors, anchor_toks, prev_toks, target_toks,
+                embd_table, lm_head, pos_weights,
+                sel_weight=args.sel_weight, ce_weight=args.ce_weight, kl_temp=args.kl_temp,
+                qat_mode=qat_mode, ane_scales=ane_scales,
+            )
+            return tot, (u_l, s_l)
         if args.loss == "kl_anchor":
             tot, a_l, t_l = dflash2_kl_anchor_loss(
                 model, ref_model, taps, anchors, anchor_toks, prev_toks, target_toks,
                 embd_table, lm_head, pos_weights,
-                alpha_target=args.alpha, sel_weight=args.sel_weight, qat_q4=qat_q4
+                alpha_target=args.alpha, sel_weight=args.sel_weight,
+                qat_mode=qat_mode, ane_scales=ane_scales,
             )
             return tot, (a_l, t_l)
         tot, bl, sl = dflash2_loss(
             model, taps, anchors, anchor_toks, prev_toks, target_toks,
-            embd_table, lm_head, pos_weights, sel_weight=args.sel_weight, qat_q4=qat_q4
+            embd_table, lm_head, pos_weights, sel_weight=args.sel_weight,
+            qat_mode=qat_mode, ane_scales=ane_scales,
         )
         return tot, (bl, sl)
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
 
-    valid_train = [s for s in train_seqs if len(s["tokens"]) > args.min_pos + DBLOCK + 2]
+    valid_train = [
+        (s, assistant_start_pos(s["tokens"], args.min_pos))
+        for s in train_seqs
+        if len(s["tokens"]) > assistant_start_pos(s["tokens"], args.min_pos) + DBLOCK + 2
+    ]
     assert valid_train, "No training sequences long enough!"
 
-    best_tpp = (q4_m["tok_per_pass"] if qat_q4 else base_metrics["tok_per_pass"])
+    init_m = ane_m if qat_mode == "ane_w4" else (q4_m if qat_mode == "q4" else base_metrics)
+    best_tpp = float(init_m["tok_per_pass"])
     best_weights = None
+    eval_tag = "ANE-W4" if qat_mode == "ane_w4" else ("Q4" if qat_mode == "q4" else "BF16")
 
     t_start = time.time()
     for step in range(1, args.steps + 1):
-        optimizer.learning_rate = lr_at(step - 1)
+        cur_lr = lr_at(step - 1)
+        optimizer.learning_rate = cur_lr
+        if sel_optimizer is not None:
+            sel_optimizer.learning_rate = cur_lr * args.selector_lr_scale
+
+        # Refresh exact ANE-W4 per-row MSE scales once per optimizer step (shared across grad_accum microbatches)
+        ane_scales = model.compute_ane_scales() if qat_mode == "ane_w4" else None
+
         accum_grads = None
         step_tot = 0.0
         step_bl = 0.0
         step_sl = 0.0
 
         for _ in range(args.grad_accum):
-            seq = valid_train[int(rng.integers(0, len(valid_train)))]
+            seq, lo = valid_train[int(rng.integers(0, len(valid_train)))]
             toks = seq["tokens"]
             am = seq["argmax"]
             S = len(toks)
-            lo = args.min_pos
             hi = S - DBLOCK
             n_b = min(args.blocks_per_seq, hi - lo)
             anchors_np = np.sort(rng.choice(np.arange(lo, hi, dtype=np.int32), size=n_b, replace=False))
             anchor_toks_np = toks[anchors_np]
-            # Target tokens for positions anchor+1 .. anchor+7 (or prefill argmax for off-policy data)
             target_np = np.stack([
                 [int(am[a + k]) if (args.use_argmax and am is not None) else int(toks[a + 1 + k]) for k in range(DBLOCK - 1)]
                 for a in anchors_np
             ], axis=0).astype(np.int32)
-            # Predecessor tokens for selector: [anchor_tok, target[0], target[1], ..., target[5]]
             prev_np = np.concatenate([anchor_toks_np[:, None], target_np[:, :-1]], axis=1).astype(np.int32)
 
             taps_mx = mx.array(seq["taps"], dtype=mx.bfloat16)
             (loss_v, (bl_v, sl_v)), grads = loss_and_grad(
                 model, taps_mx, mx.array(anchors_np), mx.array(anchor_toks_np),
-                mx.array(prev_np), mx.array(target_np)
+                mx.array(prev_np), mx.array(target_np), ane_scales
             )
             mx.eval(loss_v, bl_v, sl_v, grads)
             step_tot += float(loss_v)
@@ -959,37 +1249,50 @@ def main():
 
         inv_ga = 1.0 / float(args.grad_accum)
         accum_grads = tree_map(lambda g: g * inv_ga, accum_grads)
-        # Global gradient norm clip (1.0)
         sq_norms = [mx.sum(g.astype(mx.float32) ** 2) for _, g in tree_flatten(accum_grads)]
         gnorm = mx.sqrt(mx.sum(mx.stack(sq_norms)))
         clip_scale = mx.minimum(1.0, 1.0 / (gnorm + 1e-6))
         accum_grads = tree_map(lambda g: g * clip_scale.astype(g.dtype), accum_grads)
 
-        optimizer.update(model, accum_grads)
-        mx.eval(model.parameters(), optimizer.state)
+        if sel_optimizer is not None:
+            sel_grads = {k: accum_grads[k] for k in ("sel_prev", "sel_next") if k in accum_grads}
+            main_grads = {k: v for k, v in accum_grads.items() if k not in ("sel_prev", "sel_next")}
+            optimizer.update(model, main_grads)
+            if sel_grads:
+                sel_optimizer.update(model, sel_grads)
+            mx.eval(model.parameters(), optimizer.state, sel_optimizer.state)
+        else:
+            optimizer.update(model, accum_grads)
+            mx.eval(model.parameters(), optimizer.state)
 
         if step % 10 == 0 or step == 1:
             dt = time.time() - t_start
-            l1, l2 = ("anchor", "target") if args.loss == "kl_anchor" else ("base", "sel")
+            l1, l2 = (
+                ("anchor", "target") if args.loss == "kl_anchor"
+                else ("unary", "sel") if args.loss == "target_kl"
+                else ("base", "sel")
+            )
             print(f"[Step {step:4d}/{args.steps}] loss={step_tot*inv_ga:.4f} "
                   f"({l1}={step_bl*inv_ga:.4f}, {l2}={step_sl*inv_ga:.4f}, gnorm={float(gnorm):.2f}) "
-                  f"lr={lr_at(step-1):.2e} ({step/dt:.2f} step/s)", flush=True)
+                  f"lr={cur_lr:.2e} ({step/dt:.2f} step/s)", flush=True)
 
         if step % args.eval_every == 0 or step == args.steps:
-            m = evaluate_acceptance(model, val_seqs, embd_table, lm_head, min_pos=args.min_pos, qat_q4=qat_q4, use_argmax=args.use_argmax)
-            tag = "Q4" if qat_q4 else "BF16"
-            print(f"[Step {step:4d}] VAL ({tag}): {m['tok_per_pass']:.3f} tok/pass "
-                  f"(acc={m['mean_acc']:.3f}, top16={m['top16_recall']*100:.1f}%, "
-                  f"pos={[round(x, 2) for x in m['pos_acc']]})", flush=True)
-            if m["tok_per_pass"] > best_tpp:
-                best_tpp = m["tok_per_pass"]
+            m = evaluate_acceptance(
+                model, val_seqs, embd_table, lm_head, min_pos=args.min_pos,
+                qat_mode=qat_mode, use_argmax=args.use_argmax, domains=val_domains
+            )
+            print(format_val_line(f"Step {step:4d}", eval_tag, m), flush=True)
+            if float(m["tok_per_pass"]) > best_tpp:
+                best_tpp = float(m["tok_per_pass"])
                 best_weights = model.to_gguf_dict()
-                print(f"  -> New best VAL: {best_tpp:.3f} tok/pass!", flush=True)
+                print(f"  -> New best VAL ({eval_tag}): {best_tpp:.3f} tok/pass (acc={m['mean_acc']:.3f}, root2={m['root_top2_recall']*100:.1f}%)! Exporting checkpoint...", flush=True)
+                export_dflash2_gguf(args.drafter, args.out, best_weights, num_layers=args.num_layers)
 
-    final_w = best_weights if best_weights is not None else model.to_gguf_dict()
-    print(f"Exporting {args.num_layers}-layer Q8_0 GGUF -> {args.out} (best val={best_tpp:.3f} tok/pass)...", flush=True)
-    export_dflash2_gguf(args.drafter, args.out, final_w, num_layers=args.num_layers)
-    print(f"Done! Wrote {args.out} ({os.path.getsize(args.out) / (1024*1024):.1f} MiB)", flush=True)
+    if best_weights is None:
+        best_weights = model.to_gguf_dict()
+        print(f"Exporting final {args.num_layers}-layer Q8_0 GGUF -> {args.out} (best val={best_tpp:.3f} tok/pass)...", flush=True)
+        export_dflash2_gguf(args.drafter, args.out, best_weights, num_layers=args.num_layers)
+    print(f"Done! Best checkpoint at {args.out} ({os.path.getsize(args.out) / (1024*1024):.1f} MiB, best VAL {eval_tag}={best_tpp:.3f} tok/pass)", flush=True)
 
 
 if __name__ == "__main__":
