@@ -84,7 +84,7 @@ static void spec_cal_init(const ink_model *m) {
     memset(&g_cal, 0, sizeof g_cal);
     g_cal.has_na = na;
     g_cal.neo = ink_model_is_neo_hybrid(m);
-    g_cal.draft_ms_ema = na ? 3.0 : (g_cal.neo ? 17.5 : 13.0);
+    g_cal.draft_ms_ema = na ? 3.0 : (g_cal.neo ? 15.0 : 13.0);
     if (g_cal.neo && !na) {
         g_cal.dec_ms_ema = 56.5;
         g_cal.have_dec_ms = 2;
