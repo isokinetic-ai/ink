@@ -62,6 +62,8 @@ typedef struct {
     float extra[17];
     float rank_hit[4];
     float rank_pred[4];
+    float depth_hit[8];
+    float depth_pred[8];
 } spec_cal_t;
 static spec_cal_t g_cal;
 
@@ -74,16 +76,26 @@ static void spec_cal_init(const ink_model *m) {
         0.f, 0.00f, 0.47f, 0.84f, 1.21f, 1.70f, 2.18f, 2.63f, 3.08f,
         3.60f, 4.12f, 4.65f, 5.20f, 5.72f, 6.25f, 6.77f, 7.30f
     };
+    static const float kNeo[17] = {
+        0.f, 0.00f, 0.31f, 0.64f, 0.79f, 1.09f, 1.41f, 1.79f, 2.14f,
+        2.49f, 2.84f, 3.19f, 3.54f, 3.89f, 4.24f, 4.59f, 4.94f
+    };
     int na = ink_model_has_neural_accel(m);
     memset(&g_cal, 0, sizeof g_cal);
     g_cal.has_na = na;
     g_cal.neo = ink_model_is_neo_hybrid(m);
-    g_cal.draft_ms_ema = na ? 3.0 : 13.0;
-    memcpy(g_cal.extra, na ? kM5 : kM4, sizeof g_cal.extra);
+    g_cal.draft_ms_ema = na ? 3.0 : (g_cal.neo ? 17.5 : 13.0);
+    if (g_cal.neo && !na) {
+        g_cal.dec_ms_ema = 56.5;
+        g_cal.have_dec_ms = 2;
+    }
+    memcpy(g_cal.extra, na ? kM5 : (g_cal.neo ? kNeo : kM4), sizeof g_cal.extra);
     g_cal.rank_hit[0] = g_cal.rank_pred[0] = 4.f;
     g_cal.rank_hit[1] = g_cal.rank_pred[1] = 2.f;
     g_cal.rank_hit[2] = g_cal.rank_pred[2] = 1.f;
     g_cal.rank_hit[3] = g_cal.rank_pred[3] = 0.5f;
+    g_cal.depth_hit[1] = 4.5f; g_cal.depth_pred[1] = 3.5f;
+    for (int d = 2; d < 8; d++) { g_cal.depth_hit[d] = 3.0f; g_cal.depth_pred[d] = 3.0f; }
 }
 
 static int32_t T_USER, T_MODEL, T_SYSTEM, T_TOOL, T_TEXT, T_THINK, T_END, T_EOS, T_EOT, T_XML, T_TOOLJSON;
@@ -1225,8 +1237,16 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 cal_q[0] = 1.f;
                 for (int i = 1; i < nn; i++) {
                     uint32_t rk = pool[i].rank < 4u ? pool[i].rank : 3u;
-                    float sc = g_cal.rank_pred[rk] > 1e-4f ? g_cal.rank_hit[rk] / g_cal.rank_pred[rk] : 1.f;
-                    if (sc < 0.25f) sc = 0.25f; else if (sc > 1.5f) sc = 1.5f;
+                    float sc;
+                    if (neo && rk == 0u) {
+                        uint32_t dp = pool[i].depth < 8u ? pool[i].depth : 7u;
+                        sc = g_cal.depth_pred[dp] > 1e-4f ? g_cal.depth_hit[dp] / g_cal.depth_pred[dp] : 1.f;
+                        float hi = dp == 1u ? 1.50f : 1.15f;
+                        if (sc < 0.25f) sc = 0.25f; else if (sc > hi) sc = hi;
+                    } else {
+                        sc = g_cal.rank_pred[rk] > 1e-4f ? g_cal.rank_hit[rk] / g_cal.rank_pred[rk] : 1.f;
+                        if (sc < 0.25f) sc = 0.25f; else if (sc > 1.5f) sc = 1.5f;
+                    }
                     float pc = pool[i].conf * sc;
                     if (pc < 0.f) pc = 0.f; else if (pc > 0.99f) pc = 0.99f;
                     cal_q[i] = cal_q[pool[i].parent] * pc;
@@ -1241,23 +1261,71 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 if (pos + max_m > g_ctx) max_m = g_ctx - pos;
                 float gain = 0.f, best_gain = 0.f, best_rate = 1.f / (1.f + cost);
                 int best_m = 1, cur_m = 1;
-                for (int k = 1; k < max_m; k++) {
-                    float bq = -1.f; int bi = -1;
-                    for (int i = 1; i < nn; i++) {
-                        if (pool_to_sel[i] >= 0 || pool_to_sel[pool[i].parent] < 0) continue;
-                        if ((int)pool[i].depth > max_draft) continue;
-                        if (cal_q[i] > bq) { bq = cal_q[i]; bi = i; }
+                if (neo) {
+                    // Place the rank-0 linear spine first (slot == depth, always 8-key block-aligned),
+                    // then append high-value block-aligned siblings after the optimal spine.
+                    int cur_p = 0;
+                    while (cur_m < max_m && cur_m <= max_draft) {
+                        int nxt = -1;
+                        for (int i = 1; i < nn; i++) {
+                            if (pool[i].parent == cur_p && pool[i].rank == 0u) { nxt = i; break; }
+                        }
+                        if (nxt < 0) break;
+                        pool_to_sel[nxt] = cur_m;
+                        batch[cur_m] = pool[nxt].token;
+                        t_par[cur_m] = pool_to_sel[pool[nxt].parent];
+                        t_rank[cur_m] = pool[nxt].rank;
+                        t_conf[cur_m] = pool[nxt].conf;
+                        cur_m++;
+                        gain += cal_q[nxt];
+                        float rate = (1.0f + gain) / (1.0f + g_cal.extra[cur_m] + cost);
+                        if (rate > best_rate) { best_rate = rate; best_gain = gain; best_m = cur_m; }
+                        cur_p = nxt;
                     }
-                    if (bi < 0) break;
-                    pool_to_sel[bi] = cur_m;
-                    batch[cur_m] = pool[bi].token;
-                    t_par[cur_m] = pool_to_sel[pool[bi].parent];
-                    t_rank[cur_m] = pool[bi].rank;
-                    t_conf[cur_m] = pool[bi].conf;
-                    cur_m++;
-                    gain += bq;
-                    float rate = (1.0f + gain) / (1.0f + g_cal.extra[cur_m] + cost);
-                    if (rate > best_rate) { best_rate = rate; best_gain = gain; best_m = cur_m; }
+                    for (int i = 1; i < nn; i++) if (pool_to_sel[i] >= best_m) pool_to_sel[i] = -1;
+                    cur_m = best_m;
+                    gain = best_gain;
+                    while (cur_m < max_m && cur_m < 8) {
+                        float bq = -1.f; int bi = -1;
+                        for (int i = 1; i < nn; i++) {
+                            if (pool_to_sel[i] >= 0 || pool_to_sel[pool[i].parent] < 0) continue;
+                            if ((int)pool[i].depth > max_draft) continue;
+                            if ((pos + cur_m) / 8 != (pos + (int)pool[i].depth) / 8) continue;
+                            if (cal_q[i] > bq) { bq = cal_q[i]; bi = i; }
+                        }
+                        if (bi < 0) break;
+                        float cand_rate = (1.0f + gain + bq) / (1.0f + g_cal.extra[cur_m + 1] + cost);
+                        if (cand_rate <= best_rate) break;
+                        pool_to_sel[bi] = cur_m;
+                        batch[cur_m] = pool[bi].token;
+                        t_par[cur_m] = pool_to_sel[pool[bi].parent];
+                        t_rank[cur_m] = pool[bi].rank;
+                        t_conf[cur_m] = pool[bi].conf;
+                        cur_m++;
+                        gain += bq;
+                        best_rate = cand_rate;
+                        best_gain = gain;
+                        best_m = cur_m;
+                    }
+                } else {
+                    for (int k = 1; k < max_m; k++) {
+                        float bq = -1.f; int bi = -1;
+                        for (int i = 1; i < nn; i++) {
+                            if (pool_to_sel[i] >= 0 || pool_to_sel[pool[i].parent] < 0) continue;
+                            if ((int)pool[i].depth > max_draft) continue;
+                            if (cal_q[i] > bq) { bq = cal_q[i]; bi = i; }
+                        }
+                        if (bi < 0) break;
+                        pool_to_sel[bi] = cur_m;
+                        batch[cur_m] = pool[bi].token;
+                        t_par[cur_m] = pool_to_sel[pool[bi].parent];
+                        t_rank[cur_m] = pool[bi].rank;
+                        t_conf[cur_m] = pool[bi].conf;
+                        cur_m++;
+                        gain += bq;
+                        float rate = (1.0f + gain) / (1.0f + g_cal.extra[cur_m] + cost);
+                        if (rate > best_rate) { best_rate = rate; best_gain = gain; best_m = cur_m; }
+                    }
                 }
                 nd = best_m - 1;
                 is_tree_step = nd > 0;
@@ -1483,8 +1551,14 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
                 if (t_par[c] != cur_node) continue;
                 if (!from_lookup) {
                     uint32_t rk = t_rank[c] < 4u ? t_rank[c] : 3u;
+                    float hit = batch[c] == pred ? 1.f : 0.f;
                     g_cal.rank_pred[rk] = 0.92f * g_cal.rank_pred[rk] + t_conf[c];
-                    g_cal.rank_hit[rk] = 0.92f * g_cal.rank_hit[rk] + (batch[c] == pred ? 1.f : 0.f);
+                    g_cal.rank_hit[rk] = 0.92f * g_cal.rank_hit[rk] + hit;
+                    if (neo && rk == 0u) {
+                        uint32_t dp = (uint32_t)(n_keep < 8 ? n_keep : 7);
+                        g_cal.depth_pred[dp] = 0.92f * g_cal.depth_pred[dp] + t_conf[c];
+                        g_cal.depth_hit[dp] = 0.92f * g_cal.depth_hit[dp] + hit;
+                    }
                 }
                 if (batch[c] == pred && matched < 0) matched = c;
             }

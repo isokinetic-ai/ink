@@ -493,6 +493,7 @@ struct ink_model {
     // Metal 4 native command encoding (macOS 26+): zero hazard-tracking overhead, reusable allocators, residency sets.
     bool has_mtl4 = false;
     bool has_neural_accel = false;     // Apple10+ (M5+): dedicated in-GPU Neural Accelerators for matmul2d
+    bool neo_tq15 = false;             // Apple A18 Pro with >= 30 KiB TG mem (INK_NEO_TQ15 compiled in)
     id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
     dispatch_semaphore_t sem4 = nil;
     Layer L[N_LAYERS];
@@ -975,8 +976,8 @@ static NSString *k_down_b(uint32_t type, bool rp = false) {
 static uint32_t k_down_b_y(uint32_t type, bool rp, uint32_t h) {
     return (rp && (type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_IQ4_NL || type == GGUF_TYPE_TQ1_5)) ? (h / 64) : (h / 8);
 }
-static uint32_t k_down_b_thr(uint32_t type, bool rp) {
-    (void)type; (void)rp;
+static uint32_t k_down_b_thr(const ink_model *m, uint32_t type, bool rp) {
+    (void)m; (void)type; (void)rp;
     return 128u;
 }
 static NSString *k_down_pf(const ink_model *m, uint32_t type, bool rp = false) {
@@ -999,8 +1000,10 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     else if (@available(macOS 26.0, *)) opts.languageVersion = MTLLanguageVersion4_0;
     else { snprintf(err, errlen, "ink needs macOS 26 (Metal 4 tensor ops)"); return false; }
     // MacBook Neo: the larger L=1 table plus gate/up scratch needs just over 20.5 KiB.
-    if ([m->dev.name isEqualToString:@"Apple A18 Pro"] && m->dev.maxThreadgroupMemoryLength >= 21 * 1024)
+    if ([m->dev.name isEqualToString:@"Apple A18 Pro"] && m->dev.maxThreadgroupMemoryLength >= 21 * 1024) {
         opts.preprocessorMacros = @{@"INK_NEO_TQ15": @1};
+        m->neo_tq15 = true;
+    }
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
     if (!lib) { snprintf(err, errlen, "Metal compile failed: %s", e.localizedDescription.UTF8String); return false; }
     m->lib = lib;
@@ -5996,7 +5999,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                         HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                         HE.b(s->spec_hit_active, 6);
                         HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                        HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
+                        HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
                         [HE.e endEncoding];
                         [hit_cb commit];
                         inflight_cbs.push_back(hit_cb);
@@ -6030,7 +6033,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
                     if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                     else E.bytes(slot_map, sizeof slot_map, 7);
-                    E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
+                    E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
                     E.use(@"moe_combine_1");
                     E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->resid, 5);
                     E.buf(m->weights, 0, 6);
@@ -6337,8 +6340,12 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     // availability also covers devices with a smaller threadgroup memory limit.
     NSString *q3_tree = nil;
     if (neo_verify && m->repack_dense_fmt == 3 && s->b_xh && m->pso[@"q3_prepare_tree"]) {
+        if (n == 2) q3_tree = @"q3_tree_2";
+        if (n == 3) q3_tree = @"q3_tree_3";
+        if (n == 4) q3_tree = @"q3_tree_4";
         if (n == 5) q3_tree = @"q3_tree_5";
         if (n == 6) q3_tree = @"q3_tree_6";
+        if (n == 7) q3_tree = @"q3_tree_7";
         if (n == 8) q3_tree = @"q3_tree_8";
     }
     uint32_t t_depth[16] = {0}, t_mask[16] = {0}, t_anc[16] = {0};
@@ -6547,7 +6554,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 E.p(pr, 8); E.b(hist ? hist : y, 9, hoff);
                 W0(10);
                 // Four SIMD groups per threadgroup. Match the rows per group in Q3_TREE.
-                E.tgs(row / (prepare && L == 8 ? 16u : tg_rows), 128);
+                E.tgs(row / (prepare && (L == 7 || L == 8) ? 4u : tg_rows), 128);
                 return;
             }
             E.use(L <= 4 ? @"mvs_b_4" : L <= 8 ? @"mvs_b_8" : @"mvs_b_16");
@@ -6887,7 +6894,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                     HE.b(s->spec_hit_active, 6);
                     HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                    HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
+                    HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
                     [HE.e endEncoding];
                     [hit_cb commit];
                     inflight_cbs.push_back(hit_cb);
@@ -6908,34 +6915,51 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     E.lora_moe_gu(s->lora, s->lora_scale, i, s->b_y, ffn_off, S4, s->lora_mid, s->lora_gu, 0, nil, l.router_bias, s->b_ids, 0, true, L);
                 id<MTLBuffer> act_list_buf = overlap_here ? s->spec_miss_active : s->b_active;
                 const uint32_t dispatch_act = overlap_here ? pending_nmiss : maxact;
+                static const bool no_pre_fwht = getenv("INK_NO_PRE_FWHT") != nullptr;
+                const bool use_pre_fwht = !no_pre_fwht && m->neo_tq15 && rp_moe && !streamed &&
+                                          l.gate_up.t->type == GGUF_TYPE_TQ1_5 && L <= 15u && s->b_xh != nil;
+                if (use_pre_fwht) {
+                    uint32_t fp[2] = {S4, (uint32_t)(H / 4)};
+                    E.use(@"fwht128_to_half");
+                    E.b(s->b_y, 0, ffn_off); E.buf(s->b_xh, 0, 1); E.bytes(fp, sizeof fp, 2);
+                    E.tgs2(H / 128u, L, 32);
+                }
                 MoeParams gp{FF, H, l.gate_up.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                              0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-                E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                E.use(use_pre_fwht ? @"moe_gate_up_tq15_b_rp_h" : k_gate_up_b(l.gate_up.t->type, rp_moe));
                 if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
                 else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
                 else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
                 else E.w(l.gate_up, 0);
-                E.b(s->b_y, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
+                if (use_pre_fwht) E.buf(s->b_xh, 0, 1); else E.b(s->b_y, 1, ffn_off);
+                E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
                 E.b(s->b_lists, 5); E.b(act_list_buf, 6); E.p(S4, 7);
                 if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 8);
                 else E.p(dummy_slot, 8);
                 E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
                 E.tgs2(dispatch_act, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
+                if (use_pre_fwht) {
+                    uint32_t fp[2] = {(uint32_t)FF, (uint32_t)(FF / 4)};
+                    E.use(@"fwht128_to_half");
+                    E.b(s->b_act, 0); E.buf(s->b_xh, 0, 1); E.bytes(fp, sizeof fp, 2);
+                    E.tgs2(FF / 128u, L * 8u, 32);
+                }
                 MoeParams dp{FF, FF, l.down.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                              l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-                E.use(k_down_b(l.down.t->type, rp_moe));
+                E.use(use_pre_fwht ? @"moe_down_tq15_b_rp_h" : k_down_b(l.down.t->type, rp_moe));
                 if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                 else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
                 else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
                 else E.w(l.down, 0);
-                E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
+                if (use_pre_fwht) E.buf(s->b_xh, 0, 1); else E.b(s->b_act, 1);
+                E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
                 if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 7);
                 else E.p(dummy_slot, 7);
-                E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(l.down.t->type, rp_moe));
+                E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), use_pre_fwht ? 256u : k_down_b_thr(m, l.down.t->type, rp_moe));
                 if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
                     E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
                 const int nh = next_h();
@@ -7696,7 +7720,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(l.down.t->type, rp_moe));
+            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(m, l.down.t->type, rp_moe));
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
@@ -8308,7 +8332,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(l.down.t->type, rp_moe));
+            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(m, l.down.t->type, rp_moe));
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
@@ -9848,12 +9872,15 @@ static void dmm_pre(Enc &E, const ink_session *s, std::initializer_list<DSeg> se
     for (int k = 0; k < 3; k++) pr.xts[k] = cols;
     const int tfm = rp_tf_mode();
     static const bool force_sg = getenv("INK_RP_SG") != nullptr;
+    const bool use_neo_q4 = !force_sg && !E.m->has_neural_accel && d->rp_fmt == 2 && E.m->pso[@"d_rp_neo_q4"] != nil;
     const bool use_sg = force_sg || !E.m->has_neural_accel;
-    NSString *kn = use_sg
-        ? (d->rp_fmt == 1 ? @"d_rp_sg_q6" : (d->rp_fmt == 2 ? @"d_rp_sg_q4" : @"d_rp_sg_q8"))
-        : ((tfm == 8)
-            ? (d->rp_fmt == 1 ? @"d_rp_tf8_q6" : (d->rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"))
-            : (d->rp_fmt == 1 ? @"d_rp_tf4_q6" : (d->rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8")));
+    NSString *kn = use_neo_q4
+        ? @"d_rp_neo_q4"
+        : (use_sg
+            ? (d->rp_fmt == 1 ? @"d_rp_sg_q6" : (d->rp_fmt == 2 ? @"d_rp_sg_q4" : @"d_rp_sg_q8"))
+            : ((tfm == 8)
+                ? (d->rp_fmt == 1 ? @"d_rp_tf8_q6" : (d->rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"))
+                : (d->rp_fmt == 1 ? @"d_rp_tf4_q6" : (d->rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"))));
     E.use(kn);
     E.buf(d->rp_buf, 0, 0);
     for (int k = 0; k < 3; k++) {
@@ -9888,12 +9915,15 @@ void dmm(Enc &E, id<MTLBuffer> W, std::initializer_list<DSeg> segs, id<MTLBuffer
                 if (tf_mode != 0 && d_xs) {
                     const uint32_t ng = cols >> 5;
                     static const bool force_sg = getenv("INK_RP_SG") != nullptr;
+                    const bool use_neo_q4 = !force_sg && !E.m->has_neural_accel && rp_fmt == 2 && E.m->pso[@"d_rp_neo_q4"] != nil;
                     const bool use_sg = force_sg || !E.m->has_neural_accel;
-                    NSString *kn = use_sg
-                        ? (rp_fmt == 1 ? @"d_rp_sg_q6" : (rp_fmt == 2 ? @"d_rp_sg_q4" : @"d_rp_sg_q8"))
-                        : ((tf_mode == 4)
-                            ? (rp_fmt == 1 ? @"d_rp_tf4_q6" : (rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"))
-                            : (rp_fmt == 1 ? @"d_rp_tf8_q6" : (rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8")));
+                    NSString *kn = use_neo_q4
+                        ? @"d_rp_neo_q4"
+                        : (use_sg
+                            ? (rp_fmt == 1 ? @"d_rp_sg_q6" : (rp_fmt == 2 ? @"d_rp_sg_q4" : @"d_rp_sg_q8"))
+                            : ((tf_mode == 4)
+                                ? (rp_fmt == 1 ? @"d_rp_tf4_q6" : (rp_fmt == 2 ? @"d_rp_tf4_q4" : @"d_rp_tf4_q8"))
+                                : (rp_fmt == 1 ? @"d_rp_tf8_q6" : (rp_fmt == 2 ? @"d_rp_tf8_q4" : @"d_rp_tf8_q8"))));
                     for (uint32_t tok0 = 0; tok0 < L; tok0 += 8u) {
                         uint32_t chunk = std::min(8u, L - tok0);
                         for (uint32_t k = 0; k < 3; k++) {
