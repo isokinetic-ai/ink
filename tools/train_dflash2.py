@@ -746,16 +746,22 @@ def dflash2_target_kl_loss(
     pos_weights: mx.array,     # [7] float32 decay weights
     sel_weight: float = 0.5,
     ce_weight: float = 0.2,
+    tv_weight: float = 0.0,
+    frontier_boost: float = 0.0,
+    root2_weight: float = 0.0,
     kl_temp: float = 1.0,
     qat_mode: str = "none",
     ane_scales: Optional[List[Dict[str, mx.array]]] = None,
 ) -> Tuple[mx.array, mx.array, mx.array]:
     """
-    Direct Target-Model Full-Vocab KL Distillation + Hard CE Anchor + Top-16 Conditional Selector KL/CE:
+    Direct Target-Model Full-Vocab KL + Optional Total Variation + Chain-Frontier & Root-Top2 Distillation:
       - Reconstructs exact 200,058-vocab softcapped logits of the quantized target model directly
         from tap3 (`taps[:, 3*H:4*H] @ lm_head.T`), with ZERO dependence on any stale reference drafter.
-      - Unary loss: KL(P_target || P_drafter) + ce_weight * CE(drafter, target_toks)
-      - Selector loss: KL(P_target[cids] || P_sel[cids]) + ce_weight * CE(sel, sel_target)
+      - Unary loss: KL(P_target || P_drafter) + ce_weight * CE + tv_weight * 3*TV
+      - Selector loss: KL(P_target[cids] || P_sel[cids]) + ce_weight * CE + tv_weight * 3*TV
+      - Optional frontier_boost: runs a fast stop-gradient 7-step greedy selector chain to locate each
+        block's exact break position k* and boosts loss weight at k* (and k*+1) to directly extend chain length.
+      - Optional root2_weight: upweights position-0 selector CE on blocks where target_0 falls outside top-2.
     """
     hid, gate = model.forward_blocks(
         taps, anchors, anchor_toks, embd_table, qat_mode=qat_mode, ane_scales=ane_scales
@@ -774,13 +780,13 @@ def dflash2_target_kl_loss(
     t_neg_ent = mx.stop_gradient(mx.sum(t_p * t_logp, axis=-1))
     kl_u = (t_neg_ent - mx.sum(t_p * s_logp, axis=-1)) * (kl_temp * kl_temp)
 
+    u_per_pos = kl_u
     if ce_weight > 0.0:
         ce_u = nn.losses.cross_entropy(s_cap, target_toks, reduction="none")
-        u_per_pos = kl_u + ce_weight * ce_u
-    else:
-        u_per_pos = kl_u
-    w_sum = mx.sum(pos_weights)
-    unary_loss = mx.mean(mx.sum(u_per_pos * pos_weights[None, :], axis=-1) / w_sum)
+        u_per_pos = u_per_pos + ce_weight * ce_u
+    if tv_weight > 0.0:
+        tv_u = 1.0 - mx.sum(mx.minimum(t_p, mx.exp(s_logp)), axis=-1)
+        u_per_pos = u_per_pos + (tv_weight * 3.0) * tv_u
 
     # Top-16 candidate pool from student unary logits (with target replace-min-on-miss)
     logits_sg = mx.stop_gradient(logits)
@@ -802,12 +808,51 @@ def dflash2_target_kl_loss(
     t_c_logp = mx.stop_gradient(nn.log_softmax(t_c / kl_temp, axis=-1))
     t_c_p = mx.stop_gradient(mx.exp(t_c_logp))
     kl_s = mx.sum(t_c_p * (t_c_logp - stu_c_logp), axis=-1) * (kl_temp * kl_temp)
+    s_per_pos = kl_s
+    ce_s = nn.losses.cross_entropy(stu_scores, sel_target, reduction="none") if (ce_weight > 0.0 or root2_weight > 0.0) else None
     if ce_weight > 0.0:
-        ce_s = nn.losses.cross_entropy(stu_scores, sel_target, reduction="none")
-        s_per_pos = kl_s + ce_weight * ce_s
+        s_per_pos = s_per_pos + ce_weight * ce_s
+    if tv_weight > 0.0:
+        tv_s = 1.0 - mx.sum(mx.minimum(t_c_p, mx.exp(stu_c_logp)), axis=-1)
+        s_per_pos = s_per_pos + (tv_weight * 3.0) * tv_s
+
+    # Per-block dynamic position weights: optionally boost exact greedy chain break frontier k* (and k*+1)
+    if frontier_boost > 0.0:
+        u_c_sg = mx.stop_gradient(u_c)
+        gate_sg = mx.stop_gradient(gate.astype(mx.float32))
+        s_emb_sg = mx.stop_gradient(s_emb)
+        cur_prev = anchor_toks
+        matches = []
+        for k in range(DBLOCK - 1):
+            pe = mx.stop_gradient(model.sel_prev[cur_prev].astype(mx.float32))
+            sc_k = u_c_sg[:, k, :] + mx.sum((pe * gate_sg[:, k, :])[:, None, :] * s_emb_sg[:, k, :, :], axis=-1)
+            best_j = mx.argmax(sc_k, axis=-1)
+            pred_k = mx.take_along_axis(cids[:, k, :], best_j[:, None], axis=-1)[:, 0]
+            matches.append((pred_k == target_toks[:, k]).astype(mx.float32))
+            cur_prev = pred_k
+        match_mat = mx.stack(matches, axis=1)  # [B, 7]
+        ones_col = mx.ones((match_mat.shape[0], 1), dtype=mx.float32)
+        alive = mx.concatenate([ones_col, mx.cumprod(match_mat[:, :-1], axis=1)], axis=1)
+        is_break = alive * (1.0 - match_mat)
+        zeros_col = mx.zeros((match_mat.shape[0], 1), dtype=mx.float32)
+        after_break = mx.concatenate([zeros_col, is_break[:, :-1]], axis=1)
+        bw = mx.stop_gradient(pos_weights[None, :] * (1.0 + frontier_boost * is_break + (0.5 * frontier_boost) * after_break))
+        bw_sum = mx.sum(bw, axis=-1)
+        unary_loss = mx.mean(mx.sum(u_per_pos * bw, axis=-1) / bw_sum)
+        sel_loss = mx.mean(mx.sum(s_per_pos * bw, axis=-1) / bw_sum)
     else:
-        s_per_pos = kl_s
-    sel_loss = mx.mean(mx.sum(s_per_pos * pos_weights[None, :], axis=-1) / w_sum)
+        w_sum = mx.sum(pos_weights)
+        unary_loss = mx.mean(mx.sum(u_per_pos * pos_weights[None, :], axis=-1) / w_sum)
+        sel_loss = mx.mean(mx.sum(s_per_pos * pos_weights[None, :], axis=-1) / w_sum)
+
+    if root2_weight > 0.0:
+        # Extra position-0 selector weight on blocks where target_0 is outside the top-2 root candidates
+        sc0_sg = mx.stop_gradient(stu_scores[:, 0, :])  # [B, 16]
+        t0_sc = mx.take_along_axis(sc0_sg, sel_target[:, 0:1], axis=-1)  # [B, 1]
+        n_higher = mx.sum((sc0_sg > t0_sc).astype(mx.int32), axis=-1)    # [B]
+        root2_miss = mx.stop_gradient((n_higher >= 2).astype(mx.float32))
+        r2_loss = mx.mean((1.0 + 2.0 * root2_miss) * ce_s[:, 0])
+        sel_loss = sel_loss + root2_weight * r2_loss
 
     total = unary_loss + sel_weight * sel_loss
     return total, unary_loss, sel_loss
@@ -1061,6 +1106,9 @@ def main():
     ap.add_argument("--decay-gamma", type=float, default=0.25, help="Exponential position decay gamma")
     ap.add_argument("--sel-weight", type=float, default=0.5, help="Weight on top-16 selector loss")
     ap.add_argument("--ce-weight", type=float, default=0.2, help="Hard CE weight in target_kl loss")
+    ap.add_argument("--tv-weight", type=float, default=0.0, help="Total Variation overlap weight in target_kl loss")
+    ap.add_argument("--frontier-boost", type=float, default=0.0, help="Extra weight multiplier at each block's exact greedy chain break frontier k*")
+    ap.add_argument("--root2-weight", type=float, default=0.0, help="Extra pos-0 selector CE weight for root top-2 recall")
     ap.add_argument("--kl-temp", type=float, default=1.0, help="Distillation temperature in target_kl loss")
     ap.add_argument("--loss", choices=["target_kl", "kl_anchor", "ce"], default="target_kl",
                     help="Training objective (target_kl recommended)")
@@ -1148,8 +1196,9 @@ def main():
         ref_model.freeze()
         print(f"Loaded frozen BF16 reference drafter for legacy KL-anchored distillation (alpha={args.alpha:.2f})", flush=True)
     elif args.loss == "target_kl":
-        print(f"Direct Target-KL distillation (ce_weight={args.ce_weight:.2f}, T={args.kl_temp:.2f}, "
-              f"sel_weight={args.sel_weight:.2f}, decay_gamma={args.decay_gamma:.2f}, qat={qat_mode})", flush=True)
+        print(f"Direct Target-KL distillation (ce={args.ce_weight:.2f}, tv={args.tv_weight:.2f}, "
+              f"frontier={args.frontier_boost:.2f}, root2={args.root2_weight:.2f}, T={args.kl_temp:.2f}, "
+              f"sel={args.sel_weight:.2f}, decay_gamma={args.decay_gamma:.2f}, qat={qat_mode})", flush=True)
 
     pos_weights = mx.array([math.exp(-args.decay_gamma * k) for k in range(DBLOCK - 1)], dtype=mx.float32)
 
@@ -1170,7 +1219,9 @@ def main():
             tot, u_l, s_l = dflash2_target_kl_loss(
                 model, taps, anchors, anchor_toks, prev_toks, target_toks,
                 embd_table, lm_head, pos_weights,
-                sel_weight=args.sel_weight, ce_weight=args.ce_weight, kl_temp=args.kl_temp,
+                sel_weight=args.sel_weight, ce_weight=args.ce_weight,
+                tv_weight=args.tv_weight, frontier_boost=args.frontier_boost,
+                root2_weight=args.root2_weight, kl_temp=args.kl_temp,
                 qat_mode=qat_mode, ane_scales=ane_scales,
             )
             return tot, (u_l, s_l)

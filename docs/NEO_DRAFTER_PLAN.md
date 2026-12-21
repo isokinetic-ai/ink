@@ -208,4 +208,26 @@ All three targets pass `100%` exact greedy parity (`plain == hybrid` across all 
 - **Qualitative check (`code`, `math`, `story`):** Both `k=6` and `k=4` produce clean, coherent reasoning and exact math (`k=4` solved `180/60 + 120/40 = 6h → 300/6 = 50 km/h` cleanly within 160 tokens).
 - **Next on M5 Max (`v3` DFlash 2):** Even *before* drafter adaptation, `Neo-2GB-k4` already averages **`28.0 tok/s` across all 6 prompts** (`28.97 tok/s` holdout, `42.2 tok/s` on `squares`) while `v2-5L-sel` drops to `1.71` acc/draft on standard `k=4` prompts (vs. `2.06` on `k=8`). Adapting `v3` DFlash 2 to `k=4` (or `k=6`) taps with Option 2 (scheduled-sampling selector + lower `decay_gamma = 0.15–0.20` + root top-2 calibration) is projected to push **`Neo-2GB-k4` cleanly past `31–35+ tok/s`** (and **`Neo-2GB-k6` to `26–29+ tok/s`**) at the exact same `<1 GiB` dirty footprint!
 
+---
+
+## 6. M5 Max `v3` DFlash 2 Adaptation on `Neo-2GB-k4` (`v3-k4-5L`)
+
+Implemented Option 2 chain-coherence upgrades in [train_dflash2.py](file:///Users/byronellis/Sources/ink/tools/train_dflash2.py):
+- **Greedy chain-frontier weighting (`--frontier-boost 1.0`):** runs a stop-gradient 7-step greedy selector chain per batch to locate each block's exact break position `k*` and boosts weight `2.0×` at `k*` and `1.5×` at `k*+1` (directly extending accepted chain length with exact teacher-forced bigram conditioning).
+- **Total Variation overlap (`--tv-weight 0.25`)** matching exact speculative acceptance `sum min(P_target, P_student)` alongside full-vocab `target_kl` + `ce_weight=0.30`.
+- **Lower position decay (`--decay-gamma 0.18`)** pouring 2–3× more gradient into positions `2..5` + **root top-2 calibration (`--root2-weight 0.15`)** upweighting pos-0 selector CE whenever `target_0` falls outside top-2.
+
+Trained `1,200` steps (`41.9 min`, `--qat ane_w4`, unfrozen selector `--selector-lr-scale 0.35`, `lr=4.5e-5`, initialized from `v2-5L-sel`) on `1,200` fresh on-policy `Neo-2GB-k4` rollouts (`671,896` train tokens, `60` held-out val seqs / `34,798` tokens):
+
+| Evaluation Set (`Neo-2GB-k4` Target, ANE-W4) | Unadapted `v2-5L-sel` | **Adapted `v3-k4-5L`** | Gain |
+|---|---:|---:|---:|
+| **60-Prompt Held-Out Val (`VAL ANE-W4`)** | `4.319 tok/pass` (`acc=3.319`, `top16=83.8%`, `root2=87.7%`) | **`4.670 tok/pass`** (`acc=3.670`, `top16=87.4%`, **`root2=90.3%`**) | **`+0.351 tok/pass`** (`pos[2..5]` `+5–6%`) |
+| **6 Unseen Neo Prompts (`ink-tool draft`, `INK_ANE_D2=1`, first-96)** | `3.065 acc` (`4.065 t/p`) | **`3.413 acc` (`4.413 t/p`)** (`math +0.74`, `squares +0.53`, `train +0.52`, `story +0.22`) | **`+0.348 acc` (`+11.4%`)** |
+| **6 Unseen Neo Prompts (`ink-tool draft`, `INK_ANE_D2=1`, full-192)** | `2.971 acc` (`3.971 t/p`) | **`3.210 acc` (`4.210 t/p`)** *(ANE-W4 `3.210` > GPU-Q4 `3.109`!)* | **`+0.239 acc`** |
+
+### Transfer-Ready Artifacts for MacBook Neo
+- `models/Inkling-2-Mini-Neo-2GB-k4-DFlash2-v3-5L-Q8_0.gguf` (`513M`)
+- `models/Inkling-2-Mini-Neo-2GB-k4-DFlash2-v3-5L-Q8_0.gguf.inkx` (`234M`, packed with `--dense q4`)
+
+
 
