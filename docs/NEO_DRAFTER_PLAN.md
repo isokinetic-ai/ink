@@ -163,3 +163,35 @@ First-token accuracy is now very strong (`83–87%` standard, `94%` `squares`), 
      - **2-step iterative refinement** (run a fast 1–2 layer refinement pass conditioned on the top-1 draft tokens from pass 1 — fits cleanly on ANE in `+2 ms`), or
      - **2-layer EAGLE-3-style autoregressive drafter** on ANE (`~1.5 ms/step × 4 = 6 ms` total, full exact left-to-right token conditioning, zero parallel independence gap!).
 
+---
+
+## 5. M5 Max `TOP_K = 6` & `TOP_K = 4` Target Distillation Results & Neo Engine Hand-Off
+
+Executed Option 1 on M5 Max using [recover_pruned_mlx.py](file:///Users/byronellis/Sources/ink/tools/recover_pruned_mlx.py) (`160` steps, `plan_c50_o32_984E.json`, `dense_r=32`, `w2_r=16`) followed by [polish_qat_tq15.py](file:///Users/byronellis/Sources/ink/tools/polish_qat_tq15.py) (`100` steps exact `TQ1_5 L=9 + Q3-STE`, best at step 75) and [export_neo_gguf.py](file:///Users/byronellis/Sources/ink/tools/export_neo_gguf.py).
+
+### Complete `TOP_K = 8 / 6 / 4` Quality Pareto Curve (6-Domain Track B Yardstick)
+
+| Model | `top_k` | MoE BW Cut | Stage-1 Pre-Quant KL | **Stage-2 Post-`TQ1_5 + Q3` KL** | **Val PPL** (`teacher = 3.963`) | **Top-1 Agree** | `code / math / json / prose / docs / tool` KL | Projected Neo Decode (w/ `v2-5L-sel`) |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| Shipped `Neo-2GB` | `8` | `0%` | `0.4448` | `0.6153` | `3.991` (`+0.028`) | `75.5%` | `.526 / .380 / .509 / .967 / .629 / .678` | `21.2–22.1 tok/s` *(measured)* |
+| **`Neo-2GB-k6`** | **`6`** | **`-25%`** | **`0.4448`** | **`0.6138`** *(better)* | **`4.038`** (`+0.075`) | **`74.8%`** (`75.2%`@100) | `.539 / .392 / .486 / .963 / .614 / .687` | **`~26–29 tok/s`** |
+| **`Neo-2GB-k4`** | **`4`** | **`-50%`** | **`0.4911`** | **`0.6572`** (`+0.042`) | **`4.108`** (`+0.145`) | **`73.9%`** (`74.0%`@100) | `.568 / .414 / .521 / 1.037 / .666 / .734` | **`~30–35+ tok/s`** |
+
+- **`Inkling-2-Mini-Neo-2GB-k6.gguf` (`2.77 GiB`, `inkling2_loop.expert_used_count = 6`):** Essentially lossless — lower overall post-quant KL than shipped `k=8` (`0.6138` vs. `0.6153`), beating `k=8` on `json`, `prose`, and `docs` while cutting **25% of MoE DRAM reads/FLOPs**.
+- **`Inkling-2-Mini-Neo-2GB-k4.gguf` (`2.77 GiB`, `inkling2_loop.expert_used_count = 4`):** Cuts **50% of MoE reads/compute** at only `+0.042` KL (`0.6572`, still `-0.060` better than unpolished `k=8` PTQ) and `+0.117` PPL (`4.108` vs. `3.991`).
+
+### Engine Wiring Checklist for MacBook Neo (`m->top_k`)
+1. **Parse & propagate `m->top_k` BEFORE packing `.inkx`:**
+   - In `Sources/Ink/ink_engine.mm`, read `inkling2_loop.expert_used_count` from GGUF into `m->top_k` (default `8`, clamp/validate `1..8`, used for `4`, `6`, `8`), write `hdr3.top_k = m->top_k` on `ink-tool pack --dense q3`, and load `m->top_k = hdr3.top_k` when opening `INKX0003`.
+   - Do **not** pack `.inkx` for `k6`/`k4` until `m->top_k` parsing is wired (otherwise `hdr3.top_k` gets stamped as `8`).
+2. **Minimal Metal kernel wiring (zero stride changes to batched `TQ1_5` kernels):**
+   - Keep the existing 8-slot `ids[L][8]` / `wts[L][8]` stride everywhere so `asgn / 8`, `moe_gate_up_tq15_*`, `moe_down_tq15_*`, and `pf_moe_*` need **zero** stride changes.
+   - Pass `top_k` (`uint`) to the router kernels (`route_1`, `route_group_b`, `route_group_b_ts`, and prefill router): select top `K = top_k` experts, normalize their `K` weights to sum to `1 * route_scale`, and write `id = 0xFFFFFFFFu`, `w = 0.0f` for slots `K..7` (so slots `K..7` never match `tids[a] == t` and are never added to `counts[]`, `lists[]`, or `active[]`).
+   - On `L=1` decode, dispatch `m->top_k` (instead of `TOP_K = 8`) expert threadgroups for `moe_gate_up` and `moe_down` (and sum `0..top_k-1`).
+   - In `pf_moe_sum` (and any batched MoE sum over `k = 0..7`), loop `k < top_k` (or skip `wts == 0.0f`) so uncomputed slots `K..7` are never accumulated.
+   - In `AneMoeCtx` prefill (`pf_plan`), inactive slots are already excluded from `counts[]`, so hybrid GPU+ANE prefill works cleanly with zero changes.
+3. **Validation & Follow-Up:**
+   - Pack both `Inkling-2-Mini-Neo-2GB-k6.gguf` and `Inkling-2-Mini-Neo-2GB-k4.gguf` with `.build/release/ink-tool pack ... --dense q3` and run `bench`, `bench_neo_tree`, and `check_neo_decode.py` (standard + `--holdout`) on MacBook Neo (`plain` and `hybrid` with `v2-5L-sel`, plus recalibrating `kNeo[2..8]` if `T_verify` drops by 20–35%).
+   - Once the winning target (`k6` vs. `k4`) is chosen, return to M5 Max to extract fresh taps from that target and run a short **`v3` DFlash 2** adaptation pass combining Option 2 (scheduled-sampling selector + `decay_gamma = 0.15–0.20` + root top-2 calibration).
+
+

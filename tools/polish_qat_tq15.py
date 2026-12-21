@@ -112,6 +112,7 @@ def main() -> int:
     ap.add_argument("--mlx-model", type=pathlib.Path, default=default_mlx_model_dir())
     ap.add_argument("--plan", type=pathlib.Path, required=True)
     ap.add_argument("--recovery-delta", type=pathlib.Path, required=True)
+    ap.add_argument("--top-k", type=int, default=None, help="Override top_k (defaults to recovery_delta.json or plan)")
     ap.add_argument("--lut", type=pathlib.Path, default=REPO_ROOT / "training_data/track_b/luts/tq15_L9.npz")
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--grad-accum", type=int, default=4)
@@ -155,7 +156,12 @@ def main() -> int:
 
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     keep_indices = [np.array(k, dtype=np.int32) for k in plan["keep_indices"]]
-    top_k = int(plan["top_k"])
+    rec_meta_path = args.recovery_delta.with_suffix(".json")
+    rec_top_k = None
+    if rec_meta_path.exists():
+        rec_top_k = json.loads(rec_meta_path.read_text(encoding="utf-8")).get("plan", {}).get("top_k")
+    top_k = args.top_k if args.top_k is not None else int(rec_top_k if rec_top_k is not None else plan["top_k"])
+    print(f"[polish] Using top_k={top_k}", flush=True)
     codec = TrellisCodec.load_lut(args.lut)
 
     calib_seqs, _ = load_ragged_npz(args.data_dir / "calib_seqs.npz")
