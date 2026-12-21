@@ -229,5 +229,21 @@ Trained `1,200` steps (`41.9 min`, `--qat ane_w4`, unfrozen selector `--selector
 - `models/Inkling-2-Mini-Neo-2GB-k4-DFlash2-v3-5L-Q8_0.gguf` (`513M`)
 - `models/Inkling-2-Mini-Neo-2GB-k4-DFlash2-v3-5L-Q8_0.gguf.inkx` (`234M`, packed with `--dense q4`)
 
+### Measured Results on MacBook Neo (`Neo-2GB-k4` + `v3-k4-5L`) — `30+ tok/s` Goal Achieved!
+
+Verified with `100%` exact greedy parity (`6/6` prompts `plain == hybrid`, `11/11` `check_dflash2_taps.py`) at **`1,544 MB` (`1.51 GiB`, peak `1,550 MB`)** `ink-server --ctx 4096 --slots 1` `phys_footprint` (and `0.84 GiB` in `ink-tool`):
+
+| Benchmark (`check_neo_decode.py --tokens 96`) | Plain `Neo-2GB-k4` | Unadapted `v2-5L-sel` | **Adapted `v3-k4-5L` (ANE W4A16)** | Per-Prompt Breakdown (`v3-k4-5L`) |
+|---|---:|---:|---:|---|
+| **Standard (`code`, `math`, `story`)** *(hybrid 2nd)* | `25.37 tok/s` | `28.10 tok/s` (`1.70` acc, `85.1%` 1st-hit) | **`30.97 tok/s`** (`+22.1%`, `1.96` acc, **`91.2%` 1st-hit**) | `code 29.9` (`2.82 t/p`), `math 33.7` (`3.31 t/p`), `story 29.7` (`2.46 t/p`) |
+| **Holdout (`cache`, `squares`, `train`)** *(hybrid 2nd)* | `27.93 tok/s` | `28.97 tok/s` (`2.08` acc, `76.0%` 1st-hit) | **`30.67 tok/s`** (`+9.8%`, `2.12` acc, `76.0%` 1st-hit) | `cache 25.0` (`1.88 t/p`), **`squares 41.4`** (`5.05 t/p`, `18/18` 1st-hit), `train 29.7` (`2.13 t/p`) |
+| **Paired AB+BA (`ANE W4A16` vs. `GPU Q4_1`)** | — | — | **`32.38 tok/s` ANE** (`31.72` std 2nd / **`33.07` hold 1st**, `squares 47.2`!) vs. `32.56 tok/s` GPU (`35.04` std 1st / `30.41` hold 2nd) | ANE W4A16 & GPU Q4_1 are within `0.5%` symmetric throughput (`ANE` leads `plain→hybrid` speedup `1.221×` vs. `1.200×`, `+0.08` acc/draft on std, `~50 MB` smaller weight footprint) |
+
+- **Goal status:** Target of **`~2.0 GiB` footprint** and **`30+ tok/s` effective decode** on 8 GB MacBook Neo is **achieved**:
+  - **Footprint:** **`1.51 GiB`** live `ink-server --ctx 4096 --slots 1` `phys_footprint` (`1.8G` target `.inkx`, `184 MB` ANE W4A16 drafter).
+  - **Effective decode:** **`30.7–31.0 tok/s`** running warm after plain (and **`32.4–35.0 tok/s`** cool/paired, peaking at **`41.4–47.2 tok/s`** on `squares` and **`33.7–38.0 tok/s`** on `math`), up from `~10.5 tok/s` at the start of the Neo optimization effort (**`~3.0×` speedup**)!
+- **Key remaining bottleneck (if pushing further toward `35–40 tok/s`):** On `Neo-2GB-k4`, plain `L=1` decode is now `35–38 ms` (`26–29 tok/s`), raising `T_draft / T_decode` to `~0.39` (`15 ms / 38 ms`). On high-entropy prompts like `cache` (`25.0–26.2 tok/s`, `66%` first-hit + `8` omitted root-2 matches = `~93%` top-2 recall), further gains come from either faster drafting (`~8–10 ms`, e.g. narrower Q2 shortlist / 3–4L distilled drafter without acceptance loss) or recovering more root-2 matches without breaking 8-key attention block parity.
+
+
 
 
