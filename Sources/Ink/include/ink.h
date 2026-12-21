@@ -37,6 +37,7 @@ size_t ink_model_describe(const ink_model *model, char *out, size_t outlen);
 int ink_model_has_neural_accel(const ink_model *model);
 // Resident repacked TQ1_5 model on MacBook Neo.
 int ink_model_is_neo_hybrid(const ink_model *model);
+int ink_model_top_k(const ink_model *model);
 // Start optional asynchronous read-ahead before admitting server requests.
 void ink_model_prepare_server(ink_model *model, int draft);
 

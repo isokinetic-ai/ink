@@ -80,16 +80,26 @@ static void spec_cal_init(const ink_model *m) {
         0.f, 0.00f, 0.25f, 0.46f, 0.74f, 1.08f, 1.33f, 1.73f, 2.08f,
         2.43f, 2.78f, 3.13f, 3.48f, 3.83f, 4.18f, 4.53f, 4.88f
     };
+    static const float kNeo6[17] = {
+        0.f, 0.00f, 0.39f, 0.51f, 0.88f, 1.26f, 1.53f, 2.02f, 2.29f,
+        2.64f, 2.99f, 3.34f, 3.69f, 4.04f, 4.39f, 4.74f, 5.09f
+    };
+    static const float kNeo4[17] = {
+        0.f, 0.00f, 0.46f, 0.58f, 0.99f, 1.32f, 1.62f, 2.11f, 2.48f,
+        2.85f, 3.22f, 3.59f, 3.96f, 4.33f, 4.70f, 5.07f, 5.44f
+    };
     int na = ink_model_has_neural_accel(m);
+    int tk = ink_model_top_k(m);
     memset(&g_cal, 0, sizeof g_cal);
     g_cal.has_na = na;
     g_cal.neo = ink_model_is_neo_hybrid(m);
     g_cal.draft_ms_ema = na ? 3.0 : (g_cal.neo ? 15.0 : 13.0);
     if (g_cal.neo && !na) {
-        g_cal.dec_ms_ema = 56.5;
+        g_cal.dec_ms_ema = tk <= 4 ? 38.0 : (tk <= 6 ? 46.0 : 56.5);
         g_cal.have_dec_ms = 2;
     }
-    memcpy(g_cal.extra, na ? kM5 : (g_cal.neo ? kNeo : kM4), sizeof g_cal.extra);
+    const float *neo_extra = tk <= 4 ? kNeo4 : (tk <= 6 ? kNeo6 : kNeo);
+    memcpy(g_cal.extra, na ? kM5 : (g_cal.neo ? neo_extra : kM4), sizeof g_cal.extra);
     g_cal.rank_hit[0] = g_cal.rank_pred[0] = 4.f;
     g_cal.rank_hit[1] = g_cal.rank_pred[1] = 2.f;
     g_cal.rank_hit[2] = g_cal.rank_pred[2] = 1.f;

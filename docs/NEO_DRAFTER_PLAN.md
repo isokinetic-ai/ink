@@ -194,4 +194,18 @@ Executed Option 1 on M5 Max using [recover_pruned_mlx.py](file:///Users/byronell
    - Pack both `Inkling-2-Mini-Neo-2GB-k6.gguf` and `Inkling-2-Mini-Neo-2GB-k4.gguf` with `.build/release/ink-tool pack ... --dense q3` and run `bench`, `bench_neo_tree`, and `check_neo_decode.py` (standard + `--holdout`) on MacBook Neo (`plain` and `hybrid` with `v2-5L-sel`, plus recalibrating `kNeo[2..8]` if `T_verify` drops by 20–35%).
    - Once the winning target (`k6` vs. `k4`) is chosen, return to M5 Max to extract fresh taps from that target and run a short **`v3` DFlash 2** adaptation pass combining Option 2 (scheduled-sampling selector + `decay_gamma = 0.15–0.20` + root top-2 calibration).
 
+### MacBook Neo `m->top_k` Measured Results (`k=8` vs. `k=6` vs. `k=4`, Unadapted `v2-5L-sel`)
+
+All three targets pass `100%` exact greedy parity (`plain == hybrid` across all 6 prompts, `check_neo_prefill.py` `1024`-tok identical session caches, and `105/105` `k=8` `bench_neo_tree` backwards compatibility):
+
+| Target Model | `L=1` Bench (`--n 64`) | 1K Hybrid Prefill (`check_neo_prefill`) | `L=2 / 4 / 6 / 8` Tree Verify | Plain 6-Prompt Avg (`std / hold`) | **Hybrid 6-Prompt Avg w/ Unadapted `k=8` `v2-5L-sel` (`std / hold`)** | `phys_footprint` (`bench` / `1K`) |
+|---|---:|---:|---|---:|---:|---|
+| `Neo-2GB` (`k=8`) | `~18.5 tok/s` (`54.5 ms`) | `~105 tok/s` | `67.7 / 97.6 / 126.1 / 166.3 ms` | `17.51 / 17.39 tok/s` | `22.12 / 21.61 tok/s` (`2.06–2.12` acc/draft) | `0.35 / 0.93 GiB` |
+| **`Neo-2GB-k6`** | **`21.8 tok/s`** (`45.9 ms`, `+18%`) | **`135.4 tok/s`** (`285 tok/s` GPU) | `63.8 / 86.5 / 116.0 / 151.1 ms` | **`20.10 / 19.90 tok/s`** | **`23.55 / 23.65 tok/s`** (`math 27.6`, `squares 28.9`, `1.95–2.05` acc/draft) | `0.36 / 0.93 GiB` |
+| **`Neo-2GB-k4`** | **`26.3 tok/s`** (`38.0 ms`, `+42%`) | **`174.8 tok/s`** (`347 tok/s` GPU) | `55.5 / 75.5 / 99.7 / 132.1 ms` | **`24.32 / 24.02 tok/s`** | **`28.10 / 28.97 tok/s`** (`code 27.7`, `math 29.9`, `story 26.8`, **`squares 42.2`**!, `1.70–2.08` acc/draft) | `0.35 / 0.93 GiB` |
+
+- **Per-`top_k` scheduler curves (`kNeo4`, `kNeo6`, `kNeo`):** Added `ink_model_top_k()` in [ink.h](file:///Users/byronellis/Sources/ink/Sources/Ink/include/ink.h) and wired exact measured `dec_ms_ema` (`38 / 46 / 56.5 ms`) and `extra[2..8]` curves in [server.c](file:///Users/byronellis/Sources/ink/Sources/InkServerCore/server.c).
+- **Qualitative check (`code`, `math`, `story`):** Both `k=6` and `k=4` produce clean, coherent reasoning and exact math (`k=4` solved `180/60 + 120/40 = 6h → 300/6 = 50 km/h` cleanly within 160 tokens).
+- **Next on M5 Max (`v3` DFlash 2):** Even *before* drafter adaptation, `Neo-2GB-k4` already averages **`28.0 tok/s` across all 6 prompts** (`28.97 tok/s` holdout, `42.2 tok/s` on `squares`) while `v2-5L-sel` drops to `1.71` acc/draft on standard `k=4` prompts (vs. `2.06` on `k=8`). Adapting `v3` DFlash 2 to `k=4` (or `k=6`) taps with Option 2 (scheduled-sampling selector + lower `decay_gamma = 0.15–0.20` + root top-2 calibration) is projected to push **`Neo-2GB-k4` cleanly past `31–35+ tok/s`** (and **`Neo-2GB-k6` to `26–29+ tok/s`**) at the exact same `<1 GiB` dirty footprint!
+
 
