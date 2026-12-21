@@ -127,3 +127,39 @@ Initialize from the best pre-trained 5-layer FP16/Q8_0 DFlash 2 checkpoint (NOT 
      - **Throughput target:** **`27–32+ tok/s`** effective decode on MacBook Neo (`~12–15 ms` draft on ANE W4A16).
      - **Footprint gate:** `phys_footprint ≤ 2.0 GiB` in `ink-server --ctx 4096 --slots 1` (`≤ 0.95 GiB` dirty resident).
    - If the new drafter changes optimal draft length/branching (higher acceptance makes `L=5..6` profitable more often!), re-verify `kNeo` depth thresholds in [server.c](file:///Users/byronellis/Sources/ink/Sources/InkServerCore/server.c) on MacBook Neo after transferring.
+
+---
+
+## 4. MacBook Neo Benchmark Results (`v2-5L-sel`) & Next-Step M5 Max Options
+
+### Measured Results on MacBook Neo (`v2-5L-sel` + Recalibrated `kNeo`)
+- **3-layer drafter verdict:** Acceptance dropped too much on M5 Max to beat 5-layer (`~2.3 ms` draft savings cannot offset even `-0.2` acc/draft on Neo).
+- **`Inkling-2-Mini-Neo-2GB-DFlash2-v2-5L-sel-Q8_0.gguf` (`--qat ane_w4`, full-vocab target KL, selector fine-tuned, `0.83 GiB` `phys_footprint`, `6/6` exact greedy parity):**
+  - **Standard (`code`, `math`, `story`) cool (running 2nd vs. plain):** **`22.12 tok/s`** vs. `17.51 tok/s` plain (**`+26.3%`**), `75.0%` row accept, **`83.1%` first-hit** (up from `75.3%` on `v1`), `story` jumped `19.1 → 21.1 tok/s`.
+  - **Holdout (`cache`, `squares`, `train`) cool (running 2nd vs. plain):** **`21.61 tok/s`** vs. `17.39 tok/s` plain (**`+24.3%`**), `74.2%` row accept, **`squares` hit `29.5 tok/s` (`5.05 tok/pass`)**, `train` jumped to `19.1 tok/s`.
+  - **ANE W4A16 vs. GPU Q4_1 on `v2-5L-sel`:** ANE W4A16 achieved **`22.12 tok/s` (`1.263×` plain, `2.06` acc/draft)** vs. GPU Q4_1 (`INK_NO_ANE_D2=1`) **`20.35 tok/s` (`1.203×` plain, `1.99` acc/draft)** — `--qat ane_w4` eliminated the `v1` ANE INT4 accuracy dip completely.
+  - **Recalibrated `kNeo[2..8]` in [server.c](file:///Users/byronellis/Sources/ink/Sources/InkServerCore/server.c):** Updating the stale verify ratios `{0.31, 0.64, 0.79, 1.09, 1.41, 1.79, 2.14}` to Stage 3's measured `{0.25, 0.46, 0.74, 1.08, 1.33, 1.73, 2.08}` added **`+1.0%` paired AB+BA** across all 6 prompts (`21.24` vs. `21.03 tok/s` warm; **`+7.6%`** over `v1`'s `19.74 tok/s` warm, hitting `84.5–86.7%` first-hit on standard and up to `2.38` acc/draft on holdout).
+
+### Concrete M5 Max Options to Push from `~21–22 tok/s` → `28–32+ tok/s`
+
+First-token accuracy is now very strong (`83–87%` standard, `94%` `squares`), so the remaining gap to `30 tok/s` sits in **two distinct places**:
+
+1. **Option 1 (Highest Guaranteed Speedup): Target-Side `TOP_K: 8 → 6` (or `4`) KL Distillation on `Neo-2GB`**
+   - Right now, target verify (`L=1: 57 ms`, `L=4: 99 ms`, `L=5: 119 ms`) spends ~45–55% of time reading `8` `TQ1_5` experts per layer (`48 × 8 = 384` expert reads per token).
+   - Distilling `Neo-2GB` itself from `TOP_K=8 → 6` (using the existing MLX KL-recovery pipeline in [NEO_2GB_PLAN.md](NEO_2GB_PLAN.md) Step B3, keeping the exact same `1.8G` `.inkx` footprint!) cuts MoE DRAM reads by **`-25%`** (`-50%` at `TOP_K=4`):
+     - Projected `L=1` plain: `~17.5 → ~20.5–22 tok/s` (`~46–49 ms`)
+     - Projected `L=4..5` verify: `99–119 ms → ~80–95 ms`
+     - Even at `v2-5L-sel`'s **current** acceptance (`2.1–2.4` acc/draft), `TOP_K=6` pushes Neo speculative decode straight to **`~26–29 tok/s`** (`~30+ tok/s` with `TOP_K=4` if quality holds!).
+   - *Note:* Re-extract taps and run a short `~500`-step `v2` drafter adaptation pass on the `TOP_K=6` target afterward.
+
+2. **Option 2 (Drafter-Side Multi-Step Chain Coherence, Positions `2..5`):**
+   - `v2-5L-sel` hits **`83–87%` on position 1**, yet mean accepted length is `~2.06–2.38` tokens/draft (`cache`, `train`, `code` decay sharply after pos 1).
+   - **Self-conditioned / scheduled-sampling selector training:** `train_dflash2.py` currently teacher-forces `prev_toks` for the Markov selector (`[anchor, target_0, target_1, ...]`), whereas inference (`d2_select_chain` / `d2_select_tree`) feeds the drafter's *own* predicted tokens. Mixing scheduled-sampling / 2-pass predicted predecessors into the selector loss + adding a **multi-step chain / beam consistency loss** over positions `1..5` directly trains positions `2..5` to stay coherent without teacher forcing.
+   - **Lower `decay_gamma` in Stage 2 (`0.35 → 0.15–0.20`):** Once position-1 accuracy is already `>83%`, shifting loss weight toward positions `2..5` directly targets accepted chain length rather than over-optimizing position 1.
+   - **Root top-2 calibration (`check_neo_decode.py` still logs `8–12` missed passes per 3 prompts where an unverified root alternative matched):** Ensure top-2 confidence is well-calibrated (or add a small top-2 ranking margin term on position 1) so `kNeo` profitably branches on uncertain roots (`cache`, `train`).
+
+3. **Option 3 (Architectural Drafter Exploration on M5 Max):**
+   - **Deeper/narrower vs. Eagle-style autoregressive lightweight head:** DFlash 2 predicts positions `1..7` in parallel (`[anchor, MASK×7]`), which naturally loses conditional dependence at positions `3..6` on high-entropy prose (`story`, `train`). If Option 2 hits a parallel-drafting ceiling around `~2.5` acc/draft, explore either:
+     - **2-step iterative refinement** (run a fast 1–2 layer refinement pass conditioned on the top-1 draft tokens from pass 1 — fits cleanly on ANE in `+2 ms`), or
+     - **2-layer EAGLE-3-style autoregressive drafter** on ANE (`~1.5 ms/step × 4 = 6 ms` total, full exact left-to-right token conditioning, zero parallel independence gap!).
+

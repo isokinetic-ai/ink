@@ -77,8 +77,8 @@ static void spec_cal_init(const ink_model *m) {
         3.60f, 4.12f, 4.65f, 5.20f, 5.72f, 6.25f, 6.77f, 7.30f
     };
     static const float kNeo[17] = {
-        0.f, 0.00f, 0.31f, 0.64f, 0.79f, 1.09f, 1.41f, 1.79f, 2.14f,
-        2.49f, 2.84f, 3.19f, 3.54f, 3.89f, 4.24f, 4.59f, 4.94f
+        0.f, 0.00f, 0.25f, 0.46f, 0.74f, 1.08f, 1.33f, 1.73f, 2.08f,
+        2.43f, 2.78f, 3.13f, 3.48f, 3.83f, 4.18f, 4.53f, 4.88f
     };
     int na = ink_model_has_neural_accel(m);
     memset(&g_cal, 0, sizeof g_cal);
