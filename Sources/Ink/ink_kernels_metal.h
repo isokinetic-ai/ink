@@ -12505,6 +12505,35 @@ kernel void ane_scatter_y(device const half *y_in [[buffer(0)]],
     }
 }
 
+// Export FP16 ANE chunk K or V [6*1024, stride_h] into session KV cache (grid (8, L), 32 threads).
+struct AneKvExpP { uint row_off; uint stride_h; uint kv_stride; uint pos; uint ring; uint is_global; };
+template <uint KV_FMT>
+kernel void ane_kv_store(device const half *src [[buffer(0)]], device char *dst [[buffer(1)]],
+                         constant AneKvExpP &p [[buffer(2)]],
+                         uint2 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint hk = tgp.x, t = tgp.y;
+    uint r0 = p.row_off + hk * 128u + lane * 4u;
+    float4 o = float4(float(src[ulong(r0 + 0u) * p.stride_h + t]),
+                      float(src[ulong(r0 + 1u) * p.stride_h + t]),
+                      float(src[ulong(r0 + 2u) * p.stride_h + t]),
+                      float(src[ulong(r0 + 3u) * p.stride_h + t]));
+    uint slot = p.is_global ? (p.pos + t) : ((p.pos + t) % p.ring);
+    kv_store<KV_FMT>(dst, p.kv_stride, hk, slot, lane, o);
+}
+KV_INST(ane_kv_store, device const half *, device char *, constant AneKvExpP &, uint2, uint)
+
+// Export last 3 real tokens [L-3, L-2, L-1] from FP16 ANE chunk conv_raw [6*C, stride_h] into conv_buf state [3][C].
+kernel void ane_conv_save_f16(device const half *src [[buffer(0)]], device float *state [[buffer(1)]],
+                              constant uint4 &p [[buffer(2)]], // L, C, row_off, stride_h
+                              uint c [[thread_position_in_grid]]) {
+    if (c >= p.y) return;
+    ulong row = ulong(p.z + c) * p.w;
+    for (int r = 0; r < 3; r++) {
+        int t = int(p.x) - 3 + r;
+        state[uint(r) * p.y + c] = (t >= 0) ? float(src[row + uint(t)]) : 0.f;
+    }
+}
+
 // Per-row symmetric INT8 weight packer for A18 Pro ANE W8A16 dense prefill (scale = (amax/127)*64 matching MIL dequantize 1/64).
 template <uint FMT>
 kernel void ane_pack_w_i8_rp_t(device const char *Rp [[buffer(0)]],
