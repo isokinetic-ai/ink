@@ -112,6 +112,7 @@ struct Layer {
     T q, k, v, rel, gate, sink, k_conv, v_conv, k_conv_proj, v_conv_proj;
     T q_clip, rel_clip, rel_bias, out, attn_post_conv;
     T ffn_res_query, ffn_norm, router, router_bias, gate_up, down, ffn_post_conv;
+    T dense_gate[LOOP_PASSES], dense_up[LOOP_PASSES], dense_down[LOOP_PASSES]; // Path A dense unrolled FFNs
     T loop_msg_query, ctrl_down[4], ctrl_gain[4], ctrl_forget[4];   // q, k, v, ffn
 };
 
@@ -508,6 +509,10 @@ struct ink_model {
     uint32_t n_experts[N_LAYERS] = {128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128};
     uint32_t top_k = TOP_K;
     bool is_pruned = false;
+    bool is_dense_unrolled = false;
+    uint32_t dense_ff = 0;
+    bool dense_ffn_softcap = true;
+    uint32_t loop_passes = LOOP_PASSES;
     id<MTLBuffer> router_bias_buf = nil; // [N_LAYERS][128] FP32 router bias padded with -INFINITY for e >= n_experts[i]
     T embd, embd_norm, out_res_query, out_norm, lm_head;
     std::vector<Visit> schedule;
@@ -591,6 +596,7 @@ struct AneDenseCtx;
 struct AneMoeCtx;
 struct AneStaticDenseCtx;
 struct AneStaticMoeCtx;
+struct AneDenseFFNCtx;
 
 struct TailSkipPHost {
     uint32_t L;
@@ -701,7 +707,10 @@ struct ink_session {
     AneDenseCtx *ane = nullptr;                // transient ANE dense prefill context (released after ink_prefill)
     AneMoeCtx *ane_moe = nullptr;              // transient ANE hybrid MoE prefill context (released after ink_prefill)
     AneStaticDenseCtx *ane_sdense = nullptr;   // static compiled W4A16 1x1 conv ANE dense prefill context
+    AneStaticDenseCtx *ane_sdense_dec = nullptr; // static compiled W8/W4 ANE dense decode/verify context (N=8)
     AneStaticMoeCtx *ane_smoe = nullptr;       // static compiled 2-bit LUT multi-procedure ANE MoE prefill context
+    AneDenseFFNCtx *ane_dffn = nullptr;        // static compiled W4/W8 dense unrolled SwiGLU FFN ANE prefill context
+    AneDenseFFNCtx *ane_dffn_dec = nullptr;    // static compiled W4/W8 dense unrolled SwiGLU FFN ANE verify/decode context (N=8)
     int last_L = 0, last_pos = 0;
     bool last_is_tree = false, last_sampled_gpu = false;
     int pending_rb_keep = 0, pending_rb_L = 0; // deferred GPU-side conv rollback
@@ -826,6 +835,28 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
     }
     if (!W(m->embd_norm, F32, "token_embd_norm.weight") || !W(m->out_res_query, F32, "output_res_query.weight") ||
         !W(m->out_norm, F32, "output_norm.weight")) return false;
+    if (const gguf_kv *duv = gguf_find_kv(&m->f, "inkling2_loop.dense_unrolled")) {
+        uint32_t dv = (duv->type == 4 || duv->type == 10) ? (uint32_t)duv->v.u : (uint32_t)duv->v.i;
+        if (dv) m->is_dense_unrolled = true;
+    }
+    if (m->is_dense_unrolled) {
+        m->dense_ff = 4608;
+        if (const gguf_kv *ffv = gguf_find_kv(&m->f, "inkling2_loop.dense_ff")) {
+            m->dense_ff = (ffv->type == 4 || ffv->type == 10) ? (uint32_t)ffv->v.u : (uint32_t)ffv->v.i;
+        }
+        if (m->dense_ff < 64u || (m->dense_ff % 64u) != 0u) {
+            snprintf(err, errlen, "invalid inkling2_loop.dense_ff=%u", m->dense_ff);
+            return false;
+        }
+        if (const gguf_kv *scv = gguf_find_kv(&m->f, "inkling2_loop.dense_ffn_softcap")) {
+            uint32_t sv = (scv->type == 4 || scv->type == 10) ? (uint32_t)scv->v.u : (uint32_t)scv->v.i;
+            m->dense_ffn_softcap = (sv != 0u);
+        }
+        if (const gguf_kv *lpv = gguf_find_kv(&m->f, "inkling2_loop.loop_passes")) {
+            uint32_t lp = (lpv->type == 4 || lpv->type == 10) ? (uint32_t)lpv->v.u : (uint32_t)lpv->v.i;
+            if (lp >= 1u && lp <= (uint32_t)LOOP_PASSES) m->loop_passes = lp;
+        }
+    }
     static const char *ctrl[4] = {"q", "k", "v", "ffn"};
     for (int i = 0; i < N_LAYERS; i++) {
         Layer &l = m->L[i];
@@ -845,26 +876,43 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
               W(l.rel_clip, F32, "blk.%d.attn_rel_clip.weight", i) && W(l.rel_bias, F32, "blk.%d.attn_rel_bias.weight", i) &&
               W(l.out, Q8, "blk.%d.attn_output.weight", i) && W(l.attn_post_conv, F32, "blk.%d.attn_post_conv.weight", i) &&
               W(l.ffn_res_query, F32, "blk.%d.ffn_res_query.weight", i) && W(l.ffn_norm, F32, "blk.%d.ffn_norm.weight", i) &&
-              W(l.router, F32, "blk.%d.ffn_gate_inp.weight", i) && W(l.router_bias, F32, "blk.%d.exp_probs_b.bias", i) &&
-              W(l.gate_up, ANY, "blk.%d.ffn_gate_up_exps.weight", i) && W(l.down, ANY, "blk.%d.ffn_down_exps.weight", i) &&
               W(l.ffn_post_conv, F32, "blk.%d.ffn_post_conv.weight", i);
-        if (!ok) return false;
-        const bool gu_ok = l.gate_up.t->type == GGUF_TYPE_Q4_K || l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5;
-        const bool dn_ok = l.down.t->type == GGUF_TYPE_Q5_0 || l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL || l.down.t->type == GGUF_TYPE_TQ1_5;
-        if (!gu_ok || !dn_ok) {
-            snprintf(err, errlen, "blk.%d experts are %s/%s; supported: Q4_K|IQ2_XXS|TQ1_5 / Q5_0|Q2_0|IQ4_NL|TQ1_5", i,
-                     gguf_type_name(l.gate_up.t->type), gguf_type_name(l.down.t->type));
-            return false;
+        if (m->is_dense_unrolled) {
+            const uint32_t nv = (i >= LOOP_START && i < LOOP_END) ? m->loop_passes : 1u;
+            for (uint32_t p = 0; p < nv; p++) {
+                ok &= W(l.dense_gate[p], Q8, "blk.%d.v%u.ffn_gate.weight", i, p) &&
+                      W(l.dense_up[p], Q8, "blk.%d.v%u.ffn_up.weight", i, p) &&
+                      W(l.dense_down[p], Q8, "blk.%d.v%u.ffn_down.weight", i, p);
+                if (!ok) return false;
+                if (l.dense_gate[p].cols() != H || l.dense_gate[p].rows() != m->dense_ff ||
+                    l.dense_up[p].cols() != H || l.dense_up[p].rows() != m->dense_ff ||
+                    l.dense_down[p].cols() != m->dense_ff || l.dense_down[p].rows() != H) {
+                    snprintf(err, errlen, "blk.%d.v%u dense FFN shape mismatch (expected FF=%u)", i, p, m->dense_ff);
+                    return false;
+                }
+            }
+            m->n_experts[i] = 0;
+        } else {
+            ok &= W(l.router, F32, "blk.%d.ffn_gate_inp.weight", i) && W(l.router_bias, F32, "blk.%d.exp_probs_b.bias", i) &&
+                  W(l.gate_up, ANY, "blk.%d.ffn_gate_up_exps.weight", i) && W(l.down, ANY, "blk.%d.ffn_down_exps.weight", i);
+            if (!ok) return false;
+            const bool gu_ok = l.gate_up.t->type == GGUF_TYPE_Q4_K || l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5;
+            const bool dn_ok = l.down.t->type == GGUF_TYPE_Q5_0 || l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL || l.down.t->type == GGUF_TYPE_TQ1_5;
+            if (!gu_ok || !dn_ok) {
+                snprintf(err, errlen, "blk.%d experts are %s/%s; supported: Q4_K|IQ2_XXS|TQ1_5 / Q5_0|Q2_0|IQ4_NL|TQ1_5", i,
+                         gguf_type_name(l.gate_up.t->type), gguf_type_name(l.down.t->type));
+                return false;
+            }
+            uint64_t ne_exp = l.gate_up.t->ne[2];
+            if (ne_exp < 1 || ne_exp > 128 || l.down.t->ne[2] != ne_exp || l.router.rows() != ne_exp || l.router_bias.t->ne[0] != ne_exp) {
+                snprintf(err, errlen, "blk.%d inconsistent expert count (%llu/%llu/%llu/%llu)", i,
+                         ne_exp, l.down.t->ne[2], l.router.rows(), l.router_bias.t->ne[0]);
+                return false;
+            }
+            m->n_experts[i] = (uint32_t)ne_exp;
+            l.router_bias.rbias_layer = (int16_t)i;
+            if (ne_exp != 128) m->is_pruned = true;
         }
-        uint64_t ne_exp = l.gate_up.t->ne[2];
-        if (ne_exp < 1 || ne_exp > 128 || l.down.t->ne[2] != ne_exp || l.router.rows() != ne_exp || l.router_bias.t->ne[0] != ne_exp) {
-            snprintf(err, errlen, "blk.%d inconsistent expert count (%llu/%llu/%llu/%llu)", i,
-                     ne_exp, l.down.t->ne[2], l.router.rows(), l.router_bias.t->ne[0]);
-            return false;
-        }
-        m->n_experts[i] = (uint32_t)ne_exp;
-        l.router_bias.rbias_layer = (int16_t)i;
-        if (ne_exp != 128) m->is_pruned = true;
         if (i >= LOOP_START && i < LOOP_END) {
             ok &= W(l.loop_msg_query, F32, "blk.%d.loop_msg_query.weight", i);
             for (int c = 0; c < 4; c++)
@@ -876,14 +924,16 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
     }
 #undef W
     m->top_k = TOP_K;
-    if (const gguf_kv *tkv = gguf_find_kv(&m->f, "inkling2_loop.expert_used_count")) {
-        uint32_t tk = (tkv->type == 4 || tkv->type == 10) ? (uint32_t)tkv->v.u : (uint32_t)tkv->v.i;
-        if (tk >= 1u && tk <= (uint32_t)TOP_K) m->top_k = tk;
+    if (!m->is_dense_unrolled) {
+        if (const gguf_kv *tkv = gguf_find_kv(&m->f, "inkling2_loop.expert_used_count")) {
+            uint32_t tk = (tkv->type == 4 || tkv->type == 10) ? (uint32_t)tkv->v.u : (uint32_t)tkv->v.i;
+            if (tk >= 1u && tk <= (uint32_t)TOP_K) m->top_k = tk;
+        }
+        if (m->top_k != (uint32_t)TOP_K) m->is_pruned = true;
     }
-    if (m->top_k != (uint32_t)TOP_K) m->is_pruned = true;
     for (int i = 0; i < LOOP_START; i++) m->schedule.push_back({i, 0});
-    for (int p = 0; p < LOOP_PASSES; p++)
-        for (int i = LOOP_START; i < LOOP_END; i++) m->schedule.push_back({i, p});
+    for (uint32_t p = 0; p < m->loop_passes; p++)
+        for (int i = LOOP_START; i < LOOP_END; i++) m->schedule.push_back({i, (int)p});
     for (int i = LOOP_END; i < N_LAYERS; i++) m->schedule.push_back({i, 0});
     return true;
 }
@@ -900,7 +950,7 @@ static int pf_mode(const ink_model *m) {
     if (v && !strcmp(v, "exact")) return 1;
     if (v && !strcmp(v, "f32")) return 0;
     if (m && m->has_neural_accel) return 1;
-    if (m && neo_hybrid_model(m)) return 2;
+    if (m && (neo_hybrid_model(m) || m->is_dense_unrolled)) return 2;
     return 0;
 }
 static NSString *pf_gemm(const ink_model *m, NSString *name) {
@@ -1129,6 +1179,10 @@ static void collect_dense_tensors(ink_model *m, std::vector<T *> &out, bool skip
         add(l.k_conv); add(l.v_conv); add_d(l.k_conv_proj); add_d(l.v_conv_proj);
         add(l.q_clip); add(l.rel_clip); add(l.rel_bias); add_d(l.out); add(l.attn_post_conv);
         add(l.ffn_res_query); add(l.ffn_norm); add(l.router); add(l.router_bias); add(l.ffn_post_conv);
+        if (m->is_dense_unrolled) {
+            const uint32_t nv = (i >= LOOP_START && i < LOOP_END) ? m->loop_passes : 1u;
+            for (uint32_t p = 0; p < nv; p++) { add(l.dense_gate[p]); add(l.dense_up[p]); add(l.dense_down[p]); }
+        }
         add(l.loop_msg_query);
         for (int c = 0; c < 4; c++) { add(l.ctrl_down[c]); add(l.ctrl_gain[c]); add(l.ctrl_forget[c]); }
     }
@@ -2177,7 +2231,7 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
                 }
             }
         }
-        if (m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5 && !m->has_repack_moe) {
+        if (!m->is_dense_unrolled && m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5 && !m->has_repack_moe) {
             snprintf(err, errlen, "TQ1_5 model requires a packed .inkx sidecar (run: ink-tool pack %s --dense q3)", path);
             ink_model_close(m); return nullptr;
         }
@@ -2288,8 +2342,10 @@ size_t ink_model_describe(const ink_model *m, char *out, size_t outlen) {
         const gguf_tensor *t = &m->f.tensors[i];
         if (t->type < 64) by_type[t->type] += t->size;
     }
-    char rptag[80] = "";
-    if (m->has_repack_moe && m->has_repack_dense && !m->dense_in_ram)
+    char rptag[112] = "";
+    if (m->is_dense_unrolled)
+        snprintf(rptag, sizeof rptag, " (dense unrolled FF=%u%s)", m->dense_ff, m->dense_ffn_softcap ? ", softcap" : "");
+    else if (m->has_repack_moe && m->has_repack_dense && !m->dense_in_ram)
         snprintf(rptag, sizeof rptag, " (repacked inkx2, dense=%s)", dense_fmt_name(m->repack_dense_fmt));
     else if (m->has_repack_moe && m->has_repack_dense)
         snprintf(rptag, sizeof rptag, " (repacked inkx2+in-ram dense=%s)", dense_fmt_name(m->repack_dense_fmt));
@@ -3159,7 +3215,9 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     // The hybrid planner partitions assignments on the CPU after the router fence.
     s->p_lists = P > PB && neo_hybrid_model(m) ? buf(m, 128 * P) : pbuf(m, 128 * P);
     s->p_tiles = buf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
-    s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
+    const size_t pf_act_w = std::max<size_t>(8u * FF, 2u * (size_t)m->dense_ff);
+    const size_t pf_z_w = std::max<size_t>(8u * H, (size_t)m->dense_ff);
+    s->p_act = pbuf(m, P * pf_act_w); s->p_z = pbuf(m, P * pf_z_w); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
     s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
     if (s->dr && P > (size_t)PB) s->p_dfeat = pbuf(m, P * 4 * H);
     if (s->lora) {
@@ -4498,6 +4556,20 @@ static inline void fwht128_cpu(float v[128]) {
     for (int i = 0; i < 128; i++) v[i] *= inv_sqrt128;
 }
 
+static void dequant_q8_0_row(const uint8_t *wbase, uint64_t off, uint64_t row, uint32_t cols, float *out) {
+    const uint32_t nb = cols >> 5u;
+    const uint8_t *src = wbase + off + row * (uint64_t)nb * 34ull;
+    for (uint32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = src + (size_t)b * 34u;
+        _Float16 dh;
+        memcpy(&dh, blk, 2);
+        const float d = (float)dh;
+        const int8_t *qs = (const int8_t *)(blk + 2);
+        float *dst = out + (size_t)b * 32u;
+        for (int k = 0; k < 32; k++) dst[k] = (float)qs[k] * d;
+    }
+}
+
 static void dequant_repacked_dense_row(const uint8_t *rp_base, uint32_t fmt, uint64_t rp_off,
                                        uint64_t row, uint32_t cols, float *out) {
     const uint32_t nst = cols >> 8u;
@@ -4753,7 +4825,9 @@ struct AneStaticDenseCtx {
     bool init(ink_model *m, uint32_t n_bucket) {
         if (ready && N == n_bucket && !failed.load(std::memory_order_acquire)) return true;
         release();
-        if (!m || !m->has_repack_dense || !m->dense_repack_buf) return false;
+        const bool from_rp = (m && m->has_repack_dense && m->dense_repack_buf != nil);
+        const bool from_q8 = (!from_rp && m && m->is_dense_unrolled && m->weights != nil);
+        if (!from_rp && !from_q8) return false;
         const AneApi &a = get_ane_api();
         if (!a.ok) return false;
         id<MTLDevice> dev = m->dev;
@@ -4768,8 +4842,12 @@ struct AneStaticDenseCtx {
         }
 
         const bool use_w8 = !(getenv("INK_ANE_SDENSE_W4") != nullptr && strcmp(getenv("INK_ANE_SDENSE_W4"), "0") != 0);
-        const uint8_t *rp_base = (const uint8_t *)m->dense_repack_buf.contents;
-        const uint32_t dfmt = m->repack_dense_fmt;
+        const uint8_t *src_base = from_rp ? (const uint8_t *)m->dense_repack_buf.contents : (const uint8_t *)m->weights.contents;
+        const uint32_t dfmt = from_rp ? m->repack_dense_fmt : 99u;
+        auto seg_off = [&](const T &t) -> uint64_t {
+            if (!t.t) return UINT64_MAX;
+            return from_rp ? t.rp_off : t.off();
+        };
         uint64_t mhash = 14695981039346656037ull;
         auto mix = [&](const void *p, size_t n) {
             const uint8_t *b = (const uint8_t *)p;
@@ -4780,8 +4858,9 @@ struct AneStaticDenseCtx {
         mix(&dfmt, sizeof dfmt);
         mix(&N, sizeof N);
         for (int i = 0; i < N_LAYERS; i++) {
-            if (m->L[i].q.rp_off != UINT64_MAX) mix(rp_base + m->L[i].q.rp_off, 128);
-            if (m->L[i].out.rp_off != UINT64_MAX) mix(rp_base + m->L[i].out.rp_off, 128);
+            uint64_t qo = seg_off(m->L[i].q), oo = seg_off(m->L[i].out);
+            if (qo != UINT64_MAX) mix(src_base + qo, 128);
+            if (oo != UINT64_MAX) mix(src_base + oo, 128);
         }
 
         char cdir[PATH_MAX];
@@ -4822,7 +4901,8 @@ struct AneStaticDenseCtx {
                                     _Float16 *sdst = sbuf.data();
                                     dispatch_apply((size_t)nr, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ri) {
                                         float row[3072];
-                                        dequant_repacked_dense_row(rp_base, dfmt, off, (uint64_t)ri, cols, row);
+                                        if (from_rp) dequant_repacked_dense_row(src_base, dfmt, off, (uint64_t)ri, cols, row);
+                                        else dequant_q8_0_row(src_base, off, (uint64_t)ri, cols, row);
                                         if (use_w8) {
                                             float am = 0.f;
                                             for (uint32_t ci = 0; ci < cols; ci++) { float a = fabsf(row[ci]); if (a > am) am = a; }
@@ -4868,16 +4948,16 @@ struct AneStaticDenseCtx {
                                    "        tensor<fp16, [1, 1, 2304, " + sn + "]> x2r = tensor_buffer_to_tensor<ios17>(input = x2);\n"
                                    "        tensor<fp16, [1, 2304, 1, " + sn + "]> x2t = reshape(shape = tensor<int32, [4]>([1, 2304, 1, " + sn + "]), x = x2r);\n";
                             mil += emit_w4_segs("w0", 6552, H, {
-                                {l.q.rp_off, (uint32_t)l.q.rows()}, {l.rel.rp_off, (uint32_t)l.rel.rows()},
-                                {l.gate.rp_off, (uint32_t)l.gate.rows()}, {l.sink.rp_off, (uint32_t)l.sink.rows()},
+                                {seg_off(l.q), (uint32_t)l.q.rows()}, {seg_off(l.rel), (uint32_t)l.rel.rows()},
+                                {seg_off(l.gate), (uint32_t)l.gate.rows()}, {seg_off(l.sink), (uint32_t)l.sink.rows()},
                             });
                             mil += emit_w4_segs("w1", 1056, H, {
-                                {l.k.rp_off, (uint32_t)l.k.rows()},
-                                {global ? l.k_conv_proj.rp_off : UINT64_MAX, 32u},
+                                {seg_off(l.k), (uint32_t)l.k.rows()},
+                                {global ? seg_off(l.k_conv_proj) : UINT64_MAX, 32u},
                             });
                             mil += emit_w4_segs("w2", 1056, H, {
-                                {l.v.rp_off, (uint32_t)l.v.rows()},
-                                {global ? l.v_conv_proj.rp_off : UINT64_MAX, 32u},
+                                {seg_off(l.v), (uint32_t)l.v.rows()},
+                                {global ? seg_off(l.v_conv_proj) : UINT64_MAX, 32u},
                             });
                             mil += emit_conv("y0", "x0t", "w0", 6552);
                             mil += emit_conv("y1", "x1t", "w1", 1056);
@@ -4889,7 +4969,7 @@ struct AneStaticDenseCtx {
                             mil += "    func out" + ls + "<ios18>(" + x_out.buf_type() + " x) {\n"
                                    "        tensor<fp16, [1, 1, 3072, " + sn + "]> xr = tensor_buffer_to_tensor<ios17>(input = x);\n"
                                    "        tensor<fp16, [1, 3072, 1, " + sn + "]> xt = reshape(shape = tensor<int32, [4]>([1, 3072, 1, " + sn + "]), x = xr);\n";
-                            mil += emit_w4_segs("wo", H, 3072, {{l.out.rp_off, (uint32_t)l.out.rows()}});
+                            mil += emit_w4_segs("wo", H, 3072, {{seg_off(l.out), (uint32_t)l.out.rows()}});
                             mil += emit_conv("yo", "xt", "wo", H);
                             mil += "        tensor<fp16, [1, 1, 2304, " + sn + "]> yt = reshape(shape = tensor<int32, [4]>([1, 1, 2304, " + sn + "]), x = yo);\n"
                                    "        " + y_out.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + y_out.strides_str() + "));\n"
@@ -5344,7 +5424,324 @@ struct AneStaticMoeCtx {
     }
 };
 
-static void release_ane_dense(ink_session *s) {
+struct AneDenseFFNCtx {
+    static constexpr int N_CHUNKS = 8; // 6 visits/chunk for 48 visits (~95 MB W4 per chunk -> 0.76 GB total)
+    struct VisitProc {
+        int chunk = 0;
+        NSNumber *proc = nil;
+        NSArray *in_objs = nil, *in_idx = nil, *out_objs = nil, *out_idx = nil;
+        void clear() { proc = nil; in_objs = in_idx = out_objs = out_idx = nil; }
+    };
+    uint32_t N = 0;
+    uint32_t DFF = 0;
+    bool use_w8 = false;
+    bool ready = false;
+    std::atomic<bool> failed{false};
+    id models[N_CHUNKS] = {nil, nil, nil, nil, nil, nil, nil, nil};
+    std::vector<VisitProc> vp;
+    id<MTLSharedEvent> ev = nil;
+    uint64_t ev_val = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    int inflight = 0;
+    AneSurf x, y;
+
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return inflight == 0; });
+    }
+    void release() {
+        wait_idle();
+        const AneApi &a = get_ane_api();
+        for (int c = 0; c < N_CHUNKS; c++) {
+            if (models[c] && a.ok) {
+                @try { [a.client unloadModel:models[c] options:@{} qos:QOS_CLASS_USER_INITIATED error:nil]; } @catch (NSException *) {}
+            }
+            models[c] = nil;
+        }
+        for (auto &v : vp) v.clear();
+        vp.clear();
+        x.release(); y.release();
+        ev = nil; ev_val = 0; N = 0; DFF = 0; ready = false;
+        failed.store(false, std::memory_order_relaxed);
+    }
+    ~AneDenseFFNCtx() { release(); }
+
+    bool init(ink_model *m, uint32_t n_bucket) {
+        if (ready && N == n_bucket && !failed.load(std::memory_order_acquire)) return true;
+        release();
+        if (!m || !m->is_dense_unrolled || !m->weights || m->dense_ff < 64u) return false;
+        const AneApi &a = get_ane_api();
+        if (!a.ok) return false;
+        id<MTLDevice> dev = m->dev;
+        ev = [dev newSharedEvent];
+        if (!ev || ![(id)ev respondsToSelector:NSSelectorFromString(@"eventPort")]) { release(); return false; }
+        ev_val = 0;
+        N = n_bucket;
+        DFF = m->dense_ff;
+        use_w8 = (getenv("INK_ANE_DFFN_W8") != nullptr && strcmp(getenv("INK_ANE_DFFN_W8"), "0") != 0);
+        const bool softcap = m->dense_ffn_softcap;
+        const size_t n_visits = m->schedule.size();
+        vp.resize(n_visits);
+        if (!x.create(dev, a.cSurf, H, N, false) || !y.create(dev, a.cSurf, H, N, false)) {
+            release(); return false;
+        }
+
+        const uint8_t *wbase = (const uint8_t *)m->weights.contents;
+        uint64_t mhash = 14695981039346656037ull;
+        auto mix = [&](const void *p, size_t n) {
+            const uint8_t *b = (const uint8_t *)p;
+            for (size_t i = 0; i < n; i++) { mhash ^= b[i]; mhash *= 1099511628211ull; }
+        };
+        const char *ver = use_w8 ? "ink_dffn_w8_v1" : "ink_dffn_w4_v1";
+        mix(ver, strlen(ver));
+        mix(&DFF, sizeof DFF);
+        mix(&N, sizeof N);
+        uint32_t sc_u = softcap ? 1u : 0u;
+        mix(&sc_u, sizeof sc_u);
+        for (size_t vi = 0; vi < n_visits; vi++) {
+            const Visit &vis = m->schedule[vi];
+            const Layer &l = m->L[vis.layer];
+            const int p_idx = (vis.layer >= LOOP_START && vis.layer < LOOP_END) ? vis.pass : 0;
+            mix(wbase + l.dense_gate[p_idx].off(), 128);
+            mix(wbase + l.dense_down[p_idx].off(), 128);
+        }
+
+        char cdir[PATH_MAX];
+        std::string base_dir = (confstr(_CS_DARWIN_USER_CACHE_DIR, cdir, sizeof cdir) > 0)
+                             ? (std::string(cdir) + "/ink-ane") : std::string("/tmp/ink-ane");
+        const std::string sn = std::to_string(N);
+        const std::string sff = std::to_string(DFF);
+        const std::string s2ff = std::to_string(2u * DFF);
+        const int visits_per_chunk = (int)((n_visits + N_CHUNKS - 1) / N_CHUNKS);
+        double t_init0 = CFAbsoluteTimeGetCurrent();
+
+        for (int c = 0; c < N_CHUNKS; c++) {
+            const size_t v0 = (size_t)c * (size_t)visits_per_chunk;
+            if (v0 >= n_visits) break;
+            const size_t v1 = std::min<size_t>(n_visits, v0 + (size_t)visits_per_chunk);
+            char keybuf[128];
+            snprintf(keybuf, sizeof keybuf, "ink_dffn_%s_%s_FF%u_N%u_c%d_%016llx",
+                     use_w8 ? "w8" : "w4", softcap ? "sc" : "pl", DFF, N, c, (unsigned long long)mhash);
+            std::string key(keybuf);
+            std::string dir = base_dir + "/" + key;
+            @autoreleasepool {
+                NSError *fm_err = nil;
+                if (![[NSFileManager defaultManager] createDirectoryAtPath:@((dir + "/weights").c_str())
+                                               withIntermediateDirectories:YES attributes:nil error:&fm_err]) {
+                    release(); return false;
+                }
+                @try {
+                    id model = [a.cModel modelAtURL:[NSURL fileURLWithPath:@(dir.c_str()) isDirectory:YES] key:@(key.c_str())];
+                    if (!model) { release(); return false; }
+                    NSError *err = nil;
+                    BOOL compiled = [a.client compiledModelExistsFor:model];
+                    auto write_chunk_mil = [&]() -> bool {
+                        AneDFlash2Ctx::BlobWriter bf;
+                        std::string mil = "program(1.3)\n{\n";
+                        auto emit_w_mat = [&](const std::string &wname, uint32_t total_rows, uint32_t cols,
+                                              const std::vector<std::pair<uint64_t, uint32_t>> &segs) -> std::string {
+                            std::vector<uint8_t> qbuf((size_t)total_rows * (use_w8 ? cols : (cols / 2u)), 0);
+                            std::vector<_Float16> sbuf(total_rows, (_Float16)0.f);
+                            uint32_t r0 = 0;
+                            for (const auto &sg : segs) {
+                                uint64_t off = sg.first;
+                                uint32_t nr = sg.second;
+                                uint8_t *qdst = qbuf.data();
+                                _Float16 *sdst = sbuf.data();
+                                dispatch_apply((size_t)nr, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ri) {
+                                    std::vector<float> row(cols);
+                                    dequant_q8_0_row(wbase, off, (uint64_t)ri, cols, row.data());
+                                    if (use_w8) {
+                                        float am = 0.f;
+                                        for (uint32_t ci = 0; ci < cols; ci++) { float av = fabsf(row[ci]); if (av > am) am = av; }
+                                        _Float16 sh = (_Float16)(am > 1e-12f ? (am / 127.f) : 0.f);
+                                        sdst[r0 + ri] = sh;
+                                        float inv = (float)sh > 0.f ? (1.f / (float)sh) : 0.f;
+                                        int8_t *dst = (int8_t *)(qdst + (size_t)(r0 + ri) * cols);
+                                        for (uint32_t ci = 0; ci < cols; ci++) {
+                                            int q = (int)lrintf(row[ci] * inv);
+                                            dst[ci] = (int8_t)(q < -127 ? -127 : q > 127 ? 127 : q);
+                                        }
+                                    } else {
+                                        quant_row_int4_pc(row.data(), cols, qdst + (size_t)(r0 + ri) * (cols / 2u), sdst[r0 + ri]);
+                                    }
+                                });
+                                r0 += nr;
+                            }
+                            uint64_t ow = bf.add(use_w8 ? 4u : 8u, qbuf.data(), qbuf.size());
+                            uint64_t os = bf.add(1u, sbuf.data(), sbuf.size() * sizeof(_Float16));
+                            std::string rs = std::to_string(total_rows), cs = std::to_string(cols);
+                            std::string dt = use_w8 ? "int8" : "int4";
+                            return "        tensor<fp16, [" + rs + ", " + cs + ", 1, 1]> " + wname +
+                                   " = constexpr_blockwise_shift_scale(data = tensor<" + dt + ", [" + rs + ", " + cs +
+                                   ", 1, 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(ow) +
+                                   "))), scale = tensor<fp16, [" + rs + ", 1, 1, 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" +
+                                   std::to_string(os) + "))));\n";
+                        };
+                        for (size_t vi = v0; vi < v1; vi++) {
+                            const Visit &vis = m->schedule[vi];
+                            const Layer &l = m->L[vis.layer];
+                            const int p_idx = (vis.layer >= LOOP_START && vis.layer < LOOP_END) ? vis.pass : 0;
+                            std::string vs = std::to_string(vi);
+                            mil += "    func ffn" + vs + "<ios18>(" + x.buf_type() + " x) {\n"
+                                   "        tensor<fp16, [1, 1, 2304, " + sn + "]> xr = tensor_buffer_to_tensor<ios17>(input = x);\n"
+                                   "        tensor<fp16, [1, 2304, 1, " + sn + "]> xt = reshape(shape = tensor<int32, [4]>([1, 2304, 1, " + sn + "]), x = xr);\n";
+                            mil += emit_w_mat("wgu", 2u * DFF, H, {
+                                {l.dense_gate[p_idx].off(), DFF},
+                                {l.dense_up[p_idx].off(), DFF},
+                            });
+                            mil += emit_w_mat("wdn", H, DFF, {{l.dense_down[p_idx].off(), (uint32_t)H}});
+                            mil += "        tensor<fp16, [1, " + s2ff + ", 1, " + sn + "]> gu = conv(x = xt, weight = wgu, "
+                                   "strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"valid\"), pad = tensor<int32, [4]>([0, 0, 0, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(1));\n"
+                                   "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> g = slice_by_size(x = gu, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, " + sff + ", 1, " + sn + "]));\n"
+                                   "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> u = slice_by_size(x = gu, begin = tensor<int32, [4]>([0, " + sff + ", 0, 0]), size = tensor<int32, [4]>([1, " + sff + ", 1, " + sn + "]));\n";
+                            if (softcap) {
+                                mil += "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> gsc = mul(x = g, y = fp16(0.25));\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> gth = tanh(x = gsc);\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> gcap = mul(x = gth, y = fp16(4.0));\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> gsig = sigmoid(x = g);\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> ga = mul(x = gcap, y = gsig);\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> usc = mul(x = u, y = fp16(0.04));\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> uth = tanh(x = usc);\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> ucap = mul(x = uth, y = fp16(25.0));\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> act = mul(x = ga, y = ucap);\n";
+                            } else {
+                                mil += "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> gsig = sigmoid(x = g);\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> ga = mul(x = g, y = gsig);\n"
+                                       "        tensor<fp16, [1, " + sff + ", 1, " + sn + "]> act = mul(x = ga, y = u);\n";
+                            }
+                            mil += "        tensor<fp16, [1, 2304, 1, " + sn + "]> yo = conv(x = act, weight = wdn, "
+                                   "strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"valid\"), pad = tensor<int32, [4]>([0, 0, 0, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(1));\n"
+                                   "        tensor<fp16, [1, 1, 2304, " + sn + "]> yt = reshape(shape = tensor<int32, [4]>([1, 1, 2304, " + sn + "]), x = yo);\n"
+                                   "        " + y.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + y.strides_str() + "));\n"
+                                   "    } -> (y);\n";
+                        }
+                        mil += "}\n";
+                        std::string mil_path = dir + "/model.mil";
+                        std::string tmp = mil_path + "." + std::to_string(getpid()) + ".tmp";
+                        FILE *fp = fopen(tmp.c_str(), "wb");
+                        if (!fp || fwrite(mil.data(), 1, mil.size(), fp) != mil.size() || fclose(fp) != 0) {
+                            if (fp) fclose(fp); unlink(tmp.c_str()); return false;
+                        }
+                        if (rename(tmp.c_str(), mil_path.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+                        std::string wpath = dir + "/weights/weight.bin";
+                        std::string wtmp = wpath + "." + std::to_string(getpid()) + ".tmp";
+                        if (!bf.write(wtmp) || rename(wtmp.c_str(), wpath.c_str()) != 0) { unlink(wtmp.c_str()); return false; }
+                        return true;
+                    };
+
+                    NSDictionary *copts = @{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"};
+                    if (!compiled) {
+                        if (!write_chunk_mil() || ![a.client compileModel:model options:copts qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                            release(); return false;
+                        }
+                    }
+                    if (![a.client loadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                        if (compiled) {
+                            [a.client purgeCompiledModel:model];
+                            err = nil;
+                            if (!write_chunk_mil() ||
+                                ![a.client compileModel:model options:copts qos:QOS_CLASS_USER_INITIATED error:&err] ||
+                                ![a.client loadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                                release(); return false;
+                            }
+                        } else { release(); return false; }
+                    }
+                    models[c] = model;
+                    NSDictionary *attrs = [model modelAttributes];
+                    NSDictionary *desc = attrs[@"ANEFModelDescription"];
+                    NSDictionary *pmap = desc[@"kANEFModelProcedureNameToIDMapKey"];
+                    NSArray *procs = desc[@"ANEFModelProcedures"];
+                    if (!pmap || !procs) { release(); return false; }
+                    for (size_t vi = v0; vi < v1; vi++) {
+                        NSNumber *pid = pmap[[NSString stringWithFormat:@"ffn%zu", vi]];
+                        if (!pid) { release(); return false; }
+                        NSDictionary *pe_match = nil;
+                        for (NSDictionary *pe in procs) {
+                            if ([pe[@"ANEFModelProcedureID"] isEqualToNumber:pid]) { pe_match = pe; break; }
+                        }
+                        if (!pe_match) { release(); return false; }
+                        vp[vi].chunk = c;
+                        vp[vi].proc = pid;
+                        vp[vi].in_objs = @[x.surf_obj];
+                        vp[vi].in_idx = [pe_match[@"ANEFModelInputSymbolIndexArray"] copy];
+                        vp[vi].out_objs = @[y.surf_obj];
+                        vp[vi].out_idx = [pe_match[@"ANEFModelOutputSymbolIndexArray"] copy];
+                    }
+                } @catch (NSException *) {
+                    release(); return false;
+                }
+            }
+        }
+        ready = true;
+        if (getenv("INK_ANE_LOG")) {
+            fprintf(stderr, "ink: ANE static %s dense FFN ready (FF=%u, N=%u, %zu visits in %d chunks, %.2fs)\n",
+                    use_w8 ? "W8" : "W4", DFF, N, n_visits, N_CHUNKS, CFAbsoluteTimeGetCurrent() - t_init0);
+        }
+        return true;
+    }
+
+    bool enqueue_visit(size_t vi, uint64_t wait_v, uint64_t sig_v) {
+        if (!ready || vi >= vp.size() || failed.load(std::memory_order_acquire)) return false;
+        const AneApi &a = get_ane_api();
+        const VisitProc &v = vp[vi];
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return inflight < 8; });
+            inflight++;
+        }
+        @autoreleasepool {
+            @try {
+                uint32_t sig_sym = [v.out_idx[0] unsignedIntValue];
+                id we = [a.cWait waitEventWithValue:wait_v sharedEvent:ev eventType:0];
+                id se = [a.cSig signalEventWithValue:sig_v symbolIndex:sig_sym eventType:0 sharedEvent:ev];
+                id evs = [a.cEvs sharedEventsWithSignalEvents:@[se] waitEvents:@[we]];
+                id req = [a.cReq requestWithInputs:v.in_objs inputIndices:v.in_idx outputs:v.out_objs outputIndices:v.out_idx
+                                     weightsBuffer:nil perfStats:nil procedureIndex:v.proc sharedEvents:evs transactionHandle:nil];
+                if (!req) {
+                    std::lock_guard<std::mutex> lk(mu); inflight--; cv.notify_all();
+                    failed.store(true, std::memory_order_release); return false;
+                }
+                AneDenseFFNCtx *self_ptr = this;
+                id<MTLSharedEvent> ev_ref = ev;
+                NSNumber *proc_ref = v.proc;
+                [req setCompletionHandler:^(BOOL success, NSError *cerr) {
+                    if (!success) {
+                        if (getenv("INK_ANE_LOG"))
+                            fprintf(stderr, "ink: ANE dense FFN proc %u failed: %s\n", proc_ref.unsignedIntValue, cerr ? cerr.description.UTF8String : "null");
+                        self_ptr->failed.store(true, std::memory_order_release);
+                        if (ev_ref.signaledValue < sig_v) ev_ref.signaledValue = sig_v;
+                    }
+                    std::lock_guard<std::mutex> lk(self_ptr->mu);
+                    self_ptr->inflight--; self_ptr->cv.notify_all();
+                }];
+                NSError *err = nil;
+                if (![a.client evaluateWithModel:models[v.chunk] options:@{} request:req qos:QOS_CLASS_USER_INITIATED error:&err]) {
+                    std::lock_guard<std::mutex> lk(mu); inflight--; cv.notify_all();
+                    failed.store(true, std::memory_order_release); return false;
+                }
+                return true;
+            } @catch (NSException *) {
+                std::lock_guard<std::mutex> lk(mu); inflight--; cv.notify_all();
+                failed.store(true, std::memory_order_release); return false;
+            }
+        }
+    }
+};
+
+static bool tight_ane_ram(const ink_model *m) {
+    if (!m || !m->dev) return false;
+    uint64_t ws = (uint64_t)m->dev.recommendedMaxWorkingSetSize;
+    return (ws > 0 && ws <= (6144ull << 20)) || getenv("INK_ANE_TRANSIENT") != nullptr;
+}
+
+static void release_ane_dec(ink_session *s) {
+    if (s->ane_sdense_dec) { delete s->ane_sdense_dec; s->ane_sdense_dec = nullptr; }
+    if (s->ane_dffn_dec) { delete s->ane_dffn_dec; s->ane_dffn_dec = nullptr; }
+}
+
+static void release_ane_dense(ink_session *s, bool include_dec = true) {
     if (s->ane) {
         delete s->ane;
         s->ane = nullptr;
@@ -5361,14 +5758,51 @@ static void release_ane_dense(ink_session *s) {
         delete s->ane_smoe;
         s->ane_smoe = nullptr;
     }
+    if (s->ane_dffn) {
+        delete s->ane_dffn;
+        s->ane_dffn = nullptr;
+    }
+    if (include_dec) release_ane_dec(s);
+}
+
+static bool ensure_ane_dense_ffn(ink_session *s, uint32_t L) {
+    if (tight_ane_ram(s->m)) release_ane_dec(s);
+    const uint32_t bucket = L <= 512u ? 512u : ANE_WIDE;
+    if (!s->ane_dffn) s->ane_dffn = new AneDenseFFNCtx();
+    if (!s->ane_dffn->init(s->m, bucket)) {
+        delete s->ane_dffn;
+        s->ane_dffn = nullptr;
+        return false;
+    }
+    return true;
 }
 
 static bool ensure_ane_static_dense(ink_session *s, uint32_t L) {
+    if (tight_ane_ram(s->m)) release_ane_dec(s);
     const uint32_t bucket = L <= 512u ? 512u : ANE_WIDE;
     if (!s->ane_sdense) s->ane_sdense = new AneStaticDenseCtx();
     if (!s->ane_sdense->init(s->m, bucket)) {
         delete s->ane_sdense;
         s->ane_sdense = nullptr;
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_ane_decode_dense(ink_session *s, uint32_t L) {
+    if (!s || !s->m || !s->m->is_dense_unrolled) return false;
+    if (tight_ane_ram(s->m)) release_ane_dense(s, /*include_dec=*/false);
+    const uint32_t bucket = L <= 8u ? 8u : 16u;
+    if (!s->ane_sdense_dec) s->ane_sdense_dec = new AneStaticDenseCtx();
+    if (!s->ane_sdense_dec->init(s->m, bucket)) {
+        delete s->ane_sdense_dec;
+        s->ane_sdense_dec = nullptr;
+        return false;
+    }
+    if (!s->ane_dffn_dec) s->ane_dffn_dec = new AneDenseFFNCtx();
+    if (!s->ane_dffn_dec->init(s->m, bucket)) {
+        delete s->ane_dffn_dec;
+        s->ane_dffn_dec = nullptr;
         return false;
     }
     return true;
@@ -5410,7 +5844,7 @@ static bool ensure_ane_moe(ink_session *s, uint32_t n_bucket) {
 }
 
 static void release_prefill_scratch(ink_session *s) {
-    if (s->m->streaming || getenv("INK_ANE_TRANSIENT")) release_ane_dense(s);
+    if (s->m->streaming || tight_ane_ram(s->m)) release_ane_dense(s, /*include_dec=*/false);
     if (getenv("INK_DEBUG_DIR")) return;
     s->p_cap = 0;
     s->p_tokens = nil;
@@ -5627,10 +6061,13 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->b_qn = pbuf(m, B * 3072); s->b_rel = pbuf(m, B * 24 * 1024); s->b_o = pbuf(m, B * 3072);
     s->b_resid = pbuf(m, B * H); s->b_y = pbuf(m, B * 4 * H); s->b_router = buf(m, B * 128);
     s->b_ids = buf(m, B * 8); s->b_wts = pbuf(m, B * 8); s->b_counts = pbuf(m, 128); s->b_lists = pbuf(m, 128 * 128);
-    s->b_active = buf(m, 129); s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
+    const size_t b_act_w = std::max<size_t>(8u * FF, 2u * (size_t)m->dense_ff);
+    const size_t b_z_w = std::max<size_t>(8u * H, (size_t)m->dense_ff);
+    const size_t b_xh_cols = std::max<size_t>(3072u, (size_t)m->dense_ff);
+    s->b_active = buf(m, 129); s->b_act = pbuf(m, B * b_act_w); s->b_z = pbuf(m, B * b_z_w);
     s->b_logits = buf(m, B * INK_VOCAB); s->b_rinv = pbuf(m, B * 16);
-    s->b_xh = pbuf(m, (3u * B * 3072u) / 2u);   // 3 x 16 x 3072 halfs (288 KiB)
-    s->b_xs = pbuf(m, 3u * 96u * B);            // 3 x 96 x 16 floats (18 KiB)
+    s->b_xh = pbuf(m, (3u * B * b_xh_cols) / 2u);
+    s->b_xs = pbuf(m, 3u * (b_xh_cols / 32u) * B);
     s->lm_part = pbuf(m, B * ((INK_VOCAB + 7) / 8) * 2);
     s->argmax_tok = buf(m, B);
     // Alias decode scratch onto batched scratch (decode and batched never run concurrently).
@@ -7168,7 +7605,11 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
         static const bool no_spec_stream = getenv("INK_NO_SPEC_STREAM") != nullptr;
         const bool spec_stream = m->streaming && !profiling && !no_spec_stream &&
                                  m->gpu_slot_of && s->spec_grids && s->spec_miss && s->spec_hits;
-        const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling;
+        const char *ane_dec_env = getenv("INK_ANE_DECODE");
+        const bool ane_dec_want = m->is_dense_unrolled && !profiling && !m->streaming &&
+                                  (ane_dec_env != nullptr && strcmp(ane_dec_env, "0") != 0);
+        const bool use_ane_dec = ane_dec_want && ensure_ane_decode_dense(s, 1u);
+        const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling && !use_ane_dec;
         id<MTLCommandBuffer> cb = (use_mtl4 || spec_stream) ? nil : new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
@@ -7231,6 +7672,8 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
             gpu_total += flush_gpu;
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
+            if (s->ane_sdense_dec) s->ane_sdense_dec->wait_idle();
+            if (s->ane_dffn_dec) s->ane_dffn_dec->wait_idle();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
@@ -7372,7 +7815,37 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                         for (int k = 0; k < 3; k++) { xin[k] = s->mixed; xoff[k] = global ? (size_t)k * H : 0; }
                     }
 
-                    // projections, one dispatch
+                    // projections, one dispatch (or ANE static dense N=8 for Path A dense unrolled)
+                    bool ran_ane_qkv = false;
+                    if (use_ane_dec && s->ane_sdense_dec && !s->ane_sdense_dec->failed.load(std::memory_order_acquire)) {
+                        AneStaticDenseCtx *sd = s->ane_sdense_dec;
+                        const bool shared_x = !global && !bank;
+                        auto pack1 = [&](id<MTLBuffer> xb, size_t xoff_f, AneSurf &surf, uint32_t K) {
+                            AneQuantXP xp{1u, sd->N, K, K, surf.stride_b / 2u, 0};
+                            E.use(@"ane_pack_x_fp16_t");
+                            E.b(xb, 0, xoff_f); E.buf(surf.buf, 0, 1); E.p(xp, 2);
+                            E.disp(MTLSizeMake((sd->N + 31u) / 32u, (K + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+                        };
+                        pack1(xin[0], xoff[0], sd->x0, H);
+                        if (!shared_x) { pack1(xin[1], xoff[1], sd->x1, H); pack1(xin[2], xoff[2], sd->x2, H); }
+                        if (E.e) { [E.e endEncoding]; E.e = nil; }
+                        const uint64_t wv = ++sd->ev_val, sv = ++sd->ev_val;
+                        [cb encodeSignalEvent:sd->ev value:wv];
+                        [cb commit]; inflight_cbs.push_back(cb);
+                        bool ok = sd->enqueue_qkv(i, shared_x, wv, sv);
+                        cb = new_cb(m);
+                        if (ok) [cb encodeWaitForEvent:sd->ev value:sv];
+                        E.cb = cb; E.e = [cb computeCommandEncoder];
+                        visits_in_cb = 0; kicked_run = false;
+                        if (ok) {
+                            AneScatterP sp{8664, 1u, sd->y_qkv.stride_b / 2u, P_END, global ? 2u : 1u, 0};
+                            E.use(@"ane_scatter_y");
+                            E.buf(sd->y_qkv.buf, 0, 0); E.b(s->proj, 1); E.p(sp, 2);
+                            E.disp(MTLSizeMake((8664u + 31u) / 32u, 1, 1), MTLSizeMake(32, 8, 1));
+                            ran_ane_qkv = true;
+                        }
+                    }
+                    if (!ran_ane_qkv) {
                     if (global)
                         E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                                {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
@@ -7380,6 +7853,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     else
                         E.mvs({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                                {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, xoff, s->proj, 0);
+                    }
                     if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
                         const uint32_t xts0[3] = {0, 0, 0};
                         E.lora_attn_in(s->lora, s->lora_scale, i, global, xin, xoff, xts0, s->proj, 0, P_END, s->lora_mid, 1);
@@ -7463,6 +7937,36 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
 #endif
                     // output projection + post conv + residual (a block boundary starts a new partial sum)
                     {
+                        bool ran_ane_out = false;
+                        if (use_ane_dec && !(s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) &&
+                            s->ane_sdense_dec && !s->ane_sdense_dec->failed.load(std::memory_order_acquire)) {
+                            AneStaticDenseCtx *sd = s->ane_sdense_dec;
+                            AneQuantXP xp{1u, sd->N, 3072u, 3072u, sd->x_out.stride_b / 2u, 0};
+                            E.use(@"ane_pack_x_fp16_t");
+                            E.b(s->o, 0); E.buf(sd->x_out.buf, 0, 1); E.p(xp, 2);
+                            E.disp(MTLSizeMake((sd->N + 31u) / 32u, (3072u + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+                            if (E.e) { [E.e endEncoding]; E.e = nil; }
+                            const uint64_t wv = ++sd->ev_val, sv = ++sd->ev_val;
+                            [cb encodeSignalEvent:sd->ev value:wv];
+                            [cb commit]; inflight_cbs.push_back(cb);
+                            bool ok = sd->enqueue_out(i, wv, sv);
+                            cb = new_cb(m);
+                            if (ok) [cb encodeWaitForEvent:sd->ev value:sv];
+                            E.cb = cb; E.e = [cb computeCommandEncoder];
+                            visits_in_cb = 0; kicked_run = false;
+                            if (ok) {
+                                AneScatterP sp{H, 1u, sd->y_out.stride_b / 2u, H, 0u, 0};
+                                E.use(@"ane_scatter_y");
+                                E.buf(sd->y_out.buf, 0, 0); E.b(s->y, 1); E.p(sp, 2);
+                                E.disp(MTLSizeMake((H + 31u) / 32u, 1, 1), MTLSizeMake(32, 8, 1));
+                                Cp1Params cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, 0};
+                                E.use(@"conv_post_1");
+                                E.b(s->y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->resid, 3); E.buf(m->weights, 0, 4); E.p(cp, 5);
+                                E.grid1(H);
+                                ran_ane_out = true;
+                            }
+                        }
+                        if (!ran_ane_out) {
                         id<MTLBuffer> xo[3] = {s->o, nil, nil};
                         size_t xz[3] = {0, 0, 0};
                         if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
@@ -7476,6 +7980,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                             E.mvs({{&l.out, {0, 0}}}, xo, xz, s->resid, 0, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
                                   cs, s_a, h, s->resid);
                         }
+                        }
                     }
 
                     // FFN input: mix (+ norm), or mix + loop controller + norm
@@ -7487,6 +7992,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     }
 
                     // MoE router
+                    if (!m->is_dense_unrolled) {
                     E.use(@"mv_f32");
                     uint32_t rc[2] = {m->n_experts[i], (uint32_t)H};
                     E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); E.bytes(rc, sizeof rc, 3);
@@ -7537,12 +8043,57 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                             if (!E.prof) E.e = [cb computeCommandEncoder];
                         }
                     }
+                    }
                 }
+                const int nh = next_h();
+                if (m->is_dense_unrolled) {
+                    bool ran_ane_ffn = false;
+                    if (use_ane_dec && s->ane_dffn_dec && !s->ane_dffn_dec->failed.load(std::memory_order_acquire)) {
+                        AneDenseFFNCtx *df = s->ane_dffn_dec;
+                        AneQuantXP xp{1u, df->N, H, H, df->x.stride_b / 2u, 0};
+                        E.use(@"ane_pack_x_fp16_t");
+                        E.b(ffn_in, 0, ffn_off); E.buf(df->x.buf, 0, 1); E.p(xp, 2);
+                        E.disp(MTLSizeMake((df->N + 31u) / 32u, (H + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+                        if (E.e) { [E.e endEncoding]; E.e = nil; }
+                        const uint64_t wv = ++df->ev_val, sv = ++df->ev_val;
+                        [cb encodeSignalEvent:df->ev value:wv];
+                        [cb commit]; inflight_cbs.push_back(cb);
+                        bool ok = df->enqueue_visit(vi, wv, sv);
+                        cb = new_cb(m);
+                        if (ok) [cb encodeWaitForEvent:df->ev value:sv];
+                        E.cb = cb; E.e = [cb computeCommandEncoder];
+                        visits_in_cb = 0; kicked_run = false;
+                        if (ok) {
+                            AneScatterP sp{H, 1u, df->y.stride_b / 2u, H, 0u, 0};
+                            E.use(@"ane_scatter_y");
+                            E.buf(df->y.buf, 0, 0); E.b(s->y, 1); E.p(sp, 2);
+                            E.disp(MTLSizeMake((H + 31u) / 32u, 1, 1), MTLSizeMake(32, 8, 1));
+                            Cp1Params cp{l.ffn_post_conv.off(), sconv, 1u, 0};
+                            E.use(@"conv_post_1");
+                            E.b(s->y, 0); E.b(cs, 1, s_f); E.b(s->resid, 2); E.b(s->hb[nh], 3); E.buf(m->weights, 0, 4); E.p(cp, 5);
+                            E.grid1(H);
+                            ran_ane_ffn = true;
+                        }
+                    }
+                    if (!ran_ane_ffn) {
+                        const uint32_t dff = m->dense_ff;
+                        const int p_idx = (i >= LOOP_START && i < LOOP_END) ? m->schedule[vi].pass : 0;
+                        id<MTLBuffer> fx[3] = {ffn_in, nil, nil};
+                        size_t fxo[3] = {ffn_off, 0, 0};
+                        E.mvs({{&l.dense_gate[p_idx], {0, 0}}, {&l.dense_up[p_idx], {0, dff}}}, fx, fxo, s->act, 0);
+                        uint32_t swp[4] = {dff, 1u, 2u * dff, m->dense_ffn_softcap ? 1u : 0u};
+                        E.use(@"dense_swiglu");
+                        E.b(s->act, 0); E.b(s->b_z, 1); E.bytes(swp, sizeof swp, 2);
+                        E.disp(MTLSizeMake((dff + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                        id<MTLBuffer> dx[3] = {s->b_z, nil, nil};
+                        size_t dxo[3] = {0, 0, 0};
+                        E.mvs({{&l.dense_down[p_idx], {0, 0}}}, dx, dxo, s->y, 0, 2, &l.ffn_post_conv, sconv, cs, s_f, s->resid, s->hb[nh]);
+                    }
+                } else {
                 const bool ts_here = ts.enabled && streamed && m->gpu_slot_of != nil && vi >= ts.v_lo && vi <= ts.v_hi;
                 const bool rp_moe = m->has_repack_moe;
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
                 const bool overlap_here = do_hit_overlap && vi == start_vi && streamed && !has_gu_lora;
-                const int nh = next_h();
                 if (ts_here) {
                     const uint32_t xts1 = (uint32_t)H;
                     if (overlap_here) {
@@ -7714,6 +8265,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 E.tgs(H / 8, 128);
                 if (has_dn_lora)
                     E.lora_moe_dn_dec(s->lora, s->lora_scale, i, s->act, s->lora_mid, s->hb[nh], cs, s_f, s->router, l.router_bias, l.ffn_post_conv.off(), sconv);
+                }
                 }
                 }
                 cur = nh;
@@ -7943,7 +8495,11 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         static const bool no_spec_stream = getenv("INK_NO_SPEC_STREAM") != nullptr;
         const bool spec_stream = m->streaming && !profiling && !no_spec_stream &&
                                  m->gpu_slot_of && s->spec_grids && s->spec_miss && s->spec_hits;
-        const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling;
+        const char *ane_dec_env = getenv("INK_ANE_DECODE");
+        const bool ane_dec_want = m->is_dense_unrolled && !profiling && !m->streaming && L <= 16u &&
+                                  (ane_dec_env != nullptr && strcmp(ane_dec_env, "0") != 0);
+        const bool use_ane_dec = ane_dec_want && ensure_ane_decode_dense(s, L);
+        const bool use_mtl4 = m->has_mtl4 && !m->streaming && !profiling && !use_ane_dec;
         id<MTLCommandBuffer> cb = (use_mtl4 || spec_stream) ? nil : new_cb(m);
         Profiler prof;
         Enc E{m, nil, cb, nullptr};
@@ -8173,6 +8729,8 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             gpu_total += flush_gpu;
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
+            if (s->ane_sdense_dec) s->ane_sdense_dec->wait_idle();
+            if (s->ane_dffn_dec) s->ane_dffn_dec->wait_idle();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
@@ -8302,6 +8860,36 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     } else {
                         for (int k = 0; k < 3; k++) xin[k] = In{s->b_mixed, global ? (size_t)k * H : 0, S4};
                     }
+                    bool ran_ane_qkv = false;
+                    if (use_ane_dec && s->ane_sdense_dec && !s->ane_sdense_dec->failed.load(std::memory_order_acquire)) {
+                        AneStaticDenseCtx *sd = s->ane_sdense_dec;
+                        const bool shared_x = !global && !bank;
+                        auto packb = [&](const In &in_x, AneSurf &surf, uint32_t K) {
+                            AneQuantXP xp{L, sd->N, K, in_x.ts, surf.stride_b / 2u, 0};
+                            E.use(@"ane_pack_x_fp16_t");
+                            E.b(in_x.b, 0, in_x.off); E.buf(surf.buf, 0, 1); E.p(xp, 2);
+                            E.disp(MTLSizeMake((sd->N + 31u) / 32u, (K + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+                        };
+                        packb(xin[0], sd->x0, H);
+                        if (!shared_x) { packb(xin[1], sd->x1, H); packb(xin[2], sd->x2, H); }
+                        if (E.e) { [E.e endEncoding]; E.e = nil; }
+                        const uint64_t wv = ++sd->ev_val, sv = ++sd->ev_val;
+                        [cb encodeSignalEvent:sd->ev value:wv];
+                        [cb commit]; inflight_cbs.push_back(cb);
+                        bool ok = sd->enqueue_qkv(i, shared_x, wv, sv);
+                        cb = new_cb(m);
+                        if (ok) [cb encodeWaitForEvent:sd->ev value:sv];
+                        E.cb = cb; E.e = [cb computeCommandEncoder];
+                        visits_in_cb = 0; kicked_run = false;
+                        if (ok) {
+                            AneScatterP sp{8664, L, sd->y_qkv.stride_b / 2u, P_END, global ? 2u : 1u, 0};
+                            E.use(@"ane_scatter_y");
+                            E.buf(sd->y_qkv.buf, 0, 0); E.b(s->b_proj, 1); E.p(sp, 2);
+                            E.disp(MTLSizeMake((8664u + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
+                            ran_ane_qkv = true;
+                        }
+                    }
+                    if (!ran_ane_qkv) {
                     if (global)
                         mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                               {&l.k, {1, P_K}}, {&l.v, {2, P_V}}, {&l.k_conv_proj, {1, P_DK}}, {&l.v_conv_proj, {2, P_DV}}},
@@ -8309,6 +8897,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     else
                         mvsb({{&l.q, {0, P_Q}}, {&l.rel, {0, P_REL}}, {&l.gate, {0, P_GATE}}, {&l.sink, {0, P_SINK}},
                               {&l.k, {1, P_K}}, {&l.v, {2, P_V}}}, xin, s->b_proj, P_END, 0);
+                    }
                     if (s->lora && s->lora_scale != 0.f && s->lora->L[i].has_attn_in) {
                         id<MTLBuffer> lx[3] = {xin[0].b, xin[1].b, xin[2].b};
                         size_t loff[3] = {xin[0].off, xin[1].off, xin[2].off};
@@ -8378,6 +8967,37 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                         }
                     }
                     {
+                        bool ran_ane_out = false;
+                        if (use_ane_dec && !(s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) &&
+                            s->ane_sdense_dec && !s->ane_sdense_dec->failed.load(std::memory_order_acquire)) {
+                            AneStaticDenseCtx *sd = s->ane_sdense_dec;
+                            AneQuantXP xp{L, sd->N, 3072u, 3072u, sd->x_out.stride_b / 2u, 0};
+                            E.use(@"ane_pack_x_fp16_t");
+                            E.b(s->b_o, 0); E.buf(sd->x_out.buf, 0, 1); E.p(xp, 2);
+                            E.disp(MTLSizeMake((sd->N + 31u) / 32u, (3072u + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+                            if (E.e) { [E.e endEncoding]; E.e = nil; }
+                            const uint64_t wv = ++sd->ev_val, sv = ++sd->ev_val;
+                            [cb encodeSignalEvent:sd->ev value:wv];
+                            [cb commit]; inflight_cbs.push_back(cb);
+                            bool ok = sd->enqueue_out(i, wv, sv);
+                            cb = new_cb(m);
+                            if (ok) [cb encodeWaitForEvent:sd->ev value:sv];
+                            E.cb = cb; E.e = [cb computeCommandEncoder];
+                            visits_in_cb = 0; kicked_run = false;
+                            if (ok) {
+                                AneScatterP sp{H, L, sd->y_out.stride_b / 2u, H, 0u, 0};
+                                E.use(@"ane_scatter_y");
+                                E.buf(sd->y_out.buf, 0, 0); E.b(s->b_y, 1); E.p(sp, 2);
+                                E.disp(MTLSizeMake((H + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
+                                CpbParams cp{l.attn_post_conv.off(), sconv, write_slot >= 0 ? 0u : 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
+                                if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
+                                E.use(@"conv_post_b");
+                                E.b(s->b_y, 0); E.b(cs, 1, s_a); E.b(h, 2); E.b(s->b_resid, 3); W0(4); E.b(hs, 5, h_a); E.p(cp, 6);
+                                E.grid1(H);
+                                ran_ane_out = true;
+                            }
+                        }
+                        if (!ran_ane_out) {
                         const In xo[3] = {{s->b_o, 0, 3072}, {nil, 0, 0}, {nil, 0, 0}};
                         if (s->lora && s->lora_scale != 0.f && s->lora->L[i].d[LP_OUT].rank) {
                             mvsb({{&l.out, {0, 0}}}, xo, s->b_y, H, 0);
@@ -8391,6 +9011,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                             mvsb({{&l.out, {0, 0}}}, xo, s->b_resid, H, write_slot >= 0 ? 3 : 2, &l.attn_post_conv, sconv,
                                  cs, s_a, h, s->b_resid, hs, h_a);
                         }
+                        }
                     }
 
                     if (bank) {
@@ -8400,6 +9021,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                         mixb(blocks, s->b_resid, &l.ffn_res_query, 1, s->b_y, false, -1, {&l.ffn_norm}, RI_FFN);
                     }
 
+                    if (!m->is_dense_unrolled) {
                     E.use(@"mv_f32_b");
                     uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
                     E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
@@ -8436,7 +9058,53 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                             if (!E.prof) E.e = [cb computeCommandEncoder];
                         }
                     }
+                    }
                 }
+                const int nh = next_h();
+                if (m->is_dense_unrolled) {
+                    bool ran_ane_ffn = false;
+                    if (use_ane_dec && s->ane_dffn_dec && !s->ane_dffn_dec->failed.load(std::memory_order_acquire)) {
+                        AneDenseFFNCtx *df = s->ane_dffn_dec;
+                        AneQuantXP xp{L, df->N, H, S4, df->x.stride_b / 2u, 0};
+                        E.use(@"ane_pack_x_fp16_t");
+                        E.b(s->b_y, 0, ffn_off); E.buf(df->x.buf, 0, 1); E.p(xp, 2);
+                        E.disp(MTLSizeMake((df->N + 31u) / 32u, (H + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+                        if (E.e) { [E.e endEncoding]; E.e = nil; }
+                        const uint64_t wv = ++df->ev_val, sv = ++df->ev_val;
+                        [cb encodeSignalEvent:df->ev value:wv];
+                        [cb commit]; inflight_cbs.push_back(cb);
+                        bool ok = df->enqueue_visit(vi, wv, sv);
+                        cb = new_cb(m);
+                        if (ok) [cb encodeWaitForEvent:df->ev value:sv];
+                        E.cb = cb; E.e = [cb computeCommandEncoder];
+                        visits_in_cb = 0; kicked_run = false;
+                        if (ok) {
+                            AneScatterP sp{H, L, df->y.stride_b / 2u, H, 0u, 0};
+                            E.use(@"ane_scatter_y");
+                            E.buf(df->y.buf, 0, 0); E.b(s->b_y, 1); E.p(sp, 2);
+                            E.disp(MTLSizeMake((H + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
+                            CpbParams cp{l.ffn_post_conv.off(), sconv, 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
+                            if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
+                            E.use(@"conv_post_b");
+                            E.b(s->b_y, 0); E.b(cs, 1, s_f); E.b(s->b_resid, 2); E.b(s->b_hb[nh], 3); W0(4); E.b(hs, 5, h_f); E.p(cp, 6);
+                            E.grid1(H);
+                            ran_ane_ffn = true;
+                        }
+                    }
+                    if (!ran_ane_ffn) {
+                        const uint32_t dff = m->dense_ff;
+                        const int p_idx = (i >= LOOP_START && i < LOOP_END) ? m->schedule[vi].pass : 0;
+                        const In fx[3] = {{s->b_y, ffn_off, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                        mvsb({{&l.dense_gate[p_idx], {0, 0}}, {&l.dense_up[p_idx], {0, dff}}}, fx, s->b_act, 2u * dff, 0);
+                        uint32_t swp[4] = {dff, L, 2u * dff, m->dense_ffn_softcap ? 1u : 0u};
+                        E.use(@"dense_swiglu");
+                        E.b(s->b_act, 0); E.b(s->b_z, 1); E.bytes(swp, sizeof swp, 2);
+                        E.disp(MTLSizeMake((dff + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+                        const In dx[3] = {{s->b_z, 0, dff}, {nil, 0, 0}, {nil, 0, 0}};
+                        mvsb({{&l.dense_down[p_idx], {0, 0}}}, dx, s->b_hb[nh], H, 2, &l.ffn_post_conv, sconv,
+                             cs, s_f, s->b_resid, s->b_hb[nh], hs, h_f);
+                    }
+                } else {
                 const uint32_t maxact = std::min<uint32_t>(m->n_experts[i], m->top_k * L);
                 const bool rp_moe = m->has_repack_moe;
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
@@ -8526,13 +9194,13 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), use_pre_fwht ? 256u : k_down_b_thr(m, l.down.t->type, rp_moe));
                 if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
                     E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
-                const int nh = next_h();
                 MoecParams mc{L, is_tree ? 1u : 0u, {0}};
                 if (is_tree) memcpy(mc.anc, t_anc, sizeof t_anc);
                 E.use(@"moe_combine_b");
                 E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->b_hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->b_resid, 5);
                 W0(6); E.b(hs, 7, h_f); E.p(mc, 8);
                 E.grid1(H);
+                }
                 cur = nh;
                 if (s->dr && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->b_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L);
                 visits_in_cb++;
@@ -9004,6 +9672,8 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 gpu_total += c.GPUEndTime - c.GPUStartTime;
             }
             inflight_cbs.clear();
+            if (s->ane_sdense_dec) s->ane_sdense_dec->wait_idle();
+            if (s->ane_dffn_dec) s->ane_dffn_dec->wait_idle();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
@@ -9606,6 +10276,8 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                 gpu_total += c.GPUEndTime - c.GPUStartTime;
             }
             inflight_cbs.clear();
+            if (s->ane_sdense_dec) s->ane_sdense_dec->wait_idle();
+            if (s->ane_dffn_dec) s->ane_dffn_dec->wait_idle();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
@@ -10219,6 +10891,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if (s->ane_moe) s->ane_moe->wait_idle();
             if (s->ane_sdense) s->ane_sdense->wait_idle();
             if (s->ane_smoe) s->ane_smoe->wait_idle();
+            if (s->ane_dffn) s->ane_dffn->wait_idle();
             inflight_cbs.push_back(cb);
             double flush_gpu = 0.0;
             for (id<MTLCommandBuffer> c : inflight_cbs) {
@@ -10231,6 +10904,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             gpu_total += flush_gpu;
             s->gpu_seconds = gpu_total;
             inflight_cbs.clear();
+            if (s->ane_sdense_dec) s->ane_sdense_dec->wait_idle();
+            if (s->ane_dffn_dec) s->ane_dffn_dec->wait_idle();
             for (auto &cs_slot : m->cache) cs_slot.gpu_done = 0;
             visits_in_cb = 0;
             kicked_run = false;
@@ -10253,10 +10928,17 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         //   INK_ANE_MOE=<K> : concurrent hybrid GPU/ANE fused MoE with up to K experts/layer (INK_ANE_MOE_MIN, INK_ANE_MOE_N)
         const char *ane_static_env = getenv("INK_ANE_STATIC");
         const char *ane_env = getenv("INK_ANE");
-        const bool auto_ane_sdense = (ane_static_env == nullptr && neo_hybrid_model(m) &&
+        const char *ane_dffn_env = getenv("INK_ANE_DFFN");
+        const bool auto_ane_sdense = (ane_static_env == nullptr && (neo_hybrid_model(m) || (m->is_dense_unrolled && !m->has_neural_accel)) &&
                                       (!ane_env || !strcmp(ane_env, "all") || !strcmp(ane_env, "w8a16") || !strcmp(ane_env, "1")));
         const bool ane_sdense_env = auto_ane_sdense || (ane_static_env &&
             (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "dense")));
+        const bool auto_ane_dffn = (ane_dffn_env == nullptr && ane_static_env == nullptr &&
+                                    m->is_dense_unrolled && !m->has_neural_accel &&
+                                    (!ane_env || strcmp(ane_env, "0") != 0));
+        const bool ane_dffn_env_on = auto_ane_dffn ||
+            (ane_dffn_env && strcmp(ane_dffn_env, "0") != 0) ||
+            (ane_static_env && (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "ffn")));
         const bool ane_smoe_env = ane_static_env &&
             (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "moe"));
         const bool auto_ane_all = (!ane_smoe_env &&
@@ -10280,10 +10962,14 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         const uint32_t smoe_default_n = L > PB ? 128u : 64u;
         const uint32_t ane_smoe_n = !smoe_n_env ? smoe_default_n :
             (smoe_n_env >= 256u ? 256u : (smoe_n_env >= 128u ? 128u : 64u));
-        const bool ane_sdense_want = ane_sdense_env && !E.prof && m->has_repack_dense &&
+        const bool ane_sdense_want = ane_sdense_env && !E.prof && (m->has_repack_dense || m->is_dense_unrolled) &&
                                      L >= (uint32_t)ane_min_l && L <= ANE_WIDE &&
-                                     (!all_logits || getenv("INK_ANE_MIN_L") != nullptr);
+                                     (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || ane_static_env != nullptr);
         const bool use_ane_sdense = ane_sdense_want && ensure_ane_static_dense(s, L);
+        const bool ane_dffn_want = m->is_dense_unrolled && ane_dffn_env_on && !E.prof &&
+                                   L >= (uint32_t)ane_min_l && L <= ANE_WIDE &&
+                                   (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || ane_dffn_env != nullptr || ane_static_env != nullptr);
+        const bool use_ane_dffn = ane_dffn_want && ensure_ane_dense_ffn(s, L);
         const bool ane_want = !use_ane_sdense && use_ane_env && !E.prof && m->has_repack_dense &&
                               L >= (uint32_t)ane_min_l && L <= ane_limit &&
                               (!all_logits || getenv("INK_ANE_MIN_L") != nullptr);
@@ -10608,8 +11294,47 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 mixb(blocks, s->p_resid, &l.ffn_res_query, 1, s->p_y, false, -1, {&l.ffn_norm}, RI_FFN);
             }
 
-            // MoE: router (GEMM), routing + per-expert lists, tile plan, grouped GEMMs, weighted sum, post conv
-            {
+            // FFN: Path A Dense Unrolled SwiGLU or MoE
+            if (m->is_dense_unrolled) {
+                bool ran_ane_ffn = false;
+                if (use_ane_dffn && s->ane_dffn && !s->ane_dffn->failed.load(std::memory_order_acquire)) {
+                    AneDenseFFNCtx *df = s->ane_dffn;
+                    const In xf{s->p_y, ffn_off, S4};
+                    ane_pack_x(xf, df->x, H, df->N);
+                    if (E.e) { [E.e endEncoding]; E.e = nil; }
+                    const uint64_t wait_v = ++df->ev_val;
+                    const uint64_t sig_v = ++df->ev_val;
+                    [cb encodeSignalEvent:df->ev value:wait_v];
+                    [cb commit];
+                    inflight_cbs.push_back(cb);
+                    bool ok = df->enqueue_visit(vi, wait_v, sig_v);
+                    cb = new_cb(m);
+                    if (ok) [cb encodeWaitForEvent:df->ev value:sig_v];
+                    E.cb = cb;
+                    if (!E.prof) E.e = [cb computeCommandEncoder];
+                    visits_in_cb = 0;
+                    kicked_run = false;
+                    if (ok) {
+                        AneScatterP sp{H, L, df->y.stride_b / 2u, H, 0u, 0};
+                        E.use(@"ane_scatter_y");
+                        E.buf(df->y.buf, 0, 0); E.b(s->p_m, 1); E.p(sp, 2);
+                        E.disp(MTLSizeMake((H + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
+                        ran_ane_ffn = true;
+                    }
+                }
+                if (!ran_ane_ffn) {
+                    const uint32_t dff = m->dense_ff;
+                    const int p_idx = (i >= LOOP_START && i < LOOP_END) ? m->schedule[vi].pass : 0;
+                    const In fx[3] = {{s->p_y, ffn_off, S4}, {nil, 0, 0}, {nil, 0, 0}};
+                    gemm({{&l.dense_gate[p_idx], {0, 0}}, {&l.dense_up[p_idx], {0, dff}}}, fx, s->p_act, 2u * dff, 0);
+                    uint32_t swp[4] = {dff, L, 2u * dff, m->dense_ffn_softcap ? 1u : 0u};
+                    E.use(@"dense_swiglu");
+                    E.b(s->p_act, 0); E.b(s->p_z, 1); E.bytes(swp, sizeof swp, 2);
+                    E.disp(MTLSizeMake((dff + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+                    const In dx[3] = {{s->p_z, 0, dff}, {nil, 0, 0}, {nil, 0, 0}};
+                    gemm({{&l.dense_down[p_idx], {0, 0}}}, dx, s->p_m, H, 0);
+                }
+            } else {
                 uint32_t rp[3] = {L, S4, m->n_experts[i]};
                 E.use(@"pf_router");
                 E.w(l.router, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_router, 2); E.bytes(rp, sizeof rp, 3);

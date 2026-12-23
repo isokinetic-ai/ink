@@ -11774,6 +11774,17 @@ kernel void d2_swiglu(device const float *gu [[buffer(0)]], device float *act [[
     *(device float4 *)(act + ulong(tk) * 6912u + i4 * 4u) = (g / (1.f + exp(-g))) * u;
 }
 
+// Path A Dense Unrolled SwiGLU (optional Inkling 4/25 tanh softcaps):
+// p = {DFF, L, gu_stride, softcap_flag}, grid ((DFF+255)/256, L), 256 threads.
+kernel void dense_swiglu(device const float *gu [[buffer(0)]], device float *act [[buffer(1)]],
+                         constant uint4 &p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    if (g.x >= p.x || g.y >= p.y) return;
+    float gt = gu[ulong(g.y) * p.z + g.x];
+    float up = gu[ulong(g.y) * p.z + p.x + g.x];
+    float v = p.w ? (softcap(gt, 4.f) * sigm(gt) * softcap(up, 25.f)) : (gt * sigm(gt) * up);
+    act[ulong(g.y) * p.x + g.x] = v;
+}
+
 // Extract exact top-16 (cand_id, unary_logit) per draft row from <= 2048 shortlisted candidates:
 // Grid (1, D), 256 threads (8 SGs).
 kernel void d2_topk16_cand(device const uint *meta [[buffer(0)]], device const uint *cand_rows [[buffer(1)]],
