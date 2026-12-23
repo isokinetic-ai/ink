@@ -49,6 +49,17 @@ _FP4_E2M1_LUT = [
 # ---------------------------------------------------------------------------
 # Low-level Inkling-2-Mini math primitives (1:1 parity with omlx/patches/inkling2)
 # ---------------------------------------------------------------------------
+def host_ram_gb() -> float:
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1e6
+    except Exception:
+        pass
+    return 0.0
+
+
 def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     xf = x.float()
     return xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
@@ -195,13 +206,7 @@ class QuantizedExpertBank(nn.Module):
         dev = compute_device or weight_u32.device
 
         def _prep(t: torch.Tensor) -> torch.Tensor:
-            t = t.contiguous()
-            if pin_cpu and t.device.type == "cpu":
-                try:
-                    t = t.pin_memory()
-                except Exception:
-                    pass
-            return t
+            return t.contiguous()
 
         self.register_buffer("weight_u8", _prep(weight_u32.contiguous().view(torch.uint8)), persistent=False)
         if mode == "nvfp4":
@@ -252,19 +257,22 @@ class SafetensorShardReader:
         self.model_dir = model_dir
         idx = json.loads((model_dir / "model.safetensors.index.json").read_text())
         self.wmap: dict[str, str] = idx["weight_map"]
-        self._handles: dict[str, Any] = {}
+        self._cur_shard: str | None = None
+        self._cur_handle: Any = None
 
     def get(self, key: str) -> torch.Tensor:
         shard = self.wmap[key]
-        if shard not in self._handles:
-            self._handles[shard] = safe_open(str(self.model_dir / shard), framework="pt", device="cpu")
-        return self._handles[shard].get_tensor(key)
+        if shard != self._cur_shard:
+            self._cur_handle = safe_open(str(self.model_dir / shard), framework="pt", device="cpu")
+            self._cur_shard = shard
+        return self._cur_handle.get_tensor(key)
 
     def has(self, key: str) -> bool:
         return key in self.wmap
 
     def close(self):
-        self._handles.clear()
+        self._cur_handle = None
+        self._cur_shard = None
 
 
 @dataclass
@@ -617,12 +625,12 @@ def ste_w4_pc(w: torch.Tensor) -> torch.Tensor:
 # Unrolled-Core Dense Inkling Student (FF=4608, 48 Unique Dense SwiGLU FFNs)
 # ---------------------------------------------------------------------------
 class DenseSwiGLUFFN(nn.Module):
-    def __init__(self, hidden: int, ff_width: int, use_softcap: bool = True):
+    def __init__(self, hidden: int, ff_width: int, use_softcap: bool = True, device: torch.device | None = None):
         super().__init__()
-        # FP32 master weights prevent BF16 ULP update-stalling at lr ~ 1e-4..2e-4 (~6.1 GB total).
-        self.w_gate = nn.Parameter(torch.empty((ff_width, hidden), dtype=torch.float32))
-        self.w_up = nn.Parameter(torch.empty((ff_width, hidden), dtype=torch.float32))
-        self.w_down = nn.Parameter(torch.empty((hidden, ff_width), dtype=torch.float32))
+        # Allocate directly on GPU (saves 6.2 GB host RAM peak!)
+        self.w_gate = nn.Parameter(torch.empty((ff_width, hidden), dtype=torch.float32, device=device))
+        self.w_up = nn.Parameter(torch.empty((ff_width, hidden), dtype=torch.float32, device=device))
+        self.w_down = nn.Parameter(torch.empty((hidden, ff_width), dtype=torch.float32, device=device))
         self.use_softcap = use_softcap
         self.qat_w4 = False
 
@@ -641,10 +649,10 @@ class DenseSwiGLUFFN(nn.Module):
 
 
 class DenseLoRAAdapter(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int, r: int = 32):
+    def __init__(self, in_dim: int, out_dim: int, r: int = 32, device: torch.device | None = None):
         super().__init__()
-        self.lora_a = nn.Parameter(torch.randn((r, in_dim), dtype=torch.float32) * (1.0 / math.sqrt(in_dim)))
-        self.lora_b = nn.Parameter(torch.zeros((out_dim, r), dtype=torch.float32))
+        self.lora_a = nn.Parameter(torch.randn((r, in_dim), dtype=torch.float32, device=device) * (1.0 / math.sqrt(in_dim)))
+        self.lora_b = nn.Parameter(torch.zeros((out_dim, r), dtype=torch.float32, device=device))
 
     def forward(self, x: torch.Tensor, base_w: torch.Tensor) -> torch.Tensor:
         xb = x.to(torch.bfloat16)
@@ -679,6 +687,7 @@ class Inkling2DenseStudent(nn.Module):
         dr = self.cfg.num_attention_heads * self.cfg.d_rel
         h = self.cfg.hidden_size
 
+        dev = base.embed_w.device
         for i in range(self.cfg.num_hidden_layers):
             ly_b = base.layers[i]
             ly = nn.Module()
@@ -698,24 +707,24 @@ class Inkling2DenseStudent(nn.Module):
                 ly.attn_norm = nn.Module()
                 ly.attn_norm.weight = nn.Parameter(ly_b.attn_norm_w.clone())
                 if lora_rank > 0:
-                    ly.attn.in_proj = DenseLoRAAdapter(h, dq + 2 * dkv + dr + dq + self.cfg.num_attention_heads, lora_rank)
+                    ly.attn.in_proj = DenseLoRAAdapter(h, dq + 2 * dkv + dr + dq + self.cfg.num_attention_heads, lora_rank, device=dev)
             else:
                 for n in ("q", "k", "v"):
                     nm = nn.Module()
                     nm.weight = nn.Parameter(getattr(ly_b, f"{n}_input_norm_w").clone())
                     setattr(ly, f"{n}_input_norm", nm)
                 if lora_rank > 0:
-                    ly.attn.q_proj = DenseLoRAAdapter(h, dq + dr + dq + self.cfg.num_attention_heads, lora_rank)
-                    ly.attn.k_proj = DenseLoRAAdapter(h, dkv + self.cfg.num_key_value_heads * self.cfg.sconv_kernel_size, lora_rank)
-                    ly.attn.v_proj = DenseLoRAAdapter(h, dkv + self.cfg.num_key_value_heads * self.cfg.sconv_kernel_size, lora_rank)
+                    ly.attn.q_proj = DenseLoRAAdapter(h, dq + dr + dq + self.cfg.num_attention_heads, lora_rank, device=dev)
+                    ly.attn.k_proj = DenseLoRAAdapter(h, dkv + self.cfg.num_key_value_heads * self.cfg.sconv_kernel_size, lora_rank, device=dev)
+                    ly.attn.v_proj = DenseLoRAAdapter(h, dkv + self.cfg.num_key_value_heads * self.cfg.sconv_kernel_size, lora_rank, device=dev)
             if lora_rank > 0:
-                ly.attn.o_proj = DenseLoRAAdapter(dq, h, lora_rank)
+                ly.attn.o_proj = DenseLoRAAdapter(dq, h, lora_rank, device=dev)
             ly.mlp_norm = nn.Module()
             ly.mlp_norm.weight = nn.Parameter(ly_b.mlp_norm_w.clone())
 
             n_visits_i = sum(1 for l_id, _ in self.sched if l_id == i)
             ly.mlp = nn.Module()
-            ly.mlp.ffns = nn.ModuleList([DenseSwiGLUFFN(h, ff_width, use_softcap) for _ in range(n_visits_i)])
+            ly.mlp.ffns = nn.ModuleList([DenseSwiGLUFFN(h, ff_width, use_softcap, device=dev) for _ in range(n_visits_i)])
             self.model.layers.append(ly)
 
     def set_qat_w4(self, enabled: bool) -> None:
@@ -749,11 +758,12 @@ class Inkling2DenseStudent(nn.Module):
         for k, p in self.named_parameters():
             if not p.requires_grad:
                 continue
-            t = p.detach().cpu()
-            out[k] = t.to(torch.bfloat16) if ".ffns." in k else t.float()
+            out[k] = (p.detach().to(torch.bfloat16) if ".ffns." in k else p.detach().float()).cpu()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp.safetensors")
         save_safetensors(out, str(tmp))
+        del out
+        gc.collect()
         tmp.replace(path)
         path.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
@@ -960,11 +970,13 @@ def compute_ridge_init_on_gpu(
     student: Inkling2DenseStudent,
     reap_stats_path: pathlib.Path,
     seq_iter: Iterator[list[int]],
-    n_calib_seqs: int = 128,
+    n_calib_seqs: int = 64,
+    calib_batch: int = 8,
     ridge_rel: float = 1e-2,
 ) -> None:
-    """Fast GPU Stage-0 init: top-K REAP experts for w_gate/w_up + closed-form Ridge regression for w_down."""
-    print(f"[ridge] Computing Stage-0 Ridge init on GPU ({n_calib_seqs} seqs)...", flush=True)
+    """Fast batched GPU Stage-0 init: top-K REAP experts for w_gate/w_up + closed-form Ridge regression for w_down."""
+    t_r0 = time.monotonic()
+    print(f"[ridge] Computing Stage-0 Ridge init on GPU ({n_calib_seqs} seqs, B={calib_batch}) | RAM={host_ram_gb():.1f}GB...", flush=True)
     reap = np.load(str(reap_stats_path))
     I_visit = reap["I_reap_visit"]  # [48, 128]
     cfg = teacher.cfg
@@ -987,16 +999,14 @@ def compute_ridge_init_on_gpu(
         ffn = student.model.layers[li].mlp.ffns[p]
         ffn.w_gate.data.copy_(wg)
         ffn.w_up.data.copy_(wu)
-        # Initialize w_down with scaled teacher experts as fallback before Ridge solve
         w2, s2 = teacher.w2_banks[li].dequant_subset(e_t)
         if s2 is not None:
             w2 = (w2.float() * s2[:, None, None]).to(torch.bfloat16)
         ffn.w_down.data.copy_(w2.permute(1, 0, 2).reshape(cfg.hidden_size, student.ff_width) * (1.0 / k_exp))
 
-    # 2. Stream calibration sequences through teacher & solve G * W2^T = C per visit
+    # 2. Stream batched calibration sequences through teacher & solve G * W2^T = C per visit
     G = [torch.zeros((student.ff_width, student.ff_width), dtype=torch.float32, device="cpu") for _ in range(len(sched))]
     C = [torch.zeros((student.ff_width, cfg.hidden_size), dtype=torch.float32, device="cpu") for _ in range(len(sched))]
-    # Hook into teacher forward by capturing per-visit mlp input & output
     sconv_sc = 1.0 / math.sqrt(cfg.sconv_kernel_size + 1)
     dconv_sc = 1.0 / math.sqrt(2 * cfg.sconv_kernel_size + 1)
     attn_sc = cfg.head_dim**-0.5
@@ -1007,9 +1017,11 @@ def compute_ridge_init_on_gpu(
     slide_splits = (dq, dkv, dkv, dr, dq, cfg.num_attention_heads)
     glob_splits = (dq, dr, dq, cfg.num_attention_heads)
 
-    for si in range(n_calib_seqs):
-        toks = next(seq_iter)
-        inp = torch.tensor(toks[:-1], dtype=torch.long, device=dev).unsqueeze(0)
+    done = 0
+    while done < n_calib_seqs:
+        cur_b = min(calib_batch, n_calib_seqs - done)
+        batch_toks = [next(seq_iter)[:-1] for _ in range(cur_b)]
+        inp = torch.tensor(batch_toks, dtype=torch.long, device=dev)
         h = rms_norm_w(F.embedding(inp, teacher.base.embed_w), teacher.base.embed_norm_w, cfg.rms_norm_eps).to(torch.bfloat16)
         blocks, prelude, bank = [], None, None
         vc = [0] * cfg.num_hidden_layers
@@ -1071,11 +1083,12 @@ def compute_ridge_init_on_gpu(
                 F.linear(mlp_in, ffn.w_up.to(torch.bfloat16)),
             ).reshape(-1, student.ff_width).float()
             mt = m.reshape(-1, cfg.hidden_size).float()
-            G[visit] += (act.t() @ act).cpu()
-            C[visit] += (act.t() @ mt).cpu()
+            G[visit].add_((act.t() @ act).cpu())
+            C[visit].add_((act.t() @ mt).cpu())
+            del act, mt
             h = (residual + static_conv(m, ly.mlp_conv, sconv_sc).float()).to(torch.bfloat16)
-        if (si + 1) % 32 == 0:
-            print(f"[ridge] accumulated {si + 1}/{n_calib_seqs} seqs", flush=True)
+        done += cur_b
+        print(f"[ridge] accumulated {done}/{n_calib_seqs} seqs ({time.monotonic()-t_r0:.1f}s) | RAM={host_ram_gb():.1f}GB", flush=True)
 
     vc = [0] * cfg.num_hidden_layers
     for visit, (idx, _) in enumerate(sched):
@@ -1087,7 +1100,10 @@ def compute_ridge_init_on_gpu(
         Gv.diagonal().add_(max(lam, 1e-4))
         w2_t = torch.linalg.solve(Gv, Cv)  # [FF, H]
         student.model.layers[idx].mlp.ffns[p].w_down.data.copy_(w2_t.t().to(torch.bfloat16))
-    print("[ridge] Stage-0 Ridge init complete!", flush=True)
+        del Gv, Cv, w2_t
+    del G, C
+    gc.collect()
+    print(f"[ridge] Stage-0 Ridge init complete in {time.monotonic()-t_r0:.1f}s! | RAM={host_ram_gb():.1f}GB", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1184,7 +1200,7 @@ def build_streaming_token_mixer(tokenizer, seq_len: int = 512, seed: int = 42) -
     for name, weight, loader, extractor in sources_spec:
         try:
             ds = loader()
-            it = iter(ds.shuffle(seed=seed, buffer_size=128))
+            it = iter(ds.shuffle(seed=seed, buffer_size=16))
             active.append([name, weight, it, extractor])
             print(f"[data] Connected streaming source: {name} (w={weight:.2f})", flush=True)
         except Exception as e:
@@ -1196,7 +1212,7 @@ def build_streaming_token_mixer(tokenizer, seq_len: int = 512, seed: int = 42) -
     rng = random.Random(seed)
     buf: list[int] = []
     need = seq_len + 1
-    q: queue.Queue = queue.Queue(maxsize=64)
+    q: queue.Queue = queue.Queue(maxsize=16)
 
     def _producer():
         nonlocal buf
@@ -1289,20 +1305,20 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
-    print("[script] colab_distill_dense_inkling v3 (lut256 + prefetch + 40GB outer-offload)", flush=True)
+    print("[script] colab_distill_dense_inkling v4 (low-RAM + batched-ridge + lut256 + 40GB-offload)", flush=True)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[env] device={device} | torch={torch.__version__}", flush=True)
+    print(f"[env] device={device} | torch={torch.__version__} | RAM={host_ram_gb():.1f}GB", flush=True)
     offload_outer = False
     if device.type == "cuda":
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
         print(f"[env] GPU={torch.cuda.get_device_name(0)} | VRAM={vram_gb:.1f} GB", flush=True)
-        # On 40 GB GPUs (A100-40GB): keep 12 core layers (36/48 visits) in VRAM and pin 12 outer layers in CPU RAM (-6.65 GB VRAM!),
-        # allowing full B=8 (faster MoE GEMMs!) with ~10 GB free headroom!
+        # On 40 GB GPUs (A100-40GB): keep 12 core layers (36/48 visits) in VRAM and 12 outer layers in regular CPU RAM (-6.65 GB VRAM!),
+        # allowing full B=8 (faster MoE GEMMs!) with ~10 GB free VRAM and <16 GB host RAM!
         if vram_gb < 50.0:
             offload_outer = True
-            print(f"[env] 40GB GPU detected -> offloading 12 outer teacher layers to pinned CPU (-6.65 GB VRAM), keeping B={args.batch_size}, expert_chunk={args.expert_chunk}", flush=True)
+            print(f"[env] 40GB GPU detected -> offloading 12 outer teacher layers to CPU (-6.65 GB VRAM), keeping B={args.batch_size}, expert_chunk={args.expert_chunk}", flush=True)
 
     # 1. Download teacher weights (text shards + tokenizer only; skips vision/mtp if desired)
     if not (args.teacher_dir / "model.safetensors.index.json").exists():
@@ -1326,7 +1342,7 @@ def main() -> int:
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-        print(f"[load] Teacher loaded in {time.monotonic() - t0:.1f}s | VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB", flush=True)
+        print(f"[load] Teacher loaded in {time.monotonic() - t0:.1f}s | VRAM={torch.cuda.memory_allocated()/1e9:.2f}GB | RAM={host_ram_gb():.1f}GB", flush=True)
 
     val_seqs = val_domains = val_teacher = None
     if args.val_yardstick and args.val_yardstick.exists() and args.val_teacher and args.val_teacher.exists():
@@ -1342,13 +1358,17 @@ def main() -> int:
         print("[VERIFY TEACHER] PASS! PyTorch CUDA teacher matches MLX teacher!", flush=True)
         return 0
 
-    # 2. Build student sharing teacher's frozen base weights
-    student = Inkling2DenseStudent(base, ff_width=args.ff_width, lora_rank=args.lora_rank, loop_passes=args.loop_passes).to(device)
+    # 2. Build student directly on GPU (0 GB CPU RAM!) sharing teacher's frozen base weights
+    student = Inkling2DenseStudent(base, ff_width=args.ff_width, lora_rank=args.lora_rank, loop_passes=args.loop_passes)
     args.work_dir.mkdir(parents=True, exist_ok=True)
     latest_ckpt = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_latest.safetensors"
     best_ckpt = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_best.safetensors"
     ridge_cache = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_ridge_init.safetensors"
+    alt_ridge = args.work_dir / f"ridge_init_ff{args.ff_width}_sc.safetensors"
     state_json = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_state.json"
+
+    # Open ONE shared streaming mixer (reused for Ridge init + training to avoid duplicate PyArrow buffers!)
+    stream: Iterator[list[int]] | None = None
 
     start_step = 0
     best_kl = 1e9
@@ -1364,12 +1384,15 @@ def main() -> int:
     elif args.ridge_init and args.ridge_init.exists():
         student.load_ridge_init(args.ridge_init)
         print(f"[init] Loaded cached Stage-0 Ridge init from {args.ridge_init}", flush=True)
+    elif alt_ridge.exists():
+        student.load_ridge_init(alt_ridge)
+        print(f"[init] Loaded uploaded Stage-0 Ridge init from {alt_ridge}", flush=True)
     elif ridge_cache.exists():
         student.load_mlx_compatible_ckpt(ridge_cache)
         print(f"[init] Loaded cached Stage-0 Ridge init from {ridge_cache}", flush=True)
     elif args.reap_stats and args.reap_stats.exists():
-        calib_iter = build_streaming_token_mixer(tokenizer, seq_len=args.seq_len, seed=args.seed + 777)
-        compute_ridge_init_on_gpu(teacher, student, args.reap_stats, calib_iter, n_calib_seqs=128)
+        stream = build_streaming_token_mixer(tokenizer, seq_len=args.seq_len, seed=args.seed + start_step)
+        compute_ridge_init_on_gpu(teacher, student, args.reap_stats, stream, n_calib_seqs=64, calib_batch=args.batch_size)
         student.save_mlx_compatible_ckpt(ridge_cache, {"stage": "ridge_init"})
         print(f"[init] Cached Stage-0 Ridge init -> {ridge_cache}", flush=True)
         if device.type == "cuda":
@@ -1412,9 +1435,10 @@ def main() -> int:
             torch.cuda.empty_cache()
 
     tap_visits = list(range(args.hidden_stride, len(student.sched), args.hidden_stride)) + [len(student.sched)] if args.hidden_weight > 0 else []
-    stream = build_streaming_token_mixer(tokenizer, seq_len=args.seq_len, seed=args.seed + start_step)
+    if stream is None:
+        stream = build_streaming_token_mixer(tokenizer, seq_len=args.seq_len, seed=args.seed + start_step)
     # Pre-warm streaming prefetch queue before starting the throughput timer
-    print("[data] Pre-warming streaming prefetch buffer...", flush=True)
+    print(f"[data] Pre-warming streaming prefetch buffer... | RAM={host_ram_gb():.1f}GB", flush=True)
     first_seq = next(stream)
     def _stream_with_first():
         yield first_seq
@@ -1513,7 +1537,7 @@ def main() -> int:
             print(
                 f"  step {step + 1:5d}/{total_steps} | tok={(step + 1) * toks_per_step / 1e6:6.2f}M | "
                 f"kl={step_kl:.4f} | h_mse={step_hl:.4f} (w={hw:.2f}) | gn={gnorm:.2f} | "
-                f"lr={optimizer.param_groups[0]['lr']:.2e} | {win_tps:,.0f} tok/s | peak={vram:.1f}GB | {elapsed/60:.1f}m{prof_str}",
+                f"lr={optimizer.param_groups[0]['lr']:.2e} | {win_tps:,.0f} tok/s | peak={vram:.1f}GB | RAM={host_ram_gb():.1f}GB | {elapsed/60:.1f}m{prof_str}",
                 flush=True,
             )
 
