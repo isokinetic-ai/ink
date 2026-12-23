@@ -182,39 +182,67 @@ def dequant_mlx_affine8(w_u32: torch.Tensor, scales: torch.Tensor, biases: torch
 
 
 class QuantizedExpertBank(nn.Module):
-    """Holds one layer's 128 routed experts in compact NVFP4 (L00..L19) or Affine-4 (L20..L23) in VRAM."""
+    """Holds one layer's 128 routed experts in compact NVFP4 (L00..L19) or Affine-4 (L20..L23).
+
+    Supports storing quantized weights on GPU VRAM or pinned CPU RAM (streaming small chunks on demand).
+    """
 
     def __init__(self, mode: str, weight_u32: torch.Tensor, scales: torch.Tensor,
-                 biases: torch.Tensor | None = None, global_scale: torch.Tensor | None = None):
+                 biases: torch.Tensor | None = None, global_scale: torch.Tensor | None = None,
+                 compute_device: torch.device | None = None, pin_cpu: bool = False):
         super().__init__()
         self.mode = mode  # "nvfp4" or "affine4"
-        self.register_buffer("weight_u8", weight_u32.contiguous().view(torch.uint8), persistent=False)
+        dev = compute_device or weight_u32.device
+
+        def _prep(t: torch.Tensor) -> torch.Tensor:
+            t = t.contiguous()
+            if pin_cpu and t.device.type == "cpu":
+                try:
+                    t = t.pin_memory()
+                except Exception:
+                    pass
+            return t
+
+        self.register_buffer("weight_u8", _prep(weight_u32.contiguous().view(torch.uint8)), persistent=False)
         if mode == "nvfp4":
-            self.register_buffer("scales_u8", scales.contiguous(), persistent=False)
-            self.register_buffer("post_scale", (global_scale.float() / _NVFP4_DENOM).contiguous(), persistent=False)
+            self.register_buffer("scales_u8", _prep(scales), persistent=False)
+            self.register_buffer("post_scale", _prep(global_scale.float() / _NVFP4_DENOM), persistent=False)
             lut_pairs = [[_FP4_E2M1_LUT[b & 0x0F], _FP4_E2M1_LUT[b >> 4]] for b in range(256)]
         else:
-            self.register_buffer("scales_bf16", scales.to(torch.bfloat16).contiguous(), persistent=False)
-            self.register_buffer("biases_bf16", biases.to(torch.bfloat16).contiguous(), persistent=False)
+            self.register_buffer("scales_bf16", _prep(scales.to(torch.bfloat16)), persistent=False)
+            self.register_buffer("biases_bf16", _prep(biases.to(torch.bfloat16)), persistent=False)
             lut_pairs = [[float(b & 0x0F), float(b >> 4)] for b in range(256)]
-        # 1 KB L1-resident byte->(lo,hi) BF16 LUT: unpacks 2 nibbles in 1 kernel with zero int64 temporaries!
-        self.register_buffer("lut256", torch.tensor(lut_pairs, dtype=torch.bfloat16, device=weight_u32.device), persistent=False)
+        # 1 KB L1-resident byte->(lo,hi) BF16 LUT on compute_device: unpacks 2 nibbles in 1 kernel with zero int64 temporaries!
+        self.register_buffer("lut256", torch.tensor(lut_pairs, dtype=torch.bfloat16, device=dev), persistent=False)
 
     @torch.no_grad()
     def dequant_subset(self, e_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Dequantize selected experts [K] -> ([K, O, I] bf16, optional [K] fp32 post_scale)."""
-        wu = self.weight_u8[e_ids]  # [K, O, I/2] uint8
+        """Dequantize selected experts [K] -> ([K, O, I] bf16 on compute_device, optional [K] fp32 post_scale)."""
+        dev = self.lut256.device
+        idx = e_ids if e_ids.device == self.weight_u8.device else e_ids.to(self.weight_u8.device)
+        wu = self.weight_u8[idx]  # [K, O, I/2] uint8
+        if wu.device != dev:
+            wu = wu.to(dev, non_blocking=True)
         k, o, half_i = wu.shape
         vals = F.embedding(wu.to(torch.int32), self.lut256)  # [K, O, I/2, 2] bf16
         if self.mode == "nvfp4":
             vals = vals.reshape(k, o, -1, 16)
-            sc = self.scales_u8[e_ids].view(torch.float8_e4m3fn).to(torch.bfloat16)
+            sc = self.scales_u8[idx]
+            if sc.device != dev:
+                sc = sc.to(dev, non_blocking=True)
+            sc = sc.view(torch.float8_e4m3fn).to(torch.bfloat16)
             w = (vals * sc.unsqueeze(-1)).reshape(k, o, half_i * 2)
-            return w, self.post_scale[e_ids]
+            ps = self.post_scale[idx]
+            if ps.device != dev:
+                ps = ps.to(dev, non_blocking=True)
+            return w, ps
         else:
             vals = vals.reshape(k, o, -1, 64)
-            sc = self.scales_bf16[e_ids]
-            bi = self.biases_bf16[e_ids]
+            sc = self.scales_bf16[idx]
+            bi = self.biases_bf16[idx]
+            if sc.device != dev:
+                sc = sc.to(dev, non_blocking=True)
+                bi = bi.to(dev, non_blocking=True)
             w = (vals * sc.unsqueeze(-1) + bi.unsqueeze(-1)).reshape(k, o, half_i * 2)
             return w, None
 
@@ -342,7 +370,8 @@ class SharedInklingBase(nn.Module):
 # Unpruned 128-Expert Teacher (Online Forward on GPU, ~13.5 GB Experts)
 # ---------------------------------------------------------------------------
 class Inkling2Teacher(nn.Module):
-    def __init__(self, base: SharedInklingBase, reader: SafetensorShardReader, device: torch.device, expert_chunk: int = 8):
+    def __init__(self, base: SharedInklingBase, reader: SafetensorShardReader, device: torch.device,
+                 expert_chunk: int = 8, offload_outer: bool = False):
         super().__init__()
         self.base = base
         self.cfg = base.cfg
@@ -356,32 +385,43 @@ class Inkling2Teacher(nn.Module):
             pre = f"model.layers.{i}.mlp."
             self.router_w.append(nn.Parameter(reader.get(pre + "router_weight").float().to(device), requires_grad=False))
             self.router_b.append(nn.Parameter(reader.get(pre + "router_bias").float().to(device), requires_grad=False))
+            is_core = (self.cfg.core_start <= i < self.cfg.core_end)
+            bdev = device if (is_core or not offload_outer) else torch.device("cpu")
+            pin = (bdev.type == "cpu" and device.type == "cuda")
             is_nvfp4 = reader.has(pre + "experts.w13.global_scale")
             if is_nvfp4:
                 self.w13_banks.append(QuantizedExpertBank(
                     "nvfp4",
-                    reader.get(pre + "experts.w13.weight").to(device),
-                    reader.get(pre + "experts.w13.scales").to(device),
-                    global_scale=reader.get(pre + "experts.w13.global_scale").to(device),
+                    reader.get(pre + "experts.w13.weight").to(bdev),
+                    reader.get(pre + "experts.w13.scales").to(bdev),
+                    global_scale=reader.get(pre + "experts.w13.global_scale").to(bdev),
+                    compute_device=device,
+                    pin_cpu=pin,
                 ))
                 self.w2_banks.append(QuantizedExpertBank(
                     "nvfp4",
-                    reader.get(pre + "experts.w2.weight").to(device),
-                    reader.get(pre + "experts.w2.scales").to(device),
-                    global_scale=reader.get(pre + "experts.w2.global_scale").to(device),
+                    reader.get(pre + "experts.w2.weight").to(bdev),
+                    reader.get(pre + "experts.w2.scales").to(bdev),
+                    global_scale=reader.get(pre + "experts.w2.global_scale").to(bdev),
+                    compute_device=device,
+                    pin_cpu=pin,
                 ))
             else:
                 self.w13_banks.append(QuantizedExpertBank(
                     "affine4",
-                    reader.get(pre + "experts.w13.weight").to(device),
-                    reader.get(pre + "experts.w13.scales").to(device),
-                    biases=reader.get(pre + "experts.w13.biases").to(device),
+                    reader.get(pre + "experts.w13.weight").to(bdev),
+                    reader.get(pre + "experts.w13.scales").to(bdev),
+                    biases=reader.get(pre + "experts.w13.biases").to(bdev),
+                    compute_device=device,
+                    pin_cpu=pin,
                 ))
                 self.w2_banks.append(QuantizedExpertBank(
                     "affine4",
-                    reader.get(pre + "experts.w2.weight").to(device),
-                    reader.get(pre + "experts.w2.scales").to(device),
-                    biases=reader.get(pre + "experts.w2.biases").to(device),
+                    reader.get(pre + "experts.w2.weight").to(bdev),
+                    reader.get(pre + "experts.w2.scales").to(bdev),
+                    biases=reader.get(pre + "experts.w2.biases").to(bdev),
+                    compute_device=device,
+                    pin_cpu=pin,
                 ))
 
     @torch.no_grad()
@@ -1249,19 +1289,20 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
+    print("[script] colab_distill_dense_inkling v3 (lut256 + prefetch + 40GB outer-offload)", flush=True)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[env] device={device} | torch={torch.__version__}", flush=True)
+    offload_outer = False
     if device.type == "cuda":
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
         print(f"[env] GPU={torch.cuda.get_device_name(0)} | VRAM={vram_gb:.1f} GB", flush=True)
-        # Auto-adapt microbatch size for 40 GB A100 while preserving exact effective tokens/step!
-        if vram_gb < 50.0 and args.batch_size > 4:
-            while args.batch_size > 4 and (args.batch_size % 2 == 0):
-                args.batch_size //= 2
-                args.grad_accum *= 2
-            print(f"[env] 40GB GPU detected -> auto-adjusted batch_size={args.batch_size}, grad_accum={args.grad_accum}, expert_chunk={args.expert_chunk}", flush=True)
+        # On 40 GB GPUs (A100-40GB): keep 12 core layers (36/48 visits) in VRAM and pin 12 outer layers in CPU RAM (-6.65 GB VRAM!),
+        # allowing full B=8 (faster MoE GEMMs!) with ~10 GB free headroom!
+        if vram_gb < 50.0:
+            offload_outer = True
+            print(f"[env] 40GB GPU detected -> offloading 12 outer teacher layers to pinned CPU (-6.65 GB VRAM), keeping B={args.batch_size}, expert_chunk={args.expert_chunk}", flush=True)
 
     # 1. Download teacher weights (text shards + tokenizer only; skips vision/mtp if desired)
     if not (args.teacher_dir / "model.safetensors.index.json").exists():
@@ -1280,7 +1321,7 @@ def main() -> int:
     cfg = InklingCfg()
     reader = SafetensorShardReader(args.teacher_dir)
     base = SharedInklingBase(cfg, reader, device)
-    teacher = Inkling2Teacher(base, reader, device, expert_chunk=args.expert_chunk)
+    teacher = Inkling2Teacher(base, reader, device, expert_chunk=args.expert_chunk, offload_outer=offload_outer)
     reader.close()
     gc.collect()
     if device.type == "cuda":
