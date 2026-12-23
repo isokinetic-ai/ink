@@ -190,7 +190,7 @@ class QuantizedExpertBank(nn.Module):
         if mode == "nvfp4":
             self.register_buffer("scales_u8", scales.contiguous(), persistent=False)
             self.register_buffer("post_scale", (global_scale.float() / _NVFP4_DENOM).contiguous(), persistent=False)
-            self.register_buffer("fp4_lut", torch.tensor(_FP4_E2M1_LUT, dtype=torch.bfloat16), persistent=False)
+            self.register_buffer("fp4_lut", torch.tensor(_FP4_E2M1_LUT, dtype=torch.bfloat16, device=weight_u32.device), persistent=False)
         else:
             self.register_buffer("scales_bf16", scales.to(torch.bfloat16).contiguous(), persistent=False)
             self.register_buffer("biases_bf16", biases.to(torch.bfloat16).contiguous(), persistent=False)
