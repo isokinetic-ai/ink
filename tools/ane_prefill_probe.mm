@@ -1053,10 +1053,10 @@ static void run_suite_ablate(uint32_t N, int iters) {
     const AneApi &a = get_ane_api();
     std::string sN = std::to_string(N), sN1 = std::to_string(N + 1);
     auto run_1l = [&](const char *nm, bool add_rel_shift, bool add_dconv, bool add_clip, bool add_kvout, bool add_ctrl) {
-        AneSurf x, y, kv;
+        AneSurf x, y, kv_s;
         x.create(a.cSurf, 2304, N, false);
         y.create(a.cSurf, 2304, N, false);
-        if (add_kvout) kv.create(a.cSurf, 2048, N, false);
+        if (add_kvout) kv_s.create(a.cSurf, 2048, N, false);
         BlobWriter bf; uint64_t wb = 0;
         std::vector<_Float16> mask((size_t)N * N);
         for (uint32_t i = 0; i < N; i++)
@@ -1192,8 +1192,8 @@ static void run_suite_ablate(uint32_t N, int iters) {
         if (add_kvout) {
             mil += "        tensor<fp16, [1, 2048, 1, " + sN + "]> kvc = concat(axis = int32(1), interleave = bool(false), values = (" + kv + ", " + vv + "));\n"
                    "        tensor<fp16, [1, 1, 2048, " + sN + "]> kvr = reshape(shape = tensor<int32, [4]>([1, 1, 2048, " + sN + "]), x = kvc);\n"
-                   "        " + kv.buf_type() + " kvo = tensor_to_tensor_buffer<ios17>(input = kvr, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + kv.strides_str() + "));\n";
-            outs.push_back({"kvo", &kv});
+                   "        " + kv_s.buf_type() + " kvo = tensor_to_tensor_buffer<ios17>(input = kvr, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + kv_s.strides_str() + "));\n";
+            outs.push_back({"kvo", &kv_s});
             rets += ", kvo";
         }
         mil += "    } -> (" + rets + ");\n}\n";
