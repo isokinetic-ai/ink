@@ -888,16 +888,20 @@ static bool load_layout(ink_model *m, char *err, size_t errlen) {
     return true;
 }
 
+static bool neo_hybrid_model(const ink_model *m);
+
 // Prefill GEMM mode (docs/INKLING.md, "Prefill"):
 //   0 = f32   (exact FP32 simdgroup_float8x8 + pf_attn2_f32; default on M1-M4 where matmul2d lowers to shader ALUs)
 //   1 = exact (hi/lo-split half matmul2d + pf_attn2; default on Apple10/M5+ with dedicated GPU Neural Accelerators)
-//   2 = fast  (plain half matmul2d + 64x64 pf_attn2_fast; small drift)
+//   2 = fast  (plain half matmul2d + 64x64 pf_attn2_fast; default on A18 Pro Neo hybrid)
 static int pf_mode(const ink_model *m) {
     const char *v = getenv("INK_PF");
     if (v && !strcmp(v, "fast")) return 2;
     if (v && !strcmp(v, "exact")) return 1;
     if (v && !strcmp(v, "f32")) return 0;
-    return (m && m->has_neural_accel) ? 1 : 0;
+    if (m && m->has_neural_accel) return 1;
+    if (m && neo_hybrid_model(m)) return 2;
+    return 0;
 }
 static NSString *pf_gemm(const ink_model *m, NSString *name) {
     int mode = pf_mode(m);
@@ -10248,12 +10252,14 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         //   INK_ANE=all     : W8A16 dense + concurrent hybrid GPU/ANE fused MoE (default K=36 heaviest experts)
         //   INK_ANE_MOE=<K> : concurrent hybrid GPU/ANE fused MoE with up to K experts/layer (INK_ANE_MOE_MIN, INK_ANE_MOE_N)
         const char *ane_static_env = getenv("INK_ANE_STATIC");
-        const bool ane_sdense_env = ane_static_env &&
-            (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "dense"));
+        const char *ane_env = getenv("INK_ANE");
+        const bool auto_ane_sdense = (ane_static_env == nullptr && neo_hybrid_model(m) &&
+                                      (!ane_env || !strcmp(ane_env, "all") || !strcmp(ane_env, "w8a16") || !strcmp(ane_env, "1")));
+        const bool ane_sdense_env = auto_ane_sdense || (ane_static_env &&
+            (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "dense")));
         const bool ane_smoe_env = ane_static_env &&
             (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "moe"));
-        const char *ane_env = getenv("INK_ANE");
-        const bool auto_ane_all = (!ane_sdense_env && !ane_smoe_env &&
+        const bool auto_ane_all = (!ane_smoe_env &&
                                    ane_env == nullptr && getenv("INK_ANE_MOE") == nullptr &&
                                    !m->has_neural_accel && m->is_pruned && !m->streaming);
         const bool use_ane_env = (ane_env != nullptr && strcmp(ane_env, "0") != 0) || auto_ane_all;
@@ -11225,15 +11231,20 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
             const int pfm = pf_mode(s->m);
             pf_chunk = (ws >= (20ULL << 30) && pfm != 1) ? 2048 : ws >= (10ULL << 30) ? 1024 : PB;
             const char *ane_st = getenv("INK_ANE_STATIC");
-            const bool st_dense = ane_st && (!strcmp(ane_st, "1") || !strcmp(ane_st, "all") || !strcmp(ane_st, "dense"));
+            const char *ane = getenv("INK_ANE");
+            const bool auto_st_dense = (ane_st == nullptr && neo_hybrid_model(s->m) &&
+                                        (!ane || !strcmp(ane, "all") || !strcmp(ane, "w8a16") || !strcmp(ane, "1")));
+            const bool st_dense = auto_st_dense || (ane_st && (!strcmp(ane_st, "1") || !strcmp(ane_st, "all") || !strcmp(ane_st, "dense")));
             const bool st_moe = ane_st && (!strcmp(ane_st, "1") || !strcmp(ane_st, "all") || !strcmp(ane_st, "moe"));
             if (st_dense || st_moe) {
                 if (pf_chunk > (int)ANE_WIDE) pf_chunk = (int)ANE_WIDE;
                 if (n >= (int)ANE_WIDE && pf_chunk == PB && neo_hybrid_model(s->m) && !getenv("INK_PROFILE")) {
                     const uint32_t sn_env = getenv("INK_ANE_SMOE_N") ? (uint32_t)atoi(getenv("INK_ANE_SMOE_N")) : 0u;
                     const uint32_t smoe_n = !sn_env ? 128u : (sn_env >= 256u ? 256u : (sn_env >= 128u ? 128u : 64u));
+                    const bool want_dyn_moe = !st_moe && (!ane || !strcmp(ane, "all")) && !getenv("INK_ANE_MOE") && !getenv("INK_ANE_MOE_N");
                     bool ok_d = !st_dense || ensure_ane_static_dense(s, ANE_WIDE);
-                    bool ok_m = !st_moe || ensure_ane_static_moe(s, smoe_n);
+                    bool ok_m = st_moe ? ensure_ane_static_moe(s, smoe_n)
+                                       : (!want_dyn_moe || ensure_ane_moe(s, 256u));
                     if (ok_d && ok_m) {
                         pair_passes = true;
                         pf_chunk = (int)ANE_WIDE;
@@ -11242,7 +11253,6 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
             } else {
                 // Pair only complete passes. Keep the prior path for overrides,
                 // profiling, and machines where either wide graph cannot load.
-                const char *ane = getenv("INK_ANE");
                 if (n >= (int)ANE_WIDE && pf_chunk == PB && neo_hybrid_model(s->m) &&
                     (!ane || !strcmp(ane, "all")) && !getenv("INK_PROFILE") &&
                     !getenv("INK_ANE_MIN_L") && !getenv("INK_ANE_MOE") && !getenv("INK_ANE_MOE_N") &&
