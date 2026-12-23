@@ -5768,6 +5768,8 @@ struct AneFusedDensePrefillCtx {
     std::mutex mu;
     std::condition_variable cv;
     int inflight = 0;
+    double prof_t0 = 0.0;
+    double prof_done[N_CHUNKS] = {};
     // Inter-chunk residual stream, block slots, loop bank, and ping-pong KV/conv export surfaces
     AneSurf s_h0, s_hpre, s_ha, s_hb, s_yfin;
     AneSurf s_b0, s_b1, s_b2[2], s_bank1[2];
@@ -6495,6 +6497,7 @@ struct AneFusedDensePrefillCtx {
                 AneFusedDensePrefillCtx *self_ptr = this;
                 id<MTLSharedEvent> ev_ref = ev_ane;
                 [req setCompletionHandler:^(BOOL success, NSError *cerr) {
+                    self_ptr->prof_done[c] = CFAbsoluteTimeGetCurrent();
                     if (!success) {
                         if (getenv("INK_ANE_LOG"))
                             fprintf(stderr, "ink: ANE fused chunk %d failed: %s\n", c, cerr ? cerr.description.UTF8String : "null");
@@ -12005,6 +12008,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             ane_pack_x(hx, fd->s_h0, H, fd->N);
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             const uint64_t ane_start = ++fd->ane_val;
+            fd->prof_t0 = CFAbsoluteTimeGetCurrent();
             [cb encodeSignalEvent:fd->ev_ane value:ane_start];
             [cb commit];
             inflight_cbs.push_back(cb);
@@ -12076,6 +12080,16 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 fd->wait_idle();
                 snprintf(err, errlen, "ANE fused prefill enqueue failed");
                 return -1;
+            }
+            if (getenv("INK_ANE_PROFILE")) {
+                fd->wait_idle();
+                fprintf(stderr, "ink: ANE fused chunks (ms):");
+                double prev = fd->prof_t0;
+                for (int c = 0; c < AneFusedDensePrefillCtx::N_CHUNKS; c++) {
+                    fprintf(stderr, " c%d=%.1f", c, (fd->prof_done[c] - prev) * 1e3);
+                    prev = fd->prof_done[c];
+                }
+                fprintf(stderr, " | sum=%.1fms\n", (fd->prof_done[AneFusedDensePrefillCtx::N_CHUNKS - 1] - fd->prof_t0) * 1e3);
             }
             visits_in_cb = 0;
             kicked_run = false;
