@@ -5761,6 +5761,8 @@ struct AneFusedDensePrefillCtx {
     bool ready = false;
     bool attn_w8 = false;
     bool ffn_w8 = false;
+    bool ctrl_w4 = false;
+    bool shift_conv = false;
     std::atomic<bool> failed{false};
     ChunkModel chunks[N_CHUNKS];
     id<MTLSharedEvent> ev_ane = nil, ev_exp = nil;
@@ -5770,8 +5772,8 @@ struct AneFusedDensePrefillCtx {
     int inflight = 0;
     double prof_t0 = 0.0;
     double prof_done[N_CHUNKS] = {};
-    // Inter-chunk residual stream, block slots, loop bank, and ping-pong KV/conv export surfaces
-    AneSurf s_h0, s_hpre, s_ha, s_hb, s_yfin;
+    // Inter-chunk residual stream, block slots, loop bank, conv selector, and ping-pong KV/conv export surfaces
+    AneSurf s_h0, s_hpre, s_ha, s_hb, s_yfin, s_csel;
     AneSurf s_b0, s_b1, s_b2[2], s_bank1[2];
     AneSurf s_kv[2], s_ckv[2], s_ca[2], s_cm[2];
 
@@ -5788,7 +5790,7 @@ struct AneFusedDensePrefillCtx {
             }
             chunks[c].clear();
         }
-        s_h0.release(); s_hpre.release(); s_ha.release(); s_hb.release(); s_yfin.release();
+        s_h0.release(); s_hpre.release(); s_ha.release(); s_hb.release(); s_yfin.release(); s_csel.release();
         s_b0.release(); s_b1.release();
         for (int b = 0; b < 2; b++) {
             s_b2[b].release(); s_bank1[b].release();
@@ -5813,17 +5815,19 @@ struct AneFusedDensePrefillCtx {
 
         bool sok = s_h0.create(dev, a.cSurf, H, N, false) && s_hpre.create(dev, a.cSurf, H, N, false) &&
                    s_ha.create(dev, a.cSurf, H, N, false) && s_hb.create(dev, a.cSurf, H, N, false) &&
-                   s_yfin.create(dev, a.cSurf, H, N, false) && s_b0.create(dev, a.cSurf, H, N, false) &&
-                   s_b1.create(dev, a.cSurf, H, N, false);
+                   s_yfin.create(dev, a.cSurf, H, N, false) && s_csel.create(dev, a.cSurf, N, 32, false) &&
+                   s_b0.create(dev, a.cSurf, H, N, false) && s_b1.create(dev, a.cSurf, H, N, false);
         for (int b = 0; b < 2 && sok; b++) {
             sok &= s_b2[b].create(dev, a.cSurf, H, N, false) && s_bank1[b].create(dev, a.cSurf, H, N, false) &&
-                   s_kv[b].create(dev, a.cSurf, 12288, N, false) && s_ckv[b].create(dev, a.cSurf, 12288, N, false) &&
-                   s_ca[b].create(dev, a.cSurf, 13824, N, false) && s_cm[b].create(dev, a.cSurf, 13824, N, false);
+                   s_kv[b].create(dev, a.cSurf, 12288, N, false) && s_ckv[b].create(dev, a.cSurf, 12288, 32, false) &&
+                   s_ca[b].create(dev, a.cSurf, 13824, 32, false) && s_cm[b].create(dev, a.cSurf, 13824, 32, false);
         }
         if (!sok) { release(); return false; }
 
         attn_w8 = (getenv("INK_ANE_FUSED_ATTN_W8") != nullptr && strcmp(getenv("INK_ANE_FUSED_ATTN_W8"), "0") != 0);
         ffn_w8 = (getenv("INK_ANE_DFFN_W8") != nullptr && strcmp(getenv("INK_ANE_DFFN_W8"), "0") != 0);
+        ctrl_w4 = (getenv("INK_ANE_CTRL_W4") != nullptr && strcmp(getenv("INK_ANE_CTRL_W4"), "0") != 0);
+        shift_conv = (getenv("INK_ANE_SHIFT_CONV") != nullptr && strcmp(getenv("INK_ANE_SHIFT_CONV"), "0") != 0);
         const bool softcap = m->dense_ffn_softcap;
         const uint32_t DFF = m->dense_ff;
         const uint8_t *wbase = (const uint8_t *)m->weights.contents;
@@ -5833,10 +5837,11 @@ struct AneFusedDensePrefillCtx {
             const uint8_t *b = (const uint8_t *)p;
             for (size_t i = 0; i < n; i++) { mhash ^= b[i]; mhash *= 1099511628211ull; }
         };
-        const char *ver = "ink_fused6_v3";
+        const char *ver = "ink_fused6_v5";
         mix(ver, strlen(ver));
         mix(&DFF, sizeof DFF);
-        uint32_t flags = (attn_w8 ? 1u : 0u) | (ffn_w8 ? 2u : 0u) | (softcap ? 4u : 0u);
+        uint32_t flags = (attn_w8 ? 1u : 0u) | (ffn_w8 ? 2u : 0u) | (softcap ? 4u : 0u) |
+                         (ctrl_w4 ? 8u : 0u) | (shift_conv ? 16u : 0u);
         mix(&flags, sizeof flags);
         for (size_t vi = 0; vi < m->schedule.size(); vi++) {
             const Visit &vis = m->schedule[vi];
@@ -5956,23 +5961,23 @@ struct AneFusedDensePrefillCtx {
                         auto emit_res_mix = [&](const std::string &p, const std::vector<std::string> &srcs, const T &q_t, uint32_t nq,
                                                 std::vector<std::string> &outs) -> std::string {
                             const uint32_t ns = (uint32_t)srcs.size();
+                            if (ns == 1u) {
+                                outs.clear();
+                                for (uint32_t qi = 0; qi < nq; qi++) outs.push_back(srcs[0]);
+                                return "";
+                            }
                             std::vector<_Float16> qv((size_t)nq * H);
                             const float *qp = (const float *)(wbase + q_t.off());
                             const float rsc = 1.f / sqrtf((float)H);
                             for (size_t j = 0; j < (size_t)nq * H; j++) qv[j] = (_Float16)(qp[j] * rsc);
-                            std::string s = emit_const(p + "_qw", "[" + std::to_string(nq) + ", 2304, 1, 1]", qv);
+                            std::string snq = std::to_string(nq), sns = std::to_string(ns);
+                            std::string s = emit_const(p + "_qw", "[" + snq + ", 2304, 1, 1]", qv);
                             std::string lvals;
                             for (uint32_t si = 0; si < ns; si++) {
                                 std::string ln = p + "_lg" + std::to_string(si);
                                 s += emit_conv1x1(ln, srcs[si], p + "_qw", nq);
                                 if (si) lvals += ", ";
                                 lvals += ln;
-                            }
-                            std::string snq = std::to_string(nq), sns = std::to_string(ns);
-                            if (ns == 1u) {
-                                outs.clear();
-                                for (uint32_t qi = 0; qi < nq; qi++) outs.push_back(srcs[0]);
-                                return "";
                             }
                             s += "        tensor<fp16, [1, " + snq + ", " + sns + ", " + sN + "]> " + p + "_lc = concat(axis = int32(2), interleave = bool(false), values = (" + lvals + "));\n"
                                  "        tensor<fp16, [1, " + snq + ", " + sns + ", " + sN + "]> " + p + "_w = softmax(axis = int32(2), x = " + p + "_lc);\n";
@@ -5998,18 +6003,20 @@ struct AneFusedDensePrefillCtx {
                             return s;
                         };
                         auto emit_loop_ctrl = [&](const std::string &p, const Layer &l, int ci,
-                                                  const std::string &xin, const std::string &msgin, const std::string &out) -> std::string {
-                            std::string s = emit_unit_rms(p + "_ux", xin, p + "_xn");
+                                                  const std::string &xin, const std::string &msgin, const std::string &out,
+                                                  const std::string *shared_xn = nullptr) -> std::string {
+                            std::string s;
+                            std::string xn = shared_xn ? *shared_xn : (p + "_xn");
+                            if (!shared_xn) s += emit_unit_rms(p + "_ux", xin, xn);
                             s += emit_unit_rms(p + "_um", msgin, p + "_mn");
-                            s += "        tensor<fp16, [1, 4608, 1, " + sN + "]> " + p + "_cat = concat(axis = int32(1), interleave = bool(false), values = (" + p + "_xn, " + p + "_mn));\n";
-                            s += emit_q_mat(p + "_wd", 64, 2 * H, true, {{l.ctrl_down[ci].off(), 64u}});
-                            s += emit_q_mat(p + "_wg", H, 64, true, {{l.ctrl_gain[ci].off(), (uint32_t)H}});
-                            s += emit_q_mat(p + "_wf", H, 64, true, {{l.ctrl_forget[ci].off(), (uint32_t)H}});
+                            s += "        tensor<fp16, [1, 4608, 1, " + sN + "]> " + p + "_cat = concat(axis = int32(1), interleave = bool(false), values = (" + xn + ", " + p + "_mn));\n";
+                            s += emit_q_mat(p + "_wd", 64, 2 * H, !ctrl_w4, {{l.ctrl_down[ci].off(), 64u}});
+                            s += emit_q_mat(p + "_wgf", 2 * H, 64, !ctrl_w4, {{l.ctrl_gain[ci].off(), (uint32_t)H}, {l.ctrl_forget[ci].off(), (uint32_t)H}});
                             s += emit_conv1x1(p + "_lo", p + "_cat", p + "_wd", 64);
-                            s += emit_conv1x1(p + "_g0", p + "_lo", p + "_wg", H);
-                            s += emit_conv1x1(p + "_f0", p + "_lo", p + "_wf", H);
-                            s += "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_g = tanh(x = " + p + "_g0);\n"
-                                 "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_f = tanh(x = " + p + "_f0);\n"
+                            s += emit_conv1x1(p + "_gf0", p + "_lo", p + "_wgf", 2 * H);
+                            s += "        tensor<fp16, [1, 4608, 1, " + sN + "]> " + p + "_gf = tanh(x = " + p + "_gf0);\n"
+                                 "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_g = slice_by_size(x = " + p + "_gf, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, 2304, 1, " + sN + "]));\n"
+                                 "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_f = slice_by_size(x = " + p + "_gf, begin = tensor<int32, [4]>([0, 2304, 0, 0]), size = tensor<int32, [4]>([1, 2304, 1, " + sN + "]));\n"
                                  "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_1mf = sub(x = fp16(1.0), y = " + p + "_f);\n"
                                  "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_tx = mul(x = " + p + "_1mf, y = " + xin + ");\n"
                                  "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_tm = mul(x = " + p + "_g, y = " + msgin + ");\n"
@@ -6018,25 +6025,63 @@ struct AneFusedDensePrefillCtx {
                         };
                         auto emit_dconv4 = [&](const std::string &p, const std::string &in, const T &cw_t, uint32_t C,
                                                float scale, const std::string &out, const std::string *dyn_in = nullptr) -> std::string {
-                            std::vector<_Float16> wv((size_t)C * 4u);
                             const float *fp = (const float *)(wbase + cw_t.off());
-                            for (size_t j = 0; j < (size_t)C * 4u; j++) wv[j] = (_Float16)fp[j];
                             std::string sC = std::to_string(C);
-                            std::string s = emit_const(p + "_cw", "[" + sC + ", 1, 1, 4]", wv);
-                            s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + p + "_c0 = conv(x = " + in + ", weight = " + p + "_cw"
-                                 ", strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"custom\"), pad = tensor<int32, [4]>([0, 0, 3, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(" + sC + "));\n";
-                            std::string sum_v = p + "_c0";
-                            if (dyn_in) {
-                                // Global K/V dynamic 4-tap causal conv: dyn [1, 32, 1, N] -> [1, 8, 4, N]
+                            const float mul_s = dyn_in ? 1.0f : scale;
+                            std::string s;
+                            std::string sum_v;
+                            if (shift_conv) {
                                 s += "        tensor<fp16, [1, " + sC + ", 1, " + sN3 + "]> " + p + "_xp = pad(x = " + in +
-                                     ", pad = tensor<int32, [8]>([0, 0, 0, 0, 0, 0, 3, 0]), mode = string(\"constant\"), constant_val = fp16(0.0));\n"
-                                     "        tensor<fp16, [1, 8, 4, " + sN + "]> " + p + "_d4 = reshape(shape = tensor<int32, [4]>([1, 8, 4, " + sN + "]), x = " + *dyn_in + ");\n";
+                                     ", pad = tensor<int32, [8]>([0, 0, 0, 0, 0, 0, 3, 0]), mode = string(\"constant\"), constant_val = fp16(0.0));\n";
+                                for (int k = 0; k < 4; k++) {
+                                    std::vector<_Float16> tap(C);
+                                    for (uint32_t ci = 0; ci < C; ci++)
+                                        tap[ci] = (_Float16)((fp[(size_t)ci * 4u + (size_t)k] + (k == 3 ? 1.0f : 0.0f)) * mul_s);
+                                    std::string sk = std::to_string(k);
+                                    s += emit_const(p + "_w" + sk, "[1, " + sC + ", 1, 1]", tap);
+                                    std::string xk_v = (k == 3) ? in : (p + "_x" + sk);
+                                    if (k < 3) {
+                                        s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + xk_v +
+                                             " = slice_by_size(x = " + p + "_xp, begin = tensor<int32, [4]>([0, 0, 0, " + sk +
+                                             "]), size = tensor<int32, [4]>([1, " + sC + ", 1, " + sN + "]));\n";
+                                    }
+                                    s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + p + "_m" + sk +
+                                         " = mul(x = " + xk_v + ", y = " + p + "_w" + sk + ");\n";
+                                    if (k == 0) {
+                                        sum_v = p + "_m0";
+                                    } else {
+                                        std::string an = (!dyn_in && k == 3) ? out : (p + "_sa" + sk);
+                                        s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + an +
+                                             " = add(x = " + sum_v + ", y = " + p + "_m" + sk + ");\n";
+                                        sum_v = an;
+                                    }
+                                }
+                            } else {
+                                std::vector<_Float16> wv((size_t)C * 4u);
+                                for (uint32_t ci = 0; ci < C; ci++)
+                                    for (int k = 0; k < 4; k++)
+                                        wv[(size_t)ci * 4u + (size_t)k] = (_Float16)((fp[(size_t)ci * 4u + (size_t)k] + (k == 3 ? 1.0f : 0.0f)) * mul_s);
+                                s += emit_const(p + "_cw", "[" + sC + ", 1, 1, 4]", wv);
+                                std::string c0_nm = dyn_in ? (p + "_c0") : out;
+                                s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + c0_nm + " = conv(x = " + in + ", weight = " + p + "_cw"
+                                     ", strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"custom\"), pad = tensor<int32, [4]>([0, 0, 3, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(" + sC + "));\n";
+                                sum_v = c0_nm;
+                            }
+                            if (dyn_in) {
+                                if (!shift_conv) {
+                                    s += "        tensor<fp16, [1, " + sC + ", 1, " + sN3 + "]> " + p + "_xp = pad(x = " + in +
+                                         ", pad = tensor<int32, [8]>([0, 0, 0, 0, 0, 0, 3, 0]), mode = string(\"constant\"), constant_val = fp16(0.0));\n";
+                                }
+                                s += "        tensor<fp16, [1, 8, 4, " + sN + "]> " + p + "_d4 = reshape(shape = tensor<int32, [4]>([1, 8, 4, " + sN + "]), x = " + *dyn_in + ");\n";
                                 for (int lag = 0; lag < 4; lag++) {
                                     std::string sl = std::to_string(lag);
                                     int start = 3 - lag;
-                                    s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + p + "_xs" + sl + " = slice_by_size(x = " + p + "_xp, begin = tensor<int32, [4]>([0, 0, 0, " +
-                                         std::to_string(start) + "]), size = tensor<int32, [4]>([1, " + sC + ", 1, " + sN + "]));\n"
-                                         "        tensor<fp16, [1, 8, 128, " + sN + "]> " + p + "_xh" + sl + " = reshape(shape = tensor<int32, [4]>([1, 8, 128, " + sN + "]), x = " + p + "_xs" + sl + ");\n"
+                                    std::string xsrc = (lag == 0) ? in : (p + "_xs" + sl);
+                                    if (lag > 0) {
+                                        s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + xsrc + " = slice_by_size(x = " + p + "_xp, begin = tensor<int32, [4]>([0, 0, 0, " +
+                                             std::to_string(start) + "]), size = tensor<int32, [4]>([1, " + sC + ", 1, " + sN + "]));\n";
+                                    }
+                                    s += "        tensor<fp16, [1, 8, 128, " + sN + "]> " + p + "_xh" + sl + " = reshape(shape = tensor<int32, [4]>([1, 8, 128, " + sN + "]), x = " + xsrc + ");\n"
                                          "        tensor<fp16, [1, 8, 1, " + sN + "]> " + p + "_dl" + sl + " = slice_by_size(x = " + p + "_d4, begin = tensor<int32, [4]>([0, 0, " + sl +
                                          ", 0]), size = tensor<int32, [4]>([1, 8, 1, " + sN + "]));\n"
                                          "        tensor<fp16, [1, 8, 128, " + sN + "]> " + p + "_dm" + sl + " = mul(x = " + p + "_xh" + sl + ", y = " + p + "_dl" + sl + ");\n"
@@ -6044,10 +6089,9 @@ struct AneFusedDensePrefillCtx {
                                          "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + p + "_da" + sl + " = add(x = " + sum_v + ", y = " + p + "_dr" + sl + ");\n";
                                     sum_v = p + "_da" + sl;
                                 }
+                                char scb[32]; snprintf(scb, sizeof scb, "%.7f", scale);
+                                s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + out + " = mul(x = " + sum_v + ", y = fp16(" + std::string(scb) + "));\n";
                             }
-                            char scb[32]; snprintf(scb, sizeof scb, "%.7f", scale);
-                            s += "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + p + "_px = add(x = " + sum_v + ", y = " + in + ");\n"
-                                 "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + out + " = mul(x = " + p + "_px, y = fp16(" + std::string(scb) + "));\n";
                             return s;
                         };
                         auto emit_l2_clip = [&](const std::string &p, const std::string &in, uint32_t nh, uint32_t hd,
@@ -6078,7 +6122,7 @@ struct AneFusedDensePrefillCtx {
                         };
 
                         // Build function signature
-                        std::string sig = s_h0.buf_type() + " h_in";
+                        std::string sig = s_h0.buf_type() + " h_in, " + s_csel.buf_type() + " csel";
                         for (int bi = 0; bi < n_in_blks; bi++) sig += ", " + s_b0.buf_type() + " b" + std::to_string(bi);
                         if (has_bank) sig += ", " + s_b2[0].buf_type() + " bank0, " + s_bank1[0].buf_type() + " bank1";
 
@@ -6089,6 +6133,13 @@ struct AneFusedDensePrefillCtx {
                             for (uint32_t col = 0; col < N; col++)
                                 cm[(size_t)r * N + col] = (col <= r) ? (_Float16)0.0f : (_Float16)(-10000.0f);
                         mil += emit_const("cm", "[1, 1, " + sN + ", " + sN + "]", cm);
+                        mil += "        tensor<fp16, [1, 1, " + sN + ", 32]> csel_r = tensor_buffer_to_tensor<ios17>(input = csel);\n"
+                               "        tensor<fp16, [1, 1, " + sN + ", 3]> csel3 = slice_by_size(x = csel_r, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, 1, " + sN + ", 3]));\n";
+                        auto emit_csel = [&](const std::string &p, const std::string &src, uint32_t C, const std::string &dst) -> std::string {
+                            std::string sC = std::to_string(C);
+                            return "        tensor<fp16, [1, 1, " + sC + ", " + sN + "]> " + p + "_cr = reshape(shape = tensor<int32, [4]>([1, 1, " + sC + ", " + sN + "]), x = " + src + ");\n"
+                                   "        tensor<fp16, [1, 1, " + sC + ", 3]> " + dst + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + p + "_cr, y = csel3);\n";
+                        };
 
                         auto unpack_in = [&](const std::string &nm, const std::string &dst) {
                             mil += "        tensor<fp16, [1, 1, 2304, " + sN + "]> " + nm + "_r = tensor_buffer_to_tensor<ios17>(input = " + nm + ");\n"
@@ -6143,9 +6194,17 @@ struct AneFusedDensePrefillCtx {
                                 else { xq = xk = xv = mixed[0]; }
                             }
                             if (has_bank) {
-                                mil += emit_loop_ctrl(p + "_cq", l, 0, xq, msgs[0], p + "_xq_c");
-                                mil += emit_loop_ctrl(p + "_ck", l, 1, xk, msgs[1], p + "_xk_c");
-                                mil += emit_loop_ctrl(p + "_cv", l, 2, xv, msgs[2], p + "_xv_c");
+                                if (!global) {
+                                    std::string sxn = p + "_cxn";
+                                    mil += emit_unit_rms(p + "_cux", xq, sxn);
+                                    mil += emit_loop_ctrl(p + "_cq", l, 0, xq, msgs[0], p + "_xq_c", &sxn);
+                                    mil += emit_loop_ctrl(p + "_ck", l, 1, xk, msgs[1], p + "_xk_c", &sxn);
+                                    mil += emit_loop_ctrl(p + "_cv", l, 2, xv, msgs[2], p + "_xv_c", &sxn);
+                                } else {
+                                    mil += emit_loop_ctrl(p + "_cq", l, 0, xq, msgs[0], p + "_xq_c");
+                                    mil += emit_loop_ctrl(p + "_ck", l, 1, xk, msgs[1], p + "_xk_c");
+                                    mil += emit_loop_ctrl(p + "_cv", l, 2, xv, msgs[2], p + "_xv_c");
+                                }
                                 xq = p + "_xq_c"; xk = p + "_xk_c"; xv = p + "_xv_c";
                             }
 
@@ -6210,8 +6269,10 @@ struct AneFusedDensePrefillCtx {
                             q_raw = p + "_qr"; k_raw = p + "_kr"; v_raw = p + "_vr";
                             rel_raw = p + "_rr"; gate_raw = p + "_gr"; sink_raw = p + "_sr";
 
+                            mil += emit_csel(p + "_ck3", k_raw, 1024, p + "_ck3o");
+                            mil += emit_csel(p + "_cv3", v_raw, 1024, p + "_cv3o");
                             if (lv) { ck_list += ", "; cv_list += ", "; }
-                            ck_list += k_raw; cv_list += v_raw;
+                            ck_list += p + "_ck3o"; cv_list += p + "_cv3o";
 
                             // K/V causal conv -> K L2 clip & V unit-RMS
                             mil += emit_dconv4(p + "_kcv", k_raw, l.k_conv, 1024, global ? dconv : sconv, p + "_kc", global ? &dk_raw : nullptr);
@@ -6271,8 +6332,9 @@ struct AneFusedDensePrefillCtx {
                             // Out proj + post conv + residual
                             mil += emit_q_mat(p + "_wo", H, 3072, attn_w8, {{l.out.off(), (uint32_t)H}});
                             mil += emit_conv1x1(p + "_ar", p + "_o", p + "_wo", H);
+                            mil += emit_csel(p + "_ca3", p + "_ar", H, p + "_ca3o");
                             if (lv) ca_list += ", ";
-                            ca_list += p + "_ar";
+                            ca_list += p + "_ca3o";
                             mil += emit_dconv4(p + "_acv", p + "_ar", l.attn_post_conv, H, sconv, p + "_ap");
                             std::string resid_v;
                             if (is_bnd) {
@@ -6316,8 +6378,9 @@ struct AneFusedDensePrefillCtx {
                                        "        tensor<fp16, [1, " + sff + ", 1, " + sN + "]> " + p + "_fact = mul(x = " + p + "_fga, y = " + p + "_fu);\n";
                             }
                             mil += emit_conv1x1(p + "_mr", p + "_fact", p + "_wdn", H);
+                            mil += emit_csel(p + "_cm3", p + "_mr", H, p + "_cm3o");
                             if (lv) cm_list += ", ";
-                            cm_list += p + "_mr";
+                            cm_list += p + "_cm3o";
                             mil += emit_dconv4(p + "_mcv", p + "_mr", l.ffn_post_conv, H, sconv, p + "_mp");
                             mil += "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_ho = add(x = " + resid_v + ", y = " + p + "_mp);\n";
                             h_cur = p + "_ho";
@@ -6342,18 +6405,24 @@ struct AneFusedDensePrefillCtx {
                             mil += "        tensor<fp16, [1, 1, " + sC + ", " + sN + "]> " + nm + "_r = reshape(shape = tensor<int32, [4]>([1, 1, " + sC + ", " + sN + "]), x = " + src + ");\n"
                                    "        " + surf.buf_type() + " " + nm + " = tensor_to_tensor_buffer<ios17>(input = " + nm + "_r, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + surf.strides_str() + "));\n";
                         };
+                        auto pack_conv_out = [&](const std::string &src, uint32_t C, const AneSurf &surf, const std::string &nm) {
+                            std::string sC = std::to_string(C);
+                            mil += "        tensor<fp16, [1, 1, " + sC + ", 32]> " + nm + "_p = pad(x = " + src +
+                                   ", pad = tensor<int32, [8]>([0, 0, 0, 0, 0, 0, 0, 29]), mode = string(\"constant\"), constant_val = fp16(0.0));\n"
+                                   "        " + surf.buf_type() + " " + nm + " = tensor_to_tensor_buffer<ios17>(input = " + nm + "_p, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + surf.strides_str() + "));\n";
+                        };
                         mil += "        tensor<fp16, [1, 12288, 1, " + sN + "]> kv_cat = concat(axis = int32(1), interleave = bool(false), values = (" + kv_k_list + ", " + kv_v_list + "));\n"
-                               "        tensor<fp16, [1, 12288, 1, " + sN + "]> ckv_cat = concat(axis = int32(1), interleave = bool(false), values = (" + ck_list + ", " + cv_list + "));\n"
-                               "        tensor<fp16, [1, 13824, 1, " + sN + "]> ca_cat = concat(axis = int32(1), interleave = bool(false), values = (" + ca_list + "));\n"
-                               "        tensor<fp16, [1, 13824, 1, " + sN + "]> cm_cat = concat(axis = int32(1), interleave = bool(false), values = (" + cm_list + "));\n";
+                               "        tensor<fp16, [1, 1, 12288, 3]> ckv_cat = concat(axis = int32(2), interleave = bool(false), values = (" + ck_list + ", " + cv_list + "));\n"
+                               "        tensor<fp16, [1, 1, 13824, 3]> ca_cat = concat(axis = int32(2), interleave = bool(false), values = (" + ca_list + "));\n"
+                               "        tensor<fp16, [1, 1, 13824, 3]> cm_cat = concat(axis = int32(2), interleave = bool(false), values = (" + cm_list + "));\n";
 
                         pack_out(h_final_var, H, s_h0, "h_out");
                         if (!is_last) pack_out(b_out_var, H, s_b0, "b_out");
                         if (emit_hn_out) pack_out("h_n_end", H, s_bank1[0], "hn_out");
                         pack_out("kv_cat", 12288, s_kv[bank], "kv_out");
-                        pack_out("ckv_cat", 12288, s_ckv[bank], "ckv_out");
-                        pack_out("ca_cat", 13824, s_ca[bank], "ca_out");
-                        pack_out("cm_cat", 13824, s_cm[bank], "cm_out");
+                        pack_conv_out("ckv_cat", 12288, s_ckv[bank], "ckv_out");
+                        pack_conv_out("ca_cat", 13824, s_ca[bank], "ca_out");
+                        pack_conv_out("cm_cat", 13824, s_cm[bank], "cm_out");
 
                         std::string rets = "h_out";
                         if (!is_last) rets += ", b_out";
@@ -6415,6 +6484,7 @@ struct AneFusedDensePrefillCtx {
 
                     NSMutableDictionary *imap = [NSMutableDictionary dictionary];
                     imap[@"h_in"] = h_in_obj;
+                    imap[@"csel"] = s_csel.surf_obj;
                     imap[@"b0"] = s_b0.surf_obj;
                     imap[@"b1"] = s_b1.surf_obj;
                     imap[@"b2"] = s_b2[0].surf_obj;
@@ -12004,6 +12074,15 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
 
         if (use_ane_fused && s->ane_fused && !s->ane_fused->failed.load(std::memory_order_acquire)) {
             AneFusedDensePrefillCtx *fd = s->ane_fused;
+            {
+                const uint32_t cs_st = fd->s_csel.stride_b / 2u;
+                _Float16 *csp = (_Float16 *)fd->s_csel.buf.contents;
+                memset(csp, 0, (size_t)fd->N * cs_st * sizeof(_Float16));
+                for (int r = 0; r < 3; r++) {
+                    int t = (int)L - 3 + r;
+                    if (t >= 0 && t < (int)fd->N) csp[(size_t)t * cs_st + (size_t)r] = (_Float16)1.0f;
+                }
+            }
             const In hx{s->p_hb[cur], 0, H};
             ane_pack_x(hx, fd->s_h0, H, fd->N);
             if (E.e) { [E.e endEncoding]; E.e = nil; }
@@ -12045,16 +12124,16 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     E.use(k_kv(@"ane_kv_store", s->kv_fmt));
                     E.buf(fd->s_kv[bank].buf, 0, 0); E.b(s->V[vi], 1); E.p(vp, 2);
                     grid2(8, L, 32, false);
-                    uint32_t pk[4] = {L, KV_DIM, (uint32_t)lv * KV_DIM, ckv_sh};
+                    uint32_t pk[4] = {3u, KV_DIM, (uint32_t)lv * KV_DIM, ckv_sh};
                     E.use(@"ane_conv_save_f16"); E.buf(fd->s_ckv[bank].buf, 0, 0); E.b(s->conv_buf, 1, cs_base); E.bytes(pk, sizeof pk, 2);
                     E.grid1(KV_DIM, 256, false);
-                    uint32_t pv[4] = {L, KV_DIM, 6144u + (uint32_t)lv * KV_DIM, ckv_sh};
+                    uint32_t pv[4] = {3u, KV_DIM, 6144u + (uint32_t)lv * KV_DIM, ckv_sh};
                     E.use(@"ane_conv_save_f16"); E.buf(fd->s_ckv[bank].buf, 0, 0); E.b(s->conv_buf, 1, cs_base + 3 * KV_DIM); E.bytes(pv, sizeof pv, 2);
                     E.grid1(KV_DIM, 256, false);
-                    uint32_t pa[4] = {L, H, (uint32_t)lv * H, ca_sh};
+                    uint32_t pa[4] = {3u, H, (uint32_t)lv * H, ca_sh};
                     E.use(@"ane_conv_save_f16"); E.buf(fd->s_ca[bank].buf, 0, 0); E.b(s->conv_buf, 1, s_a); E.bytes(pa, sizeof pa, 2);
                     E.grid1(H, 256, false);
-                    uint32_t pm[4] = {L, H, (uint32_t)lv * H, cm_sh};
+                    uint32_t pm[4] = {3u, H, (uint32_t)lv * H, cm_sh};
                     E.use(@"ane_conv_save_f16"); E.buf(fd->s_cm[bank].buf, 0, 0); E.b(s->conv_buf, 1, s_f); E.bytes(pm, sizeof pm, 2);
                     E.grid1(H, 256, false);
                 }
