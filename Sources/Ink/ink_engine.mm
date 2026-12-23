@@ -5837,7 +5837,7 @@ struct AneFusedDensePrefillCtx {
             const uint8_t *b = (const uint8_t *)p;
             for (size_t i = 0; i < n; i++) { mhash ^= b[i]; mhash *= 1099511628211ull; }
         };
-        const char *ver = "ink_fused6_v5";
+        const char *ver = "ink_fused6_v6";
         mix(ver, strlen(ver));
         mix(&DFF, sizeof DFF);
         uint32_t flags = (attn_w8 ? 1u : 0u) | (ffn_w8 ? 2u : 0u) | (softcap ? 4u : 0u) |
@@ -5958,7 +5958,9 @@ struct AneFusedDensePrefillCtx {
                             s += "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + out + " = mul(x = " + p + "_un, y = " + p + "_nw);\n";
                             return s;
                         };
-                        auto emit_res_mix = [&](const std::string &p, const std::vector<std::string> &srcs, const T &q_t, uint32_t nq,
+                        auto emit_res_mix = [&](const std::string &p, const std::vector<std::string> &srcs,
+                                                const std::vector<std::string> &pre_lg, uint32_t q_off,
+                                                const T &q_t, uint32_t nq,
                                                 std::vector<std::string> &outs) -> std::string {
                             const uint32_t ns = (uint32_t)srcs.size();
                             if (ns == 1u) {
@@ -5971,17 +5973,47 @@ struct AneFusedDensePrefillCtx {
                             const float rsc = 1.f / sqrtf((float)H);
                             for (size_t j = 0; j < (size_t)nq * H; j++) qv[j] = (_Float16)(qp[j] * rsc);
                             std::string snq = std::to_string(nq), sns = std::to_string(ns);
-                            std::string s = emit_const(p + "_qw", "[" + snq + ", 2304, 1, 1]", qv);
-                            std::string lvals;
+                            std::string s;
+                            bool emitted_qw = false;
+                            std::vector<std::string> lgs(ns);
                             for (uint32_t si = 0; si < ns; si++) {
                                 std::string ln = p + "_lg" + std::to_string(si);
-                                s += emit_conv1x1(ln, srcs[si], p + "_qw", nq);
-                                if (si) lvals += ", ";
-                                lvals += ln;
+                                if (si < pre_lg.size() && !pre_lg[si].empty()) {
+                                    s += "        tensor<fp16, [1, " + snq + ", 1, " + sN + "]> " + ln +
+                                         " = slice_by_size(x = " + pre_lg[si] + ", begin = tensor<int32, [4]>([0, " +
+                                         std::to_string(q_off) + ", 0, 0]), size = tensor<int32, [4]>([1, " + snq + ", 1, " + sN + "]));\n";
+                                } else {
+                                    if (!emitted_qw) {
+                                        s += emit_const(p + "_qw", "[" + snq + ", 2304, 1, 1]", qv);
+                                        emitted_qw = true;
+                                    }
+                                    s += emit_conv1x1(ln, srcs[si], p + "_qw", nq);
+                                }
+                                lgs[si] = ln;
                             }
+                            outs.clear();
+                            if (ns == 2u) {
+                                s += "        tensor<fp16, [1, " + snq + ", 1, " + sN + "]> " + p + "_df = sub(x = " + lgs[1] + ", y = " + lgs[0] + ");\n"
+                                     "        tensor<fp16, [1, " + snq + ", 1, " + sN + "]> " + p + "_w1 = sigmoid(x = " + p + "_df);\n"
+                                     "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_sd = sub(x = " + srcs[1] + ", y = " + srcs[0] + ");\n";
+                                for (uint32_t qi = 0; qi < nq; qi++) {
+                                    std::string wn = (nq == 1u) ? (p + "_w1") : (p + "_w1_" + std::to_string(qi));
+                                    if (nq > 1u) {
+                                        s += "        tensor<fp16, [1, 1, 1, " + sN + "]> " + wn + " = slice_by_size(x = " + p + "_w1, begin = tensor<int32, [4]>([0, " +
+                                             std::to_string(qi) + ", 0, 0]), size = tensor<int32, [4]>([1, 1, 1, " + sN + "]));\n";
+                                    }
+                                    std::string mn = p + "_m_" + std::to_string(qi);
+                                    std::string an = p + "_a_" + std::to_string(qi);
+                                    s += "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + mn + " = mul(x = " + p + "_sd, y = " + wn + ");\n"
+                                         "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + an + " = add(x = " + srcs[0] + ", y = " + mn + ");\n";
+                                    outs.push_back(an);
+                                }
+                                return s;
+                            }
+                            std::string lvals;
+                            for (uint32_t si = 0; si < ns; si++) { if (si) lvals += ", "; lvals += lgs[si]; }
                             s += "        tensor<fp16, [1, " + snq + ", " + sns + ", " + sN + "]> " + p + "_lc = concat(axis = int32(2), interleave = bool(false), values = (" + lvals + "));\n"
                                  "        tensor<fp16, [1, " + snq + ", " + sns + ", " + sN + "]> " + p + "_w = softmax(axis = int32(2), x = " + p + "_lc);\n";
-                            outs.clear();
                             for (uint32_t qi = 0; qi < nq; qi++) {
                                 std::string acc;
                                 for (uint32_t si = 0; si < ns; si++) {
@@ -6145,18 +6177,51 @@ struct AneFusedDensePrefillCtx {
                             mil += "        tensor<fp16, [1, 1, 2304, " + sN + "]> " + nm + "_r = tensor_buffer_to_tensor<ios17>(input = " + nm + ");\n"
                                    "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + dst + " = reshape(shape = tensor<int32, [4]>([1, 2304, 1, " + sN + "]), x = " + nm + "_r);\n";
                         };
+                        // Pre-stack all chunk-level residual queries for constant blocks (b0..b2, v0_h_n) into ONE conv per block!
+                        const float rsc_h = 1.f / sqrtf((float)H);
+                        uint32_t q_off_attn[6] = {}, q_off_ffn[6] = {}, q_off_out = 0, q_tot = 0;
+                        std::vector<_Float16> blk_qw_all;
+                        auto append_q = [&](const T &qt, uint32_t nq) -> uint32_t {
+                            uint32_t off = q_tot;
+                            const float *qp = (const float *)(wbase + qt.off());
+                            blk_qw_all.reserve((size_t)(q_tot + nq) * H);
+                            for (size_t j = 0; j < (size_t)nq * H; j++) blk_qw_all.push_back((_Float16)(qp[j] * rsc_h));
+                            q_tot += nq;
+                            return off;
+                        };
+                        for (int lv = 0; lv < 6; lv++) {
+                            const int li = m->schedule[(size_t)c * 6u + (size_t)lv].layer;
+                            const Layer &l = m->L[li];
+                            if (li != 0) q_off_attn[lv] = append_q(l.attn_res_query, is_global(li) ? 3u : 1u);
+                            q_off_ffn[lv] = append_q(l.ffn_res_query, 1u);
+                        }
+                        if (is_last) q_off_out = append_q(m->out_res_query, 1u);
+                        mil += emit_const("blk_qw_all", "[" + std::to_string(q_tot) + ", 2304, 1, 1]", blk_qw_all);
+
                         unpack_in("h_in", "h_cur0");
-                        std::vector<std::string> blks;
+                        std::vector<std::string> blks, blk_lgs;
                         for (int bi = 0; bi < n_in_blks; bi++) {
                             std::string bn = "b" + std::to_string(bi);
                             unpack_in(bn, bn + "_t");
                             blks.push_back(bn + "_t");
+                            mil += emit_conv1x1(bn + "_lg_all", bn + "_t", "blk_qw_all", q_tot);
+                            blk_lgs.push_back(bn + "_lg_all");
                         }
-                        std::vector<std::string> bank_srcs;
                         if (has_bank) {
                             unpack_in("bank0", "bank0_t");
                             unpack_in("bank1", "bank1_t");
-                            bank_srcs = {"bank0_t", "bank1_t"};
+                            // Exact algebraic fusion of 6 visits x 4 loop_msg_query softmax([q·b0, q·b1]):
+                            // w1 = sigmoid(q · (bank1 - bank0)), msg = bank0 + w1 * (bank1 - bank0)
+                            std::vector<_Float16> lm_qw((size_t)24u * H);
+                            for (int lv = 0; lv < 6; lv++) {
+                                const Layer &l = m->L[m->schedule[(size_t)c * 6u + (size_t)lv].layer];
+                                const float *qp = (const float *)(wbase + l.loop_msg_query.off());
+                                for (size_t j = 0; j < 4u * H; j++) lm_qw[(size_t)lv * 4u * H + j] = (_Float16)(qp[j] * rsc_h);
+                            }
+                            mil += emit_const("lm_qw_all", "[24, 2304, 1, 1]", lm_qw);
+                            mil += "        tensor<fp16, [1, 2304, 1, " + sN + "]> bank_diff = sub(x = bank1_t, y = bank0_t);\n";
+                            mil += emit_conv1x1("lm_d_all", "bank_diff", "lm_qw_all", 24);
+                            mil += "        tensor<fp16, [1, 24, 1, " + sN + "]> lm_w1_all = sigmoid(x = lm_d_all);\n";
                         }
 
                         std::string h_cur = "h_cur0";
@@ -6179,7 +6244,17 @@ struct AneFusedDensePrefillCtx {
 
                             std::vector<std::string> msgs;
                             if (has_bank) {
-                                mil += emit_res_mix(p + "_lm", bank_srcs, l.loop_msg_query, 4, msgs);
+                                for (int qi = 0; qi < 4; qi++) {
+                                    std::string sq = std::to_string(qi);
+                                    std::string wn = p + "_lmw_" + sq;
+                                    std::string mn = p + "_lmm_" + sq;
+                                    std::string on = p + "_msg_" + sq;
+                                    mil += "        tensor<fp16, [1, 1, 1, " + sN + "]> " + wn + " = slice_by_size(x = lm_w1_all, begin = tensor<int32, [4]>([0, " +
+                                           std::to_string(lv * 4 + qi) + ", 0, 0]), size = tensor<int32, [4]>([1, 1, 1, " + sN + "]));\n"
+                                           "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + mn + " = mul(x = bank_diff, y = " + wn + ");\n"
+                                           "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + on + " = add(x = bank0_t, y = " + mn + ");\n";
+                                    msgs.push_back(on);
+                                }
                             }
 
                             std::string xq, xk, xv;
@@ -6189,7 +6264,7 @@ struct AneFusedDensePrefillCtx {
                                 std::vector<std::string> msrcs = blks;
                                 msrcs.push_back(p + "_h_n");
                                 std::vector<std::string> mixed;
-                                mil += emit_res_mix(p + "_am", msrcs, l.attn_res_query, global ? 3u : 1u, mixed);
+                                mil += emit_res_mix(p + "_am", msrcs, blk_lgs, q_off_attn[lv], l.attn_res_query, global ? 3u : 1u, mixed);
                                 if (global) { xq = mixed[0]; xk = mixed[1]; xv = mixed[2]; }
                                 else { xq = xk = xv = mixed[0]; }
                             }
@@ -6339,6 +6414,8 @@ struct AneFusedDensePrefillCtx {
                             std::string resid_v;
                             if (is_bnd) {
                                 blks.push_back(p + "_h_n");
+                                mil += emit_conv1x1(p + "_bout_lg_all", p + "_h_n", "blk_qw_all", q_tot);
+                                blk_lgs.push_back(p + "_bout_lg_all");
                                 resid_v = p + "_ap";
                             } else {
                                 mil += "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + p + "_res = add(x = " + h_cur + ", y = " + p + "_ap);\n";
@@ -6350,7 +6427,7 @@ struct AneFusedDensePrefillCtx {
                             std::vector<std::string> fsrcs = blks;
                             fsrcs.push_back(p + "_res_n");
                             std::vector<std::string> fmixed;
-                            mil += emit_res_mix(p + "_fm", fsrcs, l.ffn_res_query, 1, fmixed);
+                            mil += emit_res_mix(p + "_fm", fsrcs, blk_lgs, q_off_ffn[lv], l.ffn_res_query, 1, fmixed);
                             std::string y_ffn = fmixed[0];
                             if (has_bank) {
                                 mil += emit_loop_ctrl(p + "_cf", l, 3, y_ffn, msgs[3], p + "_yf_c");
@@ -6392,7 +6469,7 @@ struct AneFusedDensePrefillCtx {
                             std::vector<std::string> osrcs = blks;
                             osrcs.push_back("fin_hn");
                             std::vector<std::string> omix;
-                            mil += emit_res_mix("fin_m", osrcs, m->out_res_query, 1, omix);
+                            mil += emit_res_mix("fin_m", osrcs, blk_lgs, q_off_out, m->out_res_query, 1, omix);
                             mil += emit_rms_norm("fin_n", omix[0], m->out_norm, "fin_y");
                             h_final_var = "fin_y";
                         } else if (emit_hn_out) {
