@@ -2868,13 +2868,19 @@ void repack_down_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
 static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt) {
     const uint64_t tbytes = dense_tile_bytes(dense_fmt);
     uint64_t cur = 0;
+    auto add_t = [&](const T *tp) {
+        if (!tp->t || tp->t->type != GGUF_TYPE_Q8_0) return;
+        if (tp->rows() % 4 != 0 || tp->cols() % 256 != 0) return;
+        cur = align_up(cur, 64);
+        cur += (tp->rows() / 4) * (tp->cols() / 256) * tbytes;
+    };
     for (int i = 0; i < N_LAYERS; i++) {
         const Layer &l = m->L[i];
         const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
-        for (int d = 0; d < 9; d++) {
-            if (!dptrs[d]->t || dptrs[d]->t->type != GGUF_TYPE_Q8_0) continue;
-            cur = align_up(cur, 64);
-            cur += (dptrs[d]->rows() / 4) * (dptrs[d]->cols() / 256) * tbytes;
+        for (int d = 0; d < 9; d++) add_t(dptrs[d]);
+        if (m->is_dense_unrolled) {
+            const uint32_t nv = (i >= LOOP_START && i < LOOP_END) ? m->loop_passes : 1u;
+            for (uint32_t p = 0; p < nv; p++) { add_t(&l.dense_gate[p]); add_t(&l.dense_up[p]); add_t(&l.dense_down[p]); }
         }
     }
     return align_up(cur, 4096);
@@ -2883,14 +2889,20 @@ static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt)
 static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, size_t errlen) {
     const uint64_t tbytes = dense_tile_bytes(dense_fmt);
     uint64_t cur = 0;
+    auto assign_t = [&](T *tp) {
+        if (!tp->t || tp->t->type != GGUF_TYPE_Q8_0) return;
+        if (tp->rows() % 4 != 0 || tp->cols() % 256 != 0) return;
+        cur = align_up(cur, 64);
+        tp->rp_off = cur;
+        cur += (tp->rows() / 4) * (tp->cols() / 256) * tbytes;
+    };
     for (int i = 0; i < N_LAYERS; i++) {
         Layer &l = m->L[i];
         T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
-        for (int d = 0; d < 9; d++) {
-            if (!dptrs[d]->t || dptrs[d]->t->type != GGUF_TYPE_Q8_0) continue;
-            cur = align_up(cur, 64);
-            dptrs[d]->rp_off = cur;
-            cur += (dptrs[d]->rows() / 4) * (dptrs[d]->cols() / 256) * tbytes;
+        for (int d = 0; d < 9; d++) assign_t(dptrs[d]);
+        if (m->is_dense_unrolled) {
+            const uint32_t nv = (i >= LOOP_START && i < LOOP_END) ? m->loop_passes : 1u;
+            for (uint32_t p = 0; p < nv; p++) { assign_t(&l.dense_gate[p]); assign_t(&l.dense_up[p]); assign_t(&l.dense_down[p]); }
         }
     }
     uint64_t total = align_up(cur, 4096);
@@ -2901,16 +2913,20 @@ static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, 
     const bool streamed = m->streaming;
     dispatch_apply(N_LAYERS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         const Layer &l = m->L[i];
-        const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
-        for (int d = 0; d < 9; d++) {
-            const T *tp = dptrs[d];
-            if (!tp->t || tp->t->type != GGUF_TYPE_Q8_0) continue;
+        auto pack_t = [&](const T *tp) {
+            if (!tp->t || tp->t->type != GGUF_TYPE_Q8_0 || tp->rp_off == UINT64_MAX) return;
             const uint8_t *src = src_base + (streamed ? tp->res_off : tp->file_off());
             uint8_t *dst = dst_base + tp->rp_off;
             if (dense_fmt == 1) repack_q8_to_q6(src, dst, tp->rows(), tp->cols());
             else if (dense_fmt == 2) repack_q8_to_q4(src, dst, tp->rows(), tp->cols());
             else if (dense_fmt == 3) repack_q8_to_q3(src, dst, tp->rows(), tp->cols());
             else repack_q8_0(src, dst, tp->rows(), tp->cols());
+        };
+        const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) pack_t(dptrs[d]);
+        if (m->is_dense_unrolled) {
+            const uint32_t nv = (i >= LOOP_START && i < LOOP_END) ? m->loop_passes : 1u;
+            for (uint32_t p = 0; p < nv; p++) { pack_t(&l.dense_gate[p]); pack_t(&l.dense_up[p]); pack_t(&l.dense_down[p]); }
         }
     });
     m->dense_repack_buf = dbuf;
