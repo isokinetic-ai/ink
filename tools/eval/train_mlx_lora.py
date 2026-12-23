@@ -143,7 +143,7 @@ def encode_ink_trajectory(
             effort_emitted = True
 
         hname = m.get("name") if rt == "tool" else None
-        train = 1 if is_asst else 0
+        train = int(is_asst and m.get("train", True))
 
         rc = m.get("reasoning_content") or m.get("reasoning") or ""
         tcs = m.get("tool_calls") or []

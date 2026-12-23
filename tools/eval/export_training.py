@@ -85,6 +85,10 @@ def load_traces_from_dirs(run_dirs: list[Path]) -> list[dict[str, Any]]:
     return items
 
 
+def trace_tools(trace):
+    return json.loads(trace["tool_schema_json"]) if trace.get("tool_schema_json") else EVAL_JS_TOOL_SCHEMA
+
+
 def clean_messages(trace: dict[str, Any], *, use_full: bool = True, include_reasoning: bool = True) -> list[dict[str, Any]]:
     raw = trace.get("full_messages") if (use_full and trace.get("full_messages")) else trace.get("messages", [])
     cleaned: list[dict[str, Any]] = []
@@ -128,9 +132,10 @@ def export_sft(
         candidates.append(
             {
                 "messages": msgs,
-                "tools": EVAL_JS_TOOL_SCHEMA,
+                "tools": trace_tools(tr),
                 "metadata": {
                     "suite": tr.get("suite"),
+                    "node_compatibility": bool(tr.get("node_compatibility")),
                     "task_id": tr.get("task_id"),
                     "reward": reward,
                     "score": float(ev.get("score", 0.0)),
@@ -165,15 +170,23 @@ def export_sft(
     return len(candidates)
 
 
-def export_grpo(traces: list[dict[str, Any]], out_path: Path, *, include_reasoning: bool) -> int:
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+def group_by_runtime(traces):
+    # A Node call is executable only under the same capability set.
+    grouped = defaultdict(list)
     for tr in traces:
-        grouped[str(tr.get("task_id", "unknown"))].append(tr)
+        key = (str(tr.get("task_id", "unknown")), tr.get("tool_schema_json") or "",
+               bool(tr.get("node_compatibility")))
+        grouped[key].append(tr)
+    return grouped
+
+
+def export_grpo(traces: list[dict[str, Any]], out_path: Path, *, include_reasoning: bool) -> int:
+    grouped = group_by_runtime(traces)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     with out_path.open("w", encoding="utf-8") as f:
-        for tid, group in sorted(grouped.items()):
+        for (tid, _, node_compat), group in sorted(grouped.items()):
             rewards = [float((g.get("eval") or {}).get("reward", 0.0)) for g in group]
             mean_r = sum(rewards) / max(1, len(rewards))
             std_r = (sum((r - mean_r) ** 2 for r in rewards) / max(1, len(rewards))) ** 0.5
@@ -192,9 +205,10 @@ def export_grpo(traces: list[dict[str, Any]], out_path: Path, *, include_reasoni
                 )
             row = {
                 "task_id": tid,
+                "node_compatibility": node_compat,
                 "suite": group[0].get("suite"),
                 "prompt": group[0].get("prompt", ""),
-                "tools": EVAL_JS_TOOL_SCHEMA,
+                "tools": trace_tools(group[0]),
                 "mean_reward": round(mean_r, 4),
                 "reward_std": round(std_r, 4),
                 "has_learning_signal": std_r > 1e-6,
@@ -206,14 +220,12 @@ def export_grpo(traces: list[dict[str, Any]], out_path: Path, *, include_reasoni
 
 
 def export_dpo(traces: list[dict[str, Any]], out_path: Path, *, margin: float, include_reasoning: bool) -> int:
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for tr in traces:
-        grouped[str(tr.get("task_id", "unknown"))].append(tr)
+    grouped = group_by_runtime(traces)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     with out_path.open("w", encoding="utf-8") as f:
-        for tid, group in sorted(grouped.items()):
+        for (tid, _, node_compat), group in sorted(grouped.items()):
             scored = sorted(
                 group,
                 key=lambda g: (
@@ -235,8 +247,9 @@ def export_dpo(traces: list[dict[str, Any]], out_path: Path, *, margin: float, i
             prompt_msgs = best_msgs[:2]  # system + user
             row = {
                 "task_id": tid,
+                "node_compatibility": node_compat,
                 "suite": best.get("suite"),
-                "tools": EVAL_JS_TOOL_SCHEMA,
+                "tools": trace_tools(best),
                 "prompt": prompt_msgs,
                 "chosen": best_msgs[2:],
                 "rejected": worst_msgs[2:],

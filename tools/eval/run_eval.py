@@ -27,6 +27,8 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -51,6 +53,24 @@ def default_ink_bin() -> Path:
         if p.exists():
             return p
     return REPO_ROOT / ".build/release/ink"
+
+
+@contextmanager
+def bash_container(cfg, workspace, cmd):
+    if not cfg.bash_image:
+        yield
+        return
+    binary = cfg.container_bin or "container"
+    name = "ink-bash-" + uuid.uuid4().hex
+    subprocess.run([binary, "run", "-d", "--rm", "--name", name, "--network", "none",
+                    "--cpus", "1", "--memory", "512M", "-v", f"{workspace.resolve()}:/work",
+                    "--entrypoint", "/bin/sleep", cfg.bash_image, "infinity"],
+                   check=True, timeout=120, stdout=subprocess.DEVNULL)
+    try:
+        cmd.extend(["--bash", "--container", name, "--container-workdir", "/work", "--container-bin", binary])
+        yield
+    finally:
+        subprocess.run([binary, "stop", name], check=True, timeout=60, stdout=subprocess.DEVNULL)
 
 
 def check_server_health(server_url: str) -> dict[str, Any]:
@@ -109,8 +129,26 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             str(prompt_file),
             "--quiet",
         ]
+        if cfg.node_compat:
+            cmd.append("--node-compat")
+        if cfg.python_wasi:
+            cmd.append("--python-ink" if cfg.python_bridge else "--python")
+        if cfg.swift_build:
+            cmd.append("--swift-build")
+        if cfg.native_files:
+            cmd.append("--native-files")
+        if cfg.redirect_reads:
+            cmd.append("--redirect-reads")
+        if cfg.reasoning_rewind:
+            cmd.append("--reasoning-rewind")
+        if cfg.detect_repeats:
+            cmd.append("--detect-repeats")
         if cfg.lora:
             cmd.extend(["--lora", cfg.lora, "--lora-scale", str(cfg.lora_scale)])
+        for key in ("top_k", "top_p", "min_p", "tool_temperature", "reasoning_loop_temperature", "reasoning_repeat_margin", "presence_penalty", "frequency_penalty"):
+            value = getattr(cfg, key)
+            if value is not None:
+                cmd.extend(["--" + key.replace("_", "-"), str(value)])
         if cfg.seed is not None:
             cmd.extend(["--seed", str(cfg.seed + rollout_idx)])
         elif rollout_idx > 0:
@@ -137,12 +175,8 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.extend(["--extra-system-file", str(extra_file)])
 
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=cfg.episode_timeout,
-            )
+            with bash_container(cfg, workspace_dir, cmd):
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=cfg.episode_timeout)
             rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
             rc = -1
@@ -180,15 +214,32 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--lora-scale", type=float, default=1.0, help="LoRA scale")
     p.add_argument("--reasoning-effort", default="low", help="Reasoning effort (none|minimal|low|medium|high)")
     p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (use >0 with --rollouts >1)")
+    p.add_argument("--top-k", type=int)
+    p.add_argument("--top-p", type=float)
+    p.add_argument("--min-p", type=float)
+    p.add_argument("--reasoning-rewind", action="store_true")
+    p.add_argument("--reasoning-repeat-margin", type=float)
+    p.add_argument("--reasoning-loop-temperature", type=float)
+    p.add_argument("--tool-temperature", type=float)
+    p.add_argument("--presence-penalty", type=float)
+    p.add_argument("--frequency-penalty", type=float)
     p.add_argument("--seed", type=int, default=None, help="Base RNG seed (incremented per rollout)")
     p.add_argument("--max-tokens", type=int, default=4096, help="Max completion tokens per turn")
     p.add_argument("--ctx", type=int, default=32768, help="Server context limit for meter reporting")
     p.add_argument("--max-turns", type=int, default=24, help="Max tool-use turns per episode")
-    p.add_argument("--eval-timeout", type=float, default=None, help="Per eval_js call timeout (seconds)")
+    p.add_argument("--eval-timeout", type=float, default=None, help="Per code tool call timeout (seconds)")
     p.add_argument("--max-output-chars", type=int, default=None, help="Max tool output chars before truncation")
     p.add_argument("--episode-timeout", type=float, default=600.0, help="Max wall time per episode (seconds)")
     p.add_argument("--allow-exec", action="store_true", help="Enable local `sh.run` for automation tasks")
     p.add_argument("--system-prompt-file", type=Path, default=None, help="Override InkHarness system prompt from file")
+    p.add_argument("--node-compat", action="store_true")
+    p.add_argument("--bash-image", help="Run Bash in a fresh offline Apple container per automation episode")
+    p.add_argument("--python-ink", dest="python_bridge", action="store_true")
+    p.add_argument("--python", dest="python_wasi", action="store_true")
+    p.add_argument("--swift-build", action="store_true", help="Enable local Xcode builds for Swift app tasks")
+    p.add_argument("--native-files", action="store_true")
+    p.add_argument("--redirect-reads", action="store_true")
+    p.add_argument("--detect-repeats", action="store_true")
     p.add_argument("--extra-system", default=None, help="Optional extra system prompt instructions")
     p.add_argument(
         "--swebench-prompt-style",
@@ -231,7 +282,31 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--resume", action="store_true", help="Skip (task_id, rollout) pairs already in results.jsonl")
     p.add_argument("--list", action="store_true", help="List selected tasks and exit without running")
     p.add_argument("--skip-health-check", action="store_true", help="Skip initial server /health check")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.python_bridge:
+        args.python_wasi = True
+        if args.native_files:
+            p.error("--python-ink and --native-files are exclusive")
+    if args.swift_build and not (args.python_wasi and args.native_files and args.suite == "automation"):
+        p.error("--swift-build requires --suite automation --python --native-files")
+    if args.bash_image and (args.suite != "automation" or args.python_wasi or args.native_files or
+                            args.node_compat or args.allow_exec or args.system_prompt_file):
+        p.error("--bash-image is a standalone automation profile")
+    if args.python_wasi and (args.allow_exec or args.node_compat):
+        p.error("--python cannot be combined with --allow-exec or --node-compat")
+    if args.top_k is not None and not 0 <= args.top_k <= 2147483647:
+        p.error("--top-k must be a nonnegative 32-bit integer")
+    if args.tool_temperature is not None and not 0 <= args.tool_temperature <= 2:
+        p.error("--tool-temperature must be in [0, 2]")
+    if args.reasoning_rewind and (args.reasoning_loop_temperature is not None or
+                                  args.reasoning_repeat_margin is not None or
+                                  args.presence_penalty or args.frequency_penalty):
+        p.error("--reasoning-rewind cannot be combined with penalties or adaptive temperature")
+    if args.reasoning_repeat_margin is not None and not 0 < args.reasoning_repeat_margin <= 5:
+        p.error("--reasoning-repeat-margin must be in (0, 5]")
+    if args.reasoning_loop_temperature is not None and not args.temperature < args.reasoning_loop_temperature <= 2:
+        p.error("--reasoning-loop-temperature must exceed --temperature and be at most 2")
+    return args
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -300,6 +375,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         lora_scale=args.lora_scale,
         reasoning_effort=args.reasoning_effort,
         temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        min_p=args.min_p,
+        reasoning_rewind=args.reasoning_rewind,
+        reasoning_repeat_margin=args.reasoning_repeat_margin,
+        reasoning_loop_temperature=args.reasoning_loop_temperature,
+        tool_temperature=args.tool_temperature,
+        presence_penalty=args.presence_penalty,
+        frequency_penalty=args.frequency_penalty,
         seed=args.seed,
         max_tokens=args.max_tokens,
         context_limit=args.ctx,
@@ -311,6 +395,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         container_bin=args.container_bin,
         system_prompt_file=args.system_prompt_file.resolve() if args.system_prompt_file else None,
         extra_system=args.extra_system,
+        redirect_reads=args.redirect_reads,
+        node_compat=args.node_compat,
+        bash_image=args.bash_image, python_bridge=args.python_bridge,
+        python_wasi=args.python_wasi,
+        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats,
     )
 
     manifest = {
@@ -325,8 +414,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         "lora_scale": args.lora_scale,
         "reasoning_effort": args.reasoning_effort,
         "temperature": args.temperature,
+        "top_k": args.top_k,
+        "top_p": args.top_p,
+        "min_p": args.min_p,
+        "reasoning_rewind": args.reasoning_rewind,
+        "reasoning_repeat_margin": args.reasoning_repeat_margin,
+        "reasoning_loop_temperature": args.reasoning_loop_temperature,
+        "tool_temperature": args.tool_temperature,
+        "presence_penalty": args.presence_penalty,
+        "frequency_penalty": args.frequency_penalty,
         "seed": args.seed,
         "max_turns": args.max_turns,
+        "redirect_reads": args.redirect_reads,
+        "node_compat": args.node_compat,
+        "bash_image": args.bash_image, "python_bridge": args.python_bridge,
+        "python_wasi": args.python_wasi,
+        "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats,
         "ctx": args.ctx,
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

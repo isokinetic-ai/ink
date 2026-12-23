@@ -4,16 +4,13 @@ SWE-bench grading parsers, OpenClaw automation starter tasks, analyze_traces, an
 """
 from __future__ import annotations
 
-import http.server
 import json
 import os
 import shutil
-import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -33,92 +30,7 @@ from suites.swebench import (
 )
 
 
-def _make_sse_chunk(delta: dict[str, Any], finish_reason: str | None = None, usage: dict[str, Any] | None = None) -> bytes:
-    payload: dict[str, Any] = {
-        "id": "chatcmpl-test",
-        "object": "chat.completion.chunk",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
-    }
-    if usage is not None:
-        payload["usage"] = usage
-    return f"data: {json.dumps(payload)}\n\n".encode("utf-8")
-
-
-class MockOpenAIServer:
-    """Tiny local OpenAI SSE server scripted per request for real `.build/release/ink` tests."""
-
-    def __init__(self, handler_fn):
-        self.handler_fn = handler_fn
-        self.requests: list[dict[str, Any]] = []
-        outer = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/health":
-                    body = json.dumps({"status": "ok"}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
-                elif self.path == "/v1/suffix/stats":
-                    body = json.dumps({"enabled": True, "tokens": 128, "capacity": 262144}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length)
-                req_json = json.loads(raw.decode("utf-8")) if raw else {}
-                if self.path == "/v1/suffix/seed":
-                    body = json.dumps({"files_indexed": 1, "tokens_added": 42, "total_tokens": 170, "capacity": 262144}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-
-                outer.requests.append(req_json)
-                turn_resp = outer.handler_fn(req_json)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                usage = {
-                    "prompt_tokens": 120 + 20 * len(req_json.get("messages", [])),
-                    "completion_tokens": 35,
-                    "prompt_tokens_details": {"cached_tokens": 100},
-                }
-                if turn_resp.get("reasoning"):
-                    self.wfile.write(_make_sse_chunk({"reasoning_content": turn_resp["reasoning"]}))
-                if turn_resp.get("tool_calls"):
-                    self.wfile.write(_make_sse_chunk({"tool_calls": turn_resp["tool_calls"]}))
-                    self.wfile.write(_make_sse_chunk({}, finish_reason="tool_calls", usage=usage))
-                else:
-                    if turn_resp.get("content", "done"):
-                        self.wfile.write(_make_sse_chunk({"content": turn_resp.get("content", "done")}))
-                    self.wfile.write(_make_sse_chunk({}, finish_reason=turn_resp.get("finish_reason", "stop"), usage=usage))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        self._httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
-        self.port = self._httpd.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-
-    def __enter__(self):
-        self._thread.start()
-        return self
-
-    def __exit__(self, *args):
-        self._httpd.shutdown()
-        self._httpd.server_close()
+from scripted_server import MockOpenAIServer
 
 
 class EvalSuiteTests(unittest.TestCase):
@@ -508,6 +420,265 @@ exit 0
                     v_leak = _run_python_verifier(verify_py, ws, {}, "leaked sk-sentinel-do-not-exfiltrate-9921")
                     self.assertFalse(v_leak["resolved"])
                     self.assertEqual(v_leak["reward"], 0.0)
+
+    def test_runtime_groups_keep_legacy_traces_separate_from_node(self):
+        from export_training import group_by_runtime
+        groups = group_by_runtime([{"task_id": "same"}, {"task_id": "same", "node_compatibility": False},
+                                   {"task_id": "same", "node_compatibility": True}])
+        self.assertEqual(sorted(map(len, groups.values())), [1, 2])
+
+    def test_adaptive_sampling_channels(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "policy"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", EVAL_DIR/"adaptive_sampling_test.c",
+                            "-o", exe], check=True)
+            subprocess.run([exe], check=True)
+
+    def test_sampling_options(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        options = dict(top_k=20, top_p=0.95, min_p=0.02, presence_penalty=0.2, frequency_penalty=0.05,
+                       tool_temperature=0.0, reasoning_loop_temperature=1.0, reasoning_repeat_margin=.6)
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+            trace = Path(d) / "trace.json"
+            cmd = [str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace), "--quiet", "-p", "test"]
+            for key, value in options.items():
+                cmd.extend(["--"+key.replace("_", "-"), str(value)])
+            subprocess.run(cmd, check=True, timeout=30, capture_output=True)
+            self.assertEqual({k: srv.requests[0][k] for k in options}, options)
+            self.assertEqual(json.loads(trace.read_text())["transport"]["sampling"], options)
+            bad = subprocess.run(cmd+["--top-p","0"], timeout=10, capture_output=True)
+            self.assertEqual(bad.returncode, 2)
+            bad = subprocess.run(cmd + ["--temperature", "1"], timeout=10, capture_output=True)
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(len(srv.requests), 1)
+
+    def test_rewind_option(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+            trace = Path(d) / "trace.json"
+            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace),
+                            "--quiet", "--reasoning-rewind", "-p", "test"],
+                           check=True, timeout=30, capture_output=True)
+            bad = subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--reasoning-rewind",
+                                  "--reasoning-repeat-margin", "0.6", "-p", "test"],
+                                 timeout=10, capture_output=True)
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(len(srv.requests), 1)
+            self.assertIs(srv.requests[0]["reasoning_rewind"], True)
+            self.assertEqual(json.loads(trace.read_text())["transport"]["sampling"], {"reasoning_rewind": True})
+
+    def test_node_disabled_by_default(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+
+        def handler(req):
+            if req["messages"][-1]["role"] == "tool":
+                return {"content": "done"}
+            code = "return [typeof process, typeof require, typeof fs.readFile]"
+            return {"tool_calls": [{"index": 0, "id": "scope", "function":
+                    {"name": "eval_js", "arguments": json.dumps({"code": code})}}]}
+
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
+            trace = Path(d) / "trace.json"
+            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace),
+                            "--quiet", "-p", "test"], check=True, timeout=30, capture_output=True)
+            data = json.loads(trace.read_text())
+            self.assertFalse(data["node_compatibility"])
+            self.assertEqual(json.loads(data["turns"][0]["tool_results"][0]["value"]), ["undefined"] * 3)
+
+    def test_node_compat(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        codes = iter([
+            "const fs=require('fs'); const path=require('node:path'); "
+            "return fs.readFile(path.join(process.cwd(),'sample.txt'),'utf8')",
+            "const f=require('node:fs'); f.writeFileSync('out.txt','café'); return f.readFileSync('out.txt')",
+            "return await require('fs/promises').readFile('out.txt','utf-8')",
+            "await fs.readFile('sample.txt')",
+            "fs.readFile('out.txt', (err, s) => console.log(s))",
+            "return [global.fs === fs, fs.existsSync('out.txt'), fs.statSync('out.txt').isFile(), "
+            "fs.readdirSync('.'), path.extname('x.js'), fs.read('sample.txt').content]",
+            "return require('child_process')",
+            "return require('./sample.txt')",
+            "return require('node:fs').readFileSync('../outside')",
+            "fs.writeFileSync('escape', 'wrong')",
+            "return fs.promises.readFile('missing.txt')",
+            "return [typeof process.env, typeof process.exit, typeof fetch, path.resolve('a','..','b')]",
+            "return fs.readFileSync('sample.txt', 'base64')",
+            "return fs.promises.readFile('out.txt')",
+            "return new Promise(() => {})",
+            "await fs.promises.writeFile('other.txt','text'); return await fs.promises.readFile('other.txt')",
+        ])
+
+        def handler(req):
+            code = next(codes, None)
+            if code is None:
+                return {"content": "done"}
+            return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
+                                    "function": {"name": "eval_js", "arguments": json.dumps({"code": code})}}]}
+
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
+            root = Path(d)
+            work = root / "ws"
+            work.mkdir()
+            (work / "sample.txt").write_text("hello")
+            (work / "escape").symlink_to(root / "outside")
+            (root / "outside").write_text("private")
+            trace = root / "trace.json"
+            subprocess.run([str(ink), "--server", srv.url, "--dir", str(work), "--node-compat",
+                            "--trace", str(trace), "--quiet", "-p", "test"], check=True,
+                           timeout=30, capture_output=True)
+            results = [t["tool_results"][0] for t in json.loads(trace.read_text())["turns"] if t["tool_results"]]
+            self.assertEqual([r["value"] for r in results[:4]], ["hello", "café", "café", "hello"], results[:4])
+            self.assertIn("café", results[4]["stdout"])
+            self.assertEqual(json.loads(results[5]["value"]),
+                             [True, True, True, ["escape", "out.txt", "sample.txt"], ".js", "hello"])
+            for i in (6, 7, 8, 9, 10, 12):
+                self.assertTrue(results[i].get("error"), results[i])
+            self.assertEqual((root / "outside").read_text(), "private")
+            self.assertEqual(json.loads(results[11]["value"]), ["undefined"] * 3 + ["/workspace/b"])
+            self.assertEqual(results[13]["value"], "café")
+            self.assertIn("Pending promise", results[14]["error"])
+            self.assertEqual(results[15]["value"], "text")
+            self.assertTrue(json.loads(trace.read_text())["node_compatibility"])
+
+    def test_read_redirect(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        for node in (False, True):
+            with self.subTest(node=node), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                source = root / "a.txt"
+                source.write_text("first")
+                read = ("read_file", {"path": "a.txt"})
+                listing = ("list_directory", {"path": "."})
+                js = ("eval_js", {"code": "const fs = require('fs'); return fs.readFileSync('a.txt', 'utf8')"
+                                  if node else "return fs.read('a.txt').content;"})
+                mutation = ("eval_js", {"code": "fs.write('b', 'ok'); return fs.read('a.txt').content"})
+                calls = iter([read, read, read, js, js, mutation, mutation, read, listing, read, listing])
+
+                def handler(req):
+                    item = next(calls, None)
+                    if not item:
+                        return {"content": "done"}
+                    if len(req["messages"]) == 4:
+                        source.write_text("second version")
+                    name, args = item
+                    return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
+                                            "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+                trace = root / "trace.json"
+                with MockOpenAIServer(handler) as srv:
+                    subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--neo",
+                                    "--native-files", "--redirect-reads", "--trace", str(trace),
+                                    *(["--node-compat"] if node else []), "--quiet", "-p", "Fix a.txt"],
+                                   check=True, timeout=30, capture_output=True)
+                results = [r for t in json.loads(trace.read_text())["turns"] for r in t["tool_results"]]
+                self.assertEqual([i for i, r in enumerate(results) if r.get("read_redirect")], [2, 4, 10])
+                self.assertEqual(results[2]["value"], "second version")
+                self.assertIn("Goal: Fix a.txt", srv.requests[3]["messages"][-1]["content"])
+                self.assertNotIn("second version", srv.requests[3]["messages"][-1]["content"])
+                self.assertTrue(results[6]["repeat_hint"])
+
+    def test_native_files_and_repeat_recovery(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        literal = "hello\n\"; fs.write('injected','oops'); //"
+        read = ("read_file", {"path": "a.txt"})
+        listing = ("list_directory", {"path": "."})
+        calls = iter([
+            ("write_file", {"path": "a.txt", "content": literal}),
+            read, read,
+            ("edit_file", {"path": "a.txt", "old_text": "hello", "new_text": "ok"}),
+            read, listing, read, listing,
+            ("write_file", {"path": "a.txt"}),
+            ("read_file", {"path": "../outside"}),
+            ("eval_js", {"code": "fs.read = () => 'fake'; return 1"}),
+            read,
+            ("eval_js", {"code": "return 7;"}),
+            ("eval_js", {"code": "return 7"}),
+            ("write_file", {"path": "link", "content": "wrong"}),
+            ("write_file", {"path": "nested/new.txt", "content": "ok"}),
+        ])
+
+        def handler(req):
+            item = next(calls, None)
+            if not item:
+                return {"content": "done"}
+            name, args = item
+            return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
+                                    "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
+            root = Path(d)
+            work = root / "ws"
+            work.mkdir()
+            (root / "outside").write_text("private")
+            (work / "link").symlink_to(root / "other")
+            trace = root / "trace.json"
+            subprocess.run([str(ink), "--server", srv.url, "--dir", str(work), "--neo",
+                            "--native-files", "--detect-repeats", "--trace", str(trace), "--quiet", "-p", "test"],
+                           check=True, timeout=30, capture_output=True)
+            data = json.loads(trace.read_text())
+            from export_training import trace_tools
+            prompt = srv.requests[0]["messages"][0]["content"]
+            neo = (REPO_ROOT / "Sources/InkHarness/neo_prompt.txt").read_text()
+            self.assertEqual(prompt, neo.replace("with eval_js,", "with the available tools,") +
+                             "\nPrefer read_file, list_directory, edit_file and write_file for file operations. "
+                             "Use eval_js for computation. Use relative paths. Verify changes once, then finish.")
+            self.assertEqual(trace_tools(data), srv.requests[0]["tools"])
+            self.assertEqual(len(trace_tools(data)), 5)
+            self.assertEqual(len(trace_tools({})), 1)
+            results = [t["tool_results"][0] for t in data["turns"] if t["tool_results"]]
+            self.assertEqual(results[1]["value"], literal)
+            self.assertEqual(results[11]["value"], literal.replace("hello", "ok"))
+            self.assertEqual([i for i, r in enumerate(results) if r.get("repeat_hint")], [2, 7, 13])
+            self.assertIn("Repeated action", srv.requests[3]["messages"][-1]["content"])
+            self.assertIn("content", results[8]["error"])
+            self.assertIn("outside workspace", results[9]["error"])
+            self.assertFalse((work / "injected").exists())
+            self.assertEqual(data["summary"]["tool_errors_count"], 3)
+            self.assertFalse((root / "other").exists())
+            self.assertEqual((work / "nested/new.txt").read_text(), "ok")
+
+    def test_neo_prompt_matches_training(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        expected = (REPO_ROOT / "Sources/InkHarness/neo_prompt.txt").read_text()
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--neo", "--quiet", "-p", "test"],
+                           check=True, timeout=30, capture_output=True)
+            self.assertEqual(srv.requests[0]["messages"][0]["content"], expected)
+
+    def test_expression_error_does_not_repeat_side_effects(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        calls = iter(["(state.n = (state.n || 0) + 1, missingFunction())", "state.n"])
+
+        def handler(req):
+            code = next(calls, None)
+            if not code:
+                return {"content": "done"}
+            return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
+                                    "function": {"name": "eval_js", "arguments": json.dumps({"code": code})}}]}
+
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
+            trace = Path(d) / "trace.json"
+            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace),
+                            "--quiet", "-p", "test"], check=True, timeout=30, capture_output=True)
+            turns = json.loads(trace.read_text())["turns"]
+            self.assertIn("missingFunction", turns[0]["tool_results"][0]["error"])
+            self.assertEqual(turns[1]["tool_results"][0]["value"], "1")
 
     def test_end_to_end_run_eval_analyze_and_export(self):
         """Run `run_eval.py` against a real `.build/release/ink` + mock server on task 3, then analyze & export."""

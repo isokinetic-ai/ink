@@ -1,0 +1,4 @@
+{
+  "id": "shared_handoff",
+  "prompt": "Read queue.json and write the IDs of open items to open.txt, one per line, sorted alphabetically. Leave queue.json unchanged."
+}

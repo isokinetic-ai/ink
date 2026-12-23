@@ -29,6 +29,23 @@ class HarnessRunConfig:
     container_bin: Optional[str] = None
     system_prompt_file: Optional[Path] = None
     extra_system: Optional[str] = None
+    node_compat: bool = False
+    bash_image: str | None = None
+    python_bridge: bool = False
+    python_wasi: bool = False
+    native_files: bool = False
+    swift_build: bool = False
+    detect_repeats: bool = False
+    redirect_reads: bool = False
+    top_k: int | None = None
+    top_p: float | None = None
+    min_p: float | None = None
+    tool_temperature: float | None = None
+    reasoning_rewind: bool = False
+    reasoning_repeat_margin: float | None = None
+    reasoning_loop_temperature: float | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
 
 
 @dataclass

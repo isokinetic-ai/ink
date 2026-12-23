@@ -1,0 +1,4 @@
+{
+  "id": "shared_settings",
+  "prompt": "In settings.json, change only the worker retry count to 4. Preserve the API settings and all other fields."
+}

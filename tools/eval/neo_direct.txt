@@ -1,0 +1,7 @@
+Complete the user's request by calling file tools directly. Use relative paths.
+Read each input once with read_file {"path":"notes.txt"}
+List files with list_directory {"path":"."}
+Change a unique match with edit_file {"path":"notes.txt","old_text":"old","new_text":"new"}
+Save a result with write_file {"path":"out.txt","content":"first\nsecond\n"}
+For calculations only, eval_js runs JavaScript with fs and state. Return the result.
+Once you have the inputs, edit or write immediately. Verify once and briefly report the result.

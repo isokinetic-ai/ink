@@ -38,7 +38,7 @@ REPO_ROOT = EVAL_DIR.parent.parent
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
-from autoresearch import rank_key, summarize_results
+from shared_policy import checked_metrics, curate, improves, propose
 
 
 def default_mlx_python() -> str:
@@ -111,7 +111,9 @@ class ManagedInkServer:
             cmd.extend(["--kv-sparse", str(self.kv_sparse)])
         if self.dspark_path and self.dspark_path.exists():
             cmd.extend(["--dspark", str(self.dspark_path)])
-        if self.lora_path and self.lora_path.exists():
+        if self.lora_path and not self.lora_path.is_file():
+            raise FileNotFoundError(self.lora_path)
+        if self.lora_path:
             cmd.extend(["--lora", f"{self.lora_name}={self.lora_path}"])
 
         env = os.environ.copy()
@@ -164,7 +166,11 @@ class ManagedInkServer:
             self._log_fh = None
 
     def __enter__(self) -> "ManagedInkServer":
-        self.start()
+        try:
+            self.start()
+        except Exception:
+            self.stop()
+            raise
         return self
 
     def __exit__(self, *args) -> None:
@@ -208,6 +214,7 @@ def write_report(state: dict[str, Any], report_path: Path) -> None:
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Unattended overnight LoRA + prompt optimization loop for InkHarness")
     # Model & server settings (matching real-world deployment config)
+    p.add_argument("--neo", action="store_true", help="Use Neo 2GB without DSpark and enable shared prompt search")
     p.add_argument("--model", type=Path, default=REPO_ROOT / "models/Inkling-2-Mini-AD-IQ2_M.gguf")
     p.add_argument("--dspark", type=Path, default=REPO_ROOT / "models/dspark-Inkling-2-Mini-Q8_0.gguf")
     p.add_argument("--server-bin", type=Path, default=REPO_ROOT / ".build/release/ink-server")
@@ -227,7 +234,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--train-tasks", type=int, default=12, help="New SWE-bench training tasks explored per round")
     p.add_argument("--train-offset", type=int, default=0, help="Starting offset in --train-split")
     p.add_argument("--rollouts", type=int, default=4, help="Rollouts per training task (temperature > 0)")
+    p.add_argument("--train-automation-dir", type=Path, help="Trusted, disjoint automation tasks to collect alongside SWE-bench")
     p.add_argument("--train-temp", type=float, default=0.6, help="Exploration sampling temperature for rollouts")
+    p.add_argument("--max-tokens", type=int, default=4096)
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--reasoning-effort", default="low")
 
@@ -245,12 +254,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--train-format", choices=["sft", "grpo"], default="sft", help="Training data export format")
 
     # Prompt co-optimization & control
-    p.add_argument("--reopt-prompt", action="store_true", help="Re-run autoresearch prompt check after each KEPT LoRA")
+    p.add_argument("--reopt-prompt", action="store_true", help="Test a shared prompt change from training failures before each adapter update")
     p.add_argument("--min-automation-pass", type=float, default=0.83, help="Automation gate min resolve rate (5/6 = 0.83)")
     p.add_argument("--out", type=Path, default=None, help="Output directory (default: eval_runs/overnight_<ts>)")
     p.add_argument("--resume", action="store_true", help="Resume an existing overnight run directory")
     p.add_argument("--dry-run", action="store_true", help="Print full execution plan and exit without running")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.neo:
+        args.model = REPO_ROOT / "models/Inkling-2-Mini-Neo-2GB.gguf"
+        args.dspark = None
+        args.reopt_prompt = True
+    return args
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -267,6 +281,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 2
+
+    if args.train_automation_dir:
+        from suites.automation import load_automation_tasks
+        tasks = load_automation_tasks(tasks_dir=args.train_automation_dir)
+        ids = {t.task_id for t in tasks}
+        if not tasks or len(ids) != len(tasks) or ids.intersection(t.task_id for t in load_automation_tasks()):
+            raise ValueError("Expected distinct automation training IDs outside the validation pack")
+        if any(not t.metadata.get("verify_py") or t.metadata.get("allow_exec") for t in tasks):
+            raise ValueError("Automation training requires local verifiers and shell-free tasks")
+        print(f"Automation training pool: {len(tasks)} tasks from {args.train_automation_dir}")
 
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     root = (args.out or (REPO_ROOT / "eval_runs" / f"overnight_{stamp}")).resolve()
@@ -285,9 +309,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             t1 = t0 + args.train_tasks
             print(
                 f"  Round {r}: explore SWE-bench {args.train_split}[{t0}:{t1}] x {args.rollouts} rollouts (temp={args.train_temp}) "
-                f"-> export {args.train_format.upper()} -> train MLX QLoRA (r={args.rank}, {args.train_steps} steps, seq={args.max_seq_len}) "
+                f"{'-> test shared prompt ' if args.reopt_prompt else ''}-> export {args.train_format.upper()} -> train MLX QLoRA (r={args.rank}, {args.train_steps} steps, seq={args.max_seq_len}) "
                 f"-> validate -> KEEP/DISCARD"
-                + (" -> prompt re-opt" if args.reopt_prompt else "")
             )
         return 0
 
@@ -299,8 +322,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     root.mkdir(parents=True, exist_ok=True)
+    config = {k: str(v) for k, v in vars(args).items() if k not in ("resume", "rounds", "dry_run")}
+    if args.train_automation_dir is None:
+        config.pop("train_automation_dir")
+    if not state_path.exists() and any(root.iterdir()):
+        raise ValueError("Output directory has no run state. Choose an empty directory.")
+    if state_path.exists() and not args.resume:
+        raise ValueError("Use --resume or a new output directory")
     if args.resume and state_path.exists():
         state = json.loads(state_path.read_text(encoding="utf-8"))
+        if state.get("config") != config:
+            raise ValueError("Run configuration changed. Use a new output directory.")
     else:
         state = {
             "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -309,13 +341,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             "kv_sparse": args.kv_sparse,
             "prefill_mode": args.prefill_mode,
             "best_lora": str(args.init_lora.resolve()) if args.init_lora else None,
-            "best_key": None,
+            "config": config,
+            "extra_system": "",
             "collected_run_dirs": [str(p.resolve()) for p in args.seed_runs],
             "rounds": [],
         }
 
     def save_state() -> None:
-        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp = state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(state_path)
+        (root / "best_extra_system.txt").write_text(state["extra_system"], encoding="utf-8")
         write_report(state, report_path)
 
     active_server: list[Optional[ManagedInkServer]] = [None]
@@ -348,7 +384,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         active_server[0] = srv
         return srv
 
-    def eval_checkpoint(label: str, lora_path: Optional[Path], out_subdir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    def eval_checkpoint(label: str, lora_path: Optional[Path], out_subdir: Path, prompt: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
         sv_dir = out_subdir / "val_swebench"
         av_dir = out_subdir / "val_automation"
         with make_server(lora_path, f"server_{label}_val.log") as srv:
@@ -365,8 +401,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.reasoning_effort,
                 "--temperature",
                 "0.0",
+                "--max-tokens", str(args.max_tokens),
+                "--max-turns", str(args.max_turns),
                 "--resume",
             ]
+            if prompt:
+                base_flags.extend(["--extra-system", prompt])
             if lora_path:
                 base_flags.extend(["--lora", "active"])
 
@@ -384,23 +424,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                     str(args.val_offset),
                     "--limit",
                     str(args.val_tasks),
-                    "--max-turns",
-                    str(args.max_turns),
                     "--out",
                     str(sv_dir),
                 ]
             )
         active_server[0] = None
-        return summarize_results(sv_dir), summarize_results(av_dir)
+        return checked_metrics(sv_dir, args.val_tasks), checked_metrics(av_dir, 6)
 
     completed_labels = {r["label"] for r in state["rounds"]}
+
+    if not state_path.exists():
+        save_state()
 
     # ---- Round 0: Baseline Evaluation ----
     if "round_0_baseline" not in completed_labels:
         print("\n=== [Round 0] Baseline Validation ===", flush=True)
         init_p = Path(state["best_lora"]) if state["best_lora"] else None
         sv_m, av_m = eval_checkpoint("round_0_baseline", init_p, root / "round_0_baseline")
-        state["best_key"] = list(rank_key(sv_m))
+        state["best_metrics"] = (sv_m, av_m)
         state["rounds"].append(
             {
                 "label": "round_0_baseline",
@@ -437,7 +478,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 sys.executable,
                 str(EVAL_DIR / "run_eval.py"),
                 "--suite",
-                "swebench",
+                "all" if args.train_automation_dir else "swebench",
                 "--split",
                 args.train_split,
                 "--offset",
@@ -448,6 +489,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 str(args.rollouts),
                 "--temperature",
                 str(args.train_temp),
+                "--max-tokens", str(args.max_tokens),
                 "--seed",
                 str(100 * r),
                 "--max-turns",
@@ -464,30 +506,41 @@ def main(argv: Optional[list[str]] = None) -> int:
                 str(explore_dir),
                 "--resume",
             ]
+            if args.train_automation_dir:
+                exp_cmd.extend(["--tasks-dir", str(args.train_automation_dir)])
             if best_lora:
                 exp_cmd.extend(["--lora", "active"])
+            if state["extra_system"]:
+                exp_cmd.extend(["--extra-system", state["extra_system"]])
             run_cmd(exp_cmd)
         active_server[0] = None
 
         if str(explore_dir) not in state["collected_run_dirs"]:
             state["collected_run_dirs"].append(str(explore_dir))
 
+        # Test harness changes independently, even when no trajectory passed.
+        prompt_label = label + "_prompt"
+        if args.reopt_prompt and prompt_label not in completed_labels and (explore_dir / "traces.jsonl").exists():
+            tried = {entry.get("extra_system") for entry in state["rounds"]
+                     if entry["lora_path"] == state["best_lora"]}
+            prompt = propose(explore_dir, state["extra_system"], tried)
+            if prompt != state["extra_system"]:
+                scores = eval_checkpoint(prompt_label, best_lora, r_dir / "prompt", prompt)
+                keep = improves(state["best_metrics"], scores, args.min_automation_pass)
+                if keep:
+                    state["extra_system"] = prompt
+                    state["best_metrics"] = scores
+                state["rounds"].append({
+                    "label": prompt_label, "decision": "KEEP" if keep else "DISCARD",
+                    "extra_system": prompt, "lora_path": state["best_lora"],
+                    "val_swebench": scores[0], "val_automation": scores[1],
+                })
+                save_state()
+
         # Phase B: Export accumulated winning / advantage-weighted trajectories
         train_jsonl = r_dir / f"train_{args.train_format}.jsonl"
-        ex_cmd = [
-            sys.executable,
-            str(EVAL_DIR / "export_training.py"),
-            *state["collected_run_dirs"],
-            "--format",
-            args.train_format,
-            "--out",
-            str(train_jsonl),
-        ]
-        if args.train_format == "sft":
-            ex_cmd.extend(["--min-reward", "1.0", "--dedup-best"])
-        run_cmd(ex_cmd)
-
-        n_examples = sum(1 for l in train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()) if train_jsonl.exists() else 0
+        n_examples = curate(state["collected_run_dirs"], state["best_metrics"],
+                            train_jsonl, args.train_format)
         if n_examples == 0:
             print(f"[{label}] No trainable passing examples collected yet — skipping training this round.", flush=True)
             state["rounds"].append(
@@ -541,23 +594,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         # Phase D: Validate candidate LoRA on held-out SWE-bench + Automation safety gate
         print(f"\n=== [{label} / Phase D] Validate {cand_gguf.name} on held-out SWE-bench + Automation ===", flush=True)
-        sv_m, av_m = eval_checkpoint(label, cand_gguf, r_dir)
+        sv_m, av_m = eval_checkpoint(label, cand_gguf, r_dir, state["extra_system"])
 
-        cand_key = list(rank_key(sv_m))
-        best_key = state["best_key"]
-        auto_ok = float(av_m.get("resolve_rate", 0.0)) >= args.min_automation_pass
-        improved = (best_key is None) or (cand_key > best_key)
-
-        if auto_ok and improved:
+        if improves(state["best_metrics"], (sv_m, av_m), args.min_automation_pass):
             decision = "KEEP (NEW BEST)"
-            best_copy = root / "best_lora.gguf"
-            shutil.copy2(cand_gguf, best_copy)
-            state["best_lora"] = str(best_copy)
-            state["best_key"] = cand_key
-        elif not auto_ok:
-            decision = f"DISCARD (automation gate {av_m.get('resolved')}/{av_m.get('n')})"
+            shutil.copy2(cand_gguf, root / "best_lora.gguf")
+            state["best_lora"] = str(cand_gguf)
+            state["best_metrics"] = (sv_m, av_m)
         else:
-            decision = "DISCARD (no val improvement)"
+            decision = "DISCARD (shared validation gate)"
 
         state["rounds"].append(
             {
@@ -570,35 +615,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             }
         )
         save_state()
-
-        # Phase E (optional): Co-optimize prompt against the newly KEPT LoRA
-        if args.reopt_prompt and decision.startswith("KEEP"):
-            print(f"\n=== [{label} / Phase E] Co-optimizing prompt for new best LoRA ===", flush=True)
-            with make_server(Path(state["best_lora"]), f"server_{label}_reopt.log") as srv:
-                run_cmd(
-                    [
-                        sys.executable,
-                        str(EVAL_DIR / "autoresearch.py"),
-                        "--suite",
-                        "swebench",
-                        "--split",
-                        args.val_split,
-                        "--limit",
-                        str(min(5, args.val_tasks)),
-                        "--ctx",
-                        str(args.ctx),
-                        "--workers",
-                        str(args.workers),
-                        "--lora",
-                        "active",
-                        "--server",
-                        srv.url,
-                        "--out",
-                        str(r_dir / "prompt_reopt"),
-                    ],
-                    check=False,
-                )
-            active_server[0] = None
 
     print(f"\nOvernight loop complete! Report written to: {report_path}")
     print(report_path.read_text(encoding="utf-8"))

@@ -1,0 +1,113 @@
+"""Integration coverage for make ink-python. No language model required."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from scripted_server import MockOpenAIServer
+
+INK = Path(__file__).resolve().parents[2] / ".build/release/ink"
+
+
+@unittest.skipUnless((INK.parent / "InkPython/wasmtime").exists(), "run make ink-python first")
+class PythonWasiTests(unittest.TestCase):
+    def call(self, code, *flags):
+        scripts = code if isinstance(code, list) else [code]
+        def handler(req):
+            index = sum(m["role"] == "tool" for m in req["messages"])
+            if index >= len(scripts):
+                return {"content": "done"}
+            return {"tool_calls": [{"index": 0, "id": f"py{index}", "function":
+                    {"name": "eval_python", "arguments": json.dumps({"code": scripts[index]})}}]}
+
+        with tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(handler) as srv:
+            root = Path(tmp) / "workspace"
+            root.mkdir()
+            (Path(tmp) / "outside").write_text("secret")
+            (root / "link").symlink_to(Path(tmp) / "outside")
+            trace = Path(tmp) / "trace.json"
+            subprocess.run([str(INK), "--server", srv.url, "--dir", str(root), "--trace", str(trace),
+                            "--quiet", "--python", *flags, "-p", "test"], check=True, timeout=30)
+            data = json.loads(trace.read_text())
+            self.assertEqual(json.loads(data["tool_schema_json"]), srv.requests[0]["tools"])
+            names = {t["function"]["name"] for t in srv.requests[0]["tools"]}
+            self.assertIn("eval_python", names)
+            self.assertNotIn("eval_js", names)
+            self.assertEqual("read_file" in names, "--native-files" in flags)
+            results = [r for turn in data["turns"] for r in turn["tool_results"]]
+            return results if isinstance(code, list) else results[0]
+
+    def test_persistence(self):
+        rows = self.call(["from pathlib import Path; x = 5", "x += 1; raise ValueError('oops')",
+                          "print(Path('demo'), x)", "while True: pass", "print('x' in globals())"],
+                         "--eval-timeout", "2")
+        self.assertTrue(rows[1]["error"])
+        self.assertEqual(rows[2]["stdout"].strip(), "demo 6")
+        self.assertIn("timed out", rows[3]["error"])
+        self.assertEqual(rows[4]["stdout"].strip(), "False")
+
+    def test_bridge(self):
+        result = self.call("""
+import ink, sys, os
+assert sys.version_info[:2] == (3,12)
+ink.write_file('x', 'test')
+ink.edit_file('x', 'test', '✓')
+assert any(entry['name'] == 'x' for entry in ink.list_directory())
+print(ink.read_file('x'))
+assert not os.path.exists('/etc/passwd')
+for p in ['../outside', 'link']:
+    try: ink.read_file(p)
+    except RuntimeError: pass
+    else: raise AssertionError('workspace escape')
+    try: open(p).read()
+    except OSError: pass
+    else: raise AssertionError('WASI escape')
+""", "--python-ink")
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["stdout"].strip(), "✓")
+
+    def test_separate(self):
+        result = self.call("import importlib.util; assert importlib.util.find_spec('ink') is None; print(42)", "--native-files")
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["stdout"].strip(), "42")
+
+    def test_timeout(self):
+        self.assertIn("timed out", self.call("while True: pass", "--eval-timeout", "1")["error"])
+
+    def test_output_and_exception(self):
+        result = self.call("print('x'*200000); raise ValueError('test')", "--max-output-chars", "512")
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["error"])
+        self.assertLess(len(result["stdout"]), 550)
+
+    def test_unicode_and_no_newline(self):
+        result = self.call("""
+print('prefix:', end='')
+text = 'x' * 4000 + '🙂'
+ink.write_file('test.txt', text)
+assert ink.read_file('test.txt') == text
+print('ok')
+""", "--python-ink")
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["stdout"].strip(), "prefix:ok")
+
+    def test_interactive_reset(self):
+        scripts = iter(["state = 37", "print(state)", "print('state' in globals())"])
+        outputs = []
+
+        def handler(req):
+            last = req["messages"][-1]
+            if last["role"] == "tool":
+                outputs.append(last["content"])
+                return {"content": "done"}
+            return {"tool_calls": [{"index": 0, "id": "py", "function":
+                    {"name": "eval_python", "arguments": json.dumps({"code": next(scripts)})}}]}
+
+        with tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(handler) as srv:
+            subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", "--python"],
+                           input="one\ntwo\n/reset\nthree\n/quit\n", text=True, capture_output=True,
+                           check=True, timeout=20)
+        self.assertEqual(len(outputs), 3)
+        self.assertIn("stdout:\n37", outputs[1])
+        self.assertIn("stdout:\nFalse", outputs[2])
