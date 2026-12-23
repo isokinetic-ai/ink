@@ -1,0 +1,85 @@
+# Full 128-expert Inkling 2 Mini on the MacBook Neo
+
+The pruned Neo-2GB models keep 984 of 3,072 experts and never touch the SSD, but they fail tasks the unpruned model
+passes. This build keeps every expert in the same 1.625 bpw `TQ1_5` format and streams the ones that aren't in RAM.
+
+All Neo numbers are from an 8 GB A18 Pro in December 2026, mostly single short runs with other apps open. Expect
+roughly 5–10% noise.
+
+## Build
+
+```sh
+python tools/build_neo_full.py --top-k 4    # MLX Python, see export_neo_gguf.py
+```
+
+This writes `models/Inkling-2-Mini-Full-TQ15-k4.gguf` (5.9 GiB) and its `.inkx` sidecar (5.0 GiB). Rebuilding
+reproduces both byte for byte. Run it with `INK_RAM_MB=4096`. The setting caps the expert cache, not the whole process:
+one 4K-context slot peaks near 5 GB, and four 16K slots reached 7.4 GiB on an M5 Max.
+
+## Results
+
+| | Pruned, top-4 | Full, top-4, 4 GiB | Full, top-4, 2 GiB |
+|---|---:|---:|---:|
+| Harness tasks passed (M5 Max, 8 tasks x 2 seeds) | 10/16 | 16/16 | not run |
+| Decode, server (tok/s) | 25–27 | 22–25 | 15 |
+| Decode with the k4 v3 drafter (tok/s) | 30–33 | 18–23 | 16–17 |
+| Prefill, 1,024 tokens (tok/s) | 177 | 172 | 172 |
+
+- The harness tasks are small and saturate. IQ2_M and Q4_K also score 16/16.
+- On three real traces, the full top-4 model picks the same next token as Q4_K 58% of the time, against 65% for the
+  pruned model and 70% for IQ2_M. It hasn't had the recovery training the pruned model got, and probably needs it.
+- Once the cache is warm at 4 GiB, decode reads about 0.1 MB per token from the SSD.
+
+## Prefill
+
+Streamed `TQ1_5` models use the ANE for full 1,024-token passes. Each pass sweeps all experts through the cache once, so
+wider passes also halve the SSD reads. Two layers of reads are queued ahead (`INK_PF_AHEAD1=1` goes back to one).
+
+| Prompt tokens | GPU only | ANE |
+|---|---:|---:|
+| 256 | 70 | GPU is used |
+| 1,024 | 106 | 172 |
+| 1,536 | 99 | 150 |
+| 2,048 | 101 | 182 |
+
+- Below 1,024 tokens the ANE path was slower (55 against 70 tok/s at 256), so short prompts stay on the GPU.
+- A cached layer visit takes about 87 ms at 1,024 tokens, which caps this design near 245 tok/s with no SSD reads.
+- The server prefills 2,048 tokens per step, so a remainder under 1,024 goes to the GPU. A 2,846-token prompt ran at
+  109–132 tok/s, up from 97.
+- ANE and GPU prefill predict the actual next token equally often (49.8% and 49.3%). They agree with each other on 81%
+  of top choices, the same as the M5 and Neo GPUs do.
+- `INK_PF=fast` and loading only routed experts (`INK_SYNC_PREFILL=1`) didn't help.
+
+Check it with `tools/check_neo_prefill.py MODEL --ram-mb 4096`.
+
+## Drafting
+
+Drafting used to change greedy output on streamed models because the exact tree-verify kernels were enabled only for
+resident ones. They now cover both, and `tools/check_neo_decode.py MODEL DRAFTER --ram-mb 4096` passes on both prompt sets.
+
+Drafting is still slower than plain decode here, so leave it off for now. On a 350-token story:
+
+- The drafter was trained on the pruned model's hidden states: 1.4 accepted tokens per draft, against about 2.0 on the
+  pruned model.
+- Verifying costs about 30% more than on the resident model even with no cache misses: 62, 95, 137 and 174 ms for 2, 4,
+  6 and 8 rows.
+- Using the resident model's scheduler and cost curves drafted more often but was no faster.
+
+Retraining alone should only reach about break-even. Passing 30 tok/s also needs cheaper streamed verification.
+
+## Which experts to keep
+
+`tools/expert_routing.py` replays agent traces through the unpruned model. Top-1 agreement with full top-8 routing on 11
+held-out traces, 4,157 generated tokens:
+
+| Policy | Agreement |
+|---|---:|
+| Top-6, all experts | 97.5% |
+| Top-4, all experts | 95.0% |
+| Shipped pruned set | 91.5% |
+| Pruned set reselected on our own traces | 89.2% |
+| Top-6, 934 resident, 0.05 bonus for resident experts | 97.4% |
+
+Choosing the resident set per mode (thinking or tool call) needs 20–33% fewer cold experts than one general set at the
+same 0.15 bonus, with similar agreement. The engine has the bonus (`INK_TAIL_SKIP`, `bias=`) but not per-mode sets.
+`tools/expert_cache_sim.c` estimates SSD traffic from captured routes.

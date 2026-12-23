@@ -13,9 +13,14 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--tool", type=Path, default=Path(".build/release/ink-tool"))
     parser.add_argument("--lengths", nargs="+", type=int, default=[1024, 1601, 2048])
+    parser.add_argument("--ram-mb", type=int, help="Stream experts under this INK_RAM_MB budget")
     args = parser.parse_args()
     env = {k: v for k, v in os.environ.items() if not k.startswith("INK_")}
     env["INK_ANE_LOG"] = "1"
+    if args.ram_mb:
+        env["INK_RAM_MB"] = str(args.ram_mb)
+        # Streamed models otherwise keep passes under 1024 tokens, like the reference's, on the GPU.
+        env["INK_ANE_MIN_L"] = "256"
     with tempfile.TemporaryDirectory() as tmp:
         reference = Path(tmp) / "reference.kv"
         actual = Path(tmp) / "default.kv"
@@ -34,7 +39,7 @@ def main():
                 print(result.stderr, end="", flush=True)
                 result.check_returncode()
                 for graph, size in [("dense", width), ("fused MoE", width // 4)]:
-                    if f"ANE {graph} prefill ready (W8A16, N={size}," not in result.stderr:
+                    if not re.search(rf"ANE (static W8 )?{graph} prefill ready \((W8A16, )?N={size},", result.stderr):
                         raise SystemExit(f"missing {graph} ANE graph for {width} tokens")
                 if path == actual:
                     batches = re.findall(r"batches 64/128/256: (\d+)/(\d+)/(\d+)", result.stderr)
