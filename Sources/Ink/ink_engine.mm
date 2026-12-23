@@ -3207,12 +3207,17 @@ static id<MTLBuffer> pbuf(ink_model *m, size_t floats) {
 }
 
 constexpr uint32_t ANE_WIDE = 2 * PB;
-static bool neo_hybrid_model(const ink_model *m) {
-    return m->is_pruned && !m->streaming && m->has_repack_moe && m->has_repack_dense &&
+// TQ1_5 on the Neo, resident or streamed: exact tree verification, and ANE dense + MoE prefill in 1024-token passes.
+// Streamed models gain twice, since each pass sweeps every layer's experts through the cache once.
+static bool neo_tq15_model(const ink_model *m) {
+    return m->is_pruned && m->has_repack_moe && m->has_repack_dense &&
            m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5 &&
            [m->dev.name isEqualToString:@"Apple A18 Pro"];
 }
+static bool neo_hybrid_model(const ink_model *m) { return !m->streaming && neo_tq15_model(m); }
 
+// Selects the server's Neo draft scheduler. Its cost curves were measured on resident models, and
+// using them for streamed ones was no faster, so those keep the generic curves.
 int ink_model_is_neo_hybrid(const ink_model *m) { return m && neo_hybrid_model(m); }
 int ink_model_top_k(const ink_model *m) { return m ? (int)m->top_k : TOP_K; }
 
@@ -3232,7 +3237,7 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
     // The hybrid planner partitions assignments on the CPU after the router fence.
-    s->p_lists = P > PB && neo_hybrid_model(m) ? buf(m, 128 * P) : pbuf(m, 128 * P);
+    s->p_lists = P > PB && neo_tq15_model(m) ? buf(m, 128 * P) : pbuf(m, 128 * P);
     s->p_tiles = buf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
     const size_t pf_act_w = std::max<size_t>(8u * FF, 2u * (size_t)m->dense_ff);
     const size_t pf_z_w = std::max<size_t>(8u * H, (size_t)m->dense_ff);
@@ -6787,7 +6792,7 @@ static bool ensure_ane_dense(ink_session *s, uint32_t L, bool use_w8a16) {
 static bool ensure_ane_moe(ink_session *s, uint32_t n_bucket) {
     if (!s->ane_moe) s->ane_moe = new AneMoeCtx();
     const char *adapt = getenv("INK_ANE_ADAPT");
-    const bool adaptive = n_bucket == 256 && neo_hybrid_model(s->m) &&
+    const bool adaptive = n_bucket == 256 && neo_tq15_model(s->m) &&
                           !getenv("INK_ANE_MOE_N") && (!adapt || strcmp(adapt, "0") != 0);
     if (!s->ane_moe->init(s->m->dev, n_bucket, adaptive)) {
         delete s->ane_moe;
@@ -9305,12 +9310,14 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 }
                 pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, act_ptr, (int)sm_hdr->n_ids, dummy_sm);
             } else {
-                for (uint32_t k = 0; k < 8u; k++) {
+                // spec_check_cache writes only the routed IDs, so entries past top_k are stale.
+                const uint32_t routed = std::min<uint32_t>(sm_hdr->n_ids, 8u);
+                for (uint32_t k = 0; k < routed; k++) {
                     uint32_t eid = sm_hdr->ids[k];
                     if (eid < 128u && m->slot_of[sm_hdr->layer][eid] >= 0) pending_hit_mask |= (1u << k);
                     else pending_miss_mask |= (1u << k);
                 }
-                pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, sm_hdr->ids, 8, dummy_sm);
+                pending_io_wait = ensure_experts(m, (int)sm_hdr->layer, sm_hdr->ids, (int)routed, dummy_sm);
             }
             if (timing) st_ens += SsdPool::mono_s() - t_ens0;
             start_vi = (size_t)sm_hdr->visit;
@@ -9406,7 +9413,8 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     const bool is_tree = parent != nullptr;
     // Wide SG projections round differently from single-token decode. Avoid
     // changing the greedy target when a Neo verification tree reaches six rows.
-    const bool neo_verify = is_tree && s->greedy_only && neo_hybrid_model(m);
+    // Streamed models need this too, or drafting changes their greedy output.
+    const bool neo_verify = is_tree && s->greedy_only && neo_tq15_model(m);
     // Only specialize widths with repeatable savings on the A18 Pro. Pipeline
     // availability also covers devices with a smaller threadgroup memory limit.
     NSString *q3_tree = nil;
@@ -11886,7 +11894,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         const char *ane_static_env = getenv("INK_ANE_STATIC");
         const char *ane_env = getenv("INK_ANE");
         const char *ane_dffn_env = getenv("INK_ANE_DFFN");
-        const bool auto_ane_sdense = (ane_static_env == nullptr && (neo_hybrid_model(m) || (m->is_dense_unrolled && !m->has_neural_accel)) &&
+        const bool auto_ane_sdense = (ane_static_env == nullptr && (neo_tq15_model(m) || (m->is_dense_unrolled && !m->has_neural_accel)) &&
                                       (!ane_env || !strcmp(ane_env, "all") || !strcmp(ane_env, "w8a16") || !strcmp(ane_env, "1")));
         const bool ane_sdense_env = auto_ane_sdense || (ane_static_env &&
             (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "dense")));
@@ -11900,17 +11908,21 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             (!strcmp(ane_static_env, "1") || !strcmp(ane_static_env, "all") || !strcmp(ane_static_env, "moe"));
         const bool auto_ane_all = (!ane_smoe_env &&
                                    ane_env == nullptr && getenv("INK_ANE_MOE") == nullptr &&
-                                   !m->has_neural_accel && m->is_pruned && !m->streaming);
+                                   !m->has_neural_accel && m->is_pruned &&
+                                   (!m->streaming || neo_tq15_model(m)));
         const bool use_ane_env = (ane_env != nullptr && strcmp(ane_env, "0") != 0) || auto_ane_all;
         const bool ane_use_w8a16 = !(ane_env && strcmp(ane_env, "fp16") == 0);
-        const int ane_min_l = getenv("INK_ANE_MIN_L") ? std::max(1, atoi(getenv("INK_ANE_MIN_L"))) : 256;
+        // Short streamed prompts are SSD-bound and finish sooner on the GPU alone. Once a full pass has
+        // loaded the graphs (freed again after each streamed prompt), the remainder uses them too.
+        const bool ane_wide_only = m->streaming && !ane_env && !ane_static_env && !s->ane_moe && neo_tq15_model(m);
+        const int ane_min_l = getenv("INK_ANE_MIN_L") ? std::max(1, atoi(getenv("INK_ANE_MIN_L"))) : ane_wide_only ? (int)ANE_WIDE : 256;
         const int ane_moe_k_env = getenv("INK_ANE_MOE") ? atoi(getenv("INK_ANE_MOE"))
                                 : (((ane_env && strcmp(ane_env, "all") == 0) || auto_ane_all) ? 36 : 0);
         const uint32_t ane_moe_min = getenv("INK_ANE_MOE_MIN") ? (uint32_t)std::max(1, atoi(getenv("INK_ANE_MOE_MIN"))) : 16u;
         const uint32_t ane_moe_n_env = getenv("INK_ANE_MOE_N") ? (uint32_t)atoi(getenv("INK_ANE_MOE_N")) : 0u;
         const uint32_t smoe_n_env = getenv("INK_ANE_SMOE_N") ? (uint32_t)atoi(getenv("INK_ANE_SMOE_N")) : 0u;
         const uint32_t smoe_min = getenv("INK_ANE_SMOE_MIN") ? (uint32_t)std::max(1, atoi(getenv("INK_ANE_SMOE_MIN"))) : 4u;
-        const bool wide_ane = L > PB && L <= ANE_WIDE && neo_hybrid_model(m);
+        const bool wide_ane = L > PB && L <= ANE_WIDE && neo_tq15_model(m);
         const uint32_t ane_limit = (wide_ane || ane_sdense_env || ane_smoe_env) ? ANE_WIDE : PB;
         // Larger expert batches amortize weight packing across more routed tokens.
         const uint32_t default_n = wide_ane ? 256u : ((m->is_pruned && L >= 256u) ? 128u : 64u);
@@ -11946,7 +11958,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                                    (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || getenv("INK_ANE_SMOE_MIN") != nullptr);
         const bool use_ane_smoe = ane_smoe_want && ensure_ane_static_moe(s, ane_smoe_n);
         const bool ane_moe_want = !use_ane_smoe && ane_moe_k_env > 0 && !E.prof && m->has_repack_moe &&
-                                  L >= (uint32_t)(auto_ane_all ? 256u : 128u) && L <= ane_limit &&
+                                  L >= (uint32_t)(auto_ane_all ? ane_min_l : 128) && L <= ane_limit &&
                                   (!all_logits || getenv("INK_ANE_MOE") != nullptr);
         const bool use_ane_moe = ane_moe_want && ensure_ane_moe(s, ane_moe_n);
         const bool log_moe = (use_ane_moe || use_ane_smoe) && getenv("INK_ANE_LOG");
@@ -12125,18 +12137,24 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if (!async_pf || pf_next_sv >= streamed_vis.size()) return;
             size_t tvi = streamed_vis[pf_next_sv++];
             int tlayer = m->schedule[tvi].layer;
-            uint64_t kp1 = cur_pin_gen ? cur_pin_gen : ((pf_q_head < pf_q.size()) ? pf_q[pf_q_head].pin_gen : 0);
+            // Protect the running visit and the one still queued behind it.
+            const uint64_t queued = pf_q_head < pf_q.size() ? pf_q.back().pin_gen : 0;
+            const uint64_t kp1 = cur_pin_gen ? cur_pin_gen : queued;
             int bdist[N_LAYERS];
             compute_belady_dist(tvi, bdist);
             PfSlot ps{};
             ps.vi = tvi;
-            ps.io_wait = ensure_experts(m, tlayer, all_128, 128, ps.slot_map, kp1, 0, &ps.pin_gen, &ps.iocb, bdist);
+            ps.io_wait = ensure_experts(m, tlayer, all_128, 128, ps.slot_map, kp1, queued, &ps.pin_gen, &ps.iocb, bdist);
             pf_q.push_back(ps);
         };
         if (async_pf) {
             for (size_t vi = 0; vi < m->schedule.size(); vi++)
                 if (!m->L[m->schedule[vi].layer].pinned) streamed_vis.push_back(vi);
             enqueue_pf();
+            // The hybrid path syncs with the CPU every visit, which left the SSD idle between layers.
+            // A second queued layer keeps it reading. Needs three layers of slots per pool.
+            if (use_ane_moe && m->ssd_pool && !getenv("INK_PF_AHEAD1") &&
+                m->pool_slots[0] >= 512 && (!m->dual_cache || m->pool_slots[1] >= 512)) enqueue_pf();
         }
 
         flush_pending_conv(E, s);
@@ -13024,19 +13042,19 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     bool pair_passes = false;
     if (!all_logits) {
         if (env_pf_chunk > 0) pf_chunk = env_pf_chunk;
-        else if (!s->m->streaming) {
+        else if (!s->m->streaming || neo_tq15_model(s->m)) {
             const uint64_t ws = s->m->dev.recommendedMaxWorkingSetSize;
             const int pfm = pf_mode(s->m);
             pf_chunk = (ws >= (20ULL << 30) && pfm != 1) ? 2048 : ws >= (10ULL << 30) ? 1024 : PB;
             const char *ane_st = getenv("INK_ANE_STATIC");
             const char *ane = getenv("INK_ANE");
-            const bool auto_st_dense = (ane_st == nullptr && neo_hybrid_model(s->m) &&
+            const bool auto_st_dense = (ane_st == nullptr && neo_tq15_model(s->m) &&
                                         (!ane || !strcmp(ane, "all") || !strcmp(ane, "w8a16") || !strcmp(ane, "1")));
             const bool st_dense = auto_st_dense || (ane_st && (!strcmp(ane_st, "1") || !strcmp(ane_st, "all") || !strcmp(ane_st, "dense")));
             const bool st_moe = ane_st && (!strcmp(ane_st, "1") || !strcmp(ane_st, "all") || !strcmp(ane_st, "moe"));
             if (st_dense || st_moe) {
                 if (pf_chunk > (int)ANE_WIDE) pf_chunk = (int)ANE_WIDE;
-                if (n >= (int)ANE_WIDE && pf_chunk == PB && neo_hybrid_model(s->m) && !getenv("INK_PROFILE")) {
+                if (n >= (int)ANE_WIDE && pf_chunk == PB && neo_tq15_model(s->m) && !getenv("INK_PROFILE")) {
                     const uint32_t sn_env = getenv("INK_ANE_SMOE_N") ? (uint32_t)atoi(getenv("INK_ANE_SMOE_N")) : 0u;
                     const uint32_t smoe_n = !sn_env ? 128u : (sn_env >= 256u ? 256u : (sn_env >= 128u ? 128u : 64u));
                     const bool want_dyn_moe = !st_moe && (!ane || !strcmp(ane, "all")) && !getenv("INK_ANE_MOE") && !getenv("INK_ANE_MOE_N");
@@ -13051,7 +13069,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
             } else {
                 // Pair only complete passes. Keep the prior path for overrides,
                 // profiling, and machines where either wide graph cannot load.
-                if (n >= (int)ANE_WIDE && pf_chunk == PB && neo_hybrid_model(s->m) &&
+                if (n >= (int)ANE_WIDE && pf_chunk == PB && neo_tq15_model(s->m) &&
                     (!ane || !strcmp(ane, "all")) && !getenv("INK_PROFILE") &&
                     !getenv("INK_ANE_MIN_L") && !getenv("INK_ANE_MOE") && !getenv("INK_ANE_MOE_N") &&
                     ensure_ane_dense(s, ANE_WIDE, true) && ensure_ane_moe(s, 256u)) {
