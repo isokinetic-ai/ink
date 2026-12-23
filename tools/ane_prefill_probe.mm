@@ -1043,6 +1043,176 @@ static void run_suite_block(uint32_t N, int iters) {
     run_block_case("inkling_dense_w4_4L",  4, N, WFmt::W4_PC,   true,  false, false, iters);
 }
 
+static void run_suite_ablate(uint32_t N, int iters) {
+    printf("\n=== Suite 6: Inkling Fused ANE Bottleneck Ablation (H=2304, FF=4608) @ N=%u ===\n", N);
+    // 1. 4L vs 6L chunk size (same inkling_dense_w4 graph)
+    run_block_case("ab_inkling_4L", 4, N, WFmt::W4_PC, true, false, false, iters);
+    run_block_case("ab_inkling_6L", 6, N, WFmt::W4_PC, true, false, false, iters);
+
+    // 2. Micro-ablate each Inkling-only op added on top of 1L (baseline = 8.11 ms)
+    const AneApi &a = get_ane_api();
+    std::string sN = std::to_string(N), sN1 = std::to_string(N + 1);
+    auto run_1l = [&](const char *nm, bool add_rel_shift, bool add_dconv, bool add_clip, bool add_kvout, bool add_ctrl) {
+        AneSurf x, y, kv;
+        x.create(a.cSurf, 2304, N, false);
+        y.create(a.cSurf, 2304, N, false);
+        if (add_kvout) kv.create(a.cSurf, 2048, N, false);
+        BlobWriter bf; uint64_t wb = 0;
+        std::vector<_Float16> mask((size_t)N * N);
+        for (uint32_t i = 0; i < N; i++)
+            for (uint32_t j = 0; j < N; j++)
+                mask[(size_t)i * N + j] = (j <= i) ? (_Float16)0.0f : (_Float16)(-10000.0f);
+        uint64_t om = bf.add(1u, mask.data(), mask.size() * 2);
+        std::string mil = "program(1.3)\n{\n    func main<ios18>(" + x.buf_type() + " x) {\n"
+            "        tensor<fp16, [1, 1, " + sN + ", " + sN + "]> cm = const()[name = string(\"cm\"), val = tensor<fp16, [1, 1, " + sN + ", " + sN + "]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(om) + ")))];\n"
+            "        tensor<fp16, [1, 1, 2304, " + sN + "]> x0 = tensor_buffer_to_tensor<ios17>(input = x);\n"
+            "        tensor<fp16, [1, 2304, 1, " + sN + "]> h0 = reshape(shape = tensor<int32, [4]>([1, 2304, 1, " + sN + "]), x = x0);\n";
+        std::string cur_h = "h0";
+        if (add_ctrl) {
+            for (int ci = 0; ci < 4; ci++) {
+                std::string cp = "c" + std::to_string(ci);
+                mil += emit_rmsnorm(bf, cp + "_u", cur_h, cp + "_xn", 2304, N);
+                mil += "        tensor<fp16, [1, 4608, 1, " + sN + "]> " + cp + "_cat = concat(axis = int32(1), interleave = bool(false), values = (" + cp + "_xn, " + cp + "_xn));\n";
+                mil += emit_weight(bf, cp + "_wd", 64, 4608, WFmt::W8_PC, 500u + ci * 3u, &wb);
+                mil += emit_weight(bf, cp + "_wgf", 4608, 64, WFmt::W8_PC, 501u + ci * 3u, &wb);
+                mil += emit_conv1x1(cp + "_lo", cp + "_cat", cp + "_wd", 64, N);
+                mil += emit_conv1x1(cp + "_gf0", cp + "_lo", cp + "_wgf", 4608, N);
+                mil += "        tensor<fp16, [1, 4608, 1, " + sN + "]> " + cp + "_gf = tanh(x = " + cp + "_gf0);\n"
+                       "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + cp + "_g = slice_by_size(x = " + cp + "_gf, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, 2304, 1, " + sN + "]));\n"
+                       "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + cp + "_f = slice_by_size(x = " + cp + "_gf, begin = tensor<int32, [4]>([0, 2304, 0, 0]), size = tensor<int32, [4]>([1, 2304, 1, " + sN + "]));\n"
+                       "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + cp + "_o = mul(x = " + cp + "_g, y = " + cp + "_f);\n"
+                       "        tensor<fp16, [1, 2304, 1, " + sN + "]> " + cp + "_h = add(x = " + cur_h + ", y = " + cp + "_o);\n";
+                cur_h = cp + "_h";
+            }
+        }
+        mil += emit_rmsnorm(bf, "l0_an", cur_h, "l0_a", 2304, N);
+        mil += emit_weight(bf, "l0_wqkv", 8600, 2304, WFmt::W4_PC, 1000u, &wb);
+        mil += emit_conv1x1("l0_qkv", "l0_a", "l0_wqkv", 8600, N);
+        mil += "        tensor<fp16, [1, 3072, 1, " + sN + "]> l0_q = slice_by_size(x = l0_qkv, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, 3072, 1, " + sN + "]));\n"
+               "        tensor<fp16, [1, 384, 1, " + sN + "]> l0_rel = slice_by_size(x = l0_qkv, begin = tensor<int32, [4]>([0, 3072, 0, 0]), size = tensor<int32, [4]>([1, 384, 1, " + sN + "]));\n"
+               "        tensor<fp16, [1, 3072, 1, " + sN + "]> l0_gt = slice_by_size(x = l0_qkv, begin = tensor<int32, [4]>([0, 3456, 0, 0]), size = tensor<int32, [4]>([1, 3072, 1, " + sN + "]));\n"
+               "        tensor<fp16, [1, 24, 1, " + sN + "]> l0_sk = slice_by_size(x = l0_qkv, begin = tensor<int32, [4]>([0, 6528, 0, 0]), size = tensor<int32, [4]>([1, 24, 1, " + sN + "]));\n"
+               "        tensor<fp16, [1, 1024, 1, " + sN + "]> l0_k0 = slice_by_size(x = l0_qkv, begin = tensor<int32, [4]>([0, 6552, 0, 0]), size = tensor<int32, [4]>([1, 1024, 1, " + sN + "]));\n"
+               "        tensor<fp16, [1, 1024, 1, " + sN + "]> l0_v0 = slice_by_size(x = l0_qkv, begin = tensor<int32, [4]>([0, 7576, 0, 0]), size = tensor<int32, [4]>([1, 1024, 1, " + sN + "]));\n";
+        std::string kv = "l0_k0", vv = "l0_v0", qv = "l0_q", rv = "l0_rel";
+        if (add_dconv) {
+            auto emit_dc = [&](const std::string &dn, const std::string &in, uint32_t C, const std::string &out) {
+                std::vector<_Float16> cw(C * 4); fill_fp16(cw, 0.2f, 301u + C);
+                uint64_t oc = bf.add(1u, cw.data(), cw.size() * 2);
+                std::string sC = std::to_string(C);
+                mil += "        tensor<fp16, [" + sC + ", 1, 1, 4]> " + dn + "_w = const()[name = string(\"" + dn + "_w\"), val = tensor<fp16, [" + sC + ", 1, 1, 4]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(oc) + ")))];\n"
+                       "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + out + " = conv(x = " + in + ", weight = " + dn + "_w, strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"custom\"), pad = tensor<int32, [4]>([0, 0, 3, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(" + sC + "));\n";
+            };
+            emit_dc("dc_k", "l0_k0", 1024, "l0_kc"); emit_dc("dc_v", "l0_v0", 1024, "l0_vc");
+            kv = "l0_kc"; vv = "l0_vc";
+        }
+        if (add_clip) {
+            auto emit_cl = [&](const std::string &cn, const std::string &in, uint32_t nh, uint32_t hd, const std::string &out) {
+                std::string snh = std::to_string(nh), shd = std::to_string(hd), sC = std::to_string(nh * hd);
+                mil += "        tensor<fp16, [1, " + snh + ", " + shd + ", " + sN + "]> " + cn + "_r = reshape(shape = tensor<int32, [4]>([1, " + snh + ", " + shd + ", " + sN + "]), x = " + in + ");\n"
+                       "        tensor<fp16, [1, " + snh + ", " + shd + ", " + sN + "]> " + cn + "_ps = mul(x = " + cn + "_r, y = fp16(0.125));\n"
+                       "        tensor<fp16, [1, " + snh + ", " + shd + ", " + sN + "]> " + cn + "_sq = mul(x = " + cn + "_ps, y = " + cn + "_ps);\n"
+                       "        tensor<fp16, [1, " + snh + ", 1, " + sN + "]> " + cn + "_s2 = reduce_sum(x = " + cn + "_sq, axes = tensor<int32, [1]>([2]), keep_dims = bool(true));\n"
+                       "        tensor<fp16, [1, " + snh + ", 1, " + sN + "]> " + cn + "_ep = add(x = " + cn + "_s2, y = fp16(0.0001));\n"
+                       "        tensor<fp16, [1, " + snh + ", 1, " + sN + "]> " + cn + "_iv = pow(x = " + cn + "_ep, y = fp16(-0.5));\n"
+                       "        tensor<fp16, [1, " + snh + ", 1, " + sN + "]> " + cn + "_fc = minimum(x = " + cn + "_iv, y = fp16(1.0));\n"
+                       "        tensor<fp16, [1, " + snh + ", " + shd + ", " + sN + "]> " + cn + "_m = mul(x = " + cn + "_r, y = " + cn + "_fc);\n"
+                       "        tensor<fp16, [1, " + sC + ", 1, " + sN + "]> " + out + " = reshape(shape = tensor<int32, [4]>([1, " + sC + ", 1, " + sN + "]), x = " + cn + "_m);\n";
+            };
+            emit_cl("cl_q", qv, 24, 128, "l0_qc"); emit_cl("cl_k", kv, 8, 128, "l0_kcl");
+            emit_cl("cl_v", vv, 8, 128, "l0_vcl"); emit_cl("cl_r", rv, 24, 16, "l0_rc");
+            qv = "l0_qc"; kv = "l0_kcl"; vv = "l0_vcl"; rv = "l0_rc";
+        }
+        // Attention (with optional Toeplitz pad+reshape shift!)
+        mil += "        tensor<fp16, [1, 24, 128, " + sN + "]> q4 = reshape(shape = tensor<int32, [4]>([1, 24, 128, " + sN + "]), x = " + qv + ");\n"
+               "        tensor<fp16, [1, 24, " + sN + ", 128]> qt = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = q4);\n"
+               "        tensor<fp16, [1, 8, 1, 128, " + sN + "]> k5 = reshape(shape = tensor<int32, [5]>([1, 8, 1, 128, " + sN + "]), x = " + kv + ");\n"
+               "        tensor<fp16, [1, 8, 3, 128, " + sN + "]> kt5 = tile(reps = tensor<int32, [5]>([1, 1, 3, 1, 1]), x = k5);\n"
+               "        tensor<fp16, [1, 24, 128, " + sN + "]> k4 = reshape(shape = tensor<int32, [4]>([1, 24, 128, " + sN + "]), x = kt5);\n"
+               "        tensor<fp16, [1, 8, 1, 128, " + sN + "]> v5 = reshape(shape = tensor<int32, [5]>([1, 8, 1, 128, " + sN + "]), x = " + vv + ");\n"
+               "        tensor<fp16, [1, 8, 3, 128, " + sN + "]> vt5 = tile(reps = tensor<int32, [5]>([1, 1, 3, 1, 1]), x = v5);\n"
+               "        tensor<fp16, [1, 24, 128, " + sN + "]> v4 = reshape(shape = tensor<int32, [4]>([1, 24, 128, " + sN + "]), x = vt5);\n"
+               "        tensor<fp16, [1, 24, " + sN + ", 128]> vt = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = v4);\n"
+               "        tensor<fp16, [1, 24, " + sN + ", " + sN + "]> sc0 = matmul(transpose_x = bool(false), transpose_y = bool(false), x = qt, y = k4);\n"
+               "        tensor<fp16, [1, 24, " + sN + ", " + sN + "]> sc = mul(x = sc0, y = fp16(0.08838835));\n";
+        std::vector<_Float16> rb(16 * N); fill_fp16(rb, 0.05f, 701u);
+        uint64_t orb = bf.add(1u, rb.data(), rb.size() * 2);
+        mil += "        tensor<fp16, [1, 1, 16, " + sN + "]> rbw = const()[name = string(\"rbw\"), val = tensor<fp16, [1, 1, 16, " + sN + "]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(orb) + ")))];\n"
+               "        tensor<fp16, [1, 24, 16, " + sN + "]> r4 = reshape(shape = tensor<int32, [4]>([1, 24, 16, " + sN + "]), x = " + rv + ");\n"
+               "        tensor<fp16, [1, 24, " + sN + ", 16]> rt = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = r4);\n"
+               "        tensor<fp16, [1, 24, " + sN + ", " + sN + "]> rb0 = matmul(transpose_x = bool(false), transpose_y = bool(false), x = rt, y = rbw);\n";
+        std::string rb_use = "rb0";
+        if (add_rel_shift) {
+            mil += "        tensor<fp16, [1, 24, " + sN + ", " + sN1 + "]> rbp = pad(x = rb0, pad = tensor<int32, [8]>([0, 0, 0, 0, 0, 0, 1, 0]), mode = string(\"constant\"), constant_val = fp16(0.0));\n"
+                   "        tensor<fp16, [1, 24, " + sN1 + ", " + sN + "]> rbs = reshape(shape = tensor<int32, [4]>([1, 24, " + sN1 + ", " + sN + "]), x = rbp);\n"
+                   "        tensor<fp16, [1, 24, " + sN + ", " + sN + "]> rb1 = slice_by_size(x = rbs, begin = tensor<int32, [4]>([0, 0, 1, 0]), size = tensor<int32, [4]>([1, 24, " + sN + ", " + sN + "]));\n";
+            rb_use = "rb1";
+        }
+        mil += "        tensor<fp16, [1, 24, " + sN + ", " + sN + "]> scr = add(x = sc, y = " + rb_use + ");\n"
+               "        tensor<fp16, [1, 24, " + sN + ", " + sN + "]> scm = add(x = scr, y = cm);\n"
+               "        tensor<fp16, [1, 24, " + sN + ", 1]> sk = reshape(shape = tensor<int32, [4]>([1, 24, " + sN + ", 1]), x = l0_sk);\n"
+               "        tensor<fp16, [1, 24, " + sN + ", " + sN1 + "]> scs = concat(axis = int32(3), interleave = bool(false), values = (scm, sk));\n"
+               "        tensor<fp16, [1, 24, " + sN + ", " + sN1 + "]> pr1 = softmax(axis = int32(3), x = scs);\n"
+               "        tensor<fp16, [1, 24, " + sN + ", " + sN + "]> pr = slice_by_size(x = pr1, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, 24, " + sN + ", " + sN + "]));\n"
+               "        tensor<fp16, [1, 24, " + sN + ", 128]> av = matmul(transpose_x = bool(false), transpose_y = bool(false), x = pr, y = vt);\n"
+               "        tensor<fp16, [1, 24, 128, " + sN + "]> avt = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = av);\n"
+               "        tensor<fp16, [1, 3072, 1, " + sN + "]> o0 = reshape(shape = tensor<int32, [4]>([1, 3072, 1, " + sN + "]), x = avt);\n"
+               "        tensor<fp16, [1, 3072, 1, " + sN + "]> gs = sigmoid(x = l0_gt);\n"
+               "        tensor<fp16, [1, 3072, 1, " + sN + "]> ao = mul(x = o0, y = gs);\n";
+        mil += emit_weight(bf, "l0_wo", 2304, 3072, WFmt::W4_PC, 1001u, &wb);
+        mil += emit_conv1x1("l0_out0", "ao", "l0_wo", 2304, N);
+        std::string aout = "l0_out0";
+        if (add_dconv) {
+            std::vector<_Float16> cw(2304 * 4); fill_fp16(cw, 0.2f, 401u);
+            uint64_t oc = bf.add(1u, cw.data(), cw.size() * 2);
+            mil += "        tensor<fp16, [2304, 1, 1, 4]> dca_w = const()[name = string(\"dca_w\"), val = tensor<fp16, [2304, 1, 1, 4]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(oc) + ")))];\n"
+                   "        tensor<fp16, [1, 2304, 1, " + sN + "]> l0_outc = conv(x = l0_out0, weight = dca_w, strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"custom\"), pad = tensor<int32, [4]>([0, 0, 3, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(2304));\n";
+            aout = "l0_outc";
+        }
+        mil += "        tensor<fp16, [1, 2304, 1, " + sN + "]> l0_h1 = add(x = " + cur_h + ", y = " + aout + ");\n";
+        mil += emit_rmsnorm(bf, "l0_fn", "l0_h1", "l0_f", 2304, N);
+        mil += emit_weight(bf, "l0_wgu", 9216, 2304, WFmt::W4_PC, 1002u, &wb);
+        mil += emit_weight(bf, "l0_wdn", 2304, 4608, WFmt::W4_PC, 1003u, &wb);
+        mil += emit_conv1x1("l0_gu", "l0_f", "l0_wgu", 9216, N);
+        mil += emit_softcapped_swiglu("l0_ff", "l0_gu", 4608, N, true);
+        mil += emit_conv1x1("l0_dn0", "l0_ff_h", "l0_wdn", 2304, N);
+        std::string mout = "l0_dn0";
+        if (add_dconv) {
+            std::vector<_Float16> cw(2304 * 4); fill_fp16(cw, 0.2f, 402u);
+            uint64_t oc = bf.add(1u, cw.data(), cw.size() * 2);
+            mil += "        tensor<fp16, [2304, 1, 1, 4]> dcm_w = const()[name = string(\"dcm_w\"), val = tensor<fp16, [2304, 1, 1, 4]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(oc) + ")))];\n"
+                   "        tensor<fp16, [1, 2304, 1, " + sN + "]> l0_dnc = conv(x = l0_dn0, weight = dcm_w, strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"custom\"), pad = tensor<int32, [4]>([0, 0, 3, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(2304));\n";
+            mout = "l0_dnc";
+        }
+        mil += "        tensor<fp16, [1, 2304, 1, " + sN + "]> l0_h2 = add(x = l0_h1, y = " + mout + ");\n"
+               "        tensor<fp16, [1, 1, 2304, " + sN + "]> yr = reshape(shape = tensor<int32, [4]>([1, 1, 2304, " + sN + "]), x = l0_h2);\n"
+               "        " + y.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = yr, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + y.strides_str() + "));\n";
+        std::vector<std::pair<std::string, AneSurf *>> outs = {{"y", &y}};
+        std::string rets = "y";
+        if (add_kvout) {
+            mil += "        tensor<fp16, [1, 2048, 1, " + sN + "]> kvc = concat(axis = int32(1), interleave = bool(false), values = (" + kv + ", " + vv + "));\n"
+                   "        tensor<fp16, [1, 1, 2048, " + sN + "]> kvr = reshape(shape = tensor<int32, [4]>([1, 1, 2048, " + sN + "]), x = kvc);\n"
+                   "        " + kv.buf_type() + " kvo = tensor_to_tensor_buffer<ios17>(input = kvr, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + kv.strides_str() + "));\n";
+            outs.push_back({"kvo", &kv});
+            rets += ", kvo";
+        }
+        mil += "    } -> (" + rets + ");\n}\n";
+        double flops = 2.0 * (8600.0 * 2304.0 + 2304.0 * 3072.0 + 3.0 * 2304.0 * 4608.0) * (double)N + 4.0 * 24.0 * 128.0 * N * N;
+        auto r = run_mil_bench(nm, mil, &bf, {{"x", &x}}, outs, flops, wb, 2, iters);
+        char extra[96] = "";
+        if (r.ok) snprintf(extra, sizeof extra, "[48v=%.0fms (%.0f t/s)]", r.med_ms * 48.0, (double)N / (r.med_ms * 48.0 / 1000.0));
+        print_row(nm, r, extra);
+    };
+    run_1l("ab1_base",           false, false, false, false, false);
+    run_1l("ab1_plus_rel_shift", true,  false, false, false, false);
+    run_1l("ab1_plus_dconv4",    false, true,  false, false, false);
+    run_1l("ab1_plus_clip",      false, false, true,  false, false);
+    run_1l("ab1_plus_kvout",     false, false, false, true,  false);
+    run_1l("ab1_plus_ctrl",      false, false, false, false, true);
+    run_1l("ab1_all_no_ctrl",    true,  true,  true,  true,  false);
+    run_1l("ab1_all_with_ctrl",  true,  true,  true,  true,  true);
+}
+
 static void run_suite_decode(int iters) {
     printf("\n=== Suite 5: Decode / Verify Latency on ANE (4L Fused Linear+FFN Backbone, H=2304, FF=4608) ===\n");
     // Measures pure ANE linear+FFN decode cost (N=1 and N=8, excluding KV attention) for 4 fused layers
@@ -1125,6 +1295,7 @@ int main(int argc, char **argv) {
     if (only == "all" || only == "ffn")    run_suite_ffn(N, iters);
     if (only == "all" || only == "attn")   run_suite_attn(N, iters);
     if (only == "all" || only == "block")  run_suite_block(N, iters);
+    if (only == "ablate")                  run_suite_ablate(N, iters);
     if (only == "all" || only == "decode") run_suite_decode(iters);
 
     printf("\nDone. Final proc_fp=%.1f MB\n", get_phys_footprint_mb());
