@@ -1060,14 +1060,17 @@ def load_ragged_npz(path: pathlib.Path) -> tuple[list[np.ndarray], list[str]]:
 @torch.no_grad()
 def evaluate_yardstick(model: Inkling2Teacher | Inkling2DenseStudent, val_seqs: list[np.ndarray],
                        val_domains: list[str], val_teacher: dict[str, np.ndarray], device: torch.device) -> dict[str, float]:
-    t_ids_all, t_lp_all, offs = val_teacher["top_ids"], val_teacher["top_logp"], val_teacher["offsets"]
+    t_ids_all, t_lp_all = val_teacher["top_ids"], val_teacher["top_logp"]
+    t_am_all = val_teacher["argmax"] if "argmax" in val_teacher else None
     kl_list, ce_list, t1_list = [], [], []
     dom_kl: dict[str, list[float]] = {}
     dom_ce: dict[str, list[float]] = {}
 
+    cursor = 0
     for si, seq in enumerate(val_seqs):
-        s0, s1 = int(offs[si]), int(offs[si + 1])
-        T = s1 - s0
+        T = len(seq) - 1
+        s0, s1 = cursor, cursor + T
+        cursor = s1
         inp = torch.tensor(seq[:T], dtype=torch.long, device=device).unsqueeze(0)
         tgt = torch.tensor(seq[1 : T + 1], dtype=torch.long, device=device)
         t_ids = torch.tensor(t_ids_all[s0:s1], dtype=torch.long, device=device)
@@ -1083,7 +1086,10 @@ def evaluate_yardstick(model: Inkling2Teacher | Inkling2DenseStudent, val_seqs: 
         t_p = torch.exp(t_lp)
         kl_tok = (t_p * (t_lp - s_lp)).sum(dim=-1)
         ce_tok = -torch.gather(logp, dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1)
-        t_top1 = t_ids[torch.arange(T, device=device), t_lp.argmax(dim=-1)]
+        if t_am_all is not None:
+            t_top1 = torch.tensor(t_am_all[s0:s1], dtype=torch.long, device=device)
+        else:
+            t_top1 = t_ids[torch.arange(T, device=device), t_lp.argmax(dim=-1)]
         s_top1 = logp.argmax(dim=-1)
         agree = (s_top1 == t_top1).float()
 
