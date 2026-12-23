@@ -20,6 +20,7 @@ Key features:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gc
 import json
 import math
@@ -58,6 +59,37 @@ def host_ram_gb() -> float:
     except Exception:
         pass
     return 0.0
+
+
+def trim_host_ram() -> None:
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def probe_grouped_mm(device: torch.device) -> bool:
+    """Verify native CUTLASS torch._grouped_mm works cleanly on this GPU (incl. empty groups)."""
+    if device.type != "cuda" or not hasattr(torch, "_grouped_mm"):
+        return False
+    try:
+        with torch.no_grad():
+            x = torch.randn((10, 2304), dtype=torch.bfloat16, device=device)
+            w = torch.randn((4, 2304, 2304), dtype=torch.bfloat16, device=device)
+            offs = torch.tensor([3, 3, 7, 10], dtype=torch.int32, device=device)
+            y = torch._grouped_mm(x, w.transpose(1, 2), offs=offs)
+            ref = torch.cat([
+                F.linear(x[0:3], w[0]),
+                F.linear(x[3:3], w[1]),
+                F.linear(x[3:7], w[2]),
+                F.linear(x[7:10], w[3]),
+            ], dim=0)
+            err = float((y.float() - ref.float()).abs().max().item())
+            return math.isfinite(err) and err < 0.25
+    except Exception as e:
+        print(f"[moe] torch._grouped_mm probe skipped ({e}); using batched F.linear fallback", flush=True)
+        return False
 
 
 def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -219,6 +251,36 @@ class QuantizedExpertBank(nn.Module):
             lut_pairs = [[float(b & 0x0F), float(b >> 4)] for b in range(256)]
         # 1 KB L1-resident byte->(lo,hi) BF16 LUT on compute_device: unpacks 2 nibbles in 1 kernel with zero int64 temporaries!
         self.register_buffer("lut256", torch.tensor(lut_pairs, dtype=torch.bfloat16, device=dev), persistent=False)
+
+    @torch.no_grad()
+    def dequant_slice(self, c0: int, c1: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Zero-sync, zero-CPU-alloc contiguous slice dequantization [c0:c1] -> ([K, O, I] bf16 on GPU, optional [K] fp32)."""
+        dev = self.lut256.device
+        wu = self.weight_u8[c0:c1]  # ZERO-COPY contiguous view on CPU or GPU!
+        if wu.device != dev:
+            wu = wu.to(dev, non_blocking=True)
+        k, o, half_i = wu.shape
+        vals = F.embedding(wu.to(torch.int32), self.lut256)
+        if self.mode == "nvfp4":
+            vals = vals.reshape(k, o, -1, 16)
+            sc = self.scales_u8[c0:c1]
+            if sc.device != dev:
+                sc = sc.to(dev, non_blocking=True)
+            sc = sc.view(torch.float8_e4m3fn).to(torch.bfloat16)
+            w = (vals * sc.unsqueeze(-1)).reshape(k, o, half_i * 2)
+            ps = self.post_scale[c0:c1]
+            if ps.device != dev:
+                ps = ps.to(dev, non_blocking=True)
+            return w, ps
+        else:
+            vals = vals.reshape(k, o, -1, 64)
+            sc = self.scales_bf16[c0:c1]
+            bi = self.biases_bf16[c0:c1]
+            if sc.device != dev:
+                sc = sc.to(dev, non_blocking=True)
+                bi = bi.to(dev, non_blocking=True)
+            w = (vals * sc.unsqueeze(-1) + bi.unsqueeze(-1)).reshape(k, o, half_i * 2)
+            return w, None
 
     @torch.no_grad()
     def dequant_subset(self, e_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -384,6 +446,8 @@ class Inkling2Teacher(nn.Module):
         self.base = base
         self.cfg = base.cfg
         self.expert_chunk = expert_chunk
+        self.use_grouped_mm = probe_grouped_mm(device)
+        print(f"[moe] Teacher MoE kernel: {'CUTLASS torch._grouped_mm' if self.use_grouped_mm else 'batched F.linear'} (expert_chunk={expert_chunk})", flush=True)
         self.router_w = nn.ParameterList()
         self.router_b = nn.ParameterList()
         self.w13_banks = nn.ModuleList()
@@ -454,30 +518,54 @@ class Inkling2Teacher(nn.Module):
         offsets = torch.zeros(self.cfg.n_routed_experts + 1, dtype=torch.long, device=x.device)
         offsets[1:] = torch.cumsum(counts, dim=0)
         offsets_cpu = offsets.tolist()
-        active_e = [e for e in range(self.cfg.n_routed_experts) if offsets_cpu[e + 1] > offsets_cpu[e]]
 
+        # Gather all token inputs ONCE into expert-sorted contiguous layout!
+        flat_sorted = flat[tok_idx]
         out_f32 = torch.zeros((n_tok, shape[-1]), dtype=torch.float32, device=x.device)
         w13_bank = self.w13_banks[li]
         w2_bank = self.w2_banks[li]
+        n_exp = self.cfg.n_routed_experts
 
-        for c0 in range(0, len(active_e), self.expert_chunk):
-            chunk_e = active_e[c0 : c0 + self.expert_chunk]
-            e_t = torch.tensor(chunk_e, dtype=torch.long, device=x.device)
-            w13_c, s13_c = w13_bank.dequant_subset(e_t)
-            w2_c, s2_c = w2_bank.dequant_subset(e_t)
-            for ci, e in enumerate(chunk_e):
-                s0, s1 = offsets_cpu[e], offsets_cpu[e + 1]
-                ti = tok_idx[s0:s1]
-                xe = flat[ti]
-                y = F.linear(xe, w13_c[ci])
+        for c0 in range(0, n_exp, self.expert_chunk):
+            c1 = min(n_exp, c0 + self.expert_chunk)
+            cs0, cs1 = offsets_cpu[c0], offsets_cpu[c1]
+            if cs1 == cs0:
+                continue
+            w13_c, s13_c = w13_bank.dequant_slice(c0, c1)
+            w2_c, s2_c = w2_bank.dequant_slice(c0, c1)
+            chunk_counts = counts[c0:c1]
+
+            if self.use_grouped_mm:
+                offs_c = (offsets[c0 + 1 : c1 + 1] - cs0).to(torch.int32)
+                y = torch._grouped_mm(flat_sorted[cs0:cs1], w13_c.transpose(1, 2), offs=offs_c)
                 if s13_c is not None:
-                    y = (y.float() * s13_c[ci]).to(y.dtype)
-                act = softcapped_swiglu(y[..., 0::2], y[..., 1::2], self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap)
-                z = F.linear(act, w2_c[ci]).float()
-                we = sorted_w[s0:s1]
-                if s2_c is not None:
-                    we = we * s2_c[ci]
-                out_f32.index_add_(0, ti, z * we.unsqueeze(-1))
+                    s13_tok = torch.repeat_interleave(s13_c, chunk_counts).to(y.dtype)
+                    y = y * s13_tok.unsqueeze(-1)
+                act = softcapped_swiglu(y[:, 0::2], y[:, 1::2], self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap)
+                z = torch._grouped_mm(act, w2_c.transpose(1, 2), offs=offs_c).float()
+            else:
+                ys = []
+                active_spans = []
+                pos = 0
+                for ci in range(c1 - c0):
+                    s0, s1 = offsets_cpu[c0 + ci], offsets_cpu[c0 + ci + 1]
+                    if s1 == s0:
+                        continue
+                    ys.append(F.linear(flat_sorted[s0:s1], w13_c[ci]))
+                    active_spans.append((ci, pos, pos + (s1 - s0)))
+                    pos += (s1 - s0)
+                y = torch.cat(ys, dim=0)
+                if s13_c is not None:
+                    s13_tok = torch.repeat_interleave(s13_c, chunk_counts).to(y.dtype)
+                    y = y * s13_tok.unsqueeze(-1)
+                act = softcapped_swiglu(y[:, 0::2], y[:, 1::2], self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap)
+                zs = [F.linear(act[p0:p1], w2_c[ci]) for ci, p0, p1 in active_spans]
+                z = torch.cat(zs, dim=0).float()
+
+            w_chunk = sorted_w[cs0:cs1]
+            if s2_c is not None:
+                w_chunk = w_chunk * torch.repeat_interleave(s2_c, chunk_counts)
+            out_f32.index_add_(0, tok_idx[cs0:cs1], z * w_chunk.unsqueeze(-1))
 
         return out_f32.to(x.dtype).reshape(shape)
 
@@ -1102,7 +1190,7 @@ def compute_ridge_init_on_gpu(
         student.model.layers[idx].mlp.ffns[p].w_down.data.copy_(w2_t.t().to(torch.bfloat16))
         del Gv, Cv, w2_t
     del G, C
-    gc.collect()
+    trim_host_ram()
     print(f"[ridge] Stage-0 Ridge init complete in {time.monotonic()-t_r0:.1f}s! | RAM={host_ram_gb():.1f}GB", flush=True)
 
 
@@ -1290,7 +1378,7 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--grad-accum", type=int, default=4, help="Effective tokens/step = batch_size * seq_len * grad_accum")
-    ap.add_argument("--expert-chunk", type=int, default=8, help="Teacher experts dequantized per chunk (lower = less VRAM)")
+    ap.add_argument("--expert-chunk", type=int, default=16, help="Teacher experts dequantized per chunk (lower = less VRAM)")
     ap.add_argument("--total-tokens", type=int, default=100_000_000)
     ap.add_argument("--lr", type=float, default=2.5e-4)
     ap.add_argument("--attn-lr-scale", type=float, default=0.4)
@@ -1305,7 +1393,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
-    print("[script] colab_distill_dense_inkling v4 (low-RAM + batched-ridge + lut256 + 40GB-offload)", flush=True)
+    print("[script] colab_distill_dense_inkling v5 (grouped_mm + zero-alloc CPU slice + malloc_trim)", flush=True)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1339,7 +1427,7 @@ def main() -> int:
     base = SharedInklingBase(cfg, reader, device)
     teacher = Inkling2Teacher(base, reader, device, expert_chunk=args.expert_chunk, offload_outer=offload_outer)
     reader.close()
-    gc.collect()
+    trim_host_ram()
     if device.type == "cuda":
         torch.cuda.empty_cache()
         print(f"[load] Teacher loaded in {time.monotonic() - t0:.1f}s | VRAM={torch.cuda.memory_allocated()/1e9:.2f}GB | RAM={host_ram_gb():.1f}GB", flush=True)
@@ -1524,6 +1612,8 @@ def main() -> int:
 
         gnorm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0).item())
         optimizer.step()
+        if (step + 1) % 20 == 0:
+            trim_host_ram()
         win_steps += 1
 
         if (step + 1) % 10 == 0 or (step - start_step) in (0, 1) or (step + 1) == total_steps:
