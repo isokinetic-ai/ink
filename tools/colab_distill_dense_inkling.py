@@ -25,7 +25,9 @@ import json
 import math
 import os
 import pathlib
+import queue
 import random
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Iterator
@@ -190,25 +192,27 @@ class QuantizedExpertBank(nn.Module):
         if mode == "nvfp4":
             self.register_buffer("scales_u8", scales.contiguous(), persistent=False)
             self.register_buffer("post_scale", (global_scale.float() / _NVFP4_DENOM).contiguous(), persistent=False)
-            self.register_buffer("fp4_lut", torch.tensor(_FP4_E2M1_LUT, dtype=torch.bfloat16, device=weight_u32.device), persistent=False)
+            lut_pairs = [[_FP4_E2M1_LUT[b & 0x0F], _FP4_E2M1_LUT[b >> 4]] for b in range(256)]
         else:
             self.register_buffer("scales_bf16", scales.to(torch.bfloat16).contiguous(), persistent=False)
             self.register_buffer("biases_bf16", biases.to(torch.bfloat16).contiguous(), persistent=False)
+            lut_pairs = [[float(b & 0x0F), float(b >> 4)] for b in range(256)]
+        # 1 KB L1-resident byte->(lo,hi) BF16 LUT: unpacks 2 nibbles in 1 kernel with zero int64 temporaries!
+        self.register_buffer("lut256", torch.tensor(lut_pairs, dtype=torch.bfloat16, device=weight_u32.device), persistent=False)
 
     @torch.no_grad()
     def dequant_subset(self, e_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Dequantize selected experts [K] -> ([K, O, I] bf16, optional [K] fp32 post_scale)."""
         wu = self.weight_u8[e_ids]  # [K, O, I/2] uint8
         k, o, half_i = wu.shape
-        lo = (wu & 0x0F).long()
-        hi = ((wu >> 4) & 0x0F).long()
+        vals = F.embedding(wu.to(torch.int32), self.lut256)  # [K, O, I/2, 2] bf16
         if self.mode == "nvfp4":
-            vals = torch.stack([self.fp4_lut[lo], self.fp4_lut[hi]], dim=-1).reshape(k, o, -1, 16)
+            vals = vals.reshape(k, o, -1, 16)
             sc = self.scales_u8[e_ids].view(torch.float8_e4m3fn).to(torch.bfloat16)
             w = (vals * sc.unsqueeze(-1)).reshape(k, o, half_i * 2)
             return w, self.post_scale[e_ids]
         else:
-            vals = torch.stack([lo, hi], dim=-1).to(torch.bfloat16).reshape(k, o, -1, 64)
+            vals = vals.reshape(k, o, -1, 64)
             sc = self.scales_bf16[e_ids]
             bi = self.biases_bf16[e_ids]
             w = (vals * sc.unsqueeze(-1) + bi.unsqueeze(-1)).reshape(k, o, half_i * 2)
@@ -338,7 +342,7 @@ class SharedInklingBase(nn.Module):
 # Unpruned 128-Expert Teacher (Online Forward on GPU, ~13.5 GB Experts)
 # ---------------------------------------------------------------------------
 class Inkling2Teacher(nn.Module):
-    def __init__(self, base: SharedInklingBase, reader: SafetensorShardReader, device: torch.device, expert_chunk: int = 32):
+    def __init__(self, base: SharedInklingBase, reader: SafetensorShardReader, device: torch.device, expert_chunk: int = 8):
         super().__init__()
         self.base = base
         self.cfg = base.cfg
@@ -455,7 +459,7 @@ class Inkling2Teacher(nn.Module):
                 bank = (blocks[len(prelude[1]) + 1 :], unit_rms(h))
                 h, blocks = prelude[0], list(prelude[1])
             if visit in tap_set:
-                taps[visit] = h.float()
+                taps[visit] = h.to(torch.bfloat16)
 
             ly = self.base.layers[idx]
             b, length, _ = h.shape
@@ -526,12 +530,12 @@ class Inkling2Teacher(nn.Module):
         x = attn_res_mix(blocks, unit_rms(h), self.base.final_query, res_sc)[:, :, 0]
         out = rms_norm_w(x, self.base.norm_w, cfg.rms_norm_eps).to(torch.bfloat16)
         if len(cfg.schedule()) in tap_set:
-            taps[len(cfg.schedule())] = out.float()
+            taps[len(cfg.schedule())] = out.to(torch.bfloat16)
         tap_list = [taps[v] for v in (tap_visits or [])]
         return out, tap_list
 
     @torch.no_grad()
-    def topk_logprobs(self, h_final: torch.Tensor, top_k: int = 64, chunk_toks: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+    def topk_logprobs(self, h_final: torch.Tensor, top_k: int = 64, chunk_toks: int = 256) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute exact teacher top-K token IDs and log-probs without allocating full [T, V] FP32 logits."""
         flat = h_final.reshape(-1, self.cfg.hidden_size)
         n_tok = flat.shape[0]
@@ -831,7 +835,7 @@ class Inkling2DenseStudent(nn.Module):
                 bank_partial = unit_rms(h)
                 h, blocks = prelude[0], list(prelude[1])
             if visit in tap_set:
-                taps[visit] = h.float()
+                taps[visit] = h.to(torch.bfloat16)
 
             p_idx = visit_counters[idx]
             visit_counters[idx] += 1
@@ -861,7 +865,7 @@ class Inkling2DenseStudent(nn.Module):
         x = attn_res_mix(blocks, unit_rms(h), self.model.final_input.query, res_sc)[:, :, 0]
         out = rms_norm_w(x, self.model.norm.weight, cfg.rms_norm_eps).to(torch.bfloat16)
         if len(self.sched) in tap_set:
-            taps[len(self.sched)] = out.float()
+            taps[len(self.sched)] = out.to(torch.bfloat16)
         tap_list = [taps[v] for v in (tap_visits or [])]
         return out, tap_list
 
@@ -872,7 +876,7 @@ class Inkling2DenseStudent(nn.Module):
         t_top_ids: torch.Tensor,
         t_top_lp: torch.Tensor,
         ce_weight: float = 0.05,
-        chunk_toks: int = 512,
+        chunk_toks: int = 256,
     ) -> tuple[torch.Tensor, float]:
         """Memory-efficient Top-64 KL + CE loss by chunking lm_head over tokens (avoids [T, 201024] OOM!)."""
         flat_h = h_final.reshape(-1, self.cfg.hidden_size)
@@ -1140,7 +1144,7 @@ def build_streaming_token_mixer(tokenizer, seq_len: int = 512, seed: int = 42) -
     for name, weight, loader, extractor in sources_spec:
         try:
             ds = loader()
-            it = iter(ds.shuffle(seed=seed, buffer_size=2000))
+            it = iter(ds.shuffle(seed=seed, buffer_size=128))
             active.append([name, weight, it, extractor])
             print(f"[data] Connected streaming source: {name} (w={weight:.2f})", flush=True)
         except Exception as e:
@@ -1152,25 +1156,34 @@ def build_streaming_token_mixer(tokenizer, seq_len: int = 512, seed: int = 42) -
     rng = random.Random(seed)
     buf: list[int] = []
     need = seq_len + 1
+    q: queue.Queue = queue.Queue(maxsize=64)
+
+    def _producer():
+        nonlocal buf
+        while True:
+            while len(buf) < need:
+                src = rng.choices(active, weights=weights, k=1)[0]
+                try:
+                    ex = next(src[2])
+                except StopIteration:
+                    continue
+                except Exception:
+                    continue
+                txt = src[3](ex)
+                if not txt or len(txt) < 40:
+                    continue
+                ids = tokenizer.encode(txt, add_special_tokens=False)
+                if ids:
+                    buf.extend(ids)
+                    buf.append(eos)
+            chunk = buf[:need]
+            buf = buf[need:]
+            q.put(chunk)
+
+    th = threading.Thread(target=_producer, daemon=True)
+    th.start()
     while True:
-        while len(buf) < need:
-            src = rng.choices(active, weights=weights, k=1)[0]
-            try:
-                ex = next(src[2])
-            except StopIteration:
-                continue
-            except Exception:
-                continue
-            txt = src[3](ex)
-            if not txt or len(txt) < 40:
-                continue
-            ids = tokenizer.encode(txt, add_special_tokens=False)
-            if ids:
-                buf.extend(ids)
-                buf.append(eos)
-        chunk = buf[:need]
-        buf = buf[need:]
-        yield chunk
+        yield q.get()
 
 
 @torch.no_grad()
@@ -1221,6 +1234,7 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--grad-accum", type=int, default=4, help="Effective tokens/step = batch_size * seq_len * grad_accum")
+    ap.add_argument("--expert-chunk", type=int, default=8, help="Teacher experts dequantized per chunk (lower = less VRAM)")
     ap.add_argument("--total-tokens", type=int, default=100_000_000)
     ap.add_argument("--lr", type=float, default=2.5e-4)
     ap.add_argument("--attn-lr-scale", type=float, default=0.4)
@@ -1240,7 +1254,14 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[env] device={device} | torch={torch.__version__}", flush=True)
     if device.type == "cuda":
-        print(f"[env] GPU={torch.cuda.get_device_name(0)} | VRAM={torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB", flush=True)
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+        print(f"[env] GPU={torch.cuda.get_device_name(0)} | VRAM={vram_gb:.1f} GB", flush=True)
+        # Auto-adapt microbatch size for 40 GB A100 while preserving exact effective tokens/step!
+        if vram_gb < 50.0 and args.batch_size > 4:
+            while args.batch_size > 4 and (args.batch_size % 2 == 0):
+                args.batch_size //= 2
+                args.grad_accum *= 2
+            print(f"[env] 40GB GPU detected -> auto-adjusted batch_size={args.batch_size}, grad_accum={args.grad_accum}, expert_chunk={args.expert_chunk}", flush=True)
 
     # 1. Download teacher weights (text shards + tokenizer only; skips vision/mtp if desired)
     if not (args.teacher_dir / "model.safetensors.index.json").exists():
@@ -1259,7 +1280,7 @@ def main() -> int:
     cfg = InklingCfg()
     reader = SafetensorShardReader(args.teacher_dir)
     base = SharedInklingBase(cfg, reader, device)
-    teacher = Inkling2Teacher(base, reader, device)
+    teacher = Inkling2Teacher(base, reader, device, expert_chunk=args.expert_chunk)
     reader.close()
     gc.collect()
     if device.type == "cuda":
@@ -1285,6 +1306,7 @@ def main() -> int:
     args.work_dir.mkdir(parents=True, exist_ok=True)
     latest_ckpt = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_latest.safetensors"
     best_ckpt = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_best.safetensors"
+    ridge_cache = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_ridge_init.safetensors"
     state_json = args.work_dir / f"dense_ff{args.ff_width}_p{args.loop_passes}_state.json"
 
     start_step = 0
@@ -1301,9 +1323,16 @@ def main() -> int:
     elif args.ridge_init and args.ridge_init.exists():
         student.load_ridge_init(args.ridge_init)
         print(f"[init] Loaded cached Stage-0 Ridge init from {args.ridge_init}", flush=True)
+    elif ridge_cache.exists():
+        student.load_mlx_compatible_ckpt(ridge_cache)
+        print(f"[init] Loaded cached Stage-0 Ridge init from {ridge_cache}", flush=True)
     elif args.reap_stats and args.reap_stats.exists():
         calib_iter = build_streaming_token_mixer(tokenizer, seq_len=args.seq_len, seed=args.seed + 777)
         compute_ridge_init_on_gpu(teacher, student, args.reap_stats, calib_iter, n_calib_seqs=128)
+        student.save_mlx_compatible_ckpt(ridge_cache, {"stage": "ridge_init"})
+        print(f"[init] Cached Stage-0 Ridge init -> {ridge_cache}", flush=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     else:
         print("[init] WARNING: no resume/ridge_init/reap_stats provided; using Kaiming random FFN init!", flush=True)
         for ly in student.model.layers:
@@ -1338,12 +1367,24 @@ def main() -> int:
         best_kl = min(best_kl, r0["kl"])
         print(f"[eval] step {start_step:5d} | KL={r0['kl']:.4f} | PPL={r0['ppl']:.3f} | Top1={r0['top1_agree']:.1f}% | "
               f"code={r0.get('kl_code',0):.3f} math={r0.get('kl_math',0):.3f} prose={r0.get('kl_prose',0):.3f} tool={r0.get('kl_tool_trace',0):.3f}", flush=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     tap_visits = list(range(args.hidden_stride, len(student.sched), args.hidden_stride)) + [len(student.sched)] if args.hidden_weight > 0 else []
     stream = build_streaming_token_mixer(tokenizer, seq_len=args.seq_len, seed=args.seed + start_step)
+    # Pre-warm streaming prefetch queue before starting the throughput timer
+    print("[data] Pre-warming streaming prefetch buffer...", flush=True)
+    first_seq = next(stream)
+    def _stream_with_first():
+        yield first_seq
+        yield from stream
+    data_iter = _stream_with_first()
+
     warmup = max(20, min(200, total_steps // 20))
     qat_start_step = int(total_steps * args.qat_start_frac)
     t_train = time.monotonic()
+    t_win = t_train
+    win_steps = 0
 
     for step in range(start_step, total_steps):
         prog = float(step - warmup) / float(max(1, total_steps - warmup))
@@ -1362,16 +1403,30 @@ def main() -> int:
         optimizer.zero_grad(set_to_none=True)
         step_kl = 0.0
         step_hl = 0.0
+        prof_step = (step - start_step) in (0, 1, 9)
+        t_data = t_teach = t_stud = t_bwd = 0.0
 
         for _ in range(args.grad_accum):
-            batch_list = [next(stream) for _ in range(args.batch_size)]
+            tp0 = time.monotonic()
+            batch_list = [next(data_iter) for _ in range(args.batch_size)]
             batch = torch.tensor(batch_list, dtype=torch.long, device=device)
             inp = batch[:, :-1]
             tgt = batch[:, 1:]
+            if prof_step:
+                t_data += time.monotonic() - tp0
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                tp1 = time.monotonic()
 
             with torch.no_grad():
                 th_final, t_taps = teacher.forward_hidden(inp, tap_visits=tap_visits)
                 t_top_ids, t_top_lp = teacher.topk_logprobs(th_final, top_k=64)
+                del th_final
+            if prof_step:
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                t_teach += time.monotonic() - tp1
+                tp2 = time.monotonic()
 
             sh_final, s_taps = student.forward_hidden(inp, tap_visits=tap_visits)
             loss_kl_ce, kl_val = student.chunked_distill_loss(sh_final, tgt, t_top_ids, t_top_lp, ce_weight=args.ce_weight)
@@ -1380,29 +1435,44 @@ def main() -> int:
             if tap_visits and hw > 0.0:
                 hl = torch.zeros((), dtype=torch.float32, device=device)
                 for st_t, tt_t in zip(s_taps, t_taps):
-                    diff2 = (st_t - tt_t).pow(2).mean(dim=-1)
-                    ref2 = tt_t.pow(2).mean(dim=-1) + 1e-4
+                    sf, tf = st_t.float(), tt_t.float()
+                    diff2 = (sf - tf).pow(2).mean(dim=-1)
+                    ref2 = tf.pow(2).mean(dim=-1) + 1e-4
                     hl = hl + (diff2 / ref2).mean()
                 hl = hl / float(len(tap_visits))
                 loss = loss + hw * hl
                 hl_val = float(hl.item())
+            if prof_step:
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                t_stud += time.monotonic() - tp2
+                tp3 = time.monotonic()
 
             (loss / float(args.grad_accum)).backward()
+            if prof_step:
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                t_bwd += time.monotonic() - tp3
             step_kl += kl_val / float(args.grad_accum)
             step_hl += hl_val / float(args.grad_accum)
+            del t_taps, t_top_ids, t_top_lp, sh_final, s_taps, loss, loss_kl_ce
 
         gnorm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0).item())
         optimizer.step()
+        win_steps += 1
 
-        if (step + 1) % 10 == 0 or step == start_step or (step + 1) == total_steps:
-            elapsed = time.monotonic() - t_train
-            done_toks = (step - start_step + 1) * toks_per_step
-            tps = done_toks / max(elapsed, 1e-3)
+        if (step + 1) % 10 == 0 or (step - start_step) in (0, 1) or (step + 1) == total_steps:
+            now = time.monotonic()
+            elapsed = now - t_train
+            win_tps = (win_steps * toks_per_step) / max(now - t_win, 1e-3)
+            t_win = now
+            win_steps = 0
             vram = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
+            prof_str = f" | [data={t_data:.1f}s teach={t_teach:.1f}s stud={t_stud:.1f}s bwd={t_bwd:.1f}s]" if prof_step else ""
             print(
                 f"  step {step + 1:5d}/{total_steps} | tok={(step + 1) * toks_per_step / 1e6:6.2f}M | "
                 f"kl={step_kl:.4f} | h_mse={step_hl:.4f} (w={hw:.2f}) | gn={gnorm:.2f} | "
-                f"lr={optimizer.param_groups[0]['lr']:.2e} | {tps:,.0f} tok/s | peak={vram:.1f}GB | {elapsed/60:.1f}m",
+                f"lr={optimizer.param_groups[0]['lr']:.2e} | {win_tps:,.0f} tok/s | peak={vram:.1f}GB | {elapsed/60:.1f}m{prof_str}",
                 flush=True,
             )
 
