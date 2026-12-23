@@ -73,6 +73,8 @@ public final class JSSandbox: @unchecked Sendable {
     private let vm: JSVirtualMachine
     private let ctx: JSContext
     private let fm = FileManager.default
+    private var settlePromise: JSValue?
+    private var fileFunctions: [FileTool: JSValue] = [:]
     private var logLines: [String] = []
     private let queue = DispatchQueue(label: "ink.harness.jsc", qos: .userInitiated)
     private let telemetryLock = NSLock()
@@ -90,6 +92,7 @@ public final class JSSandbox: @unchecked Sendable {
         defaultTimeoutSeconds: Double = 10.0,
         transcript: TranscriptBackend? = nil,
         suffix: SuffixBackend? = nil,
+        nodeCompatibility: Bool = false,
         customCapabilities: [InkCapability] = []
     ) {
         self.workspaceRoot = workspaceRoot.standardizedFileURL.resolvingSymlinksInPath()
@@ -105,6 +108,9 @@ public final class JSSandbox: @unchecked Sendable {
         _ = ctx.evaluateScript("var state = {};")
         installConsole()
         installFS()
+        if nodeCompatibility {
+            settlePromise = ctx.evaluateScript(String(decoding: PackageResources.node_compat_js, as: UTF8.self))
+        }
         installSearch()
         installTranscript()
         installSuffix()
@@ -132,6 +138,15 @@ public final class JSSandbox: @unchecked Sendable {
     /// Evaluates a JavaScript snippet inside the persistent sandbox context.
     /// Wraps code in an IIFE so `return ...` works directly as well as expression statements.
     public func evaluate(_ code: String, timeoutSeconds: Double? = nil) -> JSEvalResult {
+        execute(code, timeoutSeconds: timeoutSeconds)
+    }
+
+    func invokeFile(_ tool: FileTool, arguments: [String]) -> JSEvalResult {
+        execute("", timeoutSeconds: nil, tool: tool, arguments: arguments)
+    }
+
+    private func execute(_ code: String, timeoutSeconds: Double?, tool: FileTool? = nil,
+                         arguments: [String] = []) -> JSEvalResult {
         let limit = timeoutSeconds ?? defaultTimeoutSeconds
         let t0 = CFAbsoluteTimeGetCurrent()
         let sem = DispatchSemaphore(value: 0)
@@ -149,25 +164,46 @@ public final class JSSandbox: @unchecked Sendable {
             // across turns, while still returning the value of single expressions (e.g. `sh.run(...)`
             // or `search.grep(...)`) when the caller omits an explicit `return`.
             let hasExplicitReturn = code.range(of: #"\breturn\b"#, options: .regularExpression) != nil
+            let prefix = settlePromise != nil && code.contains("await") ? "async " : ""
             var val: JSValue? = nil
-            if !hasExplicitReturn {
+            if let tool {
+                // Use the original native blocks even if eval_js reassigns fs.
+                val = self.fileFunctions[tool]?.call(withArguments: arguments)
+                if tool == .read, jsErr == nil {
+                    val = val?.objectForKeyedSubscript("content")
+                }
+            } else if !hasExplicitReturn {
                 var exprCandidate = code.trimmingCharacters(in: .whitespacesAndNewlines)
                 while exprCandidate.hasSuffix(";") {
                     exprCandidate = String(exprCandidate.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
-                let exprWrapped = "(function(){\nreturn (\n\(exprCandidate)\n);\n})()"
-                val = self.ctx.evaluateScript(exprWrapped)
+                let exprWrapped = "(\(prefix)function(){\nreturn (\n\(exprCandidate)\n);\n})"
+                // Compile before invoking. Retrying a runtime error as a statement
+                // can repeat writes or shell commands that already succeeded.
+                let expression = self.ctx.evaluateScript(exprWrapped)
                 if jsErr != nil {
                     jsErr = nil
                     self.ctx.exception = nil
-                    let stmtWrapped = "(function(){\n\(code)\n})()"
+                    let stmtWrapped = "(\(prefix)function(){\n\(code)\n})()"
                     val = self.ctx.evaluateScript(stmtWrapped)
+                } else {
+                    val = expression?.call(withArguments: [])
                 }
             } else {
-                let wrapped = "(function(){\n\(code)\n})()"
+                let wrapped = "(\(prefix)function(){\n\(code)\n})()"
                 val = self.ctx.evaluateScript(wrapped)
             }
 
+            if tool == nil, jsErr == nil, let value = val,
+               let settled = settlePromise?.call(withArguments: [value]), !settled.isNull {
+                if settled.forProperty("done")?.toBool() != true {
+                    jsErr = "Pending promise: no event loop in eval_js"
+                } else if let error = settled.forProperty("error"), !error.isUndefined {
+                    jsErr = error.toString()
+                } else {
+                    val = settled.forProperty("value")
+                }
+            }
             let rawStdout = self.logLines.joined(separator: "\n")
             var rawVal = ""
             if jsErr == nil, let v = val, !v.isUndefined {
@@ -244,9 +280,20 @@ public final class JSSandbox: @unchecked Sendable {
         } else {
             candidate = workspaceRoot.appendingPathComponent(cleaned).standardizedFileURL
         }
-        let resolved = fm.fileExists(atPath: candidate.path)
-            ? candidate.resolvingSymlinksInPath()
-            : candidate.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(candidate.lastPathComponent)
+        // A new file may have several missing parent directories. Resolve the
+        // deepest existing ancestor and refuse dangling links on the way up.
+        var ancestor = candidate
+        var missing: [String] = []
+        while !fm.fileExists(atPath: ancestor.path) {
+            guard !mustExist, ancestor.path != "/",
+                  (try? fm.destinationOfSymbolicLink(atPath: ancestor.path)) == nil else { return nil }
+            missing.append(ancestor.lastPathComponent)
+            ancestor.deleteLastPathComponent()
+        }
+        var resolved = ancestor.resolvingSymlinksInPath()
+        for component in missing.reversed() {
+            resolved.appendPathComponent(component)
+        }
         let rootPath = workspaceRoot.path
         let resPath = resolved.path
         guard resPath == rootPath || resPath.hasPrefix(rootPath + "/") else {
@@ -448,6 +495,9 @@ public final class JSSandbox: @unchecked Sendable {
         fs.setObject(listFn, forKeyedSubscript: "list" as NSString)
         fs.setObject(statFn, forKeyedSubscript: "stat" as NSString)
         fs.setObject(removeFn, forKeyedSubscript: "remove" as NSString)
+        for (tool, key) in [(FileTool.read, "read"), (.list, "list"), (.edit, "edit"), (.write, "write")] {
+            fileFunctions[tool] = fs.objectForKeyedSubscript(key)
+        }
         ctx.setObject(fs, forKeyedSubscript: "fs" as NSString)
     }
 

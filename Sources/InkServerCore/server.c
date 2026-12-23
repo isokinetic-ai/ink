@@ -543,10 +543,13 @@ static int render_chat(const jval *req, prompt_t *p, char *err, size_t errlen) {
 }
 
 // ------------------------------------------------------------------ sampling
+#include "adaptive_sampling.h"
 
 typedef struct {
+    sampling_policy policy;
     float temperature, top_p, min_p, presence, frequency;
     int top_k;
+    int blocked_first; // token ID plus one, only for the replacement draw
     uint64_t rng;
     const jval *logit_bias;
 } samp_t;
@@ -569,10 +572,16 @@ static double rand01(uint64_t *rng) {
 static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen, int n_gen,
                             int32_t draft_tok, int *accepted, int32_t gpu_argmax, const ink_grammar *gr) {
     if (accepted) *accepted = 0;
+    if (sp->blocked_first && !n_gen) {
+        memcpy(g_work, logits, (size_t)g_vocab * sizeof *logits);
+        g_work[sp->blocked_first - 1] = -INFINITY;
+        logits = g_work;
+        gpu_argmax = -1;
+    }
     const int has_bias = sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0;
     const int has_pen = sp->presence != 0 || sp->frequency != 0;
     const int greedy = sp->temperature <= 0 || sp->top_k == 1;
-    if (greedy && !has_bias && !has_pen && gpu_argmax >= 0 && (!gr || ink_grammar_accepts(gr, gpu_argmax))) {
+    if (greedy && sp->policy.repeat_margin <= 0 && !has_bias && !has_pen && gpu_argmax >= 0 && (!gr || ink_grammar_accepts(gr, gpu_argmax))) {
         if (accepted && draft_tok >= 0 && gpu_argmax == draft_tok) *accepted = 1;
         return gpu_argmax;
     }
@@ -611,6 +620,25 @@ static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen,
             }
         }
         if (best < 0) best = 0;
+    }
+    if (reasoning_repeat(&sp->policy, gen, n_gen, best)) {
+        // Close even an extreme logit gap before min-p and nucleus filtering.
+        // Leave the distribution alone when the grammar forces one token.
+        int alt = -1;
+        float second = -INFINITY;
+        for (int i = 0; i < g_vocab; ++i) {
+            if (i != best && w[i] > second && (!gr || ink_grammar_accepts(gr, i))) {
+                second = w[i];
+                alt = i;
+            }
+        }
+        if (alt >= 0) {
+            if (w != g_work) memcpy(g_work, w, (size_t)g_vocab * sizeof *w);
+            g_work[best] = second - sp->policy.repeat_margin;
+            w = g_work;
+            best = alt;
+            sp->policy.repeat_penalties++;
+        }
     }
     if (greedy) {
         if (accepted && draft_tok >= 0 && best == draft_tok) *accepted = 1;
@@ -880,6 +908,7 @@ static int on_token(gen_ctx *g, int32_t t) {
 // ------------------------------------------------------------------ continuous-batching scheduler
 
 typedef struct {
+    sampling_policy policy;
     int prompt, cached, completion;
     int passes, drafted, accepted, batched_steps;
     int d2_passes, d2_drafted, d2_accepted, d2_hits;
@@ -982,12 +1011,14 @@ static int is_fast_greedy(const req_job *j) {
     int has_bias = sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0;
     int has_pen = sp->presence != 0 || sp->frequency != 0;
     int greedy = sp->temperature <= 0 || sp->top_k == 1;
-    return greedy && !has_bias && !has_pen && !j->gram;
+    return !sp->blocked_first && !sampling_dynamic(&sp->policy) && greedy && !has_bias && !has_pen && !j->gram;
 }
 
 static int is_gpu_stoch(const req_job *j) {
     const samp_t *sp = &j->sp;
-    if (sp->temperature <= 0.f || sp->top_k == 1) return 0;
+    // Fused verification samples a whole speculative block at one temperature.
+    // Dynamic requests must rescore after every accepted token.
+    if (sp->blocked_first || sampling_dynamic(&sp->policy) || sp->temperature <= 0.f || sp->top_k == 1) return 0;
     int has_bias = sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0;
     int has_pen = sp->presence != 0 || sp->frequency != 0;
     if (has_bias || has_pen || j->gram) return 0;
@@ -1005,6 +1036,10 @@ static ink_sample_cfg make_gpu_samp_cfg(const req_job *j) {
 }
 
 static void slot_track_channel(active_slot *a, int32_t tok) {
+    samp_t *sp = &a->job->sp;
+    if (sampling_dynamic(&sp->policy))
+        sp->temperature = sampling_advance(&sp->policy, a->gen, a->n_gen,
+                                           T_MODEL, T_THINK, T_TEXT, T_TOOLJSON, T_END, T_EOS);
     int nc = a->cur_ch;
     if (tok == T_THINK) nc = 0;
     else if (tok == T_TEXT) nc = 1;
@@ -1177,7 +1212,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     ink_tree_node pool[32];
     int nn = 0;
     const int use_gpu_stoch = is_gpu_stoch(j);
-    const int allow_tree = (j->sp.temperature <= 0.f || (use_gpu_stoch && getenv("INK_STOCH_TREE") != NULL)) && !j->gram && !getenv("INK_NO_TREE");
+    const int allow_tree = !sampling_dynamic(&j->sp.policy) && (j->sp.temperature <= 0.f || (use_gpu_stoch && getenv("INK_STOCH_TREE") != NULL)) && !j->gram && !getenv("INK_NO_TREE");
     const int use_tree = g_drafter && allow_tree;
     const int neo = g_cal.neo && g_dflash2 && use_tree && is_fast_greedy(j);
     const ink_sample_cfg scfg = use_gpu_stoch ? make_gpu_samp_cfg(j) : (ink_sample_cfg){0};
@@ -1966,6 +2001,7 @@ static void *sched_thread(void *arg) {
                             if (a->hist) a->hist[a->n_hist++] = pred;
                             if (a->local_sc) ink_suffix_add(a->local_sc, &pred, 1, 0);
                             if (j->gram) ink_grammar_advance(j->gram, pred);
+                            if (sampling_dynamic(&j->sp.policy)) slot_track_channel(a, pred);
                             job_push_tok(j, pred);
                             if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
                         }
@@ -2017,6 +2053,13 @@ static void *sched_thread(void *arg) {
 static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, int max_new, samp_t *sp,
                     ink_grammar *gram, const ink_lora *lora, float lora_scale, uint64_t lora_tag,
                     gen_stats *st, char *err, size_t errlen) {
+    // Hold back only the rewindable reasoning suffix. Never retract streamed tokens.
+    int32_t *history = sp->policy.rewind_enabled ? malloc((size_t)(n_prompt + max_new) * sizeof *history) : NULL;
+    if (sp->policy.rewind_enabled && !history) { snprintf(err, errlen, "rewind allocation failed"); return -1; }
+    if (history) memcpy(history, prompt, (size_t)n_prompt * sizeof *history);
+    int32_t *generated = history ? history + n_prompt : NULL;
+    sampling_policy detector = sp->policy;
+    int sent = 0, cut = 0;
     req_job job;
     memset(&job, 0, sizeof job);
     job.prompt = prompt;
@@ -2059,7 +2102,18 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
 
         if (have && !local_stop) {
             emitted++;
-            if (on_token(g, tok)) {
+            if (generated) {
+                generated[emitted-1] = tok;
+                if (emitted < max_new)
+                    cut = repeat_boundary(&detector, generated, emitted-1, tok);
+                if (ink_token_is_control(g_tok, tok)) {
+                    detector.channel = tok == T_THINK ? AS_REASONING : AS_NORMAL;
+                    detector.reasoning_start = emitted;
+                }
+                int limit = cut ? cut : detector.channel == AS_REASONING ? emitted - 192 : emitted;
+                while (sent < limit && !local_stop) local_stop = on_token(g, generated[sent++]);
+            } else local_stop = on_token(g, tok);
+            if (cut || local_stop) {
                 local_stop = 1;
                 pthread_mutex_lock(&job.mu);
                 job.cancel = 1;
@@ -2073,13 +2127,39 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
         }
     }
 
+    if (generated && !cut)
+        while (sent < emitted && !local_stop) local_stop = on_token(g, generated[sent++]);
     *st = job.st;
+    st->policy = job.sp.policy;
     st->completion = emitted;
     int rc = job.rc;
     if (rc && err && errlen) snprintf(err, errlen, "%s", job.err[0] ? job.err : "generation error");
     free(job.out);
     pthread_cond_destroy(&job.cv);
     pthread_mutex_destroy(&job.mu);
+    if (cut && !rc) {
+        // Re-submit the exact retained IDs so the KV cache matches the new branch.
+        // Debit all draws, including the abandoned branch, from the original budget.
+        samp_t retry = *sp;
+        retry.policy.rewind_enabled = 0;
+        retry.policy.channel = AS_REASONING;
+        retry.blocked_first = generated[cut] + 1;
+        retry.rng = job.sp.rng;
+        gen_stats tail = {0};
+        rc = generate(g, history, n_prompt + cut, split, max_new - emitted, &retry,
+                      NULL, lora, lora_scale, lora_tag, &tail, err, errlen);
+        st->completion += tail.completion;
+        st->decode_s += tail.decode_s;
+        st->prefill_s += tail.prefill_s;
+        st->passes += tail.passes;
+        st->drafted += tail.drafted;
+        st->accepted += tail.accepted;
+        st->batched_steps += tail.batched_steps;
+        st->policy.tool_tokens += tail.policy.tool_tokens;
+        st->policy.rewinds = 1;
+        st->policy.discarded = emitted - cut;
+    }
+    free(history);
     return rc;
 }
 
@@ -2087,13 +2167,42 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
 
 static void stats_json(sbuf *b, const gen_stats *st) {
     sb_printf(b, "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-                 "\"prompt_tokens_details\":{\"cached_tokens\":%d}}",
+                 "\"prompt_tokens_details\":{\"cached_tokens\":%d}",
               st->prompt, st->completion, st->prompt + st->completion, st->cached);
+    if (st->policy.rewind_enabled)
+        sb_printf(b, ",\"reasoning_rewinds\":%d,\"rewound_tokens\":%d", st->policy.rewinds, st->policy.discarded);
+    if (st->policy.repeat_margin > 0)
+        sb_printf(b, ",\"reasoning_penalties\":%d", st->policy.repeat_penalties);
+    if (sampling_dynamic(&st->policy))
+        sb_printf(b, ",\"reasoning_boosts\":%d,\"boosted_tokens\":%d,\"tool_temperature_tokens\":%d",
+                  st->policy.boosts, st->policy.boosted_tokens, st->policy.tool_tokens);
+    sb_puts(b, "}");
 }
 
 static int parse_sampling(const jval *req, samp_t *sp, char *err, size_t errlen) {
     memset(sp, 0, sizeof *sp);
     sp->temperature = (float)json_num(json_get(req, "temperature"), 1.0);
+    sp->policy.base = sp->temperature;
+    const jval *rewind_opt = json_get(req, "reasoning_rewind");
+    if (rewind_opt && rewind_opt->t != J_BOOL) {
+        snprintf(err, errlen, "reasoning_rewind must be a boolean");
+        return -1;
+    }
+    sp->policy.rewind_enabled = json_bool(rewind_opt, 0);
+    sp->policy.repeat_margin = (float)json_num(json_get(req, "reasoning_repeat_margin"), 0);
+    if (json_get(req, "reasoning_repeat_margin") &&
+        !(sp->policy.repeat_margin > 0 && sp->policy.repeat_margin <= 5)) {
+        snprintf(err, errlen, "reasoning_repeat_margin must be in (0,5]");
+        return -1;
+    }
+    const jval *tool = json_get(req, "tool_temperature"), *loop = json_get(req, "reasoning_loop_temperature");
+    sp->policy.tool = (float)json_num(tool, -1);
+    sp->policy.loop = (float)json_num(loop, -1);
+    if ((tool && !(sp->policy.tool >= 0 && sp->policy.tool <= 2)) ||
+        (loop && !(sp->policy.loop > sp->temperature && sp->policy.loop <= 2))) {
+        snprintf(err, errlen, "tool_temperature must be in [0,2] and reasoning_loop_temperature in (temperature,2]");
+        return -1;
+    }
     sp->top_p = (float)json_num(json_get(req, "top_p"), 1.0);
     sp->top_k = (int)json_num(json_get(req, "top_k"), 0);
     sp->min_p = (float)json_num(json_get(req, "min_p"), 0.0);
@@ -2154,6 +2263,17 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     }
     samp_t sp;
     if (parse_sampling(req, &sp, err, sizeof err)) { send_error(fd, 400, "invalid_request_error", err, keep_alive); pt_free(&p); return; }
+    // Raw replay may resume an unfinished reasoning span. Count repeats only
+    // among newly generated tokens, never in the supplied history.
+    if (!chat && (sp.policy.rewind_enabled || sampling_dynamic(&sp.policy))) {
+        for (int i = p.n - 1; i >= 0; --i) {
+            int32_t t = p.toks[i];
+            if (t == T_THINK) { sp.policy.channel = AS_REASONING; break; }
+            if (t == T_TOOLJSON) { sp.policy.channel = AS_TOOL; sp.temperature = sp.policy.tool >= 0 ? sp.policy.tool : sp.policy.base; break; }
+            if (t == T_MODEL || t == T_USER || t == T_SYSTEM || t == T_TOOL ||
+                t == T_TEXT || t == T_END || t == T_EOS || t == T_EOT) break;
+        }
+    }
     const jval *tools_v = chat ? json_get(req, "tools") : NULL;
     ink_grammar_chat_cfg gcfg = {
         T_MODEL, T_THINK, T_TEXT, T_END, T_EOS, T_EOT, T_TOOLJSON,
@@ -2162,6 +2282,13 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     err[0] = '\0';
     ink_grammar *gram = ink_grammar_from_response_format(json_get(req, "response_format"), g_vidx, &gcfg, err, sizeof err);
     if (!gram && err[0]) { send_error(fd, 400, "invalid_request_error", err, keep_alive); pt_free(&p); return; }
+    if (sp.policy.rewind_enabled && (gram || sp.policy.loop >= 0 || sp.policy.repeat_margin > 0 ||
+            sp.presence || sp.frequency || sp.logit_bias)) {
+        ink_grammar_free(gram);
+        send_error(fd, 400, "invalid_request_error", "reasoning_rewind requires unconstrained sampling without penalties, bias or adaptive temperature", keep_alive);
+        pt_free(&p);
+        return;
+    }
     const jval *mt = json_get(req, "max_completion_tokens");
     if (!mt || mt->t != J_NUM) mt = json_get(req, "max_tokens");
     int max_new = g_ctx - p.n;

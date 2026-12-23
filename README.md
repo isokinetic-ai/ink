@@ -47,6 +47,9 @@ A minimalist agent harness inspired by [Microsoft FreeHand](https://github.com/m
 # Connect 1..16 `ink` harnesses in parallel to a shared ink-server:
 ink --server http://127.0.0.1:8080 --dir /path/to/repo --lora harness -p "Find all LoRA entry points"
 
+# Compact file-tool instructions for Neo (same server and sandbox):
+ink --neo --server http://127.0.0.1:8080 --dir /path/to/repo -p "Summarize Package.swift"
+
 # Or run single-process with an embedded InkServer on an ephemeral port:
 ink --model MODEL.gguf --dir /path/to/repo -p "Summarize Package.swift"
 
@@ -58,6 +61,58 @@ ink --server http://127.0.0.1:8080
 - **Capability-injected globals:** workspace-jailed `fs` (`read`, `write`, `edit`, `list`, `stat`, `remove`), `search` (`glob`, `grep`), self-managed `transcript` (`list`, `get`, `replace`, `prune`), live `suffix` (`seed`, `stats`), optional opt-in `sh` (`--allow-exec`, locally or inside an Apple Containerization Linux microVM via `--container NAME`), and host-app custom capabilities via `InkCapability`.
 - **Per-turn resource meter & trajectory tracing:** reports context usage (`ctx`), KV cache reuse, turn count, and live decode `tok/s` after every tool result, and writes full JSON/JSONL traces (`--trace`, `--trace-jsonl`) with both active and unpruned transcripts for analysis and LoRA SFT/RL training.
 - **Embeddable in Swift:** import `InkServer` and `InkHarness` directly from SwiftPM to embed both the server and custom-capability Code Mode agents in macOS apps.
+
+The opt-in `--neo` profile gives the model short examples of reading, editing,
+and writing workspace files. It only changes the instructions. It does not
+select a model, load an adapter, enable shell access, or change the sandbox.
+Use the default prompt for tasks requiring shell or custom capability instructions.
+Embedded apps can set `systemPromptOverride: InkHarnessConfiguration.neoFilePrompt`.
+
+Four experimental switches work independently with `--neo` or the default prompt.
+
+- `--node-compat` adds a small UTF-8 file and path API inside JavaScriptCore. It accepts `require("fs")`, `require("path")`, `require("fs/promises")`, their `node:` forms, `global` and a virtual `process.cwd()`. It does not start Node or load packages. Host processes, environment variables and network APIs remain unavailable through this layer.
+- `--native-files` exposes `read_file`, `list_directory`, `edit_file` and `write_file` alongside `eval_js`. They use the existing workspace sandbox. Edits require one exact match.
+- `--redirect-reads` enables repeat detection and replaces unchanged, successful direct reads with a goal reminder and next steps on repetition. The trace retains the actual output and marks `read_redirect`. Works with or without `--node-compat`.
+- `--detect-repeats` adds recovery feedback when a call or two-call sequence returns the same result again. It detects repeats after execution and does not prevent duplicate writes or shell commands.
+
+Embedded clients can set `nodeCompatibility`, `nativeFileTools`, `redirectReads` and `detectRepeatedActions` in `InkHarnessConfiguration`.
+
+The CLI and evaluation runner accept `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--presence-penalty` and `--frequency-penalty`. The default temperature is zero. Both penalties apply to generated tokens within the current completion and reset on each new turn. Embedded clients can pass `SamplingOptions` to the harness initializer.
+
+For experimental channel-specific sampling, add `--tool-temperature 0 --reasoning-loop-temperature 1.0` to `--temperature 0.6 --top-p 0.95 --min-p 0.02`. The first setting makes tool arguments greedy. The second raises temperature for up to 32 generated tokens after an eight-token span repeats inside reasoning. Both are opt-in and require an updated ink-server. They can be used separately.
+
+Use `--reasoning-repeat-margin 0.6` to target exact loops during reasoning. If the leading token would complete a third non-overlapping copy of an eight-token sequence within 192 tokens, ink-server lowers its logit to 0.6 below the best allowed alternative before sampling filters. The token can still be sampled. The option accepts margins in (0, 5] and is disabled by default. It works alone or with `--reasoning-loop-temperature`. The trace counter `reasoning_penalties` counts adjustments, including multiple adjustments within one loop.
+
+For an experimental alternative, use `--reasoning-rewind` (API `reasoning_rewind: true`). On a third non-overlapping occurrence of an eight-token span within 192 reasoning tokens, Ink replays the prefix up to the second occurrence and excludes that occurrence's first token for one draw. At most one rewind runs per completion. Streaming delays up to 192 reasoning tokens so abandoned text stays private. Usage includes discarded tokens in `completion_tokens` and reports `reasoning_rewinds` and `rewound_tokens`. Rewind requires unconstrained output with no logit bias, penalties or adaptive temperature.
+
+### Python code mode on Apple Silicon
+
+Build with `make ink-python`. This downloads checksum-pinned [CPython 3.12.12 for WASI](https://github.com/brettcannon/cpython-wasi-build/releases/tag/v3.12.12) and [Wasmtime 52.0.1](https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1) and installs an optional `InkPython` directory beside the release executable. Distribute that directory with `ink`, outside the writable task workspace. Swift clients can pass its URL as `pythonRuntime` in `InkHarnessConfiguration`. The runtime does not require a system Python installation.
+
+- `ink --python --dir /path/to/task -p "…"` exposes one persistent `eval_python` tool. Use ordinary `open()`, `pathlib`, and standard library modules.
+- `ink --python --native-files` adds four independent file tools.
+- `ink --python-ink` selects the optional `ink` module previously preloaded by `--python`. Swift callers can set `pythonBridge: true`. The module supplies `read_file`, `list_directory`, `edit_file` and `write_file`.
+- `ink --bash --container NAME --container-workdir /work` exposes one Bash tool in a running Apple container. Commands use fresh shells and require GNU timeout and Bash in the guest. The caller controls networking and mounts. There is no host Bash fallback.
+- Without a profile flag, Ink retains its JavaScriptCore behavior.
+
+Python starts lazily on the first tool call. Imports, variables, functions and open handles persist across calls and user messages in one harness. A script can read a file once and reuse the parsed data in later turns.
+
+```python
+# First call
+from pathlib import Path
+import csv
+rows = list(csv.DictReader(Path("records.csv").read_text().splitlines()))
+print(rows[:2])
+```
+
+```python
+# Later call
+names = sorted(row["product"] for row in rows if row["aisle"] == "2")
+Path("selected.txt").write_text("\n".join(names))
+print(names)
+```
+
+An ordinary Python exception preserves prior changes to the namespace. A timeout, process failure, `/reset` or harness reset discards the interpreter. Files on disk survive. Each session has a disposable standard library directory and a 256 MiB linear memory limit. Each call has a wall-clock timeout and bounded combined output. The guest can modify the workspace. Use a dedicated task folder. No host shell, network or package installation is provided by the Python profile.
 
 ### Evaluation & Harness Optimization (`tools/eval`)
 

@@ -6,11 +6,14 @@ private func printUsage() {
     let msg = """
     usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf]
                [--dir WORKSPACE] [--lora NAME] [--lora-scale 1.0] [--model-name inkling-2-mini]
-               [--reasoning-effort low] [--temperature 0.0] [--seed INT] [--max-tokens 4096]
+               [--reasoning-effort low] [--temperature 0.0] [--top-k K] [--top-p P] [--min-p P]
+               [--reasoning-rewind] [--reasoning-repeat-margin M] [--tool-temperature T] [--reasoning-loop-temperature T]
+               [--presence-penalty N] [--frequency-penalty N] [--seed INT] [--max-tokens 4096]
                [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
                [--allow-exec] [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
-               [--system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
+               [--python | --python-ink | --bash] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads]
+               [--neo | --system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
                [-p "PROMPT" | --prompt-file PATH]
@@ -33,6 +36,7 @@ struct InkHarnessCLI {
         var loraScale = 1.0
         var modelName = "inkling-2-mini"
         var effort = "low"
+        var sampling: SamplingOptions?
         var temperature = 0.0
         var seed: Int? = nil
         var maxTokens = 4096
@@ -46,6 +50,14 @@ struct InkHarnessCLI {
         var containerBin = "container"
         var containerSetup: String? = nil
         var systemPromptOverride: String? = nil
+        var nodeCompat = false
+        var bash = false
+        var pythonBridge = false
+        var python = false
+        var nativeFiles = false
+        var swiftBuild = false
+        var redirectReads = false
+        var detectRepeats = false
         var extraSystem: String? = nil
         var tracePath: String? = nil
         var traceJSONLPath: String? = nil
@@ -83,6 +95,34 @@ struct InkHarnessCLI {
             case "--temperature":
                 guard i + 1 < args.count, let v = Double(args[i + 1]) else { printUsage(); exit(2) }
                 temperature = v; i += 2
+            case "--reasoning-rewind":
+                var options = sampling ?? SamplingOptions()
+                options.reasoningRewind = true
+                sampling = options
+                i += 1
+            case "--top-k":
+                guard i + 1 < args.count, let k = Int(args[i + 1]), (0...Int(Int32.max)).contains(k) else {
+                    printUsage(); exit(2)
+                }
+                var options = sampling ?? SamplingOptions()
+                options.topK = k
+                sampling = options
+                i += 2
+            case "--top-p", "--min-p", "--tool-temperature", "--reasoning-loop-temperature", "--reasoning-repeat-margin", "--presence-penalty", "--frequency-penalty":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v.isFinite else { printUsage(); exit(2) }
+                var options = sampling ?? SamplingOptions()
+                switch args[i] {
+                case "--top-p" where v > 0 && v <= 1: options.topP = v
+                case "--tool-temperature" where (0...2).contains(v): options.toolTemperature = v
+                case "--reasoning-repeat-margin" where v > 0 && v <= 5: options.reasoningRepeatMargin = v
+                case "--reasoning-loop-temperature" where v > 0 && v <= 2: options.reasoningLoopTemperature = v
+                case "--min-p" where (0...1).contains(v): options.minP = v
+                case "--presence-penalty" where (-2...2).contains(v): options.presencePenalty = v
+                case "--frequency-penalty" where (-2...2).contains(v): options.frequencyPenalty = v
+                default: printUsage(); exit(2)
+                }
+                sampling = options
+                i += 2
             case "--seed":
                 guard i + 1 < args.count, let v = Int(args[i + 1]) else { printUsage(); exit(2) }
                 seed = v; i += 2
@@ -115,7 +155,28 @@ struct InkHarnessCLI {
             case "--container-setup":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 containerSetup = args[i + 1]; i += 2
+            case "--node-compat":
+                nodeCompat = true; i += 1
+            case "--bash":
+                bash = true; i += 1
+            case "--python-ink":
+                pythonBridge = true; python = true; i += 1
+            case "--python":
+                python = true; i += 1
+            case "--swift-build":
+                swiftBuild = true; i += 1
+            case "--native-files":
+                nativeFiles = true; i += 1
+            case "--redirect-reads":
+                redirectReads = true; i += 1
+            case "--detect-repeats":
+                detectRepeats = true; i += 1
+            case "--neo":
+                guard systemPromptOverride == nil else { printUsage(); exit(2) }
+                systemPromptOverride = InkHarnessConfiguration.neoFilePrompt
+                i += 1
             case "--system-prompt-file":
+                guard systemPromptOverride == nil else { printUsage(); exit(2) }
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 guard let txt = try? String(contentsOfFile: args[i + 1], encoding: .utf8) else {
                     stderrPrint("ink: cannot read --system-prompt-file \(args[i + 1])")
@@ -166,6 +227,16 @@ struct InkHarnessCLI {
             }
         }
 
+        if let opts = sampling, opts.reasoningRewind == true,
+           opts.reasoningLoopTemperature != nil || opts.reasoningRepeatMargin != nil ||
+           (opts.presencePenalty ?? 0) != 0 || (opts.frequencyPenalty ?? 0) != 0 {
+            stderrPrint("ink: --reasoning-rewind cannot be combined with penalties or adaptive temperature")
+            exit(2)
+        }
+        if let loop = sampling?.reasoningLoopTemperature, loop <= temperature {
+            stderrPrint("ink: --reasoning-loop-temperature must exceed --temperature")
+            exit(2)
+        }
         let workspaceURL = URL(fileURLWithPath: dirPath).standardizedFileURL
         let shellBackend: ShellBackend
         if let cname = containerName {
@@ -178,6 +249,26 @@ struct InkHarnessCLI {
         } else {
             shellBackend = .local
         }
+        if swiftBuild && (!python || !nativeFiles || bash || containerName != nil) { stderrPrint("ink: --swift-build requires local --python --native-files"); exit(2) }
+        if bash && (containerName == nil || containerSetup != nil || python || nodeCompat || nativeFiles || systemPromptOverride != nil) {
+            stderrPrint("ink: --bash requires --container and cannot be combined with setup commands, custom prompts or other tool profiles")
+            exit(2)
+        }
+        var runtime: URL?
+        if python {
+            guard !pythonBridge || !nativeFiles else { stderrPrint("ink: choose --python-ink or --native-files"); exit(2) }
+            guard !nodeCompat, !allowExec, containerName == nil else {
+                stderrPrint("ink: --python is WASI-only and incompatible with --node-compat, --allow-exec and --container")
+                exit(2)
+            }
+            guard let dir = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("InkPython"),
+                  FileManager.default.isExecutableFile(atPath: dir.appendingPathComponent("wasmtime").path),
+                  ["python.wasm", "python312.zip"].allSatisfy({ FileManager.default.isReadableFile(atPath: dir.appendingPathComponent($0).path) }) else {
+                stderrPrint("ink: missing InkPython runtime next to ink. Run make ink-python.")
+                exit(2)
+            }
+            runtime = dir
+        }
         let cfg = InkHarnessConfiguration(
             workspaceRoot: workspaceURL,
             allowExec: allowExec,
@@ -186,7 +277,15 @@ struct InkHarnessCLI {
             evalTimeoutSeconds: evalTimeout,
             maxOutputChars: maxOutputChars,
             systemPromptOverride: systemPromptOverride,
-            extraSystemPrompt: extraSystem
+            extraSystemPrompt: extraSystem,
+            nodeCompatibility: nodeCompat,
+            bashTool: bash,
+            pythonBridge: pythonBridge,
+            pythonRuntime: runtime,
+            nativeFileTools: nativeFiles,
+            swiftBuild: swiftBuild,
+            detectRepeatedActions: detectRepeats,
+            redirectReads: redirectReads
         )
 
         var embedded: InkServer? = nil
@@ -209,6 +308,7 @@ struct InkHarnessCLI {
                     lora: loraName,
                     loraScale: loraScale,
                     temperature: temperature,
+                    sampling: sampling,
                     seed: seed,
                     maxTokens: maxTokens,
                     reasoningEffort: effort,
@@ -230,6 +330,7 @@ struct InkHarnessCLI {
                 lora: loraName,
                 loraScale: loraScale,
                 temperature: temperature,
+                sampling: sampling,
                 seed: seed,
                 maxTokens: maxTokens,
                 reasoningEffort: effort,
@@ -239,6 +340,7 @@ struct InkHarnessCLI {
         }
         defer { embedded?.stop() }
 
+        let toolLabel = nativeFiles ? "tool" : bash ? "bash" : python ? "eval_python" : "eval_js"
         let showR = showReasoning
         let isQuiet = quiet
         let onEvent: @Sendable (HarnessEvent) -> Void = { ev in
@@ -250,7 +352,7 @@ struct InkHarnessCLI {
             case .toolCall(let turn, let code):
                 if !isQuiet {
                     let preview = code.split(separator: "\n").prefix(6).joined(separator: "\n")
-                    stderrPrint("\n[turn \(turn) eval_js]\n\(preview)\(code.split(separator: "\n").count > 6 ? "\n..." : "")")
+                    stderrPrint("\n[turn \(turn) \(toolLabel)]\n\(preview)\(code.split(separator: "\n").count > 6 ? "\n..." : "")")
                 }
             case .toolResult(let turn, let res, let meter):
                 if !isQuiet {
@@ -296,6 +398,7 @@ struct InkHarnessCLI {
                 persistTrace(trace)
             } catch {
                 persistTrace(harness.lastTrace)
+                harness.reset()
                 stderrPrint("ink: \(error.localizedDescription)")
                 exit(1)
             }

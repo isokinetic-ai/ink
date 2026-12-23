@@ -52,6 +52,12 @@ public struct ChatMessage: Sendable {
 public struct CompletionMetrics: Sendable {
     public let promptTokens: Int
     public let cachedTokens: Int
+    public let reasoningBoosts: Int?
+    public let reasoningPenalties: Int?
+    public let reasoningRewinds: Int?
+    public let rewoundTokens: Int?
+    public let boostedTokens: Int?
+    public let toolTemperatureTokens: Int?
     public let completionTokens: Int
     public let elapsedSeconds: Double
     public var tokensPerSecond: Double {
@@ -97,6 +103,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
     public let lora: String?
     public let loraScale: Double
     public let temperature: Double
+    public let sampling: SamplingOptions?
     public let seed: Int?
     public let maxTokens: Int
     public let reasoningEffort: String?
@@ -110,6 +117,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             lora: lora,
             loraScale: loraScale,
             temperature: temperature,
+            sampling: sampling,
             seed: seed,
             maxTokens: maxTokens,
             reasoningEffort: reasoningEffort,
@@ -123,6 +131,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         lora: String? = nil,
         loraScale: Double = 1.0,
         temperature: Double = 0.0,
+        sampling: SamplingOptions? = nil,
         seed: Int? = nil,
         maxTokens: Int = 4096,
         reasoningEffort: String? = "low",
@@ -134,6 +143,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         self.lora = lora
         self.loraScale = loraScale
         self.temperature = temperature
+        self.sampling = sampling
         self.seed = seed
         self.maxTokens = maxTokens
         self.reasoningEffort = reasoningEffort
@@ -151,6 +161,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         lora: String? = nil,
         loraScale: Double = 1.0,
         temperature: Double = 0.0,
+        sampling: SamplingOptions? = nil,
         seed: Int? = nil,
         maxTokens: Int = 4096,
         reasoningEffort: String? = "low",
@@ -162,6 +173,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             lora: lora,
             loraScale: loraScale,
             temperature: temperature,
+            sampling: sampling,
             seed: seed,
             maxTokens: maxTokens,
             reasoningEffort: reasoningEffort,
@@ -184,6 +196,17 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             "stream": true,
             "stream_options": ["include_usage": true]
         ]
+        if let sampling {
+            body["top_k"] = sampling.topK
+            body["top_p"] = sampling.topP
+            body["min_p"] = sampling.minP
+            body["tool_temperature"] = sampling.toolTemperature
+            body["reasoning_repeat_margin"] = sampling.reasoningRepeatMargin
+            body["reasoning_rewind"] = sampling.reasoningRewind
+            body["reasoning_loop_temperature"] = sampling.reasoningLoopTemperature
+            body["presence_penalty"] = sampling.presencePenalty
+            body["frequency_penalty"] = sampling.frequencyPenalty
+        }
         if let seed { body["seed"] = seed }
         if !tools.isEmpty { body["tools"] = tools }
         if let lora, !lora.isEmpty {
@@ -217,6 +240,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         var finish = "stop"
         var promptTokens = 0
         var cachedTokens = 0
+        var reasoningBoosts, boostedTokens, reasoningPenalties, reasoningRewinds, rewoundTokens, toolTemperatureTokens: Int?
         var completionTokens = 0
         var toolAcc: [Int: (id: String, name: String, args: String)] = [:]
 
@@ -233,6 +257,12 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             if let usage = obj["usage"] as? [String: Any] {
                 promptTokens = (usage["prompt_tokens"] as? Int) ?? promptTokens
                 completionTokens = (usage["completion_tokens"] as? Int) ?? completionTokens
+                reasoningBoosts = usage["reasoning_boosts"] as? Int ?? reasoningBoosts
+                reasoningPenalties = usage["reasoning_penalties"] as? Int ?? reasoningPenalties
+                reasoningRewinds = usage["reasoning_rewinds"] as? Int ?? reasoningRewinds
+                rewoundTokens = usage["rewound_tokens"] as? Int ?? rewoundTokens
+                boostedTokens = usage["boosted_tokens"] as? Int ?? boostedTokens
+                toolTemperatureTokens = usage["tool_temperature_tokens"] as? Int ?? toolTemperatureTokens
                 if let details = usage["prompt_tokens_details"] as? [String: Any] {
                     cachedTokens = (details["cached_tokens"] as? Int) ?? cachedTokens
                 }
@@ -275,6 +305,12 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             metrics: CompletionMetrics(
                 promptTokens: promptTokens,
                 cachedTokens: cachedTokens,
+                reasoningBoosts: reasoningBoosts,
+                reasoningPenalties: reasoningPenalties,
+                reasoningRewinds: reasoningRewinds,
+                rewoundTokens: rewoundTokens,
+                boostedTokens: boostedTokens,
+                toolTemperatureTokens: toolTemperatureTokens,
                 completionTokens: completionTokens,
                 elapsedSeconds: elapsed
             )

@@ -25,7 +25,7 @@ static int usage(void) {
     fprintf(stderr, "usage: ink-tool info MODEL.gguf [--dense q8|q6|q4|q3|off] [--auto-pack]\n"
                     "       ink-tool pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4|q3]\n"
                     "       ink-tool index MODEL.gguf DIR [--out suffix.inks] [--cap 262144] [--max-files 2000]\n"
-                    "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off]\n"
+                    "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--last-only] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off]\n"
                     "       ink-tool bench MODEL.gguf [--n 64] [--fill N [--in TEXT] [--repeat R]] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
                     "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|q3|off]\n"
                     "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--save-cache P] [--load-cache P]\n"
@@ -59,6 +59,7 @@ int main(int argc, char **argv) {
     float lora_scale = 1.0f;
     int repeat = 1, ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0, want_argmax = 0;
     int idx_cap = 262144, idx_max_files = 2000;
+    int last_only = 0; // Prefill the full prompt and emit just the final logits.
     int arg0 = 3;
     if (!strcmp(cmd, "index") && argc >= 4 && argv[3][0] != '-') { index_dir = argv[3]; arg0 = 4; }
     for (int i = arg0; i < argc; i++) {
@@ -88,6 +89,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--suffix")) { if (spec == 0) spec = 12; }
+        else if (!strcmp(argv[i], "--last-only") && !strcmp(cmd, "eval")) last_only = prefill = 1;
         else if (!strcmp(argv[i], "--prefill")) prefill = 1;
         else if ((!strcmp(argv[i], "--dspark") || !strcmp(argv[i], "--dflash") || !strcmp(argv[i], "--drafter")) && i + 1 < argc) dspark = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora_path = argv[++i];
@@ -318,7 +320,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "eval") && strcmp(cmd, "generate") && strcmp(cmd, "draft")) return usage();
-    if (!tokens_arg) return usage();
+    if (!tokens_arg || !*tokens_arg) return usage();
 
     int n = 0, cap = 64;
     int *toks = malloc(cap * sizeof *toks);
@@ -449,14 +451,14 @@ int main(int argc, char **argv) {
     double gpu = 0, wall = now();
     float *pf_all = NULL;
     if (prefill) {
-        pf_all = malloc((size_t)n * INK_VOCAB * sizeof(float));
+        if (!last_only) pf_all = malloc((size_t)n * INK_VOCAB * sizeof(float));
         if (ink_prefill(s, toks, n, pf_all, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
         gpu = ink_last_gpu_seconds(s);
     }
-    for (int i = 0; i < n; i++) {
+    for (int i = last_only ? n - 1 : 0; i < n; i++) {
         const float *lg;
         if (prefill) {
-            lg = pf_all + (size_t)i * INK_VOCAB;
+            lg = last_only ? ink_logits(s) : pf_all + (size_t)i * INK_VOCAB;
             goto have_logits;
         }
         static const int batch_until = -2;

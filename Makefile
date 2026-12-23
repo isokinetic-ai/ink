@@ -18,3 +18,7 @@ ink-tool:
 
 clean:
 	rm -rf .build
+
+.PHONY: ink-python
+ink-python: ink
+	bash tools/package_python.sh $(CONFIG)
