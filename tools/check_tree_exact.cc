@@ -2,7 +2,7 @@
 // comparing final hidden states bit for bit. Matching text is a weak test: rounding only shows on near-ties.
 //
 //   clang++ -std=c++17 -O2 -I Sources/Ink/include tools/check_tree_exact.cc .build/release/libInk.a \
-//     -framework Metal -framework Foundation -framework IOSurface -o /tmp/check_tree_exact
+//     -framework Accelerate -framework Metal -framework Foundation -framework IOSurface -o /tmp/check_tree_exact
 //   INK_RAM_MB=4096 /tmp/check_tree_exact MODEL.gguf [tokens] [prompt-tokens]
 //
 // Decodes a greedy reply one token at a time, then replays it through trees that put the reply on every kind of

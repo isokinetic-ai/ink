@@ -471,7 +471,7 @@ The fixed-work check rotates binary trees of two through eight rows through the 
 ```bash
 swift build -c release
 clang++ -std=c++17 -O3 -I Sources/Ink/include tools/bench_neo_tree.cc \
-  .build/release/libInk.a -framework Metal -framework Foundation -framework IOSurface -o /tmp/bench_neo_tree
+  .build/release/libInk.a -framework Accelerate -framework Metal -framework Foundation -framework IOSurface -o /tmp/bench_neo_tree
 /tmp/bench_neo_tree models/*Neo-2GB.gguf 6 > /tmp/neo_tree.csv
 ```
 

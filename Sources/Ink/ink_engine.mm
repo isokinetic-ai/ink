@@ -27,6 +27,7 @@
 
 #include "gguf.h"
 #include "ink.h"
+#include "ink_early_reads.h"
 
 #if !__has_feature(objc_arc)
 #error "ink_engine.mm must be compiled with ARC (-fobjc-arc)"
@@ -567,7 +568,8 @@ struct ink_model {
     id<MTLBuffer> cache_buf_for(int layer) const { return (dual_cache && layer_pool[layer]) ? cache_buf_lg : cache_buf; }
     uint64_t cache_stride_for(int layer) const { return dual_cache ? pool_stride[layer_pool[layer]] : slot_stride; }
     uint64_t sidecar_layer_off[N_LAYERS] = {0}, sidecar_stride[N_LAYERS] = {0}, sidecar_blob[N_LAYERS] = {0};
-    struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; uint64_t gpu_done; };
+    struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; uint64_t gpu_done;
+                       bool loading, early; };  // loading: an early read is still filling the slot
     int32_t slot_of[N_LAYERS][128];
     uint16_t exp_freq[N_LAYERS][128];
     uint64_t exp_total[N_LAYERS][128] = {{0}};
@@ -575,7 +577,9 @@ struct ink_model {
     std::string profile_path;
     std::vector<CacheSlot> cache;
     uint64_t lru_clock = 0, pin_gen = 0, freq_ops = 0;
-    uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0;
+    uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0, stat_early = 0, stat_early_used = 0;
+    ExpertPredictor *predictor = nullptr;
+    EarlyReader *early = nullptr;
 };
 
 struct AneWSeg { uint64_t w_off; uint32_t row0; uint32_t rows; };
@@ -1668,7 +1672,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                                         options:MTLResourceStorageModeShared];
     if (m->gpu_slot_of) memset(m->gpu_slot_of.contents, 0xFF, N_LAYERS * 128 * sizeof(int32_t));
     for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) { m->slot_of[i][j] = -1; m->exp_freq[i][j] = 0; }
-    m->cache.assign(m->cache_slots, ink_model::CacheSlot{-1, -1, 0, 0, 0});
+    m->cache.assign(m->cache_slots, ink_model::CacheSlot{-1, -1, 0, 0, 0, false, false});
     const char *cpol = getenv("INK_CACHE_POLICY");
     if (cpol && !strcmp(cpol, "lru")) m->cache_policy = 0;
     else if (cpol && !strcmp(cpol, "lfu")) m->cache_policy = 1;
@@ -1764,13 +1768,45 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             }
         }
     }
+    const char *early = getenv("INK_EARLY_READS");
+    if (m->ssd_pool && m->has_sidecar && m->cache_slots > 0 && !(early && !strcmp(early, "0"))) {
+        auto *pred = new ExpertPredictor;
+        if (pred->load((std::string(path) + ".inkr").c_str())) { m->predictor = pred; m->early = new EarlyReader(4); }
+        else delete pred;
+    }
     return true;
+}
+
+// Make finished early reads visible to the GPU. Call only between command buffers: kernels bind the slot map as constant
+// memory, so it must not change while one runs. With ids, first wait for any of those still loading.
+static void publish_early_reads(ink_model *m, int layer = -1, const uint32_t *ids = nullptr, int n = 0) {
+    if (!m->early || m->early->live.empty()) return;
+    auto &live = m->early->live;
+    for (size_t k = 0; k < live.size();) {
+        EarlyReader::Job &j = *live[k];
+        if (j.layer == layer && std::find(ids, ids + n, j.exp) != ids + n) m->early->finish(j);
+        const int state = j.state.load(std::memory_order_acquire);
+        if (state < 2) { k++; continue; }
+        auto &sl = m->cache[j.slot];
+        sl.loading = false;
+        const uint8_t pool = m->dual_cache ? m->layer_pool[j.layer] : 0u;
+        const uint32_t local = j.slot - m->pool_base[pool];
+        if (state == 2) {
+            ((int32_t *)m->gpu_slot_of.contents)[j.layer * 128 + (int)j.exp] = (int32_t)local;
+        } else {  // failed: forget it, and let a miss read it again
+            m->slot_of[j.layer][j.exp] = -1;
+            sl.layer = sl.exp = -1;
+            if (m->cache_policy == 2) { m->arc[pool].remove_slot(local, false); m->arc[pool].free_slots.push_back(local); }
+        }
+        live.erase(live.begin() + (long)k);
+    }
 }
 
 static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, int count, uint32_t slot_map[128],
                                uint64_t keep_pin1 = 0, uint64_t keep_pin2 = 0, uint64_t *out_pin_gen = nullptr,
                                __strong id<MTLIOCommandBuffer> *out_iocb = nullptr,
-                               const int *belady_dist = nullptr) {
+                               const int *belady_dist = nullptr, bool early = false) {
+    if (!early) publish_early_reads(m, layer, eids, count);
     if (out_iocb) *out_iocb = nil;
     const bool use_arc = (m->cache_policy == 2);
     const bool pure_lru = (m->cache_policy == 0);
@@ -1793,7 +1829,8 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
         uint32_t e = eids[k];
         if (e >= 128 || seen[e]) continue;
         seen[e] = true;
-        if (!is_scan) {
+        if (m->predictor && !is_scan && !early) m->predictor->used[(size_t)layer * 128u + e] = 1;
+        if (!is_scan && !early) {
             if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
             m->exp_total[layer][e]++;
             m->profile_decode_ops++;
@@ -1814,7 +1851,7 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
 
     auto is_pinned_cs = [&](uint32_t cs) -> bool {
         uint64_t pg = m->cache[cs].pin_gen;
-        return pg == m->pin_gen || (keep_pin1 && pg == keep_pin1) || (keep_pin2 && pg == keep_pin2);
+        return m->cache[cs].loading || pg == m->pin_gen || (keep_pin1 && pg == keep_pin1) || (keep_pin2 && pg == keep_pin2);
     };
     auto oldest_unpinned = [&](const ArcPool::DList &L) -> int32_t {
         for (int32_t n = L.head; n >= 0; n = ap.s_next[n]) {
@@ -1914,13 +1951,24 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
             if (gso) gso[sl.layer * 128 + sl.exp] = -1;
         }
         sl.layer = (int16_t)layer; sl.exp = (int16_t)e; sl.lru = ++m->lru_clock; sl.pin_gen = m->pin_gen; sl.gpu_done = 0;
+        sl.loading = sl.early = early;
         m->slot_of[layer][e] = (int32_t)victim;
         uint32_t local_slot = victim - pbase;
-        if (gso) gso[layer * 128 + e] = (int32_t)local_slot;
         slot_map[e] = local_slot;
         victims[k] = local_slot;
+        if (early) {
+            auto j = std::make_shared<EarlyReader::Job>();
+            j->fd = m->io_fd; j->dst = (uint8_t *)pbuf_dst.contents + (uint64_t)local_slot * pstride;
+            j->off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer]; j->len = (size_t)m->sidecar_blob[layer];
+            j->layer = layer; j->exp = e; j->slot = victim;
+            m->early->add(std::move(j));
+            m->stat_early++;
+            continue;
+        }
+        if (gso) gso[layer * 128 + e] = (int32_t)local_slot;
         m->stat_misses++;
     }
+    if (early) return 0;
     uint64_t sig = ++m->io_ev_val;
     if (m->ssd_pool) {
         uint8_t *buf_base = (uint8_t *)pbuf_dst.contents;
@@ -2308,6 +2356,8 @@ void ink_model_close(ink_model *m) {
     m->m_res4 = nil; m->at4 = nil; m->cb4[0] = m->cb4[1] = nil; m->alloc4[0] = m->alloc4[1] = nil; m->q4 = nil;
     m->sem4 = nil; m->has_mtl4 = false;
     m->lib = nil;
+    delete m->early; m->early = nullptr;  // before the buffers it writes to
+    delete m->predictor; m->predictor = nullptr;
     m->cache_buf = nil;
     m->cache_buf_lg = nil;
     m->gpu_slot_of = nil;
@@ -8547,13 +8597,41 @@ static void apply_spec_hits(ink_model *m, size_t v0, size_t v1, const uint32_t *
                 m->exp_total[layer][e]++;
                 m->profile_decode_ops++;
                 int32_t cs = m->slot_of[layer][e];
+                if (m->predictor) m->predictor->used[(size_t)layer * 128u + e] = 1;
                 if (cs >= 0) {
+                    if (m->cache[cs].early) { m->cache[cs].early = false; m->stat_early_used++; }
                     m->cache[cs].lru = ++m->lru_clock;
                     if (use_arc) m->arc[pool].touch((uint32_t)(cs - (int32_t)pbase), /*is_scan=*/false);
                 }
                 m->stat_hits++;
             }
         }
+    }
+}
+
+// Predict the experts of a pass that is about to start and begin loading the uncached ones.
+static void start_early_reads(ink_session *s, const int32_t *tokens, const int32_t *parent, int n) {
+    ink_model *m = s->m;
+    if (!m->predictor) return;
+    // Wide passes need many more experts, so weak guesses there evict useful ones and compete with demand reads.
+    const float floor_p = n == 1 ? 0.1f : 0.35f;
+    const size_t limit = 16;
+    publish_early_reads(m);
+    m->predictor->advance(s, s->pos);
+    m->predictor->predict(tokens, parent, n, s->tok_hist);
+    const float *p = m->predictor->prob.data();
+    std::vector<int> pick;
+    for (int k = 0; k < N_LAYERS * 128; k++)
+        if (p[k] > floor_p && m->slot_of[k / 128][k % 128] < 0 && !m->L[k / 128].pinned) pick.push_back(k);
+    if (pick.size() > limit) {
+        std::nth_element(pick.begin(), pick.begin() + (long)limit, pick.end(), [&](int a, int b) { return p[a] > p[b]; });
+        pick.resize(limit);
+        std::sort(pick.begin(), pick.end());  // earliest layers first
+    }
+    uint32_t map[128];
+    for (int k : pick) {
+        const uint32_t e = (uint32_t)(k % 128);
+        ensure_experts(m, k / 128, &e, 1, map, 0, 0, nullptr, nullptr, nullptr, true);
     }
 }
 
@@ -8668,8 +8746,10 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
         uint32_t pending_hit_mask = 0, pending_miss_mask = 0;
         uint32_t pending_nhit = 0, pending_nmiss = 0;
         std::vector<std::pair<size_t, uint32_t>> bbox_updates;
+        if (spec_stream) start_early_reads(s, &token, nullptr, 1);
 
         while (true) {
+            if (spec_stream) publish_early_reads(m);
             double t_iter0 = timing ? SsdPool::mono_s() : 0.0;
             SpecMissHost *sm_hdr = spec_stream ? (SpecMissHost *)s->spec_miss.contents : nullptr;
             static const bool cpu_io_wait = getenv("INK_CPU_IO_WAIT") != nullptr;
@@ -9300,6 +9380,8 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
             double t_ens0 = timing ? SsdPool::mono_s() : 0.0;
             const bool miss_was_ts = ts.enabled && m->gpu_slot_of != nil && sm_hdr->visit >= ts.v_lo && sm_hdr->visit <= ts.v_hi;
             pending_hit_mask = 0u; pending_miss_mask = 0u;
+            publish_early_reads(m, (int)sm_hdr->layer, miss_was_ts ? (const uint32_t *)s->b_active.contents : sm_hdr->ids,
+                                miss_was_ts ? (int)sm_hdr->n_ids : (int)std::min<uint32_t>(sm_hdr->n_ids, 8u));
             pending_nhit = 0u; pending_nmiss = 0u;
             uint32_t dummy_sm[128];
             if (miss_was_ts) {
@@ -9728,8 +9810,10 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         uint64_t pending_io_wait = 0;
         uint32_t pending_nhit = 0, pending_nmiss = 0;
         std::vector<std::pair<size_t, uint32_t>> bbox_updates;
+        if (spec_stream) start_early_reads(s, tokens, parent, n);
 
         while (true) {
+            if (spec_stream) publish_early_reads(m);
             double t_iter0 = timing ? SsdPool::mono_s() : 0.0;
             SpecMissHost *sm_hdr = spec_stream ? (SpecMissHost *)s->spec_miss.contents : nullptr;
             static const bool cpu_io_wait = getenv("INK_CPU_IO_WAIT") != nullptr;
@@ -10257,6 +10341,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             apply_spec_hits(m, start_vi, done_vi, (const uint32_t *)s->spec_hits.contents);
             if (!sm_hdr->missed) break;
             const uint32_t *act_ptr = (const uint32_t *)s->b_active.contents;
+            publish_early_reads(m, (int)sm_hdr->layer, act_ptr, (int)sm_hdr->n_ids);
             pending_nhit = 0u; pending_nmiss = 0u;
             if (s->spec_hit_active && s->spec_miss_active) {
                 uint32_t *h_dst = (uint32_t *)s->spec_hit_active.contents;

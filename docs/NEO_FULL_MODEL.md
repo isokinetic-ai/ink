@@ -132,7 +132,8 @@ Baseline: about 47 ms per token with v4, 9 of them waiting on the SSD.
 | `TQ1_25` everywhere | about 4 ms | about 24 tok/s | more quality, new kernels |
 | Both | about 3 ms | about 25 tok/s | all of the above |
 
-The decode figures are estimates that change only the SSD wait. None has been built.
+The decode figures are estimates that change only the SSD wait. Only prefetching has been built, and it gained far less
+than this; see [Early reads in the engine](#early-reads-in-the-engine).
 
 **Prefetching** (`tools/expert_prefetch_study.py`). A small network sees the drafted tokens, the three before them and the
 experts used by the last 16 tokens. Replaying 60 held-out replies, with 1,777 cached experts and four tokens per pass:
@@ -170,6 +171,56 @@ MLX checkpoint isn't a separate option: its config and tensors describe the same
 
 When benchmarking over SSH, hold the Neo awake with `caffeinate -disu`. With only `-i` it kept dropping into dark wake,
 which stalled runs for minutes, and timings from those runs were up to 70% slower.
+
+### Early reads in the engine
+
+The engine loads `MODEL.gguf.inkr` when it exists, a 33 MB predictor written by `tools/train_expert_prefetch.py`. Before
+each pass it predicts the experts, and four extra threads start reading the uncached ones. A slot becomes visible to the
+GPU only after its read finishes and between command buffers, so predictions can't change output: replies matched and
+`tools/check_tree_exact.cc` found no differing row. `INK_EARLY_READS=0` turns it off.
+
+Single-token passes on the Neo (4,096 MB, no drafter):
+
+| | Misses | SSD wait | Other CPU time |
+|---|---:|---:|---:|
+| Off | 3.4 | 4.5 ms | 1.1 ms |
+| Load above 0.35 | 2.3 | 3.1 ms | 1.4 ms |
+| Load above 0.1 | 1.6 | 2.4 ms | 1.4 ms |
+
+About 77% of the experts loaded at 0.35 were used. Passes with several tokens got slower at 0.1, so they use 0.35. The
+overall gain is small, because the wait is small once decoding is mostly single-token. Two-turn coding chat, 200 tokens a
+turn, four interleaved runs each:
+
+| | Off | On |
+|---|---:|---:|
+| Plain | 18.8 tok/s | 19.1 tok/s |
+| Suffix copying only (`--suffix`) | 23.0 tok/s | 23.3 tok/s |
+
+GPU time drifted by about 4 ms per token between runs, so a gain this size only shows up in interleaved runs. An expert
+that finishes loading in the middle of a command buffer still causes a restart, because the slot map can't safely change
+while kernels read it.
+
+### Suffix copying without a neural drafter
+
+`--suffix` drafts by copying from the prompt and reply, and needs almost no memory, so the 747 MiB drafter reserve goes to
+the expert cache. In the same chat at 350 tokens a turn it ran at 21.1–23.1 tok/s, against 19.1–21.9 with the v3 drafter
+(which also uses suffix copying) and 18.4–20.2 plain. This is one chat whose second turn revises the first, which suits
+copying; text with little repetition will gain less.
+
+### Where the GPU time goes
+
+`INK_PROFILE=1 ink-tool bench`, 32 plain tokens. Profiling runs each kernel alone and nearly doubles GPU time (76 ms per
+token against about 42–46), so only the shares are useful:
+
+| | Share |
+|---|---:|
+| Dense projections (`mvs_q3_rp`) | 39% |
+| Expert `gate_up` | 26% |
+| Expert `down` | 12% |
+| Output head screen | 7% |
+| Everything else | 16% |
+
+30 tok/s needs the whole token in 33 ms, so without drafting most of the saving has to come from these kernels.
 
 ## Which experts to keep
 
