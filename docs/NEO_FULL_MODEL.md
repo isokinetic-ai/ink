@@ -113,7 +113,7 @@ read if one is running, then as GPU work, then as CPU:
 - **Few misses are recent evictions.** Only 2% had been read in the previous 5 passes and 6–9% in the previous 20.
 - **Restarting after a miss costs almost no GPU time.** The cancelled remainder of a pass doesn't show up in the timings.
 - **Swapping causes the worst turns.** Two of twelve fell to 13 tok/s, with 200–300 major page faults against 0–23 in the
-  others. Median draft time rose from 20–35 ms to about 60 ms and CPU time from 2–4 to 14 ms per token.
+  others. CPU time rose from 2–4 to 14 ms per token, and median draft time was about 60 ms against 20–53 elsewhere.
 - **The Neo draft scheduler still isn't faster for streamed models.** It drafts far more often (2.6–3.4 tokens per pass
   against 1.5–2.1) but averaged 19.7 tok/s against 21.0 with v4, so streamed models keep the generic one.
 
