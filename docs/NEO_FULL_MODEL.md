@@ -60,6 +60,49 @@ wider passes also halve the SSD reads. Two layers of reads are queued ahead (`IN
 
 Check it with `tools/check_neo_prefill.py MODEL --ram-mb 4096`.
 
+### Is the ANE path correct?
+
+Yes. KL against the original model on the Neo itself, 11 texts of about 500 tokens, same tokens on both paths:
+
+| | GPU | ANE | Difference |
+|---|---:|---:|---:|
+| 2-bit dense (`tq15`) | 0.3515 | 0.3519 | +0.0004 ± 0.0013 |
+| `T3` dense | 0.518 | 0.528 | +0.010 ± 0.010 |
+
+Passes of 512 and 1,024 tokens also leave bit-identical caches. Two weak spots were found by reading the code, and fixed:
+
+- **A failed ANE request went unnoticed.** The rest of the pass ran on bad data and kept it in the cache. The session is now
+  replayed on the GPU, and the ANE is dropped after three failures. Repeating only the failed pass isn't enough: it has
+  already overwritten sliding-window keys it needs. `INK_DEBUG_ANE_FAIL=n` fails the nth request; failures in the first and
+  second pass both give the same cache as a clean GPU prefill. No failure has been seen in normal use.
+- **The key of a cached ANE graph covered only the first bytes of each layer's Q and output weights.** Weights that differed
+  elsewhere could have reused an old graph. It now covers every dense weight.
+
+Graphs for old weights are never deleted. The Neo had 25 GB of them in `$(getconf DARWIN_USER_CACHE_DIR)ink-ane`.
+
+### Where a prefill pass goes
+
+`INK_PF_TRACE=1` prints GPU time per stage and how long the GPU sat idle before it. 2-bit dense, `INK_RAM_MB=4096`, two runs of
+3,072 tokens; ms per 1,024-token pass:
+
+| | First pass | Later passes |
+|---|---:|---:|
+| Whole pass | 5,500–6,500 | 5,600–7,700 |
+| Attention, GPU | 970–1,010 | 1,850–2,170 |
+| Packing experts for the ANE, GPU | 800–900 | 760–810 |
+| Expert tiles the GPU runs itself | 690–730 | 600–640 |
+| Residual mixing and Q/K/V inputs, GPU | 480–510 | 450–480 |
+| Router, GPU | 150 | 170 |
+| GPU idle before packing, mostly waiting for experts | 1,410–2,170 | 1,050–1,860 |
+| GPU idle before attention, waiting for the ANE | 380–750 | 270–1,170 |
+| Read from the SSD | 2.5 GB | 1.9 GB |
+
+- **SSD reads set the pace.** Every pass sweeps all 24 layers' experts, and only about 70% fit in memory.
+- **Saving GPU time alone doesn't help.** Fast attention with `f32` experts cut GPU time from 7.8 to 6.8 s for 2,048 tokens, with
+  no loss of accuracy, but the whole prefill took longer in three of three pairs (15.7–18.5 s against 13.7–14.8 s). It was not kept.
+- The next thing to try is taking 2,048 or more tokens through each layer before moving on, which reads the experts once
+  for all of them. After that, attention and expert packing are the largest GPU costs.
+
 ## Drafting
 
 Drafted greedy output now matches single-token decode bit for bit on the A18 Pro, for this model and the pruned one.
@@ -420,7 +463,43 @@ unknown, and failed reads now print the reason.
 | 2-bit pilot, trainer | 0.501 | 0.446 | 0.508 | 0.211 | 0.245 |
 
 The trainer reads the experts straight from the model file (`--experts`) and agrees with the engine, so the engine is right
-and the loss comes from training against the original experts. The next run trains against the compressed ones.
+and the loss comes from training against the original experts.
+
+### Trained with the compressed experts
+
+`tq15` continues from the pilot for 800 steps with the `TQ1_5` experts in place, on the pilot's texts plus 700 `verified_v3`
+traces and the harness runs not kept for scoring (107 minutes, 71 GB).
+
+```bash
+python tools/train_dense_2bit.py score --experts MODEL.gguf   # the T3 baseline
+python tools/train_dense_2bit.py train --name tq15 --experts MODEL.gguf --traces 700 --steps 800 \
+    --resume training_data/dense_2bit/pilot.safetensors
+```
+
+| KL | General | Calibration | Chat | Verified traces | Harness runs |
+|---|---:|---:|---:|---:|---:|
+| `T3`, engine | 0.452 | 0.403 | 0.473 | 0.134 | 0.149 |
+| **`tq15`, engine** | **0.354** | **0.313** | **0.377** | **0.048** | **0.115** |
+| `tq15`, trainer | 0.351 | 0.308 | 0.371 | 0.048 | 0.114 |
+
+The first three columns are the clean ones. The verified traces share templates with the training data, and 11 of the 12
+harness runs come from task families that were also trained on.
+
+**Speed on the Neo:** 29.0 tok/s without drafting against 24.9 for `T3`, and 32.5 against 28.3 with suffix drafting (one chat).
+Draft passes match single-token decode.
+
+**Coding tasks:** 22 tasks × 8 seeds on the M5. No task is in the training data.
+
+| | Passed | Hit the turn limit | Tool errors |
+|---|---:|---:|---:|
+| Original model, Q4_K, top-8 | 176/176 | 0 | 59 |
+| `T3` | 175/176 | 1 | 43 |
+| `tq15` | 171/176 | 10 | 109 |
+
+So lower KL did not carry over to agent behavior. Most of `tq15`'s extra errors come from one habit: after a correct edit it
+imports the changed module to check it, gets the sandbox's stale import, and keeps retrying (7 of the 10 turn limits are
+`code_route`). The other failures are ordinary mistakes: a missing argument, a wrong regular expression, unsorted output. The difference in passes
+could be chance; the difference in turn limits is not likely to be (p ≈ 0.01).
 
 ### Prefill and decode agree in accuracy
 

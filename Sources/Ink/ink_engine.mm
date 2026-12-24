@@ -24,6 +24,8 @@
 #include <simd/simd.h>
 #include <string>
 #include <thread>
+#include <map>
+#include <array>
 #include <vector>
 
 #include "gguf.h"
@@ -528,6 +530,7 @@ struct ink_model {
     bool has_repack_dense = false;
     bool has_repack_moe = false;
     bool dense_in_ram = false;
+    uint64_t dense_hash = 0;           // of every repacked dense weight, for cached ANE graphs; 0 = not computed yet
     uint32_t repack_dense_fmt = 0;     // 0 = Q8, 1 = Q6, 2 = Q4_1, 3 = Q3_1, 4 = T3
     int repack_fd = -1;
     dispatch_group_t read_ahead = nullptr;
@@ -745,6 +748,8 @@ struct ink_session {
     id<MTLBuffer> att_scratch;                 // split-K partials [24][chunks][132]
     id<MTLBuffer> debug;                       // INK_DEBUG=1: residual stream after each visit [48][H]
     id<MTLBuffer> conv_buf;                    // contiguous Private [N_VISITS][CONV_VISIT_FLOATS]
+    int ane_failures = 0;                      // prefills replayed on the GPU; the ANE is left alone after three
+    bool ane_skip = false;                     // prefill on the GPU only
     id<MTLBuffer> param4 = nil;                // Metal 4 Shared bump buffer for per-dispatch small params
     id s_res4 = nil;                           // Metal 4 MTLResidencySet for session buffers
     std::vector<id<MTLBuffer>> K, V;           // per visit
@@ -3630,6 +3635,13 @@ struct AneApi {
     Class<InkAneRequest> cReq = nil;
 };
 
+// Testing: INK_DEBUG_ANE_FAIL=n reports the nth prefill request as failed.
+static bool ane_debug_fail() {
+    static const int at = getenv("INK_DEBUG_ANE_FAIL") ? atoi(getenv("INK_DEBUG_ANE_FAIL")) : 0;
+    static std::atomic<int> count{0};
+    return at > 0 && ++count == at;
+}
+
 static const AneApi &get_ane_api() {
     static const AneApi *api = []() {
         AneApi *a = new AneApi();
@@ -4308,7 +4320,7 @@ struct AneMoeCtx {
                 AneMoeCtx *self_ptr = this;
                 id<MTLSharedEvent> ev_ref = ev;
                 [req setCompletionHandler:^(BOOL success, NSError *) {
-                    if (!success) {
+                    if (!success || ane_debug_fail()) {
                         self_ptr->failed.store(true, std::memory_order_release);
                         if (ev_ref.signaledValue < sig_v) ev_ref.signaledValue = sig_v;
                     }
@@ -5159,6 +5171,31 @@ static void quant_row_lut3_sc(const float *row, uint32_t cols, uint8_t *idst, _F
     }
 }
 
+static uint64_t dense_weights_hash(ink_model *m) {
+    if (m->dense_hash) return m->dense_hash;
+    const uint8_t *base = (const uint8_t *)m->dense_repack_buf.contents;
+    uint64_t hs[N_LAYERS], *hp = hs;
+    dispatch_apply(N_LAYERS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        uint64_t h = 14695981039346656037ull;
+        const Layer &l = m->L[i];
+        for (const T *t : {&l.q, &l.rel, &l.gate, &l.sink, &l.k, &l.k_conv_proj, &l.v, &l.v_conv_proj, &l.out}) {
+            if (!t->t || t->rp_off == UINT64_MAX) continue;
+            const size_t n = dense_tensor_bytes(m->repack_dense_fmt, t->rows(), t->cols()) / 8;
+            const uint8_t *w = base + t->rp_off;
+            for (size_t k = 0; k < n; k++) {
+                uint64_t v;
+                memcpy(&v, w + 8 * k, 8);
+                h = (h ^ v) * 1099511628211ull;
+                h ^= h >> 29;
+            }
+        }
+        hp[i] = h;
+    });
+    uint64_t h = 14695981039346656037ull;
+    for (uint64_t v : hs) { h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
+    return m->dense_hash = h ? h : 1;
+}
+
 struct AneStaticDenseCtx {
     static constexpr int N_CHUNKS = 4;
     static constexpr int LAYERS_PER_CHUNK = N_LAYERS / N_CHUNKS; // 6 layers/chunk (~78 MB each)
@@ -5241,11 +5278,13 @@ struct AneStaticDenseCtx {
         mix(ver, strlen(ver));
         mix(&dfmt, sizeof dfmt);
         mix(&N, sizeof N);
-        for (int i = 0; i < N_LAYERS; i++) {
+        if (from_rp) {
+            const uint64_t dh = dense_weights_hash(m);
+            mix(&dh, sizeof dh);
+        } else for (int i = 0; i < N_LAYERS; i++) {
             uint64_t qo = seg_off(m->L[i].q), oo = seg_off(m->L[i].out);
             if (qo != UINT64_MAX) mix(src_base + qo, 128);
             if (oo != UINT64_MAX) mix(src_base + oo, 128);
-            if (dense_rotated(dfmt) && qo != UINT64_MAX) mix(src_base + qo + H * sizeof(float), 200);   // past the scales
         }
 
         char cdir[PATH_MAX];
@@ -5470,7 +5509,7 @@ struct AneStaticDenseCtx {
                 AneStaticDenseCtx *self_ptr = this;
                 id<MTLSharedEvent> ev_ref = ev;
                 [req setCompletionHandler:^(BOOL success, NSError *cerr) {
-                    if (!success) {
+                    if (!success || ane_debug_fail()) {
                         if (getenv("INK_ANE_LOG"))
                             fprintf(stderr, "ink: ANE static dense proc %u failed: %s\n", proc.unsignedIntValue, cerr ? cerr.description.UTF8String : "null");
                         self_ptr->failed.store(true, std::memory_order_release);
@@ -12187,6 +12226,7 @@ static std::vector<ExpertCount> plan_wide_experts(uint32_t *lists, uint32_t stri
 
 // One prefill pass with MMA-tiled GEMMs. With all_logits, also computes the
 // logits of every token (for validation); otherwise only the last token's (into ink_logits).
+constexpr int PF_ANE_FAILED = 1;   // an ANE request failed, so this pass computed with bad data
 static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all_logits, char *err, size_t errlen,
                         bool need_last_logits = true) {
     ink_model *m = s->m;
@@ -12343,6 +12383,16 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
 
         double gpu_total = 0.0;
         std::vector<id<MTLCommandBuffer>> inflight_cbs;
+        // INK_PF_TRACE=1: GPU time per stage and how long the GPU sat idle before each. Stages are named after the
+        // commit that ends them: q = up to the ANE Q/K/V request, o = attention, r = router, p = expert packing,
+        // g = the GPU's own expert tiles, e = the rest.
+        static const bool trace = getenv("INK_PF_TRACE") != nullptr;
+        struct TraceSpan { char tag; double t0, t1; };
+        std::vector<TraceSpan> spans;
+        std::string tags;
+        double trace_cpu = 0;
+        const uint64_t trace_io = m->stat_io_bytes;
+        auto note = [&](char t) { if (trace) { tags.resize(inflight_cbs.size(), 'e'); tags.back() = t; } };
         int visits_in_cb = 0;
         bool kicked_run = false;
         const int split_k = cb_split_visits();
@@ -12359,7 +12409,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         auto flush_cb = [&](uint64_t wait_val) -> bool {
             if (E.e) { [E.e endEncoding]; E.e = nil; }
             [cb commit];
+            const double tw = trace ? CFAbsoluteTimeGetCurrent() : 0;
             [cb waitUntilCompleted];
+            if (trace) trace_cpu += CFAbsoluteTimeGetCurrent() - tw;
             if (s->ane) s->ane->wait_idle();
             if (s->ane_moe) s->ane_moe->wait_idle();
             if (s->ane_sdense) s->ane_sdense->wait_idle();
@@ -12367,6 +12419,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if (s->ane_dffn) s->ane_dffn->wait_idle();
             if (s->ane_fused) s->ane_fused->wait_idle();
             inflight_cbs.push_back(cb);
+            note('r');
+            for (size_t k = 0; trace && k < inflight_cbs.size(); k++) spans.push_back({tags[k], inflight_cbs[k].GPUStartTime, inflight_cbs[k].GPUEndTime});
+            tags.clear();
             double flush_gpu = 0.0;
             for (id<MTLCommandBuffer> c : inflight_cbs) {
                 if (c.status != MTLCommandBufferStatusCompleted) {
@@ -12444,33 +12499,38 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         const bool ane_fused_on = (ane_fused_env != nullptr && strcmp(ane_fused_env, "0") != 0) ||
             (ane_fused_env == nullptr && ane_static_env == nullptr && ane_dffn_env == nullptr &&
              m->is_dense_unrolled && !m->has_neural_accel && (!ane_env || strcmp(ane_env, "0") != 0));
-        const bool ane_fused_want = ane_fused_on && m->is_dense_unrolled && m->loop_passes == 3u && m->schedule.size() == 48u &&
+        const bool ane_fused_want = !s->ane_skip && ane_fused_on && m->is_dense_unrolled && m->loop_passes == 3u && m->schedule.size() == 48u &&
                                     pos == 0u && L <= AneFusedDensePrefillCtx::N &&
                                     L >= (uint32_t)(ane_fused_env ? 1 : ane_min_l) &&
                                     !E.prof && !s->lora && !s->dr && !s->tap_out &&
                                     (!all_logits || ane_fused_env != nullptr || getenv("INK_ANE_MIN_L") != nullptr);
         const bool use_ane_fused = ane_fused_want && ensure_ane_fused_prefill(s);
-        const bool ane_sdense_want = !use_ane_fused && ane_sdense_env && !E.prof && (m->has_repack_dense || m->is_dense_unrolled) &&
+        const bool ane_sdense_want = !s->ane_skip && !use_ane_fused && ane_sdense_env && !E.prof && (m->has_repack_dense || m->is_dense_unrolled) &&
                                      L >= (uint32_t)ane_min_l && L <= ANE_WIDE &&
                                      (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || ane_static_env != nullptr);
         const bool use_ane_sdense = ane_sdense_want && ensure_ane_static_dense(s, L);
-        const bool ane_dffn_want = !use_ane_fused && m->is_dense_unrolled && ane_dffn_env_on && !E.prof &&
+        const bool ane_dffn_want = !s->ane_skip && !use_ane_fused && m->is_dense_unrolled && ane_dffn_env_on && !E.prof &&
                                    L >= (uint32_t)ane_min_l && L <= ANE_WIDE &&
                                    (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || ane_dffn_env != nullptr || ane_static_env != nullptr);
         const bool use_ane_dffn = ane_dffn_want && ensure_ane_dense_ffn(s, L);
-        const bool ane_want = !use_ane_sdense && use_ane_env && !E.prof && m->has_repack_dense && !dense_rotated(m->repack_dense_fmt) &&
+        const bool ane_want = !s->ane_skip && !use_ane_sdense && use_ane_env && !E.prof && m->has_repack_dense && !dense_rotated(m->repack_dense_fmt) &&
                               L >= (uint32_t)ane_min_l && L <= ane_limit &&
                               (!all_logits || getenv("INK_ANE_MIN_L") != nullptr);
         const bool use_ane = ane_want && ensure_ane_dense(s, L, ane_use_w8a16);
-        const bool ane_smoe_want = ane_smoe_env && !E.prof && m->has_repack_moe && !m->streaming &&
+        const bool ane_smoe_want = !s->ane_skip && ane_smoe_env && !E.prof && m->has_repack_moe && !m->streaming &&
                                    L >= (uint32_t)ane_min_l && L <= ANE_WIDE &&
                                    (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || getenv("INK_ANE_SMOE_MIN") != nullptr);
         const bool use_ane_smoe = ane_smoe_want && ensure_ane_static_moe(s, ane_smoe_n);
-        const bool ane_moe_want = !use_ane_smoe && ane_moe_k_env > 0 && !E.prof && m->has_repack_moe &&
+        const bool ane_moe_want = !s->ane_skip && !use_ane_smoe && ane_moe_k_env > 0 && !E.prof && m->has_repack_moe &&
                                   L >= (uint32_t)(auto_ane_all ? ane_min_l : 128) && L <= ane_limit &&
                                   (!all_logits || getenv("INK_ANE_MOE") != nullptr);
         const bool use_ane_moe = ane_moe_want && ensure_ane_moe(s, ane_moe_n);
         const bool log_moe = (use_ane_moe || use_ane_smoe) && getenv("INK_ANE_LOG");
+        const bool any_ane = use_ane_fused || use_ane_sdense || use_ane_dffn || use_ane || use_ane_smoe || use_ane_moe;
+        auto ane_failed = [&]() {
+            auto bad = [](auto *c) { return c && c->failed.load(std::memory_order_acquire); };
+            return bad(s->ane) || bad(s->ane_moe) || bad(s->ane_sdense) || bad(s->ane_smoe) || bad(s->ane_dffn) || bad(s->ane_fused);
+        };
         uint64_t ane_rows = 0, ane_batches[3] = {}, gpu_tiles = 0, hybrid_rows = 0;
         NSString *ane_qw_kn = ane_use_w8a16
             ? (m->repack_dense_fmt == 1 ? @"ane_pack_w_i8_rp_q6" : m->repack_dense_fmt == 2 ? @"ane_pack_w_i8_rp_q4" : m->repack_dense_fmt == 3 ? @"ane_pack_w_i8_rp_q3" : @"ane_pack_w_i8_rp_q8")
@@ -12507,6 +12567,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 [cb encodeSignalEvent:sd->ev value:wait_v];
                 [cb commit];
                 inflight_cbs.push_back(cb);
+                note('q');
                 bool ok = sd->enqueue_qkv(li, shared_x, wait_v, sig_v);
                 cb = new_cb(m);
                 if (ok) [cb encodeWaitForEvent:sd->ev value:sig_v];
@@ -12581,6 +12642,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 [cb encodeSignalEvent:sd->ev value:wait_v];
                 [cb commit];
                 inflight_cbs.push_back(cb);
+                note('o');
                 bool ok = sd->enqueue_out(li, wait_v, sig_v);
                 cb = new_cb(m);
                 if (ok) [cb encodeWaitForEvent:sd->ev value:sig_v];
@@ -13314,7 +13376,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         if (E.e) { [E.e endEncoding]; E.e = nil; }
                         uint64_t pv0 = ++am->pack_val;
                         [cb encodeSignalEvent:am->ev_pack value:pv0];
-                        [cb commit]; inflight_cbs.push_back(cb);
+                        [cb commit]; inflight_cbs.push_back(cb); note('p');
                         wave_sig[0] = launch_ane(0u, jn0, pv0, 0u);
                         cb = new_cb(m); E.cb = cb; E.e = [cb computeCommandEncoder];
                         if (nwaves > 1u) {
@@ -13323,7 +13385,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             if (E.e) { [E.e endEncoding]; E.e = nil; }
                             uint64_t pv1 = ++am->pack_val;
                             [cb encodeSignalEvent:am->ev_pack value:pv1];
-                            [cb commit]; inflight_cbs.push_back(cb);
+                            [cb commit]; inflight_cbs.push_back(cb); note('p');
                             wave_sig[1] = launch_ane(1u, jn1, pv1, wave_sig[0]);
                             cb = new_cb(m); E.cb = cb; E.e = [cb computeCommandEncoder];
                         }
@@ -13335,7 +13397,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             if (g1 > g0) {
                                 encode_gpu_slice(g0, g1);
                                 if (E.e) { [E.e endEncoding]; E.e = nil; }
-                                [cb commit]; inflight_cbs.push_back(cb);
+                                [cb commit]; inflight_cbs.push_back(cb); note('g');
                                 cb = new_cb(m); E.cb = cb;
                             } else if (E.e) {
                                 [E.e endEncoding]; E.e = nil;
@@ -13352,7 +13414,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                                 if (E.e) { [E.e endEncoding]; E.e = nil; }
                                 uint64_t npv = ++am->pack_val;
                                 [cb encodeSignalEvent:am->ev_pack value:npv];
-                                [cb commit]; inflight_cbs.push_back(cb);
+                                [cb commit]; inflight_cbs.push_back(cb); note('p');
                                 wave_sig[w + 2u] = launch_ane(w + 2u, njn, npv, wave_sig[w + 1u]);
                                 cb = new_cb(m); E.cb = cb; E.e = [cb computeCommandEncoder];
                             }
@@ -13467,6 +13529,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if (s->dr) dspark_inject(E, s, L, pos, nullptr, dfeat);
         }
         if (!flush_cb(UINT64_MAX)) return -1;
+        if (any_ane && ane_failed()) return PF_ANE_FAILED;
         if (m->stream_lm_head) {
             if (all_logits) {
                 if (!run_streamed_lm_head_full_prefill(s, s->p_y, S4, L, s->p_logits, &gpu_total, err, errlen)) return -1;
@@ -13481,6 +13544,21 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         if (log_moe && hybrid_rows) {
             fprintf(stderr, "ink: hybrid MoE assignments %llu/%llu on ANE (batches 64/128/256: %llu/%llu/%llu), %llu Metal tiles\n",
                     ane_rows, hybrid_rows, ane_batches[0], ane_batches[1], ane_batches[2], gpu_tiles);
+        }
+        if (trace && !spans.empty()) {
+            std::map<char, std::array<double, 3>> by;   // busy, idle before, count
+            double end = spans[0].t0;
+            for (const TraceSpan &sp : spans) {
+                auto &v = by[sp.tag];
+                v[1] += std::max(0.0, sp.t0 - end);
+                v[0] += std::max(0.0, sp.t1 - std::max(sp.t0, end));
+                v[2] += 1;
+                end = std::max(end, sp.t1);
+            }
+            fprintf(stderr, "ink: prefill trace, %u tokens, %.0f ms, %.0f MB read, CPU waiting %.0f ms; stage busy/idle-before ms (count):",
+                    L, 1e3 * (end - spans[0].t0), (m->stat_io_bytes - trace_io) / 1e6, 1e3 * trace_cpu);
+            for (auto &kv : by) fprintf(stderr, " %c %.0f/%.0f (%.0f)", kv.first, 1e3 * kv.second[0], 1e3 * kv.second[1], kv.second[2]);
+            fprintf(stderr, "\n");
         }
         s->gpu_seconds = gpu_total;
         if (all_logits) memcpy(all_logits, s->p_logits.contents, (size_t)n * INK_VOCAB * sizeof(float));
@@ -13593,11 +13671,33 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     ensure_prefill_scratch(s, (size_t)std::min(n, chunk));
     if (all_logits && !s->p_logits) s->p_logits = buf(s->m, (size_t)vchunk * INK_VOCAB);
     double gpu = 0;
+    bool replayed = false;
     for (int i = 0; i < n;) {
         int len = std::min(chunk, n - i);
         if (pair_passes && len < chunk) len = std::min(PB, len);
         bool is_last = (i + len >= n);
-        if (prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen, is_last)) {
+        s->ane_skip = replayed || s->ane_failures >= 3;
+        int rc = prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen, is_last);
+        if (rc == PF_ANE_FAILED) {
+            // The pass has already overwritten the convolution state and sliding keys it started from, so replay
+            // the whole session on the GPU, then this pass.
+            s->ane_failures++;
+            const std::vector<int32_t> hist = s->tok_hist;
+            if (s->tap_out || hist.size() != (size_t)s->pos) {
+                snprintf(err, errlen, "an ANE request failed during prefill");
+                rc = -1;
+            } else {
+                fprintf(stderr, "ink: an ANE request failed; replaying %zu prefill tokens on the GPU\n", hist.size() + (size_t)len);
+                ink_session_reset(s);
+                s->ane_skip = replayed = true;
+                rc = 0;
+                for (size_t k = 0; k < hist.size() && !rc; k += (size_t)s->p_cap)
+                    rc = prefill_pass(s, hist.data() + k, (int)std::min<size_t>(s->p_cap, hist.size() - k), nullptr, err, errlen, false);
+                if (!rc) rc = prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen, is_last);
+            }
+        }
+        s->ane_skip = false;
+        if (rc) {
             release_prefill_scratch(s);
             return -1;
         }
