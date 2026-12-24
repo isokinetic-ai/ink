@@ -2464,6 +2464,13 @@ KV_INST(qkv_post_b, device const char *, device const float *, device float *, d
 // All simdgroups cooperatively load each 8-key K/V block once into TG memory, matching attn_split bit for bit.
 struct ATTB { uint pos; uint slot_mod; uint c0; uint chunk; uint nchunks; uint is_global; uint L; uint kv_stride;
               uint is_tree; uint pad; uint depth[16]; uint mask[16]; };
+// Batch row at depth d on a tree row's path (parents precede children, so it is the d-th set bit).
+// Tree rows add their path's keys at logical positions. At row positions, a branch can fall in a later
+// 8-key block than in single-token decode, which rounds differently.
+inline uint tree_path_row(uint mask, uint d) {
+    for (; d; d--) mask &= mask - 1u;
+    return ctz(mask);
+}
 template <uint KV_FMT>
 kernel void attn_split_b(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
                          device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
@@ -2553,14 +2560,17 @@ kernel void attn_split_b(device const float *q [[buffer(0)]], device const char 
                         vis = (tk >= lo);
                         d = qpos - tk;
                     } else if (tk <= max_kpos) {
-                        uint bj = tk - p.pos;
-                        vis = p.is_tree ? (((qmask >> bj) & 1u) != 0u) : (tk <= qpos);
-                        d = p.is_tree ? (qdepth - p.depth[bj]) : (qpos - tk);
+                        vis = tk <= qpos;
+                        d = qpos - tk;
                     } else {
                         vis = false; d = 0u;
                     }
                     if (!vis) { s0[kk] = s1[kk] = s2[kk] = -INFINITY; continue; }
                     float4 kv = k_buf[kk][lane];
+                    if (p.is_tree && tk >= p.pos) {
+                        uint kp = p.pos + tree_path_row(qmask, tk - p.pos);
+                        kv = kv_load<KV_FMT>(K, p.kv_stride, hk, p.slot_mod ? kp % p.slot_mod : kp, lane);
+                    }
                     float x0 = simd_sum(dot(q0, kv)), x1 = simd_sum(dot(q1, kv)), x2 = simd_sum(dot(q2, kv));
                     if (d < 1024) { x0 += rel0[d]; x1 += rel1[d]; x2 += rel2[d]; }
                     s0[kk] = x0; bm0 = max(bm0, x0);
@@ -2574,12 +2584,16 @@ kernel void attn_split_b(device const float *q [[buffer(0)]], device const char 
                     uint tk = b + kk;
                     bool vis;
                     if (tk < p.pos) vis = (tk >= lo);
-                    else if (tk <= max_kpos) vis = p.is_tree ? (((qmask >> (tk - p.pos)) & 1u) != 0u) : (tk <= qpos);
+                    else if (tk <= max_kpos) vis = tk <= qpos;
                     else vis = false;
                     if (!vis) continue;
                     float w0 = exp2((s0[kk] - m0) * LOG2E), w1 = exp2((s1[kk] - m1) * LOG2E), w2 = exp2((s2[kk] - m2) * LOG2E);
                     l0 += w0; l1 += w1; l2 += w2;
                     float4 vv = v_buf[kk][lane];
+                    if (p.is_tree && tk >= p.pos) {
+                        uint kp = p.pos + tree_path_row(qmask, tk - p.pos);
+                        vv = kv_load<KV_FMT>(V, p.kv_stride, hk, p.slot_mod ? kp % p.slot_mod : kp, lane);
+                    }
                     acc0 += w0 * vv; acc1 += w1 * vv; acc2 += w2 * vv;
                 }
             }
@@ -2688,12 +2702,14 @@ kernel void attn_split_b_sparse(device const float *q [[buffer(0)]], device cons
                     bool vis; uint d;
                     if (tk < p.pos) { vis = true; d = qpos - tk; }
                     else if (tk <= max_kpos) {
-                        uint bj = tk - p.pos;
-                        vis = p.is_tree ? (((qmask >> bj) & 1u) != 0u) : (tk <= qpos);
-                        d = p.is_tree ? (qdepth - p.depth[bj]) : (qpos - tk);
+                        vis = tk <= qpos;
+                        d = qpos - tk;
                     } else { vis = false; d = 0u; }
                     if (!vis) { sv[kk] = -INFINITY; continue; }
-                    float x = simd_sum(dot(qv, k_buf[kk][lane]));
+                    float4 kv = k_buf[kk][lane];
+                    if (p.is_tree && tk >= p.pos)
+                        kv = kv_load<KV_FMT>(K, p.kv_stride, hk, p.pos + tree_path_row(qmask, tk - p.pos), lane);
+                    float x = simd_sum(dot(qv, kv));
                     if (d < 1024) x += relh[d];
                     sv[kk] = x; bm = max(bm, x);
                 }
@@ -2703,12 +2719,15 @@ kernel void attn_split_b_sparse(device const float *q [[buffer(0)]], device cons
                     uint tk = b + kk;
                     bool vis;
                     if (tk < p.pos) vis = true;
-                    else if (tk <= max_kpos) vis = p.is_tree ? (((qmask >> (tk - p.pos)) & 1u) != 0u) : (tk <= qpos);
+                    else if (tk <= max_kpos) vis = tk <= qpos;
                     else vis = false;
                     if (!vis) continue;
                     float w = exp2((sv[kk] - m) * LOG2E);
                     l += w;
-                    acc += w * v_buf[kk][lane];
+                    float4 vv = v_buf[kk][lane];
+                    if (p.is_tree && tk >= p.pos)
+                        vv = kv_load<KV_FMT>(V, p.kv_stride, hk, p.pos + tree_path_row(qmask, tk - p.pos), lane);
+                    acc += w * vv;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }

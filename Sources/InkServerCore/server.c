@@ -18,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -2772,7 +2773,14 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
         }
     }
 
-    ink_model_opts mopts = { cfg->dense_bits, cfg->auto_pack, NULL };
+    ink_model_opts mopts = { cfg->dense_bits, cfg->auto_pack, NULL, 0 };
+    if (cfg->dspark_path) {
+        char sidecar[4096];
+        struct stat st;
+        snprintf(sidecar, sizeof sidecar, "%s.inkx", cfg->dspark_path);
+        if (!stat(cfg->dspark_path, &st)) mopts.reserve_mb += (int)(st.st_size >> 20);
+        if (!stat(sidecar, &st)) mopts.reserve_mb += (int)(st.st_size >> 20);
+    }
     g_model = ink_model_open_ex(path, &mopts, eb, el);
     if (!g_model) goto fail;
     spec_cal_init(g_model);

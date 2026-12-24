@@ -21,8 +21,8 @@ one 4K-context slot peaks near 5 GB, and four 16K slots reached 7.4 GiB on an M5
 | | Pruned, top-4 | Full, top-4, 4 GiB | Full, top-4, 2 GiB |
 |---|---:|---:|---:|
 | Harness tasks passed (M5 Max, 8 tasks x 2 seeds) | 10/16 | 16/16 | not run |
-| Decode, server (tok/s) | 25–27 | 22–25 | 15 |
-| Decode with the k4 v3 drafter (tok/s) | 30–33 | 18–23 | 16–17 |
+| Decode, server (tok/s) | 20–27 | 17–25 | 15 |
+| Decode with the k4 v3 drafter (tok/s) | 26–33 | 18–21 | 16–17 |
 | Prefill, 1,024 tokens (tok/s) | 177 | 172 | 172 |
 
 - The harness tasks are small and saturate. IQ2_M and Q4_K also score 16/16.
@@ -54,18 +54,34 @@ Check it with `tools/check_neo_prefill.py MODEL --ram-mb 4096`.
 
 ## Drafting
 
-Drafting used to change greedy output on streamed models because the exact tree-verify kernels were enabled only for
-resident ones. They now cover both, and `tools/check_neo_decode.py MODEL DRAFTER --ram-mb 4096` passes on both prompt sets.
+Drafted greedy output now matches single-token decode bit for bit on the A18 Pro, for this model and the pruned one.
+`tools/check_tree_exact.cc` compares the final hidden state of every verified row, including branches and cache misses.
+Use it for kernel changes: text comparisons miss rounding errors that only matter on near-ties. Two bugs were fixed:
 
-Drafting is still slower than plain decode here, so leave it off for now. On a 350-token story:
+- The exact tree-verify kernels were enabled only for resident models.
+- Attention adds keys in blocks of eight. A branch row's own keys sat at their row position, sometimes one block later
+  than in plain decoding. They are now read at their logical position. This affected the pruned model too.
 
-- The drafter was trained on the pruned model's hidden states: 1.4 accepted tokens per draft, against about 2.0 on the
-  pruned model.
-- Verifying costs about 30% more than on the resident model even with no cache misses: 62, 95, 137 and 174 ms for 2, 4,
-  6 and 8 rows.
-- Using the resident model's scheduler and cost curves drafted more often but was no faster.
+The M5 doesn't use the exact kernels and still fails this check.
 
-Retraining alone should only reach about break-even. Passing 30 tok/s also needs cheaper streamed verification.
+Drafting is now level with plain decoding or slightly faster at `INK_RAM_MB=4096`:
+
+| Decode, tok/s | Plain | Drafted, before | Drafted, now |
+|---|---:|---:|---:|
+| Two-turn coding chat, 350 tokens each | 17–21 | 9–16 | 18–20 |
+| `check_neo_decode.py`, 64 tokens | 18.8 | not run | 21.2 |
+
+- Most of the loss was memory. A 4 GiB expert cache plus a 0.7 GiB drafter made the 8 GB Neo swap. The server now takes
+  the drafter out of the cache budget once the two pass half of physical memory, here leaving 3,349 MiB.
+- Streamed checks now transform each token's MoE input once instead of once per expert, like resident ones. In paired
+  runs this saves 5–8% of GPU time at 2–8 rows.
+- Metal 4 encoding didn't help streamed checks. Indirect dispatch, which lets a cache miss cancel the rest of a pass,
+  costs 5–8%. Skipping it only pays when misses are rare, and 83 of 85 checks in the coding chat had at least one.
+- The drafter was trained on the pruned model's hidden states. On a story it gets 1.4 tokens accepted per draft, against
+  about 2.0 on the pruned model. Retraining is the next step towards 30 tok/s.
+
+When benchmarking over SSH, hold the Neo awake with `caffeinate -disu`. With only `-i` it kept dropping into dark wake,
+which stalled runs for minutes, and timings from those runs were up to 70% slower.
 
 ## Which experts to keep
 

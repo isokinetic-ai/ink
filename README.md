@@ -1,6 +1,8 @@
 # ink
 
-ink is an inference engine for one model, [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) targeting Apple Silicon for the moment and very much inspired by antirez's work on [DwarfStar (ds4)](https://github.com/antirez/ds4). With a lot of help from Opus 5.5 and Gemini Neon the idea is to implement an engine that is highly optimized from the kernels on up for Inkling.
+ink is an inference engine for [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) targeting Apple Silicon for the moment and very much inspired by antirez's work on [DwarfStar (ds4)](https://github.com/antirez/ds4). With a lot of help from Opus 5.5 and Gemini Neon the idea is to implement an engine that is highly optimized from the kernels on up for Inkling.
+
+The second model family is [Muse Glimmer 1.5 30B](docs/GLIMMER.md). Its experimental text server uses MLX on Metal with the existing Ink harness. The native GGUF engine and performance figures below cover Inkling.
 
 This started as part of a different personal project where I had been looking at using Atomic Chat's [atomic-engine](https://github.com/AtomicBot-ai/atomic-engine) inference engine to minimize the footprint required by Inkling since my existing oMLX served version takes around 20GB of RAM all told. I have a beefy personal laptop, but for the project I was working on having that much RAM as a baseline footprint is not ideal.
 
@@ -148,7 +150,7 @@ Environment variables:
 |---|---|
 | `INK_KV=q8\|q4\|f16\|f32` | KV-cache format (default `q8`, ~18 KB/tok; `q4` is ~10 KB/tok and faster at long context) |
 | `INK_PF=exact\|fast\|f32` | Prefill precision (default auto-selects exact `f32` on M1–M4 and hi/lo tensor `exact` on M5+; `fast` is faster on M5+ with slightly lower accuracy) |
-| `INK_RAM_MB=N` | Keep ink within about N MiB: pin the hottest layers and stream the other experts from the SSD |
+| `INK_RAM_MB=N` | Keep ink within about N MiB: pin the hottest layers and stream the other experts from the SSD. In the server a drafter counts toward this once the total passes half of physical memory |
 | `INK_CACHE_MB=N` | Set the expert cache size directly |
 | `INK_DENSE=q8\|q6\|q4\|off` | Force dense attention precision (repacks on the fly in RAM in ~0.2–0.3 s if no matching `.inkx` exists) |
 | `INK_AUTO_PACK=1` | Automatically build & cache `MODEL.gguf.inkx` (~0.8 s) on first open if missing or mismatched |

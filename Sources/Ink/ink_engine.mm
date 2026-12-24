@@ -2111,6 +2111,12 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
                 ram_mb = (int)std::max<uint64_t>(2048, target >> 20);
             }
         }
+        if (ram_mb > 0 && opts && opts->reserve_mb > 0) {
+            // A 4 GiB budget plus a 0.7 GiB drafter makes an 8 GB Mac swap, which costs far more than extra misses.
+            const int half = (int)(NSProcessInfo.processInfo.physicalMemory >> 21);
+            const int fit = std::max(half, ram_mb) - opts->reserve_mb;
+            ram_mb = std::min(ram_mb, std::max(fit, 1));
+        }
         if (ram_mb > 0 || cache_mb > 0) {
             if (!setup_streaming(m, path, ram_mb, cache_mb, dense_bits, sc_opt, no_sidecar, auto_pack, err, errlen)) {
                 ink_model_close(m); return nullptr;
@@ -7160,6 +7166,7 @@ const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *fl
     else if ([n isEqualToString:@"act"]) b = s->act; else if ([n isEqualToString:@"slots"]) b = s->slots;
     else if ([n hasPrefix:@"hb"]) b = s->hb[[n substringFromIndex:2].intValue & 3];
     else if ([n isEqualToString:@"K0"]) b = s->K[0]; else if ([n isEqualToString:@"V0"]) b = s->V[0];
+    else if ([n isEqualToString:@"lm_x"]) b = s->lm_x_shared;  // final hidden rows, streamed lm_head only
     else if ([n isEqualToString:@"p_o"]) b = s->p_o; else if ([n isEqualToString:@"p_qn"]) b = s->p_qn;
     if (!b) return nullptr;
     if (floats) *floats = b.length / 4;
@@ -10112,7 +10119,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 id<MTLBuffer> act_list_buf = overlap_here ? s->spec_miss_active : s->b_active;
                 const uint32_t dispatch_act = overlap_here ? pending_nmiss : maxact;
                 static const bool no_pre_fwht = getenv("INK_NO_PRE_FWHT") != nullptr;
-                const bool use_pre_fwht = !no_pre_fwht && m->neo_tq15 && rp_moe && !streamed &&
+                const bool use_pre_fwht = !no_pre_fwht && m->neo_tq15 && rp_moe &&
                                           l.gate_up.t->type == GGUF_TYPE_TQ1_5 && L <= 15u && s->b_xh != nil;
                 if (use_pre_fwht) {
                     uint32_t fp[2] = {S4, (uint32_t)(H / 4)};

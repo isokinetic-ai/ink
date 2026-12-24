@@ -25,6 +25,9 @@ typedef struct {
     int auto_pack;
     // Optional explicit .inkx sidecar path (NULL = MODEL.gguf.inkx or $INK_SIDECAR).
     const char *sidecar;
+    // MiB the caller will load next to a streamed model, such as a drafter. Comes out of the expert cache once
+    // the RAM budget and this together pass half of physical memory.
+    int reserve_mb;
 } ink_model_opts;
 
 // Opens and validates a GGUF, maps it and builds the Metal pipelines.
