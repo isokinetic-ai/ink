@@ -121,6 +121,53 @@ In the fastest drafted run (22.8 tok/s), removing all SSD wait would give about 
 well would give about 30. These are upper limits from the timings, not results. Starting reads before the GPU needs
 them is the largest target.
 
+### Ways to cut the SSD wait
+
+Baseline: about 47 ms per token with v4, 9 of them waiting on the SSD.
+
+| Idea | SSD wait | Estimated decode | Cost |
+|---|---:|---:|---|
+| Prefetch predicted experts | about 6 ms | up to 23 tok/s | engine work, predictor memory |
+| `TQ1_25` `gate_up`, `TQ1_5` `down` | about 6 ms | about 23 tok/s | quality, new kernels |
+| `TQ1_25` everywhere | about 4 ms | about 24 tok/s | more quality, new kernels |
+| Both | about 3 ms | about 25 tok/s | all of the above |
+
+The decode figures are estimates that change only the SSD wait. None has been built.
+
+**Prefetching** (`tools/expert_prefetch_study.py`). A small network sees the drafted tokens, the three before them and the
+experts used by the last 16 tokens. Replaying 60 held-out replies, with 1,777 cached experts and four tokens per pass:
+
+| Prefetched per pass | Of those, unused | Misses left (17.4 without) |
+|---:|---:|---:|
+| 5.8 | 1.4 | 13.0 |
+| 10.3 | 4.2 | 11.3 |
+| 20.6 | 11.8 | 9.5 |
+
+Token IDs alone avoid 21–34% of misses. Waiting to see the routes of layers 0–5 did worse, because those layers' own
+misses can't be avoided any more.
+
+**Smaller experts** (`tools/eval_full_codecs.py`). `TQ1_25` really takes 1.375 bits per weight, which makes experts 15%
+smaller and fits 18% more. In the same replay misses fall 47%. Quality against the unquantized top-8 model:
+
+| Top-4, 128 experts | KL | Same top choice | KL on code |
+|---|---:|---:|---:|
+| Unquantized | 0.40 | 81.2% | 0.26 |
+| Q3 dense, unquantized experts | 0.46 | 79.4% | 0.33 |
+| Q3 dense, `TQ1_5` (current) | 0.56 | 75.0% | 0.44 |
+| `TQ1_5` `gate_up`, `TQ1_25` `down` | 0.62 | 72.8% | 0.52 |
+| `TQ1_25` `gate_up`, `TQ1_5` `down` | 0.69 | 72.1% | 0.55 |
+| `TQ1_25` everywhere | 0.78 | 70.9% | 0.65 |
+
+No recovery training was applied to any row. Going from top-8 to top-4 costs more than any of the codecs.
+
+**A larger cache** didn't work. The server reserves 747 MiB for the drafter, but its footprint is only about 138 MB
+because its weights are mapped from disk. Giving 364 MiB back to the cache cut the SSD wait from 9 to 6 ms. The drafter's
+pages then got evicted, median drafts went from about 25 to 35–45 ms, and decode fell from 21.4 to 19.7 tok/s.
+
+**The original DSpark drafter** was slower than no drafter: 17.8 tok/s against 19.0 plain and 20.5 with v4. It accepts fewer
+tokens, and drafts usually took 120–145 ms after a pause, against about 22 ms back to back. The `mtp.safetensors` in the
+MLX checkpoint isn't a separate option: its config and tensors describe the same kind of drafter.
+
 When benchmarking over SSH, hold the Neo awake with `caffeinate -disu`. With only `-i` it kept dropping into dark wake,
 which stalled runs for minutes, and timings from those runs were up to 70% slower.
 
