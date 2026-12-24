@@ -351,7 +351,38 @@ kernels have overstated savings before:
 | Trellis everywhere | 2.8 ms | Training to recover quality |
 | Plain 2-bit everywhere | 4.8 ms | Training to recover more quality |
 
-Only plain 2-bit everywhere comes near 33 ms on a warm Neo (about 35), and it is unusable without training. None of this is built.
+Only plain 2-bit everywhere comes near 33 ms on a warm Neo (about 35), and it is unusable without
+training, which the next section tries. No engine code for it exists yet.
+
+### Training for plain 2-bit weights
+
+`tools/train_dense_2bit.py` trains the dense weights as plain 2-bit codes, with experts and routers frozen, to match the
+unquantized top-8 model's predictions with top-4 routing. The pilot ran 400 steps of four texts (about 850,000 tokens of
+chats and calibration texts), which took 40 minutes and 53 GB on the M5 Max. The control is the same training without rounding.
+
+KL against the unquantized top-8 model, lower is better. ± is the standard error of the difference from `T3`:
+
+| | General | Calibration | Chat | Verified traces | Harness runs |
+|---|---:|---:|---:|---:|---:|
+| Texts | 20 | 9 | 17 | 26 | 12 |
+| Original dense weights | 0.270 | 0.242 | 0.247 | 0.066 | 0.078 |
+| `T3` | 0.309 | 0.285 | 0.281 | 0.090 | 0.106 |
+| 2-bit, untrained | 0.643 | 0.586 | 0.621 | 0.265 | 0.306 |
+| **2-bit, trained** | **0.226** | **0.195** | **0.236** | **0.096** | **0.122** |
+| Difference from `T3` | −0.083 ± 0.013 | −0.090 ± 0.013 | −0.045 ± 0.011 | +0.007 ± 0.007 | +0.016 ± 0.006 |
+| Control, trained without rounding | 0.176 | 0.143 | 0.187 | 0.078 | 0.097 |
+
+- **The pass mark, set beforehand, was at most +0.05 over `T3`.** Every set meets it.
+- **Two bits still cost something.** The trained 2-bit model is 0.05 worse than the control on general text and 0.02–0.025
+  worse on tool use. Most of the gain over `T3` comes from training itself, which would probably help `T3` too.
+- **Tool use gains least.** The training mix had few tool traces, so a full run should add `verified_v3` and harness runs.
+- **Expert choices don't get harder to cache.** A simulated least-recently-used cache of 2,190 experts misses 1.54 times per
+  token on chats, against 1.78 for `T3`.
+- **Overlapping test texts are left out.** Several test texts share passages with the training data, and three long chats are
+  entirely in it. The table keeps only general, calibration and chat texts with under 5% of their 16-token runs in common.
+  Tool-use columns score assistant tokens only.
+
+Not tested: `TQ1_5` experts (these runs use the original ones), generated replies, coding tasks, and speed on the Neo.
 
 ## Which experts to keep
 
