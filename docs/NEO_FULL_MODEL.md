@@ -96,9 +96,30 @@ v4 accepts more drafted tokens but isn't faster on the Neo, so v3 stays the reco
 | Holdout prompts, 96 tokens (tok/s) | 19.6 | 18.9 | 19.1 |
 
 Greedy output matched plain decoding in every run. The speed differences between v3 and v4 are within run-to-run noise.
-Acceptance isn't what limits drafting here, so more drafter training is unlikely to reach 30 tok/s by itself. One
-untested suspect is draft length: the server's starting cost table (`kNeo4` in `server.c`) was measured on the resident
-pruned model, and wider streamed checks also read more experts from the SSD.
+Acceptance isn't what limits drafting here, so more drafter training is unlikely to reach 30 tok/s by itself.
+
+### Where a drafted token's time goes
+
+Two-turn coding chat, 350 tokens each, `INK_RAM_MB=4096`, timed per pass on the Neo. Each instant counts once, as an SSD
+read if one is running, then as GPU work, then as CPU:
+
+| ms per token | GPU | SSD wait | Drafting | CPU | Total |
+|---|---:|---:|---:|---:|---:|
+| Plain | 45 | 4 | – | 1 | 50 |
+| Drafted with v4, mean of two runs | 33 | 9 | 3 | 3 | 48 |
+
+- **Drafting saves GPU time but doubles the SSD wait.** A plain pass misses about 3 experts and a drafted one 26–43, at
+  roughly 1.2 ms each. Reads run one visit at a time, because a miss is only discovered when the GPU reaches it.
+- **Few misses are recent evictions.** Only 2% had been read in the previous 5 passes and 6–9% in the previous 20.
+- **Restarting after a miss costs almost no GPU time.** The cancelled remainder of a pass doesn't show up in the timings.
+- **Swapping causes the worst turns.** Two of twelve fell to 13 tok/s, with 200–300 major page faults against 0–23 in the
+  others. Median draft time rose from 20–35 ms to about 60 ms and CPU time from 2–4 to 14 ms per token.
+- **The Neo draft scheduler still isn't faster for streamed models.** It drafts far more often (2.6–3.4 tokens per pass
+  against 1.5–2.1) but averaged 19.7 tok/s against 21.0 with v4, so streamed models keep the generic one.
+
+In the fastest drafted run (22.8 tok/s), removing all SSD wait would give about 29 tok/s. Drafting at a steady 15 ms as
+well would give about 30. These are upper limits from the timings, not results. Starting reads before the GPU needs
+them is the largest target.
 
 When benchmarking over SSH, hold the Neo awake with `caffeinate -disu`. With only `-i` it kept dropping into dark wake,
 which stalled runs for minutes, and timings from those runs were up to 70% slower.
