@@ -128,7 +128,7 @@ struct InkxHeader {
 };
 // Kernel-order repacked sidecar (.inkx v2/v3): repacked dense + repacked 16 KB-aligned MoE experts.
 struct Inkx2Header {
-    char magic[8];                // "INKX0002" or "INKX0003"
+    char magic[8];                // "INKX0002", "INKX0003" or "INKX0004"
     uint64_t gguf_size;
     uint64_t dn_off;
     uint64_t blob_bytes[N_LAYERS];
@@ -142,7 +142,7 @@ struct Inkx2Header {
     uint32_t pad;
 };
 struct Inkx3Header {
-    Inkx2Header v2;                    // magic = "INKX0003"
+    Inkx2Header v2;                    // magic = "INKX0003", or "INKX0004" for expert_fmt 2 so older builds refuse it
     uint16_t n_experts[N_LAYERS];      // per-layer surviving expert count (<= 128)
     uint32_t top_k;                    // active experts per token (4, 6, or 8)
     uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved
@@ -503,6 +503,7 @@ struct ink_model {
     // Metal 4 native command encoding (macOS 26+): zero hazard-tracking overhead, reusable allocators, residency sets.
     bool has_mtl4 = false;
     bool has_neural_accel = false;     // Apple10+ (M5+): dedicated in-GPU Neural Accelerators for matmul2d
+    bool router_bf16 = false;          // routers were halved in place by halve_routers
     bool tq15_interleaved = false;     // sidecar expert_fmt 2: compile the TQ1_5 kernels for interleaved rows
     bool neo_tq15 = false;             // Apple A18 Pro with >= 30 KiB TG mem (INK_NEO_TQ15 compiled in)
     id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
@@ -1079,6 +1080,24 @@ static NSString *k_down_pf(const ink_model *m, uint32_t type, bool rp = false) {
     return pf_gemm(m, @"pf_down");
 }
 
+// Keep only the top 16 bits of each router weight when every low half is zero (the published weights are bf16).
+// Needs a private copy of the weights, so memory-mapped models keep their floats.
+static void halve_routers(ink_model *m) {
+    if (m->f.base || m->is_dense_unrolled || !m->weights) return;
+    uint8_t *base = (uint8_t *)m->weights.contents;
+    for (int i = 0; i < N_LAYERS; i++) {
+        const T &r = m->L[i].router;
+        const uint32_t *w = (const uint32_t *)(base + r.off());
+        for (uint64_t k = 0; k < r.t->size / 4; k++) if (w[k] & 0xffffu) return;
+    }
+    for (int i = 0; i < N_LAYERS; i++) {
+        const T &r = m->L[i].router;
+        uint8_t *w = base + r.off();
+        for (uint64_t k = 0; k < r.t->size / 4; k++) memmove(w + 2 * k, w + 4 * k + 2, 2);
+    }
+    m->router_bf16 = true;
+}
+
 static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     NSError *e = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -1093,6 +1112,7 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
         m->neo_tq15 = true;
     }
     if (m->tq15_interleaved) macros[@"INK_TQ15_INTERLEAVED"] = @1;
+    if (m->router_bf16) macros[@"INK_ROUTER_BF16"] = @1;
     opts.preprocessorMacros = macros;
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
     if (!lib) { snprintf(err, errlen, "Metal compile failed: %s", e.localizedDescription.UTF8String); return false; }
@@ -1147,6 +1167,8 @@ static void init_mtl4(ink_model *m) {
         m->has_mtl4 = true;
     }
 }
+
+static bool is_inkx3(const char *magic) { return memcmp(magic, "INKX0003", 8) == 0 || memcmp(magic, "INKX0004", 8) == 0; }
 
 static bool pread_all(int fd, void *dst, size_t len, uint64_t off) {
     uint8_t *p = (uint8_t *)dst;
@@ -1217,11 +1239,11 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         int sfd = open(sc_path.c_str(), O_RDONLY);
         if (sfd < 0) return;
         if (pread_all(sfd, &hdr2, sizeof hdr2, 0) &&
-            (memcmp(hdr2.magic, "INKX0002", 8) == 0 || memcmp(hdr2.magic, "INKX0003", 8) == 0) &&
+            (memcmp(hdr2.magic, "INKX0002", 8) == 0 || is_inkx3(hdr2.magic)) &&
             hdr2.gguf_size == m->f.size) {
             bool tk_ok = true;
             uint32_t fmt = 0;
-            if (memcmp(hdr2.magic, "INKX0003", 8) == 0) {
+            if (is_inkx3(hdr2.magic)) {
                 Inkx3Header hdr3{};
                 if (!pread_all(sfd, &hdr3, sizeof hdr3, 0)) tk_ok = false;
                 else if (hdr3.expert_fmt > 2u) tk_ok = false;
@@ -2081,9 +2103,9 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
     bool ok = false;
     if (fstat(sfd, &st) == 0 && (size_t)st.st_size > sizeof hdr &&
         pread_all(sfd, &hdr, sizeof hdr, 0) &&
-        (memcmp(hdr.magic, "INKX0002", 8) == 0 || memcmp(hdr.magic, "INKX0003", 8) == 0) &&
+        (memcmp(hdr.magic, "INKX0002", 8) == 0 || is_inkx3(hdr.magic)) &&
         hdr.gguf_size == m->f.size) {
-        if (memcmp(hdr.magic, "INKX0003", 8) == 0) {
+        if (is_inkx3(hdr.magic)) {
             Inkx3Header hdr3{};
             if (!pread_all(sfd, &hdr3, sizeof hdr3, 0) || hdr3.expert_fmt > 2u ||
                 (hdr3.top_k >= 1u && hdr3.top_k <= (uint32_t)TOP_K && hdr3.top_k != m->top_k)) {
@@ -2317,6 +2339,7 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
             }
         }
         m->queue = [m->dev newCommandQueue];
+        halve_routers(m);
         if (!build_pipelines(m, err, errlen)) { ink_model_close(m); return nullptr; }
         init_mtl4(m);
         return m;
@@ -3154,14 +3177,14 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
     for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, repacked_expert_bytes(m->L[i].gate_up.t->type, false));
     Inkx3Header hdr3{};
     Inkx2Header &hdr = hdr3.v2;
-    const bool v3 = m->is_pruned || m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5;  // v3 records the expert format
-    memcpy(hdr.magic, v3 ? "INKX0003" : "INKX0002", 8);
+    const bool tq15 = m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5, v3 = m->is_pruned || tq15;  // v3 records the expert format
+    memcpy(hdr.magic, tq15 ? "INKX0004" : v3 ? "INKX0003" : "INKX0002", 8);
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
     hdr.dense_fmt = dense_fmt;
     for (int i = 0; i < N_LAYERS; i++) hdr3.n_experts[i] = (uint16_t)m->n_experts[i];
     hdr3.top_k = m->top_k;
-    hdr3.expert_fmt = (m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5) ? 2u : 0u;
+    hdr3.expert_fmt = tq15 ? 2u : 0u;
     uint64_t cur = INKX_ALIGN;
     const uint64_t tbytes = dense_tile_bytes(dense_fmt);
     // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4 / q3_step4).

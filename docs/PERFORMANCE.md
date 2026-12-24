@@ -352,6 +352,10 @@ Both shuffle versions regressed. Unrolling reduced mean latency by 0.9%, but ind
 
 On the A18 Pro, `INK_PROFILE=1 .build/release/ink-tool bench models/Inkling-2-Mini-Neo-2GB.gguf --n 96` attributed 33.8% to gate/up and 18.5% to down (4,656 dispatches each including warm-up). The profiler disables Metal 4 encoding, separates dispatches and scales timestamp deltas to command-buffer duration. Use these shares for orientation only.
 
+`tools/neo_profile.mm` patches the kernel source by text, so this section and the next two need a checkout from before
+the interleaved `TQ1_5` layout (`aeefb0f`). For current kernels use `tools/neo_kernel_probe/`, and see
+[Faster expert kernels](NEO_FULL_MODEL.md#faster-expert-kernels).
+
 Build and run the independent diagnostic from the repository root.
 
 ```sh

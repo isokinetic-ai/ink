@@ -16,13 +16,17 @@ This writes `models/Inkling-2-Mini-Full-TQ15-k4.gguf` (5.9 GiB) and its `.inkx` 
 reproduces both byte for byte. Run it with `INK_RAM_MB=4096`. The setting caps the expert cache, not the whole process:
 one 4K-context slot peaks near 5 GB, and four 16K slots reached 7.4 GiB on an M5 Max.
 
+Sidecars packed before December 23, 2026 still work but decode more slowly. Running
+`ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense q3` takes 16 s on the Neo and writes the faster expert
+layout (`INKX0004`), which older builds refuse to open.
+
 ## Results
 
 | | Pruned, top-4 | Full, top-4, 4 GiB | Full, top-4, 2 GiB |
 |---|---:|---:|---:|
 | Harness tasks passed (M5 Max, 8 tasks x 2 seeds) | 10/16 | 16/16 | not run |
-| Decode, server (tok/s) | 20–27 | 17–25 | 15 |
-| Decode with the k4 v3 drafter (tok/s) | 26–33 | 18–21 | 16–17 |
+| Decode, server, before the [faster expert kernels](#faster-expert-kernels) (tok/s) | 20–27 | 17–25 | 15 |
+| The same with the k4 v3 drafter (tok/s) | 26–33 | 18–21 | 16–17 |
 | Prefill, 1,024 tokens (tok/s) | 177 | 172 | 172 |
 
 - The harness tasks are small and saturate. IQ2_M and Q4_K also score 16/16.
@@ -221,6 +225,59 @@ token against about 42–46), so only the shares are useful:
 | Everything else | 16% |
 
 30 tok/s needs the whole token in 33 ms, so without drafting most of the saving has to come from these kernels.
+
+Switching one kernel off at a time in real passes gives costs in place, from a 43.1 ms GPU baseline: dense projections
+16.9 ms, `gate_up` 10.6, `down` 5.0, output head 3.0, and about 6.6 for all the small kernels together.
+
+### Faster expert kernels
+
+Each token reads about 1.1 GB of weights (650 MB dense, 310 MB experts, 138 MB output head), which is about 18 ms at 60 GB/s.
+The dense kernel already runs at the speed of a plain read of the same bytes. The expert kernels didn't, so they changed:
+
+- **Codes come from two half-words** instead of one or two full words, so every lane does the same loads.
+- **Four rows are interleaved by half-word** in the sidecar, so one load fetches the same position for all four.
+- **Several groups of four rows share each input load.** In isolation `gate_up` fell from 189 to 126 µs and `down` from 94
+  to 66 µs.
+- **Router weights are kept as bf16.** The published values are bf16 stored as F32, so this is lossless. It halves their
+  57 MB per token but saved only about 0.3 ms, within noise.
+
+Same coding chat, 150 tokens a turn, four interleaved chats per row (two for the old sidecar), `INK_RAM_MB=4096`:
+
+| tok/s | Before | After | After, old sidecar |
+|---|---:|---:|---:|
+| Plain | 20.6 | 23.1 | not run |
+| `--suffix` | 24.1 | 27.7 | 25.3 |
+
+The second turn, which revises the first, reaches 30–31 tok/s with `--suffix`. Replies, logits, prefill caches and every
+row of multi-token passes are identical to before, at 4 GiB and, for multi-token passes, at 2 GiB.
+
+These didn't help, or not enough to keep:
+
+- **A concurrent encoder with explicit barriers** was 0.6–1.3 ms per token slower in all three rounds.
+- **A texture-unit codebook** was slower than the threadgroup table once rows were interleaved.
+- **Other row groupings for multi-token passes** were no faster than the current one.
+
+**Heat matters as much as any of these.** The same 8-token pass took 120 ms on a cool Neo and 154 ms after three minutes
+of load, and plain passes drift by about 4 ms. Compare builds only in interleaved runs.
+
+### A smaller dense format
+
+The dense projections are limited by bytes, so only fewer bytes will speed them up. `Q3_1` spends a quarter of its
+4.0 bpw on scales. A trellis like the experts' at 3.125 bpw has less weight error (16.9 dB against 16.2) and ran in 178 µs
+against 213 in isolation, which would save about 2.8 ms per token and 22% of the dense memory. Going down to 2.625 bpw
+made the kernel little or no faster.
+
+`tools/eval_dense_trellis.py` compares KL against the unquantized top-8 model, with unquantized experts and top-4:
+
+| Dense weights | Yardstick KL | Held-out calibration KL |
+|---|---:|---:|
+| Original 4-bit | 0.405 | 0.295 |
+| `Q3_1` | 0.464 | 0.371 |
+| Trellis | 0.500 | 0.396 |
+| Trellis, columns scaled by activation size | 0.486 | 0.364 |
+
+The scaled version is level with `Q3_1` on one set (−0.006 ± 0.005) and worse on the other (+0.022 ± 0.008). It isn't in
+the engine. It would need new decode, batched and prefill kernels, a new packer and a harness run.
 
 ## Which experts to keep
 

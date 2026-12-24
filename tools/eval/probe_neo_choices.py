@@ -23,10 +23,10 @@ def edited_model(source, layer, scale):
         model.symlink_to(source.resolve())
         clone = Path(str(model) + ".inkx")
         subprocess.run(["cp", "-c", str(source) + ".inkx", clone], check=True)
-        # Inkx2Header inside INKX0003, dense slot 6 is attn_output.
+        # Inkx2Header inside INKX0003/4, dense slot 6 is attn_output.
         with clone.open("r+b") as f:
             header = f.read(24 + 24 * 23 * 8 + 8)
-            if (header[:8] != b"INKX0003" or struct.unpack_from("<I", header, len(header)-8)[0] != 3
+            if (header[:8] not in (b"INKX0003", b"INKX0004") or struct.unpack_from("<I", header, len(header)-8)[0] != 3
                     or struct.unpack_from("<Q", header, 8)[0] != source.stat().st_size):
                 raise ValueError("Expected Neo Q3 sidecar")
             offset, size = [struct.unpack_from("<Q", header, 24 + 8*(24*n + 9*layer + 6))[0]

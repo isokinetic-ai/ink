@@ -1211,6 +1211,14 @@ template [[host_name("lm_head_q2_tc_b_16")]] kernel void lm_head_q2_tc_b_t<16>(d
 #endif
 
 // F32 matvec (router): y[r] = W[r] . x, one simdgroup per row.
+// Router rows. INK_ROUTER_BF16: the engine kept only the top half of each float, because the low halves were all zero.
+#ifdef INK_ROUTER_BF16
+constant uint ROUTER_BYTES = 2;
+inline float4 router4(device const char *row, uint i) { return as_type<float4>(uint4(((device const ushort4 *)row)[i]) << 16u); }
+#else
+constant uint ROUTER_BYTES = 4;
+inline float4 router4(device const char *row, uint i) { return ((device const float4 *)row)[i]; }
+#endif
 kernel void mv_f32(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]],
                    device float *y [[buffer(2)]], constant uint2 &p [[buffer(3)]],    // rows (<=128), cols
                    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -1220,10 +1228,10 @@ kernel void mv_f32(device const char *W [[buffer(0)]], device const float *x [[b
         if (lane == 0 && r < 128u) y[r] = 0.f;
         return;
     }
-    device const float4 *w = (device const float4 *)(W + ulong(r) * p.y * 4);
+    device const char *w = W + ulong(r) * p.y * ROUTER_BYTES;
     device const float4 *xv = (device const float4 *)x;
     float s = 0.f;
-    for (uint i = lane; i < p.y / 4; i += 32) s += dot(w[i], xv[i]);
+    for (uint i = lane; i < p.y / 4; i += 32) s += dot(router4(w, i), xv[i]);
     s = simd_sum(s);
     if (lane == 0) y[r] = s;
 }
@@ -2357,11 +2365,11 @@ kernel void mv_f32_b(device const char *W [[buffer(0)]], device const float *x [
         if (lane == 0 && r < 128u) for (uint t = 0; t < p.z; t++) y[t * 128u + r] = 0.f;
         return;
     }
-    device const float4 *w = (device const float4 *)(W + ulong(r) * p.y * 4);
+    device const char *w = W + ulong(r) * p.y * ROUTER_BYTES;
     float acc[MAXL];
     for (uint t = 0; t < MAXL; t++) acc[t] = 0.f;
     for (uint i = lane; i < p.y / 4; i += 32) {
-        float4 wv = w[i];
+        float4 wv = router4(w, i);
         for (uint t = 0; t < p.z; t++) acc[t] += dot(wv, *(device const float4 *)(x + t * p.w + i * 4));
     }
     for (uint t = 0; t < p.z; t++) { float v = simd_sum(acc[t]); if (lane == 0) y[t * 128u + r] = v; }
@@ -5592,13 +5600,13 @@ struct WQ8 {
         v[12] = f3.x; v[13] = f3.y; v[14] = f3.z; v[15] = f3.w;
     }
 };
-struct WF32 {
+struct WRouter {
     device const char *base; ulong row_bytes; uint nvalid;
     struct Raw { float4 v[4]; };
     void fetch(thread Raw &r, uint tid, uint k0) const {
         uint i = tid / 2, h = (tid % 2) * 16;
-        device const float4 *src = (device const float4 *)((device const float *)(base + ulong(i) * row_bytes) + k0 + h);
-        for (uint j = 0; j < 4; j++) r.v[j] = i < nvalid ? src[j] : 0.f;
+        device const char *row = base + ulong(i) * row_bytes;
+        for (uint j = 0; j < 4; j++) r.v[j] = i < nvalid ? router4(row, (k0 + h) / 4 + j) : 0.f;
     }
     void deq(thread float *v, thread const Raw &r, uint, uint) const {
         for (uint j = 0; j < 4; j++) for (uint c = 0; c < 4; c++) v[4 * j + c] = r.v[j][c];
@@ -5955,7 +5963,7 @@ kernel void pf_router(device const char *W [[buffer(0)]], device const float *x 
         }
         return;
     }
-    WF32 wl{W + ulong(row0) * H * 4, ulong(H) * 4, nvalid};
+    WRouter wl{W + ulong(row0) * H * ROUTER_BYTES, ulong(H) * ROUTER_BYTES, nvalid};
     XDense xl{x, p.y, p.x, tok0};
     gemm_run<PF_F32>(wl, xl, H, sm, tid, sg);
     for (uint i = tid; i < PT * PR; i += 128) {

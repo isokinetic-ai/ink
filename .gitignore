@@ -12,3 +12,4 @@ __pycache__/
 eval_runs/
 training_data/
 .DS_Store
+tools/neo_kernel_probe/variants.h
