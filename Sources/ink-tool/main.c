@@ -22,15 +22,15 @@ static double now(void) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink-tool info MODEL.gguf [--dense q8|q6|q4|q3|off] [--auto-pack]\n"
-                    "       ink-tool pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4|q3]\n"
+    fprintf(stderr, "usage: ink-tool info MODEL.gguf [--dense q8|q6|q4|q3|t3|off] [--auto-pack]\n"
+                    "       ink-tool pack MODEL.gguf [--out MODEL.gguf.inkx] [--dense q8|q6|q4|q3|t3] [--act-rms tools/luts/dense_act_rms.f16]\n"
                     "       ink-tool index MODEL.gguf DIR [--out suffix.inks] [--cap 262144] [--max-files 2000]\n"
-                    "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--last-only] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off]\n"
-                    "       ink-tool bench MODEL.gguf [--n 64] [--fill N [--in TEXT] [--repeat R]] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
-                    "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|q3|off]\n"
-                    "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|off] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool eval MODEL.gguf --tokens 1,2,3 [--ctx N] [--dump logits.f32] [--last-only] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|t3|off]\n"
+                    "       ink-tool bench MODEL.gguf [--n 64] [--fill N [--in TEXT] [--repeat R]] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|t3|off] [--auto-pack] [--save-cache P] [--load-cache P]\n"
+                    "       ink-tool kernels MODEL.gguf [--dense q8|q6|q4|q3|t3|off]\n"
+                    "       ink-tool generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K | --suffix] [--dspark|--dflash D.gguf] [--lora L.gguf] [--lora-scale F] [--dense q8|q6|q4|q3|t3|off] [--save-cache P] [--load-cache P]\n"
                     "       ink-tool draft MODEL.gguf --dspark|--dflash D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n"
-                    "       ink-tool taps MODEL.gguf --in seqs.bin --out taps.bin [--ctx N] [--dense q8|q6|q4|q3|off] [--argmax]\n"
+                    "       ink-tool taps MODEL.gguf --in seqs.bin --out taps.bin [--ctx N] [--dense q8|q6|q4|q3|t3|off] [--argmax]\n"
                     "       ink-tool tokenize MODEL.gguf --in texts.bin --out seqs.bin\n");
     return 2;
 }
@@ -59,6 +59,7 @@ int main(int argc, char **argv) {
     float lora_scale = 1.0f;
     int repeat = 1, ctx = 4096, bench_n = 64, fill = 0, batch = 0, spec = 0, gen_n = 128, prefill = 0, start = -1, every = 1, dense_bits = 0, auto_pack = 0, want_argmax = 0;
     int idx_cap = 262144, idx_max_files = 2000;
+    const char *act_rms = "tools/luts/dense_act_rms.f16";
     int last_only = 0; // Prefill the full prompt and emit just the final logits.
     int arg0 = 3;
     if (!strcmp(cmd, "index") && argc >= 4 && argv[3][0] != '-') { index_dir = argv[3]; arg0 = 4; }
@@ -76,9 +77,11 @@ int main(int argc, char **argv) {
             else if (!strcmp(v, "q6") || !strcmp(v, "6")) dense_bits = 6;
             else if (!strcmp(v, "q4") || !strcmp(v, "4")) dense_bits = 4;
             else if (!strcmp(v, "q3") || !strcmp(v, "3")) dense_bits = 3;
+            else if (!strcmp(v, "t3")) dense_bits = INK_DENSE_T3;
             else if (!strcmp(v, "off") || !strcmp(v, "none") || !strcmp(v, "raw")) dense_bits = -1;
             else return usage();
         }
+        else if (!strcmp(argv[i], "--act-rms") && i + 1 < argc) act_rms = argv[++i];
         else if (!strcmp(argv[i], "--auto-pack")) auto_pack = 1;
         else if (!strcmp(argv[i], "--save-cache") && i + 1 < argc) save_cache = argv[++i];
         else if (!strcmp(argv[i], "--load-cache") && i + 1 < argc) load_cache = argv[++i];
@@ -106,8 +109,8 @@ int main(int argc, char **argv) {
     double t0 = now();
     if (!strcmp(cmd, "pack")) {
         int pb = dense_bits > 0 ? dense_bits : 8;
-        if (ink_pack_sidecar_ex(path, out_path, pb, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
-        fprintf(stderr, "packed sidecar (dense=q%d) in %.2fs\n", pb, now() - t0);
+        if (ink_pack_sidecar_rms(path, out_path, pb, act_rms, err, sizeof err) != 0) { fprintf(stderr, "ink: %s\n", err); return 1; }
+        fprintf(stderr, "packed sidecar (dense=%s%d) in %.2fs\n", pb == INK_DENSE_T3 ? "t" : "q", pb == INK_DENSE_T3 ? 3 : pb, now() - t0);
         return 0;
     }
     if (!strcmp(cmd, "index")) {

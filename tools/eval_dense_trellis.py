@@ -13,35 +13,7 @@ import omlx.patches.inkling2 as i2
 from prune_experts import default_mlx_model_dir,load_ragged_npz
 from tq15_codec import fwht128_mx,fake_quant_affine_mx
 import eval_sub2bit as E
-# generic circular TCQ: V=2 weights per step, K bits per step, S state bits, table 2^(K+S) pairs (antipodal)
-def encode(x,lut,K,S):   # x [B,64,2] unit variance
-    B,T,_=x.shape; N=1<<S; M=1<<K; idx=np.arange(1<<(K+S))
-    prev=idx>>K; new=idx&(N-1)              # window = state<<K | input ; next state = low S bits
-    order=np.argsort(new,kind='stable'); pv=mx.array(prev[order].reshape(N,-1)); wi=mx.array(idx[order].reshape(N,-1))
-    L=mx.array(lut)[wi]                     # [N,P,2]
-    def run(cost,steps,xx):
-        back=[]
-        for t in steps:
-            d=xx[:,t][:,None,None,:]-L[None]; c=cost[:,pv]+(d*d).sum(-1); b=mx.argmin(c,-1); cost=mx.min(c,-1); back.append(b)
-        return cost,back
-    def trace(cur,back):
-        ws=[]
-        for b in reversed(back):
-            p=mx.take_along_axis(b,cur[:,None],1)[:,0]; ws.append(wi[cur,p]); cur=pv[cur,p]
-        return cur,ws[::-1]
-    c,b=run(mx.zeros((B,N)),[(48+i)%64 for i in range(32)],x); cur=mx.argmin(c,-1)
-    cur,_=trace(cur,b[16:])
-    c0=mx.where(mx.arange(N)[None]==cur[:,None],0.0,1e20); c,b=run(c0,range(64),x); _,ws=trace(cur,b)
-    return mx.stack(ws,1)
-def train(K,S,seed=0,it=30):
-    r=np.random.default_rng(seed); n=1<<(K+S); half=n//2
-    base=r.normal(size=(half,2)).astype(np.float32); lut=np.concatenate([base,-base])
-    x=mx.array(r.normal(size=(6000,64,2)).astype(np.float32))
-    for i in range(it):
-        w=np.array(encode(x,lut,K,S)).ravel(); X=np.array(x).reshape(-1,2); sg=np.where(w>=half,-1,1)[:,None]; b=w%half
-        s=np.zeros((half,2)); np.add.at(s,b,X*sg); cnt=np.bincount(b,minlength=half)[:,None]
-        base=np.where(cnt>0,s/np.maximum(cnt,1),base).astype(np.float32); lut=np.concatenate([base,-base])
-    w=encode(x,lut,K,S); e=mx.mean((x-mx.array(lut)[w])**2).item(); return lut,-10*np.log10(e)
+from dense_trellis import encode,train
 def fq(W,lut,K,S):
     R=fwht128_mx(W).reshape(-1,64,2); sig=mx.sqrt(mx.mean(R*R,axis=(1,2),keepdims=True)); out=[]
     for i in range(0,R.shape[0],8192):

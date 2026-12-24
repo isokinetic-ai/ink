@@ -240,6 +240,9 @@ size_t ink_microbench(ink_model *model, char *out, size_t outlen);
 // dense_bits: 8 (lossless Q8_0), 6 (6.5 bpw symmetric Q6), or 4 (5.0 bpw asymmetric Q4_1).
 int ink_pack_sidecar(const char *gguf_path, const char *out_path, char *err, size_t errlen);
 int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen);
+// INK_DENSE_T3 (3.125 bpw trellis) also needs the activation sizes in rms_path (tools/luts/dense_act_rms.f16).
+#define INK_DENSE_T3 31
+int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *rms_path, char *err, size_t errlen);
 // Reports physical memory footprint and (when streaming is active) expert cache hit rate and SSD I/O bytes.
 size_t ink_memory_report(const ink_model *model, char *out, size_t outlen);
 

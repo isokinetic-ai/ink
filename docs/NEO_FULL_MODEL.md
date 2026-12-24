@@ -20,6 +20,10 @@ Sidecars packed before December 23, 2026 still work but decode more slowly. Runn
 `ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense q3` takes 16 s on the Neo and writes the faster expert
 layout (`INKX0004`), which older builds refuse to open.
 
+`--dense t3` instead packs the [smaller dense format](#a-smaller-dense-format) (`INKX0005`), which decodes about 4%
+faster on the Neo. It takes 61 s there and reads `tools/luts/dense_act_rms.f16`, so run it from the repository root. The
+`q3` and `t3` sidecars write different text at temperature 0.
+
 ## Results
 
 | | Pruned, top-4 | Full, top-4, 4 GiB | Full, top-4, 2 GiB |
@@ -262,10 +266,24 @@ of load, and plain passes drift by about 4 ms. Compare builds only in interleave
 
 ### A smaller dense format
 
-The dense projections are limited by bytes, so only fewer bytes will speed them up. `Q3_1` spends a quarter of its
-4.0 bpw on scales. A trellis like the experts' at 3.125 bpw has less weight error (16.9 dB against 16.2) and ran in 178 µs
-against 213 in isolation, which would save about 2.8 ms per token and 22% of the dense memory. Going down to 2.625 bpw
-made the kernel little or no faster.
+The dense projections are limited by bytes, so only fewer bytes speed them up. `Q3_1` spends a quarter of its 4.0 bpw on
+scales. `T3` (`ink-tool pack --dense t3`) stores them at 3.125 bpw with a trellis like the experts', which frees 69 MB for
+the expert cache. Columns are first scaled by activation size.
+
+| On the Neo, identical tokens | `q3` | `t3` | Saved |
+|---|---:|---:|---:|
+| Plain decode, GPU (ms/token) | 35.0 | 33.0 | 2.0 ± 0.4 (22 runs each) |
+| Plain decode, wall (ms/token) | 43.4 | 41.7 | 1.6 ± 1.1 |
+| 4-token draft pass, GPU (ms) | 83 | 76 | 7 |
+| 8-token draft pass, GPU (ms) | 147 | 125 | 22 |
+
+- Wall time is noisy: two of the eleven interleaved blocks ran slower with `t3`, one of them by 7.6 ms with normal GPU time.
+- In isolation the kernel saves 35 µs per projection. Preparing the inputs in separate dispatches gives some of it back.
+- Prefill speed is the same within noise, at 1,024 tokens with the ANE and at 500 without it.
+- Server replies differ between the formats, so their speeds aren't directly comparable. On one two-turn chat, `t3` ran at
+  24.3 against 23.9 tok/s plain, and 25.9 against 27.0 with suffix drafting, where the other reply was easier to draft.
+- On an M5 Max, `t3` decodes about 5% slower than `q3`. Use it only where memory bandwidth is the limit.
+- 2.625 bpw made the kernel little or no faster.
 
 `tools/eval_dense_trellis.py` compares KL against the unquantized top-8 model, with unquantized experts and top-4:
 
@@ -274,10 +292,15 @@ made the kernel little or no faster.
 | Original 4-bit | 0.405 | 0.295 |
 | `Q3_1` | 0.464 | 0.371 |
 | Trellis | 0.500 | 0.396 |
-| Trellis, columns scaled by activation size | 0.486 | 0.364 |
+| `T3`: trellis, columns scaled by activation size | 0.486 | 0.364 |
 
-The scaled version is level with `Q3_1` on one set (−0.006 ± 0.005) and worse on the other (+0.022 ± 0.008). It isn't in
-the engine. It would need new decode, batched and prefill kernels, a new packer and a harness run.
+- `T3` is level with `Q3_1` on one set (−0.006 ± 0.005) and worse on the other (+0.022 ± 0.008).
+- With `TQ1_5` experts, KL was equal on code (0.448), lower on prose (0.554 against 0.575) and higher on JSON (0.327
+  against 0.313), math (0.335 against 0.311) and tool traces (1.13 against 1.09).
+- Both pass all 28 coding and automation runs (14 tasks, 2 seeds). Those tasks saturate, so they can't show a small loss.
+
+Draft passes still match single-token decode bit for bit. `tools/dense_trellis.py` regenerates the codebook and the
+activation file, and its `check` command decodes a sidecar independently of the engine.
 
 ## Which experts to keep
 

@@ -21,6 +21,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <simd/simd.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -98,6 +99,7 @@ struct T {                        // a tensor in the mapped file (or packed resi
     const gguf_tensor *t = nullptr;
     uint64_t res_off = 0;         // byte offset inside m->weights (equals t->offset when mmap-resident)
     uint64_t rp_off = UINT64_MAX; // byte offset inside m->repack_buf (INKX0002 kernel-order layout)
+    uint8_t rp_scale = 0;         // T3: tensors of a layer with equal numbers share their input scales
     int16_t rbias_layer = -1;     // >= 0 for router_bias (routes to padded 128-entry router_bias_buf when pruned)
     uint64_t off() const { return res_off; }
     uint64_t file_off() const { return t->offset; }
@@ -128,7 +130,7 @@ struct InkxHeader {
 };
 // Kernel-order repacked sidecar (.inkx v2/v3): repacked dense + repacked 16 KB-aligned MoE experts.
 struct Inkx2Header {
-    char magic[8];                // "INKX0002", "INKX0003" or "INKX0004"
+    char magic[8];                // "INKX0002" to "INKX0005"
     uint64_t gguf_size;
     uint64_t dn_off;
     uint64_t blob_bytes[N_LAYERS];
@@ -138,11 +140,11 @@ struct Inkx2Header {
     uint64_t dn_bytes[N_LAYERS];
     uint64_t dense_off[N_LAYERS][9];   // q, k, v, rel, gate, sink, out, k_conv_proj, v_conv_proj
     uint64_t dense_bytes[N_LAYERS][9];
-    uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw), 3 = Q3_1 (4.0 bpw)
+    uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw), 3 = Q3_1 (4.0 bpw), 4 = T3 (3.125 bpw)
     uint32_t pad;
 };
 struct Inkx3Header {
-    Inkx2Header v2;                    // magic = "INKX0003", or "INKX0004" for expert_fmt 2 so older builds refuse it
+    Inkx2Header v2;                    // magic = "INKX0003", "INKX0004" for expert_fmt 2 or "INKX0005" for T3 dense, so older builds refuse them
     uint16_t n_experts[N_LAYERS];      // per-layer surviving expert count (<= 128)
     uint32_t top_k;                    // active experts per token (4, 6, or 8)
     uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved
@@ -526,7 +528,7 @@ struct ink_model {
     bool has_repack_dense = false;
     bool has_repack_moe = false;
     bool dense_in_ram = false;
-    uint32_t repack_dense_fmt = 0;     // 0 = Q8, 1 = Q6, 2 = Q4_1
+    uint32_t repack_dense_fmt = 0;     // 0 = Q8, 1 = Q6, 2 = Q4_1, 3 = Q3_1, 4 = T3
     int repack_fd = -1;
     dispatch_group_t read_ahead = nullptr;
     dispatch_group_t shortlist_build = nullptr;
@@ -1168,7 +1170,14 @@ static void init_mtl4(ink_model *m) {
     }
 }
 
-static bool is_inkx3(const char *magic) { return memcmp(magic, "INKX0003", 8) == 0 || memcmp(magic, "INKX0004", 8) == 0; }
+static bool is_inkx3(const char *magic) {
+    return memcmp(magic, "INKX0003", 8) == 0 || memcmp(magic, "INKX0004", 8) == 0 || memcmp(magic, "INKX0005", 8) == 0;
+}
+static void mark_t3_scales(ink_model *m);
+constexpr uint32_t DENSE_T3 = 4;   // see T3_LUT_U16 in the kernels
+static uint32_t dense_fmt_of(int bits) {
+    return bits == INK_DENSE_T3 ? DENSE_T3 : bits == 6 ? 1u : bits == 4 ? 2u : bits == 3 ? 3u : 0u;
+}
 
 static bool pread_all(int fd, void *dst, size_t len, uint64_t off) {
     uint8_t *p = (uint8_t *)dst;
@@ -1262,8 +1271,8 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     };
     probe_sidecar();
     if (auto_pack && !no_sidecar) {
-        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
-        bool matched = has_inkx2 && (dense_bits == 0 || (hdr2.dense_fmt <= 3 ? hdr2.dense_fmt : 0u) == wfmt);
+        uint32_t wfmt = dense_fmt_of(dense_bits);
+        bool matched = has_inkx2 && (dense_bits == 0 || (hdr2.dense_fmt <= DENSE_T3 ? hdr2.dense_fmt : 0u) == wfmt);
         if (!matched) {
             int pack_bits = dense_bits > 0 ? dense_bits : 8;
             if (ink_pack_sidecar_ex(path, sc_path.c_str(), pack_bits, err, errlen) != 0) return false;
@@ -1276,14 +1285,14 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     bool dense_from_inkx2 = false;
     uint32_t rp_dense_fmt = 0;
     if (has_inkx2 && dense_bits >= 0) {
-        uint32_t hfmt = hdr2.dense_fmt <= 3 ? hdr2.dense_fmt : 0u;
-        uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
+        uint32_t hfmt = hdr2.dense_fmt <= DENSE_T3 ? hdr2.dense_fmt : 0u;
+        uint32_t wfmt = dense_fmt_of(dense_bits);
         use_repack_dense = true;
         if (dense_bits == 0 || hfmt == wfmt) { rp_dense_fmt = hfmt; dense_from_inkx2 = true; }
         else { rp_dense_fmt = wfmt; dense_from_inkx2 = false; }
     } else if (dense_bits > 0) {
         use_repack_dense = true;
-        rp_dense_fmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
+        rp_dense_fmt = dense_fmt_of(dense_bits);
     }
     const bool use_stream_embd = (getenv("INK_NO_STREAM_EMBD") == nullptr);
     const bool ok_lm_stream = (m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0) &&
@@ -1513,6 +1522,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             m->has_repack_dense = true;
             m->dense_in_ram = false;
             m->repack_dense_fmt = rp_dense_fmt;
+            mark_t3_scales(m);
             dense_rp_bytes = total;
         } else {
             // Repack directly from mmapped GGUF (m->f.base) before munmap.
@@ -2090,6 +2100,7 @@ static int parse_dense_env(void) {
     if (!strcmp(e, "q6") || !strcmp(e, "6")) return 6;
     if (!strcmp(e, "q4") || !strcmp(e, "4")) return 4;
     if (!strcmp(e, "q3") || !strcmp(e, "3")) return 3;
+    if (!strcmp(e, "t3")) return INK_DENSE_T3;
     return 0;
 }
 
@@ -2114,8 +2125,8 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
             }
             m->tq15_interleaved = hdr3.expert_fmt == 2u;
         }
-        uint32_t hfmt = hdr.dense_fmt <= 3 ? hdr.dense_fmt : 0;
-        uint32_t wfmt = want_dense_bits == 6 ? 1 : want_dense_bits == 4 ? 2 : want_dense_bits == 3 ? 3 : 0;
+        uint32_t hfmt = hdr.dense_fmt <= DENSE_T3 ? hdr.dense_fmt : 0;
+        uint32_t wfmt = dense_fmt_of(want_dense_bits);
         if (out_hdr_matched) *out_hdr_matched = (want_dense_bits == 0 || hfmt == wfmt);
         size_t rlen = ((size_t)st.st_size + page - 1) / page * page;
         void *base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, sfd, 0);
@@ -2146,6 +2157,7 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
                         for (int d = 0; d < 9; d++)
                             if (dptrs[d]->t && hdr.dense_bytes[i][d] > 0) dptrs[d]->rp_off = hdr.dense_off[i][d];
                     }
+                    mark_t3_scales(m);
                 }
                 sfd = -1;
                 ok = true;
@@ -2161,8 +2173,8 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
 ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char *err, size_t errlen) {
     @autoreleasepool {
         int dense_bits = (opts && opts->dense_bits != 0) ? opts->dense_bits : parse_dense_env();
-        if (dense_bits != 0 && dense_bits != -1 && dense_bits != 8 && dense_bits != 6 && dense_bits != 4 && dense_bits != 3) {
-            snprintf(err, errlen, "unsupported dense_bits=%d (expected 0, -1, 8, 6, 4, or 3)", dense_bits);
+        if (dense_bits != 0 && dense_bits != -1 && dense_bits != 8 && dense_bits != 6 && dense_bits != 4 && dense_bits != 3 && dense_bits != INK_DENSE_T3) {
+            snprintf(err, errlen, "unsupported dense_bits=%d (expected 0, -1, 8, 6, 4, 3 or INK_DENSE_T3)", dense_bits);
             return nullptr;
         }
         const bool auto_pack = (opts && opts->auto_pack) || (getenv("INK_AUTO_PACK") && atoi(getenv("INK_AUTO_PACK")) != 0);
@@ -2228,7 +2240,7 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
             // If explicit dense repacking was requested and not already satisfied by a matching sidecar,
             // repack dense on the fly in RAM (~190-330 ms parallelized across CPU cores, zero extra disk space).
             if (!m->has_repack_dense && dense_bits > 0) {
-                uint32_t wfmt = dense_bits == 6 ? 1 : dense_bits == 4 ? 2 : dense_bits == 3 ? 3 : 0;
+                uint32_t wfmt = dense_fmt_of(dense_bits);
                 if (!repack_dense_in_memory(m, wfmt, err, errlen)) { ink_model_close(m); return nullptr; }
             }
             // Compact mmap-resident mode: when a sidecar already supplies all repacked dense + MoE weights,
@@ -2415,7 +2427,7 @@ void ink_model_close(ink_model *m) {
     delete m;
 }
 
-static const char *dense_fmt_name(uint32_t f) { return f == 1 ? "q6" : f == 2 ? "q4" : f == 3 ? "q3" : "q8"; }
+static const char *dense_fmt_name(uint32_t f) { return f == 1 ? "q6" : f == 2 ? "q4" : f == 3 ? "q3" : f == DENSE_T3 ? "t3" : "q8"; }
 static NSString *k_mvs_rp(uint32_t f) { return f == 1 ? @"mvs_q6_rp" : f == 2 ? @"mvs_q4_rp" : f == 3 ? @"mvs_q3_rp" : @"mvs_q8_rp"; }
 static NSString *k_mvs_b_rp(uint32_t f, uint32_t L) {
     if (f == 1) return L <= 4 ? @"mvs_b_q6_rp_4" : L <= 8 ? @"mvs_b_q6_rp_8" : @"mvs_b_q6_rp_16";
@@ -2499,6 +2511,7 @@ struct q8_step4_h    { _Float16 d[4][8]; uint32_t q[4][32][2]; };
 struct q6_step4_h    { _Float16 d[4][8]; uint32_t qlo[4][32]; uint16_t qhi[4][32]; };
 struct q4_step4_h    { _Float16 d[4][8]; _Float16 m[4][8]; uint32_t q[4][32]; };
 struct q3_step4_h    { _Float16 d[4][8]; _Float16 m[4][8]; uint16_t ql[4][32]; uint8_t qh[4][32]; };
+struct t3_unit_h     { _Float16 d[4]; uint16_t b[24][4]; };
 struct iq2_unit4_h   { _Float16 d[9][4]; uint32_t pad[2]; uint32_t q[9][4][8][2]; };
 struct q2_unit2_h    { _Float16 d[9][4]; uint32_t pad[2]; uint32_t q[9][16]; };
 struct iq4nl_unit2_h { _Float16 d[36][2]; uint32_t q[36][4][2]; };
@@ -2507,13 +2520,17 @@ struct q5_unit2_h    { _Float16 d[36][2]; uint32_t qh[36][2]; uint32_t q[36][4][
 struct tq15_gu_unit4_h { _Float16 d[18][4]; uint16_t b[18][12][4]; };
 struct tq15_dn_unit4_h { _Float16 d[9][4]; uint32_t pad[2]; uint16_t b[9][12][4]; };
 static_assert(sizeof(q8_step4_h) == 1088 && sizeof(q6_step4_h) == 832 && sizeof(q4_step4_h) == 640 &&
-              sizeof(q3_step4_h) == 512 &&
+              sizeof(q3_step4_h) == 512 && sizeof(t3_unit_h) == 200 &&
               sizeof(iq2_unit4_h) == 2384 && sizeof(q2_unit2_h) == 656 &&
               sizeof(iq4nl_unit2_h) == 1296 && sizeof(q4k_sb4_h) == 576 && sizeof(q5_unit2_h) == 1584 &&
               sizeof(tq15_gu_unit4_h) == 1872 && sizeof(tq15_dn_unit4_h) == 944, "repack layout sizes");
 
 uint64_t dense_tile_bytes(uint32_t dense_fmt) {
-    return dense_fmt == 1 ? sizeof(q6_step4_h) : dense_fmt == 2 ? sizeof(q4_step4_h) : dense_fmt == 3 ? sizeof(q3_step4_h) : sizeof(q8_step4_h);
+    return dense_fmt == DENSE_T3 ? 2 * sizeof(t3_unit_h) : dense_fmt == 1 ? sizeof(q6_step4_h) : dense_fmt == 2 ? sizeof(q4_step4_h) : dense_fmt == 3 ? sizeof(q3_step4_h) : sizeof(q8_step4_h);
+}
+
+uint64_t dense_tensor_bytes(uint32_t dense_fmt, uint64_t rows, uint64_t cols) {
+    return (rows / 4) * (cols / 256) * dense_tile_bytes(dense_fmt) + (dense_fmt == DENSE_T3 ? cols * sizeof(float) : 0);
 }
 
 uint64_t repacked_expert_bytes(uint32_t qtype, bool down) {
@@ -2956,13 +2973,12 @@ void repack_down_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
 }  // namespace
 
 static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt) {
-    const uint64_t tbytes = dense_tile_bytes(dense_fmt);
     uint64_t cur = 0;
     auto add_t = [&](const T *tp) {
         if (!tp->t || tp->t->type != GGUF_TYPE_Q8_0) return;
         if (tp->rows() % 4 != 0 || tp->cols() % 256 != 0) return;
         cur = align_up(cur, 64);
-        cur += (tp->rows() / 4) * (tp->cols() / 256) * tbytes;
+        cur += dense_tensor_bytes(dense_fmt, tp->rows(), tp->cols());
     };
     for (int i = 0; i < N_LAYERS; i++) {
         const Layer &l = m->L[i];
@@ -2977,6 +2993,10 @@ static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt)
 }
 
 static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, size_t errlen) {
+    if (dense_fmt == DENSE_T3) {
+        snprintf(err, errlen, "dense t3 needs a sidecar packed with it: ink-tool pack MODEL.gguf --dense t3");
+        return false;
+    }
     const uint64_t tbytes = dense_tile_bytes(dense_fmt);
     uint64_t cur = 0;
     auto assign_t = [&](T *tp) {
@@ -3024,6 +3044,220 @@ static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, 
     m->dense_in_ram = true;
     m->repack_dense_fmt = dense_fmt;
     return true;
+}
+
+static inline void fwht128_cpu(float v[128]) {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += (len << 1)) {
+            for (int j = 0; j < len; j++) {
+                float a = v[i + j], b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    constexpr float inv_sqrt128 = 0.08838834764831845f;
+    for (int i = 0; i < 128; i++) v[i] *= inv_sqrt128;
+}
+
+static void dequant_q8_0_row(const uint8_t *wbase, uint64_t off, uint64_t row, uint32_t cols, float *out) {
+    const uint32_t nb = cols >> 5u;
+    const uint8_t *src = wbase + off + row * (uint64_t)nb * 34ull;
+    for (uint32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = src + (size_t)b * 34u;
+        _Float16 dh;
+        memcpy(&dh, blk, 2);
+        const float d = (float)dh;
+        const int8_t *qs = (const int8_t *)(blk + 2);
+        float *dst = out + (size_t)b * 32u;
+        for (int k = 0; k < 32; k++) dst[k] = (float)qs[k] * d;
+    }
+}
+
+// ---- T3 dense packing (format: T3_LUT_U16 in the kernels) ----
+static const float (*get_t3_lut_f32())[2] {
+    static float lut[1024][2];
+    static bool inited = []() {
+        const char *p = strstr(kKernelSource, "constant ushort2 T3_LUT_U16[512] = {");
+        for (int i = 0; i < 512; i++) {
+            unsigned h[2] = {};
+            p = p ? strstr(p + 1, "{0x") : nullptr;
+            if (!p || sscanf(p, "{0x%xu,0x%xu}", &h[0], &h[1]) != 2) abort();
+            for (int k = 0; k < 2; k++) {
+                uint16_t u = (uint16_t)h[k];
+                _Float16 f;
+                memcpy(&f, &u, 2);
+                lut[i][k] = (float)f; lut[i + 512][k] = -(float)f;
+            }
+        }
+        return true;
+    }();
+    (void)inited;
+    return lut;
+}
+
+// Viterbi search over the 16-state trellis. Candidates for new state n are ordered [upper input bits][old state].
+struct T3Encoder {
+    float l0[16][4][16], l1[16][4][16], nl[16][4][16];
+    T3Encoder() {
+        const float (*lut)[2] = get_t3_lut_f32();
+        for (uint32_t n = 0; n < 16; n++) for (uint32_t u = 0; u < 4; u++) for (uint32_t st = 0; st < 16; st++) {
+            const float *w = lut[st << 6 | u << 4 | n];
+            l0[n][u][st] = 2.f * w[0]; l1[n][u][st] = 2.f * w[1]; nl[n][u][st] = w[0] * w[0] + w[1] * w[1];
+        }
+    }
+    void step(float cost[16], const float *x, uint8_t back[16]) const {
+        const simd_float4 x0 = x[0], x1 = x[1];
+        const simd_float4 *c = (const simd_float4 *)cost;
+        alignas(16) float next[16];
+        for (uint32_t n = 0; n < 16; n++) {
+            simd_float4 best = INFINITY;
+            simd_int4 arg = 0;
+            for (uint32_t u = 0; u < 4; u++) for (uint32_t v = 0; v < 4; v++) {
+                simd_float4 a, b, d;
+                memcpy(&a, &l0[n][u][v * 4], 16); memcpy(&b, &l1[n][u][v * 4], 16); memcpy(&d, &nl[n][u][v * 4], 16);
+                const simd_float4 t = c[v] + d - x0 * a - x1 * b;
+                const simd_int4 lt = t < best;
+                best = simd_select(best, t, lt);
+                arg = simd_bitselect(arg, simd_int4(u * 16 + v * 4) + simd_make_int4(0, 1, 2, 3), lt);
+            }
+            int k = 0;
+            for (int j = 1; j < 4; j++) if (best[j] < best[k]) k = j;
+            next[n] = best[k]; back[n] = (uint8_t)arg[k];
+        }
+        memcpy(cost, next, sizeof next);
+    }
+    // x: 64 pairs of unit variance. in: the six input bits of each step. The path starts and ends in the same state.
+    void encode(const float x[128], uint8_t in[64]) const {
+        uint8_t back[64][16];
+        alignas(16) float cost[16] = {};
+        for (uint32_t i = 0; i < 32; i++) step(cost, x + 2 * ((48 + i) & 63), back[i]);
+        uint32_t cur = 0;
+        for (uint32_t i = 1; i < 16; i++) if (cost[i] < cost[cur]) cur = i;
+        for (int i = 31; i >= 16; i--) cur = back[i][cur] & 15u;
+        for (uint32_t i = 0; i < 16; i++) cost[i] = i == cur ? 0.f : 1e20f;
+        for (uint32_t i = 0; i < 64; i++) step(cost, x + 2 * i, back[i]);
+        for (int i = 63; i >= 0; i--) {
+            const uint8_t b = back[i][cur];
+            in[i] = (uint8_t)((b >> 4) << 4 | cur);
+            cur = b & 15u;
+        }
+    }
+};
+
+static inline void t3_expand(const t3_unit_h &u, uint32_t r, float out[128]) {
+    const float (*lut)[2] = get_t3_lut_f32();
+    const float d = (float)u.d[r];
+    for (uint32_t t = 0; t < 64; t++) {
+        const uint32_t bit = 6u * (63u - t), h = bit >> 4;
+        const uint32_t c = (u.b[h][r] | (uint32_t)u.b[(h + 1u) % 24u][r] << 16) >> (bit & 15u);
+        out[2 * t] = lut[c & 1023u][0] * d; out[2 * t + 1] = lut[c & 1023u][1] * d;
+    }
+}
+
+// Root mean square of every attention input, as half floats per layer: [q, k, v, out] for layers with separate
+// projection inputs and [in, out] for the others (tools/dense_trellis.py writes it).
+static bool read_dense_rms(const char *path, std::vector<_Float16> &rms, char *err, size_t errlen) {
+    size_t want = 0;
+    for (int i = 0; i < N_LAYERS; i++) want += (is_global(i) ? 3u : 1u) * (size_t)H + 3072u;
+    rms.resize(want);
+    int fd = path ? open(path, O_RDONLY) : -1;
+    struct stat st{};
+    const bool ok = fd >= 0 && fstat(fd, &st) == 0 && (size_t)st.st_size == want * 2 && pread_all(fd, rms.data(), want * 2, 0);
+    if (fd >= 0) close(fd);
+    if (!ok) snprintf(err, errlen, "dense t3 needs the activation file (ink-tool pack --dense t3 --act-rms tools/luts/dense_act_rms.f16)");
+    return ok;
+}
+
+// Tensors reading the same input share one scale vector, so the engine prepares that input once.
+static void pack_dense_t3(const ink_model *m, const Inkx2Header &hdr, const _Float16 *rms, uint8_t *dbase) {
+    static const T3Encoder enc;
+    const T3Encoder *ep = &enc;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    for (int i = 0; i < N_LAYERS; i++) {
+        const Layer &l = m->L[i];
+        const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        std::vector<std::vector<int>> groups;
+        if (is_global(i)) groups = {{0, 3, 4, 5}, {1, 7}, {2, 8}, {6}};
+        else groups = {{0, 1, 2, 3, 4, 5}, {6}};
+        for (const auto &g : groups) {
+            const uint32_t cols = (uint32_t)dptrs[g[0]]->cols();
+            std::vector<double> e(cols, 0.0);
+            std::vector<float> row(cols), sv(cols), iv(cols);
+            uint64_t rows = 0;
+            for (int d : g) {
+                rows += dptrs[d]->rows();
+                for (uint64_t r = 0; r < dptrs[d]->rows(); r++) {
+                    dequant_q8_0_row(m->f.base, dptrs[d]->file_off(), r, cols, row.data());
+                    for (uint32_t c = 0; c < cols; c++) e[c] += (double)row[c] * row[c];
+                }
+            }
+            double lg = 0;
+            for (uint32_t c = 0; c < cols; c++) {
+                e[c] = 0.5 * log((double)rms[c] / sqrt(e[c] / (double)rows + 1e-12));
+                lg += e[c] / cols;
+            }
+            for (uint32_t c = 0; c < cols; c++) { iv[c] = (float)exp(lg - e[c]); sv[c] = 1.f / iv[c]; }
+            rms += cols;
+            for (int d : g) {
+                uint8_t *dst = dbase + (hdr.dense_off[i][d] - INKX_ALIGN);
+                memcpy(dst, iv.data(), cols * sizeof(float));
+                t3_unit_h *units = (t3_unit_h *)(dst + cols * sizeof(float));
+                const uint32_t nb = cols / 128u;
+                const uint64_t off = dptrs[d]->file_off();
+                const float *sp = sv.data();
+                dispatch_apply((size_t)dptrs[d]->rows(), q, ^(size_t r) {
+                    const float (*lut)[2] = get_t3_lut_f32();
+                    float w[3072], nx[128];
+                    uint8_t in[64];
+                    dequant_q8_0_row(m->f.base, off, r, cols, w);
+                    for (uint32_t c = 0; c < cols; c++) w[c] *= sp[c];
+                    for (uint32_t b = 0; b < nb; b++) {
+                        float *x = w + b * 128u;
+                        fwht128_cpu(x);
+                        float ss = 0;
+                        for (uint32_t c = 0; c < 128; c++) ss += x[c] * x[c];
+                        const float inv = ss > 0 ? 1.f / sqrtf(ss / 128.f) : 0.f;
+                        for (uint32_t c = 0; c < 128; c++) nx[c] = x[c] * inv;
+                        ep->encode(nx, in);
+                        float xq = 0, qq = 0;
+                        uint32_t words[24] = {};
+                        for (uint32_t t = 0; t < 64; t++) {
+                            const float *p = lut[(uint32_t)(in[(t + 63u) & 63u] & 15u) << 6 | in[t]];
+                            xq += x[2 * t] * p[0] + x[2 * t + 1] * p[1]; qq += p[0] * p[0] + p[1] * p[1];
+                            const uint32_t bit = 6u * (63u - t), v = (uint32_t)in[t] << (bit & 15u);
+                            words[bit >> 4] |= v & 0xffffu;
+                            if (v >> 16) words[(bit >> 4) + 1u] |= v >> 16;
+                        }
+                        // Four rows share a unit, but every thread writes only its own row's fields.
+                        t3_unit_h &u = units[(r >> 2) * nb + b];
+                        u.d[r & 3u] = (_Float16)(xq / qq);
+                        for (uint32_t h = 0; h < 24; h++) u.b[h][r & 3u] = (uint16_t)words[h];
+                    }
+                });
+            }
+        }
+    }
+}
+
+// Number each layer's distinct scale vectors, so an input is prepared once for all tensors that share one.
+static void mark_t3_scales(ink_model *m) {
+    if (m->repack_dense_fmt != DENSE_T3) return;
+    const uint8_t *base = (const uint8_t *)m->dense_repack_buf.contents;
+    for (int i = 0; i < N_LAYERS; i++) {
+        Layer &l = m->L[i];
+        T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) {
+            if (!dptrs[d]->t || dptrs[d]->rp_off == UINT64_MAX) continue;
+            dptrs[d]->rp_scale = (uint8_t)d;
+            for (int k = 0; k < d; k++)
+                if (dptrs[k]->t && dptrs[k]->rp_off != UINT64_MAX && dptrs[k]->cols() == dptrs[d]->cols() &&
+                    !memcmp(base + dptrs[k]->rp_off, base + dptrs[d]->rp_off, dptrs[d]->cols() * sizeof(float))) {
+                    dptrs[d]->rp_scale = dptrs[k]->rp_scale;
+                    break;
+                }
+        }
+    }
 }
 
 // Inkling numbers inputs to unrolled visits, plus the normalized final
@@ -3153,21 +3387,33 @@ static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char 
 }
 
 int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen) {
+    return ink_pack_sidecar_rms(gguf_path, out_path, dense_bits, nullptr, err, errlen);
+}
+
+int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *rms_path, char *err, size_t errlen) {
     uint32_t dense_fmt = 0;
     if (dense_bits == 8) dense_fmt = 0;
     else if (dense_bits == 6) dense_fmt = 1;
     else if (dense_bits == 4) dense_fmt = 2;
     else if (dense_bits == 3) dense_fmt = 3;
-    else { snprintf(err, errlen, "unsupported --dense %d (expected 8, 6, 4, or 3)", dense_bits); return -1; }
+    else if (dense_bits == INK_DENSE_T3) dense_fmt = DENSE_T3;
+    else { snprintf(err, errlen, "unsupported --dense %d (expected 8, 6, 4, 3 or t3)", dense_bits); return -1; }
+    std::vector<_Float16> rms;
+    if (dense_fmt == DENSE_T3 && !read_dense_rms(rms_path, rms, err, errlen)) return -1;
     ink_model *m = new ink_model();
     if (gguf_open(&m->f, gguf_path, err, errlen) != 0) { delete m; return -1; }
     const gguf_kv *arch = gguf_find_kv(&m->f, "general.architecture");
     if (arch && arch->type == 8 && arch->str_len == 6 && memcmp(arch->str, "dflash", 6) == 0) {
+        if (dense_fmt == DENSE_T3) { snprintf(err, errlen, "drafters have no t3 format, use q3"); gguf_close(&m->f); delete m; return -1; }
         int rc = pack_drafter_sidecar(&m->f, gguf_path, out_path, dense_fmt, err, errlen);
         gguf_close(&m->f); delete m;
         return rc;
     }
     if (!load_layout(m, err, errlen)) { gguf_close(&m->f); delete m; return -1; }
+    if (dense_fmt == DENSE_T3 && (m->is_dense_unrolled || m->L[0].q.t->type != GGUF_TYPE_Q8_0)) {
+        snprintf(err, errlen, "dense t3 needs a mixture-of-experts model with Q8_0 attention weights");
+        gguf_close(&m->f); delete m; return -1;
+    }
     std::string dst_path = out_path ? std::string(out_path) : (std::string(gguf_path) + ".inkx");
     std::string tmp_path = dst_path + ".tmp." + std::to_string((long long)getpid());
     int ofd = open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
@@ -3177,8 +3423,8 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
     for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, repacked_expert_bytes(m->L[i].gate_up.t->type, false));
     Inkx3Header hdr3{};
     Inkx2Header &hdr = hdr3.v2;
-    const bool tq15 = m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5, v3 = m->is_pruned || tq15;  // v3 records the expert format
-    memcpy(hdr.magic, tq15 ? "INKX0004" : v3 ? "INKX0003" : "INKX0002", 8);
+    const bool tq15 = m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5, v3 = m->is_pruned || tq15 || dense_fmt == DENSE_T3;  // v3 records the expert format
+    memcpy(hdr.magic, dense_fmt == DENSE_T3 ? "INKX0005" : tq15 ? "INKX0004" : v3 ? "INKX0003" : "INKX0002", 8);
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
     hdr.dense_fmt = dense_fmt;
@@ -3186,14 +3432,13 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
     hdr3.top_k = m->top_k;
     hdr3.expert_fmt = tq15 ? 2u : 0u;
     uint64_t cur = INKX_ALIGN;
-    const uint64_t tbytes = dense_tile_bytes(dense_fmt);
-    // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4 / q3_step4).
+    // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4 / q3_step4 / t3_unit).
     for (int i = 0; i < N_LAYERS; i++) {
         Layer &l = m->L[i];
         T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
         for (int d = 0; d < 9; d++) {
             if (!dptrs[d]->t || dptrs[d]->t->type != GGUF_TYPE_Q8_0) continue;
-            uint64_t bytes = (dptrs[d]->rows() / 4) * (dptrs[d]->cols() / 256) * tbytes;
+            uint64_t bytes = dense_tensor_bytes(dense_fmt, dptrs[d]->rows(), dptrs[d]->cols());
             cur = align_up(cur, 64);
             hdr.dense_off[i][d] = cur;
             hdr.dense_bytes[i][d] = bytes;
@@ -3228,7 +3473,8 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
         uint8_t *dbase = dense_buf.data();
         const uint8_t *fbase = m->f.base;
         const Inkx2Header *hp = &hdr;
-        dispatch_apply(N_LAYERS, q, ^(size_t i) {
+        if (dense_fmt == DENSE_T3) pack_dense_t3(m, hdr, rms.data(), dbase);
+        else dispatch_apply(N_LAYERS, q, ^(size_t i) {
             const Layer &l = m->L[i];
             const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
             for (int d = 0; d < 9; d++) {
@@ -4654,36 +4900,18 @@ static const float (*get_tq15_lut_f32())[2] {
     return lut;
 }
 
-static inline void fwht128_cpu(float v[128]) {
-    for (int len = 1; len < 128; len <<= 1) {
-        for (int i = 0; i < 128; i += (len << 1)) {
-            for (int j = 0; j < len; j++) {
-                float a = v[i + j], b = v[i + j + len];
-                v[i + j] = a + b;
-                v[i + j + len] = a - b;
-            }
-        }
-    }
-    constexpr float inv_sqrt128 = 0.08838834764831845f;
-    for (int i = 0; i < 128; i++) v[i] *= inv_sqrt128;
-}
-
-static void dequant_q8_0_row(const uint8_t *wbase, uint64_t off, uint64_t row, uint32_t cols, float *out) {
-    const uint32_t nb = cols >> 5u;
-    const uint8_t *src = wbase + off + row * (uint64_t)nb * 34ull;
-    for (uint32_t b = 0; b < nb; b++) {
-        const uint8_t *blk = src + (size_t)b * 34u;
-        _Float16 dh;
-        memcpy(&dh, blk, 2);
-        const float d = (float)dh;
-        const int8_t *qs = (const int8_t *)(blk + 2);
-        float *dst = out + (size_t)b * 32u;
-        for (int k = 0; k < 32; k++) dst[k] = (float)qs[k] * d;
-    }
-}
-
 static void dequant_repacked_dense_row(const uint8_t *rp_base, uint32_t fmt, uint64_t rp_off,
                                        uint64_t row, uint32_t cols, float *out) {
+    if (fmt == DENSE_T3) {
+        const float *inv = (const float *)(rp_base + rp_off);
+        const t3_unit_h *u = (const t3_unit_h *)(inv + cols) + (row >> 2) * (cols / 128u);
+        for (uint32_t b = 0; b < cols / 128u; b++, out += 128, inv += 128) {
+            t3_expand(u[b], (uint32_t)(row & 3u), out);
+            fwht128_cpu(out);
+            for (uint32_t c = 0; c < 128; c++) out[c] *= inv[c];
+        }
+        return;
+    }
     const uint32_t nst = cols >> 8u;
     const uint64_t rt = row >> 2u;
     const uint32_t rr = (uint32_t)(row & 3u);
@@ -4979,6 +5207,7 @@ struct AneStaticDenseCtx {
             uint64_t qo = seg_off(m->L[i].q), oo = seg_off(m->L[i].out);
             if (qo != UINT64_MAX) mix(src_base + qo, 128);
             if (oo != UINT64_MAX) mix(src_base + oo, 128);
+            if (dfmt == DENSE_T3 && qo != UINT64_MAX) mix(src_base + qo + H * sizeof(float), 200);   // past the scales
         }
 
         char cdir[PATH_MAX];
@@ -7497,6 +7726,56 @@ struct Enc {
     }
     template <class P> void p(const P &v, int idx) { bytes(&v, sizeof v, idx); }
 
+    // Prepare the distinct (input, scales) pairs of a T3 matmul in one dispatch, replacing each segment's input number
+    // by its slot. Slots hold halfs, or floats if wide, and are `slot` bytes apart. Inputs are {buffer, float offset, token stride}.
+    struct T3In { id<MTLBuffer> b; size_t off; uint32_t ts; };
+    void t3_prepare(bool wide, const T *const *segs, uint32_t nseg, Seg *out, const T3In x[3], uint32_t L, id<MTLBuffer> dst, size_t slot) {
+        const T *owner[3];
+        uint32_t from[3], n = 0;
+        for (uint32_t k = 0; k < nseg; k++) {
+            const T3In &in = x[out[k].in];
+            uint32_t j = 0;
+            while (j < n && !(x[from[j]].b == in.b && x[from[j]].off == in.off && x[from[j]].ts == in.ts && owner[j]->rp_scale == segs[k]->rp_scale)) j++;
+            if (j == n) {
+                if (n == 3) abort();   // no layer has more than three
+                owner[n] = segs[k]; from[n++] = out[k].in;
+            }
+            out[k].in = j;
+            out[k].w_off = segs[k]->rp_off + segs[k]->cols() * sizeof(float);
+        }
+        const uint32_t cols = (uint32_t)segs[0]->cols();
+        struct { uint32_t stride[3], cols, slot; } pp{{}, cols, (uint32_t)(slot / (wide ? 16 : 8))};
+        use(wide ? @"t3_prepare_f32" : @"t3_prepare");
+        for (uint32_t j = 0; j < 3; j++) {
+            const uint32_t i = j < n ? j : 0;
+            pp.stride[j] = x[from[i]].ts;
+            b(x[from[i]].b, (int)j, x[from[i]].off); buf(m->dense_repack_buf, owner[i]->rp_off, 4 + (int)j);
+        }
+        buf(dst, 0, 3); p(pp, 7);
+        tgs3(cols / 128u, L, n, 32);
+    }
+    // T3 matmul for up to 16 tokens. xh holds the prepared inputs: 3 slots of 16 x 3072 halfs.
+    // The epilogue (ep 2 or 3) handles at most 8 tokens; hist is nil for plain decoding.
+    id<MTLBuffer> xh = nil;
+    void t3_mv(const T *const *segs, MvsbParams &pr, const T3In x[3], id<MTLBuffer> y, size_t yoff, id<MTLBuffer> state, size_t soff,
+               id<MTLBuffer> resid, id<MTLBuffer> yout, id<MTLBuffer> hist, size_t hoff) {
+        static NSString *const names[8] = {@"t3_mv_1", @"t3_mv_2", @"t3_mv_3", @"t3_mv_4", @"t3_mv_5", @"t3_mv_6", @"t3_mv_7", @"t3_mv_8"};
+        uint32_t row = 0;
+        for (uint32_t k = 0; k < pr.nseg; k++) { pr.seg[k].row0 = row; row += pr.seg[k].rows; }
+        pr.total_rows = row; pr.pad = hist ? 1u : 0u;
+        t3_prepare(false, segs, pr.nseg, pr.seg, x, pr.L, xh, 16u * 3072u * 2u);
+        const uint32_t L = pr.L;
+        for (uint32_t t = 0; t < L; t += 8) {
+            pr.L = std::min(L - t, 8u);
+            use(names[pr.L - 1]);
+            buf(m->dense_repack_buf, 0, 0); buf(xh, (size_t)t * pr.cols * 2u, 1);
+            b(y, 4, yoff + (size_t)t * pr.yts); b(state ? state : y, 5, soff); b(resid ? resid : y, 6); b(yout ? yout : y, 7);
+            p(pr, 8); b(hist ? hist : y, 9, hoff); buf(m->weights, 0, 10);
+            tgs((row / (pr.L <= 2 ? 8u : 4u) + 7u) / 8u, 256);
+        }
+        pr.L = L;
+    }
+
     // Segmented Q8_0 matvec (see mvs_q8_0 / mvs_q8_rp). Inputs x[0..2]; epilogue buffers optional.
     void mvs(std::initializer_list<std::pair<const T *, std::pair<uint32_t, uint32_t>>> segs,   // tensor, (input, out_off)
              id<MTLBuffer> const x[3], const size_t xoff[3], id<MTLBuffer> y, size_t yoff, uint32_t ep = 0,
@@ -7518,6 +7797,16 @@ struct Enc {
         }
         pr.total_rows = row; pr.ep = ep; pr.ep_scale = scale;
         pr.ep_conv_off = conv ? conv->off() : 0;
+        if (use_rp && m->repack_dense_fmt == DENSE_T3) {
+            MvsbParams bp{};
+            const T *ts[8] = {};
+            for (auto &sg : segs) ts[bp.nseg++] = sg.first;
+            memcpy(bp.seg, pr.seg, sizeof bp.seg);
+            bp.cols = pr.cols; bp.ep = ep; bp.ep_conv_off = pr.ep_conv_off; bp.ep_scale = scale; bp.L = 1;
+            const T3In in[3] = {{x[0], xoff[0], 0}, {x[1], xoff[1], 0}, {x[2], xoff[2], 0}};
+            t3_mv(ts, bp, in, y, yoff, state, soff, resid, yout, nil, 0);
+            return;
+        }
         if (use_rp) {
             use(k_mvs_rp(m->repack_dense_fmt));
             buf(m->dense_repack_buf, 0, 0);
@@ -8706,7 +8995,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
         } else if (!spec_stream) {
             E.e = [cb computeCommandEncoder];
         }
-        E.rinv = s->rinv;
+        E.rinv = s->rinv; E.xh = s->b_xh;
         const uint32_t pos = (uint32_t)s->pos;
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
 
@@ -9603,7 +9892,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
         } else if (!spec_stream) {
             E.e = [cb computeCommandEncoder];
         }
-        E.rinv = s->b_rinv;
+        E.rinv = s->b_rinv; E.xh = s->b_xh;
         auto W0 = [&](int idx) { E.buf(m->weights, 0, idx); };
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
         const uint32_t S4 = 4 * H;    // token stride of the [L][4][H] buffers
@@ -9672,6 +9961,24 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
             if (is_tree) { pr.is_tree = 1u; memcpy(pr.anc, t_anc, sizeof t_anc); }
+            if (use_rp && m->repack_dense_fmt == DENSE_T3) {
+                const T *ts[8] = {};
+                uint32_t k = 0;
+                for (auto &sg : segs) ts[k++] = sg.first;
+                const Enc::T3In in[3] = {{x[0].b, x[0].off, x[0].ts}, {x[1].b, x[1].off, x[1].ts}, {x[2].b, x[2].off, x[2].ts}};
+                if (ep == 0 || L <= 8) {
+                    E.t3_mv(ts, pr, in, y, 0, state, soff, resid, yout, hist, hoff);
+                } else {
+                    pr.ep = 0; pr.yts = H;
+                    E.t3_mv(ts, pr, in, s->b_y, 0, nil, 0, nil, nil, nil, 0);
+                    CpbParams cp{conv->off(), scale, ep == 3 ? 0u : 1u, L, is_tree ? 1u : 0u, H, 0u, {0}};
+                    if (is_tree) memcpy(cp.anc, t_anc, sizeof t_anc);
+                    E.use(@"conv_post_b");
+                    E.b(s->b_y, 0); E.b(state, 1, soff); E.b(resid, 2); E.b(yout, 3); W0(4); E.b(hist, 5, hoff); E.p(cp, 6);
+                    E.grid1(H);
+                }
+                return;
+            }
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
             const bool use_sg_gemm = !m->has_neural_accel;
@@ -10591,7 +10898,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         } else {
             E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         }
-        E.rinv = s->b_rinv;
+        E.rinv = s->b_rinv; E.xh = s->b_xh;
         auto W0 = [&](int idx) { E.buf(m->weights, 0, idx); };
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
         const uint32_t S4 = 4 * H;
@@ -10656,6 +10963,14 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             pr.total_rows = row; pr.ep = ep; pr.L = L;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
+            if (use_rp && m->repack_dense_fmt == DENSE_T3) {
+                const T *ts[8] = {};
+                uint32_t k = 0;
+                for (auto &sg : segs) ts[k++] = sg.first;
+                const Enc::T3In in[3] = {{x[0].b, x[0].off, x[0].ts}, {x[1].b, x[1].off, x[1].ts}, {x[2].b, x[2].off, x[2].ts}};
+                E.t3_mv(ts, pr, in, y, 0, nil, 0, nil, nil, nil, 0);
+                return;
+            }
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
             const bool use_sg_gemm = !m->has_neural_accel;
@@ -11197,7 +11512,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
         } else {
             E.e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         }
-        E.rinv = s->b_rinv;
+        E.rinv = s->b_rinv; E.xh = s->b_xh;
         auto W0 = [&](int idx) { E.buf(m->weights, 0, idx); };
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
         const uint32_t S4 = 4 * H;
@@ -11262,6 +11577,14 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             pr.total_rows = row; pr.ep = ep; pr.L = L;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
+            if (use_rp && m->repack_dense_fmt == DENSE_T3) {
+                const T *ts[8] = {};
+                uint32_t k = 0;
+                for (auto &sg : segs) ts[k++] = sg.first;
+                const Enc::T3In in[3] = {{x[0].b, x[0].off, x[0].ts}, {x[1].b, x[1].off, x[1].ts}, {x[2].b, x[2].off, x[2].ts}};
+                E.t3_mv(ts, pr, in, y, 0, nil, 0, nil, nil, nil, 0);
+                return;
+            }
             const uint32_t tg_rows = L <= 4 ? 16 : 8;
             static const bool no_target_tf = getenv("INK_NO_TARGET_TF") != nullptr;
             const bool use_sg_gemm = !m->has_neural_accel;
@@ -11875,6 +12198,22 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
             pr.ntok = L; pr.yts = yts; pr.ep = ep;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
+            if (use_rp && m->repack_dense_fmt == DENSE_T3) {
+                // The expert scratch is free while attention runs.
+                const T *ts[8] = {};
+                uint32_t n = 0;
+                for (auto &sg : segs) ts[n++] = sg.first;
+                const Enc::T3In in[3] = {{x[0].b, x[0].off, x[0].ts}, {x[1].b, x[1].off, x[1].ts}, {x[2].b, x[2].off, x[2].ts}};
+                const size_t slot = (size_t)L * pr.cols * sizeof(float);
+                E.t3_prepare(true, ts, pr.nseg, pr.seg, in, L, s->p_z, slot);
+                for (int k = 0; k < 3; k++) pr.xts[k] = pr.cols;
+                E.use(pf_gemm(m, @"pf_dense_t3"));
+                E.buf(m->dense_repack_buf, 0, 0);
+                for (int k = 0; k < 3; k++) E.buf(s->p_z, k * slot, 1 + k);
+                E.b(y, 4); E.p(pr, 5);
+                grid2(row / 64, ttiles, 128);
+                return;
+            }
             if (use_rp) {
                 NSString *kn = m->repack_dense_fmt == 1 ? @"pf_dense_rp_q6" : m->repack_dense_fmt == 2 ? @"pf_dense_rp_q4" : m->repack_dense_fmt == 3 ? @"pf_dense_rp_q3" : @"pf_dense_rp_q8";
                 E.use(pf_gemm(m, kn));
@@ -12079,7 +12418,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                                    L >= (uint32_t)ane_min_l && L <= ANE_WIDE &&
                                    (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || ane_dffn_env != nullptr || ane_static_env != nullptr);
         const bool use_ane_dffn = ane_dffn_want && ensure_ane_dense_ffn(s, L);
-        const bool ane_want = !use_ane_sdense && use_ane_env && !E.prof && m->has_repack_dense &&
+        const bool ane_want = !use_ane_sdense && use_ane_env && !E.prof && m->has_repack_dense && m->repack_dense_fmt != DENSE_T3 &&
                               L >= (uint32_t)ane_min_l && L <= ane_limit &&
                               (!all_logits || getenv("INK_ANE_MIN_L") != nullptr);
         const bool use_ane = ane_want && ensure_ane_dense(s, L, ane_use_w8a16);
@@ -15871,7 +16210,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
 size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
     @autoreleasepool {
         id<MTLBuffer> x = buf(m, 8 * H), y = buf(m, INK_VOCAB), lg = buf(m, 128), st = buf(m, 3 * H), slots = buf(m, 16 * H);
-        id<MTLBuffer> part = buf(m, (size_t)MAXB * ((INK_VOCAB + 7) / 8) * 2);
+        id<MTLBuffer> part = buf(m, (size_t)MAXB * ((INK_VOCAB + 7) / 8) * 2), xh = buf(m, 3 * 16 * 3072 / 2);
         float *xf = (float *)x.contents;
         for (int i = 0; i < 8 * H; i++) xf[i] = sinf(i * 0.37f);
         for (int i = 0; i < 128; i++) ((float *)lg.contents)[i] = cosf(i * 1.3f);
@@ -15879,7 +16218,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
         auto run = [&](const char *label, double bytes, int reps, auto encode) {
             id<MTLCommandBuffer> cb = [m->queue commandBuffer];
             Enc E{m, [cb computeCommandEncoder], cb, nullptr};
-            E.rinv = lg;
+            E.rinv = lg; E.xh = xh;
             for (int r = 0; r < reps; r++) encode(E);
             [E.e endEncoding];
             [cb commit];

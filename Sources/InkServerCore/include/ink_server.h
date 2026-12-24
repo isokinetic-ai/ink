@@ -21,7 +21,7 @@ typedef struct {
     const char *dspark_path;       // optional DSpark drafter GGUF
     int spec;                      // 0 = off, >0 = draft length
     int suffix;                    // 1 = enable Suffix Tree speculative decoding
-    int dense_bits;                // 0 = auto, 8/6/4/-1
+    int dense_bits;                // 0 = auto, 8/6/4/3/INK_DENSE_T3, -1 = raw
     int auto_pack;                 // 1 = auto-pack .inkx sidecar
     int kv_sparse_k;               // 0 = exact dense attention
     const char *reasoning_effort;  // optional default reasoning effort
