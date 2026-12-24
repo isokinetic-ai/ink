@@ -352,7 +352,7 @@ kernels have overstated savings before:
 | Plain 2-bit everywhere | 4.8 ms | Training to recover more quality |
 
 Only plain 2-bit everywhere comes near 33 ms on a warm Neo (about 35), and it is unusable without
-training, which the next section tries. No engine code for it exists yet.
+training, which the next section tries.
 
 ### Training for plain 2-bit weights
 
@@ -382,7 +382,62 @@ KL against the unquantized top-8 model, lower is better. ± is the standard erro
   entirely in it. The table keeps only general, calibration and chat texts with under 5% of their 16-token runs in common.
   Tool-use columns score assistant tokens only.
 
-Not tested: `TQ1_5` experts (these runs use the original ones), generated replies, coding tasks, and speed on the Neo.
+These runs use the original experts, not the Neo's `TQ1_5` ones. That turned out to matter.
+
+### Plain 2-bit weights in the engine
+
+`--dense s2` stores the trained weights: per tensor, one inverse scale per column, then 136-byte units of 4 rows × 128 columns.
+
+```bash
+python tools/train_dense_2bit.py export --name pilot
+ink-tool pack MODEL.gguf --dense s2 --dense-weights training_data/dense_2bit/pilot.s2w
+```
+
+**Speed on the Neo** (`INK_RAM_MB=4096`, interleaved runs; two coding chats of two turns each):
+
+| | `T3` | 2-bit |
+|---|---:|---:|
+| Chat, no drafting | 25.1 tok/s (40.0 ms/token) | **30.2 tok/s (33.1 ms/token)** |
+| GPU time per token | 35.1 ms | 29.2 ms |
+| Restarts after expert misses, per token | 2.8 | 2.1 |
+| Chat with suffix drafting, one chat | 28.0 tok/s | 30.8 tok/s |
+| 8-token pass, GPU | 134 ms | 125 ms |
+| 4-token pass, GPU | 66 ms | 66 ms |
+| Prefill of 1,024 tokens, GPU | 3.2 s | 3.2 s |
+
+The two models write different replies, so part of the gain may come from the text. Draft passes match single-token decode bit
+for bit, also at `INK_RAM_MB=2048`. One run of that check failed on a file read and more than ten repeats passed; the cause is
+unknown, and failed reads now print the reason.
+
+**Quality with `TQ1_5` experts.** The pilot weights lose their advantage. KL on the same texts:
+
+| | General | Calibration | Chat | Verified traces | Harness runs |
+|---|---:|---:|---:|---:|---:|
+| Original dense weights, trainer | 0.384 | 0.347 | 0.414 | 0.105 | 0.123 |
+| `T3`, engine | 0.452 | 0.403 | 0.473 | 0.134 | 0.149 |
+| `T3`, trainer | 0.441 | 0.391 | 0.458 | 0.125 | 0.147 |
+| 2-bit pilot, engine | 0.505 | 0.450 | 0.509 | 0.211 | 0.245 |
+| 2-bit pilot, trainer | 0.501 | 0.446 | 0.508 | 0.211 | 0.245 |
+
+The trainer reads the experts straight from the model file (`--experts`) and agrees with the engine, so the engine is right
+and the loss comes from training against the original experts. The next run trains against the compressed ones.
+
+### Prefill and decode agree in accuracy
+
+Two bugs affected models that use fewer than 8 experts per token and whose experts are not `TQ1_5`: single-token decode always
+combined 8 experts, and prefill read expert weights that compact mode had unloaded. No Neo build takes those paths, pruned or
+full, and their output is bit-identical before and after the fix, so earlier harness and drafter results stand.
+
+On the full `TQ1_5` model, prefill and decode still differ slightly: about 0.2% after the first layer. Later layers amplify it,
+partly by changing close expert choices, until the top token differs on 7–27% of positions with `T3` and 2–6% with the pilot.
+This is noise, not a loss. KL against the original model, first 256 tokens of 22 texts, on the M5:
+
+| | Decode | Prefill | Difference |
+|---|---:|---:|---:|
+| `T3` | 0.663 | 0.651 | −0.011 ± 0.005 |
+| 2-bit pilot | 0.524 | 0.525 | +0.001 ± 0.001 |
+
+So a single greedy run can change with how the prompt was split between prefill and decode. Compare models over many seeds.
 
 ## Which experts to keep
 

@@ -164,7 +164,7 @@ def ev(name,route_stats=False):
     if route_stats:
         out['misses']=misses(R); msg.append(f"misses/token {out['misses']:.2f}"); f=O/'routes_T3.npz'
         if name=='T3': np.savez_compressed(f,**{str(i):r for i,r in enumerate(R)})
-        elif f.exists():
+        elif f.exists() and not A.experts and not A.traces:   # the saved routes are for the original experts and the full text sets
             z=np.load(f); msg.append('experts shared with T3 %.1f%%'%(100*np.mean([np.mean([(r[...,j:j+1]==z[str(i)]).any(-1) for j in range(4)]) for i,r in enumerate(R)])))
     mx.clear_cache(); print(f'{name:12s} KL '+' | '.join(msg)+f' ({time.time()-t:.0f}s)',flush=True); return out
 
@@ -285,4 +285,4 @@ for step in range(1,A.steps+1):
     refresh(); mx.clear_cache()
     if step%10==0 or step==1: print(f'step {step} loss {np.mean(run):.4f} grad {gn**.5:.2e} lr {A.lr*f:.1e} peak {mx.get_peak_memory()/1e9:.0f} GB {toks/(time.time()-t0):.0f} tok/s {time.time()-t0:.0f}s',flush=True); run=[]
     if step%A.eval_every==0 or step==A.steps:
-        r=ev(f'step {step}',step==A.steps); hist.append({'step':step,**r}); (O/f'{A.name}.json').write_text(json.dumps({'args':{k:str(v) for k,v in vars(A).items()},'history':hist})); save(O/f'{A.name}.safetensors')
+        save(O/f'{A.name}.safetensors'); r=ev(f'step {step}',step==A.steps); hist.append({'step':step,**r}); (O/f'{A.name}.json').write_text(json.dumps({'args':{k:str(v) for k,v in vars(A).items()},'history':hist}))
