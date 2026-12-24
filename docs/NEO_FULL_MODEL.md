@@ -302,6 +302,57 @@ the expert cache. Columns are first scaled by activation size.
 Draft passes still match single-token decode bit for bit. `tools/dense_trellis.py` regenerates the codebook and the
 activation file, and its `check` command decodes a sidecar independently of the engine.
 
+### What limits it now
+
+A coding chat with `t3`, 150 tokens a turn, `INK_RAM_MB=4096`, on a warm Neo. This averages eight 32-token windows; one that
+spanned the gap between the two replies is left out.
+
+| Plain decode | ms/token |
+|---|---:|
+| GPU | 35.8 |
+| GPU idle after an expert miss (2.4 restarts per token) | 2.3 |
+| Encoding, cache bookkeeping, GPU launch and wake-up | 1.8 |
+| Whole token (the parts overlap slightly) | 39.6 |
+
+- **There is no hidden waste of several milliseconds on the CPU side.** `ink-tool bench` makes it look that way: its
+  tokens fill the output head's shortlist with 1,536 rows, which costs about 2.8 ms, where real text needs 1–9 rows.
+- **Indirect dispatches are free.** Replacing them all with direct ones changed GPU time by 0.4 ms, within the drift.
+- **Heat is the largest effect.** Back-to-back `bench` runs went from 31 to 39 ms of GPU time per token within about a minute.
+
+`tools/neo_kernel_probe` separates the limits of the dense kernel, per 8,664-row projection (10th percentile, to skip
+throttled runs):
+
+| µs | Whole kernel | Arithmetic only | Memory only |
+|---|---:|---:|---:|
+| `T3`, 3.125 bpw | 177 | 172 | 152 |
+| 2-bit trellis, 2.125 bpw | 135 | 128 | not run |
+| Plain 2-bit codes, 2.125 bpw | 105 | 100 | not run |
+
+`T3` is close to both limits, so tuning its kernel can't gain much. Plain 2-bit codes reduce both, because they need no
+table lookups. `tools/eval_dense_trellis.py --two-bit` measures what 2 bits cost in quality, as KL added to `T3`:
+
+| Moved to 2 bits | Yardstick | Held-out calibration |
+|---|---:|---:|
+| `gate`, trellis | +0.004 ± 0.008 | −0.017 ± 0.017 |
+| `q` and `gate`, trellis | +0.081 ± 0.010 | +0.023 ± 0.014 |
+| Everything, trellis | +0.239 ± 0.022 | +0.159 ± 0.021 |
+| `gate`, plain | +0.061 ± 0.007 | +0.023 ± 0.009 |
+| `q`, plain | +0.081 ± 0.009 | +0.058 ± 0.015 |
+| `k` and `v`, plain | +0.141 ± 0.011 | +0.106 ± 0.012 |
+| Output projection, plain | +0.174 ± 0.014 | +0.125 ± 0.018 |
+| Everything, plain | +0.357 ± 0.024 | +0.265 ± 0.030 |
+
+Expected savings per token, scaling the 14.9 ms of dense time by the probe and then by 0.8, because isolated
+kernels have overstated savings before:
+
+| | Saves | Needs |
+|---|---:|---|
+| Trellis on `gate` only | 0.7 ms | A second kernel and format; no training |
+| Trellis everywhere | 2.8 ms | Training to recover quality |
+| Plain 2-bit everywhere | 4.8 ms | Training to recover more quality |
+
+Only plain 2-bit everywhere comes near 33 ms on a warm Neo (about 35), and it is unusable without training. None of this is built.
+
 ## Which experts to keep
 
 `tools/expert_routing.py` replays agent traces through the unpruned model. Top-1 agreement with full top-8 routing on 11
