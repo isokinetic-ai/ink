@@ -12988,8 +12988,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                 }
                 static const bool no_pf_rp = getenv("INK_NO_PF_RP") != nullptr;
-                const bool rp_gu_pf = m->has_repack_moe && (m->streaming || l.gate_up.t->type == GGUF_TYPE_TQ1_5 || (!no_pf_rp && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS));
-                const bool rp_dn_pf = m->has_repack_moe && (m->streaming || l.down.t->type == GGUF_TYPE_TQ1_5);
+                const bool no_raw = m->streaming || !m->f.base;   // the file's own expert tensors are not loaded
+                const bool rp_gu_pf = m->has_repack_moe && (no_raw || l.gate_up.t->type == GGUF_TYPE_TQ1_5 || (!no_pf_rp && l.gate_up.t->type == GGUF_TYPE_IQ2_XXS));
+                const bool rp_dn_pf = m->has_repack_moe && (no_raw || l.down.t->type == GGUF_TYPE_TQ1_5);
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
                 const bool has_dn_lora = s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank;
                 const bool ane_smoe_here = use_ane_smoe && s->ane_smoe && !s->ane_smoe->failed.load(std::memory_order_acquire) &&

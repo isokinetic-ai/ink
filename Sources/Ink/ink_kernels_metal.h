@@ -1683,7 +1683,7 @@ kernel void moe_gate_up_q4_K_v2(device const char *W [[buffer(0)]], device const
     threadgroup uint tg_ids[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) tg_ids[lane] = ids[lane];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1756,7 +1756,7 @@ kernel void moe_down_q5_0(device const char *W [[buffer(0)]], device const float
     threadgroup float tg_wts[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) { tg_ids[lane] = ids[lane]; tg_wts[lane] = wts[lane]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1764,7 +1764,7 @@ kernel void moe_down_q5_0(device const char *W [[buffer(0)]], device const float
     if (row0 >= H) return;
     uint nb = p.ff / 32, part = lane & 3, sh = part * 4;
     float total0 = 0.f, total1 = 0.f;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
         device const block_q5_0 *bk0 = (device const block_q5_0 *)(We + ulong(row0) * p.row_bytes);
@@ -1820,7 +1820,7 @@ kernel void moe_gate_up_iq2_xxs(device const char *W [[buffer(0)]], device const
     threadgroup uint tg_ids[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) tg_ids[lane] = ids[lane];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1873,7 +1873,7 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
     threadgroup float tg_wts[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) { tg_ids[lane] = ids[lane]; tg_wts[lane] = wts[lane]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1881,7 +1881,7 @@ kernel void moe_down_q2_0(device const char *W [[buffer(0)]], device const float
     if (row0 >= H) return;
     uint nb = p.ff / 64, half_ = lane >> 4, b = lane & 15;
     float total0 = 0.f, total1 = 0.f;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
         device const block_q2_0 *bk0 = (device const block_q2_0 *)(We + ulong(row0) * p.row_bytes);
@@ -1923,7 +1923,7 @@ kernel void moe_down_iq4_nl(device const char *W [[buffer(0)]], device const flo
     threadgroup float tg_wts[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) { tg_ids[lane] = ids[lane]; tg_wts[lane] = wts[lane]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1931,7 +1931,7 @@ kernel void moe_down_iq4_nl(device const char *W [[buffer(0)]], device const flo
     if (row0 >= H) return;
     uint nb = p.ff / 32, part = lane & 3, sh = part * 4;
     float total0 = 0.f, total1 = 0.f;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
         device const block_iq4_nl *bk0 = (device const block_iq4_nl *)(We + ulong(row0) * p.row_bytes);
@@ -4305,7 +4305,7 @@ kernel void moe_down_q2_0_rp(device const char *W [[buffer(0)]], device const fl
     threadgroup float tg_wts[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) { tg_ids[lane] = ids[lane]; tg_wts[lane] = wts[lane]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4313,7 +4313,7 @@ kernel void moe_down_q2_0_rp(device const char *W [[buffer(0)]], device const fl
     if (row0 >= H) return;
     uint half_ = lane >> 4, b = lane & 15, qsh = half_ * 16;
     float total0 = 0.f, total1 = 0.f;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
         device const q2_unit2 *u2 = (device const q2_unit2 *)We + (row0 >> 1);
@@ -4459,7 +4459,7 @@ kernel void moe_down_iq4_nl_rp(device const char *W [[buffer(0)]], device const 
     threadgroup float tg_wts[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) { tg_ids[lane] = ids[lane]; tg_wts[lane] = wts[lane]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4467,7 +4467,7 @@ kernel void moe_down_iq4_nl_rp(device const char *W [[buffer(0)]], device const 
     if (row0 >= H) return;
     uint part = lane & 3, sh = part * 4;
     float total0 = 0.f, total1 = 0.f;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
         device const iq4nl_unit2 *u2 = (device const iq4nl_unit2 *)We + (row0 >> 1);
@@ -4598,7 +4598,7 @@ kernel void moe_down_q2_0_rp_z(device const char *W [[buffer(0)]], device const 
     threadgroup uint tg_ids[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) tg_ids[lane] = ids[lane];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4606,7 +4606,7 @@ kernel void moe_down_q2_0_rp_z(device const char *W [[buffer(0)]], device const 
     if (row0 >= H) return;
     uint mask = (p.use_map >> 8) & 0xFFu;
     uint half_ = lane >> 4, b = lane & 15, qsh = half_ * 16;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         if (mask && !((mask >> s) & 1u)) continue;
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
@@ -4640,7 +4640,7 @@ kernel void moe_down_iq4_nl_rp_z(device const char *W [[buffer(0)]], device cons
     threadgroup uint tg_ids[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) tg_ids[lane] = ids[lane];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4648,7 +4648,7 @@ kernel void moe_down_iq4_nl_rp_z(device const char *W [[buffer(0)]], device cons
     if (row0 >= H) return;
     uint mask = (p.use_map >> 8) & 0xFFu;
     uint part = lane & 3, sh = part * 4;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         if (mask && !((mask >> s) & 1u)) continue;
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
@@ -4727,7 +4727,7 @@ kernel void moe_gate_up_q4_K_rp(device const char *W [[buffer(0)]], device const
     threadgroup uint tg_ids[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) tg_ids[lane] = ids[lane];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4869,7 +4869,7 @@ kernel void moe_down_q5_0_rp(device const char *W [[buffer(0)]], device const fl
     threadgroup float tg_wts[8];
     if (sg == 0) {
         uint ids[8]; float wts[8];
-        top8(logits, bias, lane, ids, wts);
+        topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
         if (lane < 8) { tg_ids[lane] = ids[lane]; tg_wts[lane] = wts[lane]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4877,7 +4877,7 @@ kernel void moe_down_q5_0_rp(device const char *W [[buffer(0)]], device const fl
     if (row0 >= H) return;
     uint part = lane & 3, sh = part * 4;
     float total0 = 0.f, total1 = 0.f;
-    for (uint s = 0; s < 8; s++) {
+    for (uint s = 0, K = moe_top_k(p.use_map); s < K; s++) {
         uint eid = tg_ids[s];
         device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride;
         device const q5_unit2 *u2 = (device const q5_unit2 *)We + (row0 >> 1);
