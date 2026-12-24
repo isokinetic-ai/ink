@@ -145,7 +145,7 @@ struct Inkx3Header {
     Inkx2Header v2;                    // magic = "INKX0003"
     uint16_t n_experts[N_LAYERS];      // per-layer surviving expert count (<= 128)
     uint32_t top_k;                    // active experts per token (4, 6, or 8)
-    uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis)
+    uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved
 };
 // Drafter kernel-order repacked sidecar (.inkx): contiguous [r32][st][8] backbone matrices (q8/q6/q4_step4).
 // Selector codebooks and norms stay in the source GGUF so packing --dense q4 preserves Q8_0/Q6_K selector accuracy.
@@ -503,6 +503,7 @@ struct ink_model {
     // Metal 4 native command encoding (macOS 26+): zero hazard-tracking overhead, reusable allocators, residency sets.
     bool has_mtl4 = false;
     bool has_neural_accel = false;     // Apple10+ (M5+): dedicated in-GPU Neural Accelerators for matmul2d
+    bool tq15_interleaved = false;     // sidecar expert_fmt 2: compile the TQ1_5 kernels for interleaved rows
     bool neo_tq15 = false;             // Apple A18 Pro with >= 30 KiB TG mem (INK_NEO_TQ15 compiled in)
     id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
     dispatch_semaphore_t sem4 = nil;
@@ -1085,11 +1086,14 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     if (@available(macOS 27.0, *)) opts.languageVersion = MTLLanguageVersion4_1;     // persistent kernels + Metal 4.1 tensor ops
     else if (@available(macOS 26.0, *)) opts.languageVersion = MTLLanguageVersion4_0;
     else { snprintf(err, errlen, "ink needs macOS 26 (Metal 4 tensor ops)"); return false; }
+    NSMutableDictionary *macros = [NSMutableDictionary new];
     // MacBook Neo: the larger L=1 table plus gate/up scratch needs just over 20.5 KiB.
     if ([m->dev.name isEqualToString:@"Apple A18 Pro"] && m->dev.maxThreadgroupMemoryLength >= 21 * 1024) {
-        opts.preprocessorMacros = @{@"INK_NEO_TQ15": @1};
+        macros[@"INK_NEO_TQ15"] = @1;
         m->neo_tq15 = true;
     }
+    if (m->tq15_interleaved) macros[@"INK_TQ15_INTERLEAVED"] = @1;
+    opts.preprocessorMacros = macros;
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
     if (!lib) { snprintf(err, errlen, "Metal compile failed: %s", e.localizedDescription.UTF8String); return false; }
     m->lib = lib;
@@ -1216,15 +1220,18 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             (memcmp(hdr2.magic, "INKX0002", 8) == 0 || memcmp(hdr2.magic, "INKX0003", 8) == 0) &&
             hdr2.gguf_size == m->f.size) {
             bool tk_ok = true;
+            uint32_t fmt = 0;
             if (memcmp(hdr2.magic, "INKX0003", 8) == 0) {
                 Inkx3Header hdr3{};
                 if (!pread_all(sfd, &hdr3, sizeof hdr3, 0)) tk_ok = false;
+                else if (hdr3.expert_fmt > 2u) tk_ok = false;
                 else if (hdr3.top_k >= 1u && hdr3.top_k <= (uint32_t)TOP_K) {
                     if (hdr3.top_k != m->top_k) tk_ok = false;
                     else m->top_k = hdr3.top_k;
                 }
+                fmt = hdr3.expert_fmt;
             }
-            if (tk_ok) has_inkx2 = true;
+            if (tk_ok) { has_inkx2 = true; m->tq15_interleaved = fmt == 2u; }
         } else if (pread_all(sfd, &hdr1, sizeof hdr1, 0) &&
                    memcmp(hdr1.magic, "INKX0001", 8) == 0 && hdr1.gguf_size == m->f.size) {
             has_inkx1 = true;
@@ -2078,11 +2085,12 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
         hdr.gguf_size == m->f.size) {
         if (memcmp(hdr.magic, "INKX0003", 8) == 0) {
             Inkx3Header hdr3{};
-            if (!pread_all(sfd, &hdr3, sizeof hdr3, 0) ||
+            if (!pread_all(sfd, &hdr3, sizeof hdr3, 0) || hdr3.expert_fmt > 2u ||
                 (hdr3.top_k >= 1u && hdr3.top_k <= (uint32_t)TOP_K && hdr3.top_k != m->top_k)) {
                 close(sfd);
                 return false;
             }
+            m->tq15_interleaved = hdr3.expert_fmt == 2u;
         }
         uint32_t hfmt = hdr.dense_fmt <= 3 ? hdr.dense_fmt : 0;
         uint32_t wfmt = want_dense_bits == 6 ? 1 : want_dense_bits == 4 ? 2 : want_dense_bits == 3 ? 3 : 0;
@@ -2473,8 +2481,8 @@ struct q2_unit2_h    { _Float16 d[9][4]; uint32_t pad[2]; uint32_t q[9][16]; };
 struct iq4nl_unit2_h { _Float16 d[36][2]; uint32_t q[36][4][2]; };
 struct q4k_sb4_h     { uint32_t hd[4][4]; uint32_t qs[4][16][2]; };
 struct q5_unit2_h    { _Float16 d[36][2]; uint32_t qh[36][2]; uint32_t q[36][4][2]; };
-struct tq15_gu_unit4_h { _Float16 d[18][4]; uint32_t b[18][4][6]; };
-struct tq15_dn_unit4_h { _Float16 d[9][4]; uint32_t pad[2]; uint32_t b[9][4][6]; };
+struct tq15_gu_unit4_h { _Float16 d[18][4]; uint16_t b[18][12][4]; };
+struct tq15_dn_unit4_h { _Float16 d[9][4]; uint32_t pad[2]; uint16_t b[9][12][4]; };
 static_assert(sizeof(q8_step4_h) == 1088 && sizeof(q6_step4_h) == 832 && sizeof(q4_step4_h) == 640 &&
               sizeof(q3_step4_h) == 512 &&
               sizeof(iq2_unit4_h) == 2384 && sizeof(q2_unit2_h) == 656 &&
@@ -2810,7 +2818,7 @@ void repack_gate_up_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
                 for (uint64_t r = 0; r < 4; r++) {
                     const uint8_t *bk = src + rows[r] * rb + sb * 26;
                     memcpy(&un.d[sb][r], bk, 2);
-                    memcpy(un.b[sb][r], bk + 2, 24);
+                    for (uint64_t h = 0; h < 12; h++) memcpy(&un.b[sb][h][r], bk + 2 + 2 * h, 2);
                 }
             }
         }
@@ -2866,7 +2874,7 @@ void repack_down_expert(uint32_t qtype, const uint8_t *src, uint8_t *dst) {
                 for (uint64_t r = 0; r < 4; r++) {
                     const uint8_t *bk = src + (r0 + r) * rb + sb * 26;
                     memcpy(&un.d[sb][r], bk, 2);
-                    memcpy(un.b[sb][r], bk + 2, 24);
+                    for (uint64_t h = 0; h < 12; h++) memcpy(&un.b[sb][h][r], bk + 2 + 2 * h, 2);
                 }
             }
         }
@@ -3146,13 +3154,14 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
     for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, repacked_expert_bytes(m->L[i].gate_up.t->type, false));
     Inkx3Header hdr3{};
     Inkx2Header &hdr = hdr3.v2;
-    memcpy(hdr.magic, m->is_pruned ? "INKX0003" : "INKX0002", 8);
+    const bool v3 = m->is_pruned || m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5;  // v3 records the expert format
+    memcpy(hdr.magic, v3 ? "INKX0003" : "INKX0002", 8);
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
     hdr.dense_fmt = dense_fmt;
     for (int i = 0; i < N_LAYERS; i++) hdr3.n_experts[i] = (uint16_t)m->n_experts[i];
     hdr3.top_k = m->top_k;
-    hdr3.expert_fmt = (m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5) ? 1u : 0u;
+    hdr3.expert_fmt = (m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5) ? 2u : 0u;
     uint64_t cur = INKX_ALIGN;
     const uint64_t tbytes = dense_tile_bytes(dense_fmt);
     // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4 / q3_step4).
@@ -3185,7 +3194,7 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
         return -1;
     };
     std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
-    if (m->is_pruned) memcpy(hbuf.data(), &hdr3, sizeof hdr3);
+    if (v3) memcpy(hbuf.data(), &hdr3, sizeof hdr3);
     else memcpy(hbuf.data(), &hdr, sizeof hdr);
     if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) return fail("header write failed");
 
@@ -4691,14 +4700,17 @@ static void dequant_repacked_dense_row(const uint8_t *rp_base, uint32_t fmt, uin
     }
 }
 
-static void dequant_tq15_gu_row(const uint8_t *exp_base, uint32_t tg, float *out) {
+static void dequant_tq15_gu_row(const uint8_t *exp_base, uint32_t tg, bool interleaved, float *out) {
     const float (*lut)[2] = get_tq15_lut_f32();
     const uint32_t j2 = (tg >= 1152u ? (tg - 1152u) : tg) >> 1u;
     const uint32_t r = (tg >= 1152u ? 2u : 0u) + (tg & 1u);
     const tq15_gu_unit4_h *u4 = (const tq15_gu_unit4_h *)exp_base + j2;
     for (uint32_t sb = 0; sb < 18u; sb++) {
         const float d = (float)u4->d[sb][r];
-        const uint32_t *bp = u4->b[sb][r];
+        const uint16_t *b = &u4->b[sb][0][0];
+        uint32_t bp[6];
+        for (uint32_t w = 0; w < 6u; w++)
+            bp[w] = interleaved ? b[8u * w + r] | (uint32_t)b[8u * w + 4u + r] << 16 : b[12u * r + 2u * w] | (uint32_t)b[12u * r + 2u * w + 1u] << 16;
         float *dst = out + sb * 128u;
         for (uint32_t lane = 0; lane < 32u; lane++) {
             const uint32_t bit_pos = 186u - 6u * lane;
@@ -4716,13 +4728,16 @@ static void dequant_tq15_gu_row(const uint8_t *exp_base, uint32_t tg, float *out
     }
 }
 
-static void dequant_tq15_dn_row(const uint8_t *exp_base, uint32_t tg, float *out) {
+static void dequant_tq15_dn_row(const uint8_t *exp_base, uint32_t tg, bool interleaved, float *out) {
     const float (*lut)[2] = get_tq15_lut_f32();
     const uint32_t r = tg & 3u;
     const tq15_dn_unit4_h *u4 = (const tq15_dn_unit4_h *)exp_base + (tg >> 2u);
     for (uint32_t sb = 0; sb < 9u; sb++) {
         const float d = (float)u4->d[sb][r];
-        const uint32_t *bp = u4->b[sb][r];
+        const uint16_t *b = &u4->b[sb][0][0];
+        uint32_t bp[6];
+        for (uint32_t w = 0; w < 6u; w++)
+            bp[w] = interleaved ? b[8u * w + r] | (uint32_t)b[8u * w + 4u + r] << 16 : b[12u * r + 2u * w] | (uint32_t)b[12u * r + 2u * w + 1u] << 16;
         float block[128];
         for (uint32_t lane = 0; lane < 32u; lane++) {
             const uint32_t bit_pos = 186u - 6u * lane;
@@ -5335,12 +5350,12 @@ struct AneStaticMoeCtx {
                             const uint8_t *de = dn_base + (uint64_t)e * estride;
                             float row[2304];
                             for (uint32_t r = 0; r < 2u * FF; r++) {
-                                dequant_tq15_gu_row(ge, r, row);
+                                dequant_tq15_gu_row(ge, r, m->tq15_interleaved, row);
                                 if (gu_lut3) quant_row_lut3_sc(row, H, gu_idx_p[e].data() + (size_t)r * gu_row_b, gu_sc_p[e][r]);
                                 else         quant_row_lut2_sc(row, H, gu_idx_p[e].data() + (size_t)r * gu_row_b, gu_sc_p[e][r]);
                             }
                             for (uint32_t r = 0; r < (uint32_t)H; r++) {
-                                dequant_tq15_dn_row(de, r, row);
+                                dequant_tq15_dn_row(de, r, m->tq15_interleaved, row);
                                 if (dn_lut3) quant_row_lut3_sc(row, FF, dn_idx_p[e].data() + (size_t)r * dn_row_b, dn_sc_p[e][r]);
                                 else         quant_row_lut2_sc(row, FF, dn_idx_p[e].data() + (size_t)r * dn_row_b, dn_sc_p[e][r]);
                             }
