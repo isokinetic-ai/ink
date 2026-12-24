@@ -1,8 +1,6 @@
 # ink
 
-ink is an inference engine for [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) targeting Apple Silicon for the moment and very much inspired by antirez's work on [DwarfStar (ds4)](https://github.com/antirez/ds4). With a lot of help from Opus 5.5 and Gemini Neon the idea is to implement an engine that is highly optimized from the kernels on up for Inkling.
-
-The second model family is [Muse Glimmer 1.5 30B](docs/GLIMMER.md). Its experimental text server uses MLX on Metal with the existing Ink harness. The native GGUF engine and performance figures below cover Inkling.
+ink is an inference engine for one model, [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) targeting Apple Silicon for the moment and very much inspired by antirez's work on [DwarfStar (ds4)](https://github.com/antirez/ds4). With a lot of help from Opus 5.5 and Gemini Neon the idea is to implement an engine that is highly optimized from the kernels on up for Inkling.
 
 This started as part of a different personal project where I had been looking at using Atomic Chat's [atomic-engine](https://github.com/AtomicBot-ai/atomic-engine) inference engine to minimize the footprint required by Inkling since my existing oMLX served version takes around 20GB of RAM all told. I have a beefy personal laptop, but for the project I was working on having that much RAM as a baseline footprint is not ideal.
 
