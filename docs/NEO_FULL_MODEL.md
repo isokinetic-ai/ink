@@ -77,8 +77,28 @@ Drafting is now level with plain decoding or slightly faster at `INK_RAM_MB=4096
   runs this saves 5–8% of GPU time at 2–8 rows.
 - Metal 4 encoding didn't help streamed checks. Indirect dispatch, which lets a cache miss cancel the rest of a pass,
   costs 5–8%. Skipping it only pays when misses are rare, and 83 of 85 checks in the coding chat had at least one.
-- The drafter was trained on the pruned model's hidden states. On a story it gets 1.4 tokens accepted per draft, against
-  about 2.0 on the pruned model. Retraining is the next step towards 30 tok/s.
+
+### Retraining the drafter on this model
+
+The k4 v3 drafter learned from the pruned model's hidden states. v4 continues from it on 1,200 replies (674K tokens)
+from the full model, with the v3 prompts and recipe: 1,200 steps, `--qat ane_w4 --train-selector --selector-lr-scale 0.35
+--lr 4.5e-5 --frontier-boost 1.0 --tv-weight 0.25 --ce-weight 0.30 --decay-gamma 0.18 --root2-weight 0.15`. Generating
+the data took 50 minutes on the M5 Max and training took 35.
+
+v4 accepts more drafted tokens but isn't faster on the Neo, so v3 stays the recommended drafter:
+
+| | Plain | v3 | v4 |
+|---|---:|---:|---:|
+| Accepted per draft, 60 held-out replies | – | 3.21 | 3.52 |
+| Accepted per draft check on the Neo, standard / holdout prompts | – | 2.02 / 1.67 | 2.27 / 1.82 |
+| Coding chat, mean of two runs (tok/s) | 19.7 | 21.2 | 20.6 |
+| Standard prompts, 96 tokens (tok/s) | 20.3 | 22.6 | 22.2 |
+| Holdout prompts, 96 tokens (tok/s) | 19.6 | 18.9 | 19.1 |
+
+Greedy output matched plain decoding in every run. The speed differences between v3 and v4 are within run-to-run noise.
+Acceptance isn't what limits drafting here, so more drafter training is unlikely to reach 30 tok/s by itself. One
+untested suspect is draft length: the server's starting cost table (`kNeo4` in `server.c`) was measured on the resident
+pruned model, and wider streamed checks also read more experts from the SSD.
 
 When benchmarking over SSH, hold the Neo awake with `caffeinate -disu`. With only `-i` it kept dropping into dark wake,
 which stalled runs for minutes, and timings from those runs were up to 70% slower.
