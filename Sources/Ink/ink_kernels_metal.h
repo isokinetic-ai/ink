@@ -5130,6 +5130,9 @@ constant ushort2 T3_LUT_U16[512] = {
     {0xb84eu,0x2daeu}, {0x2970u,0xb2b5u}, {0xaa44u,0xbabcu}, {0xbb5fu,0xbb6au}, {0x3d1bu,0x3a2du}, {0x3bc3u,0x3e4du}, {0xbdb5u,0x3b94u}, {0xb9bbu,0xb89au}
 };
 struct t3_unit { half4 d; ushort4 b[24]; };
+// S2: plain 2-bit codes, value = d * (2 * code - 3). Same column scales, rotation and row grouping as T3, 2.125 bpw.
+// Weight j of a row's 128 sits in bits 2 * (j % 8) of half-word j / 8. tools/train_dense_2bit.py trains the weights.
+struct s2_unit { half4 d; ushort4 b[16]; };
 
 struct T3PREP { uint stride[3]; uint cols, slot; };
 // Scale and transform the distinct inputs of a matmul in one dispatch: grid = (cols / 128, tokens, inputs).
@@ -5153,28 +5156,64 @@ T3_PREPARE("t3_prepare_f32", float4)
 // M tokens against NU units per simdgroup. Every segment covers a multiple of eight rows, so none is split.
 // Sums run in the same order for every M: a row does not depend on how many tokens share the pass.
 constant constexpr uint T3_INPUT = 16u * 3072u / 4u;   // half4 per prepared input
-template <uint M, uint NU>
-kernel void t3_mv_t(device const char *Rp [[buffer(0)]], device const half4 *xh [[buffer(1)]],
+struct T3Rows {
+    typedef t3_unit U;
+    static constant constexpr uint LUT = 1024u;
+    threadgroup const uint *lut; uint h0, h1, sh;
+    T3Rows(threadgroup const uint *l, uint lane) : lut(l) {
+        const uint bit = 12u * (31u - lane);
+        h0 = bit >> 4; h1 = h0 == 23u ? 0u : h0 + 1u; sh = bit & 15u;
+    }
+    static void fill(threadgroup uint *lut, uint t) {
+        for (uint i = t; i < 512u; i += 256u) {
+            uint v = as_type<uint>(T3_LUT_U16[i]);
+            lut[i] = v; lut[i + 512u] = v ^ 0x80008000u;
+        }
+    }
+    void get(device const t3_unit &w, thread half4 &w0, thread half4 &w1, thread half4 &w2, thread half4 &w3) const {
+        uint4 c = (uint4(w.b[h0]) | (uint4(w.b[h1]) << 16u)) >> sh, a = (c >> 6u) & 1023u, b = c & 1023u;
+        w0 = half4(as_type<half2>(lut[a.x]), as_type<half2>(lut[b.x]));
+        w1 = half4(as_type<half2>(lut[a.y]), as_type<half2>(lut[b.y]));
+        w2 = half4(as_type<half2>(lut[a.z]), as_type<half2>(lut[b.z]));
+        w3 = half4(as_type<half2>(lut[a.w]), as_type<half2>(lut[b.w]));
+    }
+};
+// Four 2-bit codes in a byte to {-3,-1,1,3}: the bits of the half 1024 + 2 * code, minus 1027.
+inline half4 s2_values(uint c) {
+    return as_type<half4>(((ulong(c) * 0x0000080020008002ULL) & 0x0006000600060006ULL) | 0x6400640064006400ULL) - 1027.h;
+}
+struct S2Rows {
+    typedef s2_unit U;
+    static constant constexpr uint LUT = 1u;
+    uint h, sh;
+    S2Rows(threadgroup const uint *, uint lane) : h(lane >> 1), sh((lane & 1u) * 8u) {}
+    static void fill(threadgroup uint *, uint) {}
+    void get(device const s2_unit &w, thread half4 &w0, thread half4 &w1, thread half4 &w2, thread half4 &w3) const {
+        uint4 c = (uint4(w.b[h]) >> sh) & 255u;
+        w0 = s2_values(c.x); w1 = s2_values(c.y); w2 = s2_values(c.z); w3 = s2_values(c.w);
+    }
+};
+template <typename ROWS, uint M, uint NU>
+kernel void rot_mv_t(device const char *Rp [[buffer(0)]], device const half4 *xh [[buffer(1)]],
                     device float *y [[buffer(4)]], device float *state [[buffer(5)]],
                     device const float *resid [[buffer(6)]], device float *yout [[buffer(7)]],
                     constant MVSB &p [[buffer(8)]], device float *hist [[buffer(9)]],
                     device const char *Wall [[buffer(10)]],
                     uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint lut[1024];
-    for (uint i = sg * 32u + lane; i < 512u; i += 256u) {
-        uint v = as_type<uint>(T3_LUT_U16[i]);
-        lut[i] = v; lut[i + 512u] = v ^ 0x80008000u;
+    threadgroup uint lut[ROWS::LUT];
+    if (ROWS::LUT > 1u) {
+        ROWS::fill(lut, sg * 32u + lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint r0 = (tg * 8u + sg) * (NU * 4u);
     if (r0 >= p.total_rows) return;
     uint k = 0;
     while (k + 1 < p.nseg && r0 >= p.seg[k + 1].row0) k++;
     SEG s = p.seg[k];
     uint local0 = r0 - s.row0, nb = p.cols >> 7, xts = p.cols >> 2;
-    const uint bit = 12u * (31u - lane), h0 = bit >> 4, h1 = h0 == 23u ? 0u : h0 + 1u, sh = bit & 15u;
-    device const t3_unit *u = (device const t3_unit *)(Rp + s.w_off) + (local0 >> 2) * nb;
+    const ROWS rows(lut, lane);
+    device const typename ROWS::U *u = (device const typename ROWS::U *)(Rp + s.w_off) + (local0 >> 2) * nb;
     device const half4 *xs = xh + s.in * T3_INPUT + lane;
     float4 acc[NU * M];
     #pragma unroll
@@ -5185,13 +5224,10 @@ kernel void t3_mv_t(device const char *Rp [[buffer(0)]], device const half4 *xh 
         for (uint t = 0; t < M; t++) xv[t] = xs[t * xts + sb * 32u];
         #pragma unroll
         for (uint n = 0; n < NU; n++) {
-            device const t3_unit &w = u[n * nb + sb];
-            uint4 c = (uint4(w.b[h0]) | (uint4(w.b[h1]) << 16u)) >> sh, a = (c >> 6u) & 1023u, b = c & 1023u;
+            device const typename ROWS::U &w = u[n * nb + sb];
             float4 d = float4(w.d);
-            half4 w0 = half4(as_type<half2>(lut[a.x]), as_type<half2>(lut[b.x]));
-            half4 w1 = half4(as_type<half2>(lut[a.y]), as_type<half2>(lut[b.y]));
-            half4 w2 = half4(as_type<half2>(lut[a.z]), as_type<half2>(lut[b.z]));
-            half4 w3 = half4(as_type<half2>(lut[a.w]), as_type<half2>(lut[b.w]));
+            half4 w0, w1, w2, w3;
+            rows.get(w, w0, w1, w2, w3);
             #pragma unroll
             for (uint t = 0; t < M; t++)
                 acc[n * M + t] += d * float4(half4(dot(w0, xv[t]), dot(w1, xv[t]), dot(w2, xv[t]), dot(w3, xv[t])));
@@ -5229,18 +5265,26 @@ kernel void t3_mv_t(device const char *Rp [[buffer(0)]], device const half4 *xh 
         if (!p.is_tree) { state[row] = s0; state[H + row] = s1; state[2 * H + row] = s2; }
     }
 }
-#define T3_MV(M, NU) \
-    template [[host_name("t3_mv_" #M)]] kernel void t3_mv_t<M, NU>(device const char *, device const half4 *, device float *, \
+#define ROT_MV(NAME, ROWS, M, NU) \
+    template [[host_name(NAME #M)]] kernel void rot_mv_t<ROWS, M, NU>(device const char *, device const half4 *, device float *, \
         device float *, device const float *, device float *, constant MVSB &, device float *, device const char *, uint, uint, uint);
-T3_MV(1, 2)
-T3_MV(2, 2)
-T3_MV(3, 1)
-T3_MV(4, 1)
-T3_MV(5, 1)
-T3_MV(6, 1)
-T3_MV(7, 1)
-T3_MV(8, 1)
-#undef T3_MV
+ROT_MV("t3_mv_", T3Rows, 1, 2)
+ROT_MV("t3_mv_", T3Rows, 2, 2)
+ROT_MV("t3_mv_", T3Rows, 3, 1)
+ROT_MV("t3_mv_", T3Rows, 4, 1)
+ROT_MV("t3_mv_", T3Rows, 5, 1)
+ROT_MV("t3_mv_", T3Rows, 6, 1)
+ROT_MV("t3_mv_", T3Rows, 7, 1)
+ROT_MV("t3_mv_", T3Rows, 8, 1)
+ROT_MV("s2_mv_", S2Rows, 1, 2)
+ROT_MV("s2_mv_", S2Rows, 2, 2)
+ROT_MV("s2_mv_", S2Rows, 3, 1)
+ROT_MV("s2_mv_", S2Rows, 4, 1)
+ROT_MV("s2_mv_", S2Rows, 5, 1)
+ROT_MV("s2_mv_", S2Rows, 6, 1)
+ROT_MV("s2_mv_", S2Rows, 7, 1)
+ROT_MV("s2_mv_", S2Rows, 8, 1)
+#undef ROT_MV
 
 // Pre-compute FWHT-128 into half4 buffer once per visit so batched TQ1_5 MoE needs 0 KB activation TG scratch.
 kernel void fwht128_to_half(device const float *src [[buffer(0)]], device half4 *dst [[buffer(1)]],
@@ -6555,6 +6599,7 @@ PF_DENSE_RP_INST(pf_dense_rp_q3, 3u)
 // Prefill on inputs already scaled and transformed by t3_prepare_f32. Each thread needs 16 weights: 52 bits from a
 // circular row of 24 half-words, starting on a half-word.
 struct WT3 {
+    typedef t3_unit U;
     device const t3_unit *u; uint local0, nb, nvalid; threadgroup const uint *lut;
     struct Raw { half d; uint lo, hi; };
     void fetch(thread Raw &r, uint tid, uint k0) const {
@@ -6577,6 +6622,46 @@ struct WT3 {
         }
     }
 };
+struct WS2 {
+    typedef s2_unit U;
+    device const s2_unit *u; uint local0, nb, nvalid; threadgroup const uint *lut;
+    struct Raw { half d; uint q; };
+    void fetch(thread Raw &r, uint tid, uint k0) const {
+        uint i = tid >> 1;
+        r.d = 0.h; r.q = 0;
+        if (i >= nvalid) return;
+        uint row = local0 + i, rr = row & 3u, h = 2u * (((k0 & 127u) >> 4) + (tid & 1u));
+        device const s2_unit &w = u[(row >> 2) * nb + (k0 >> 7)];
+        r.d = w.d[rr];
+        r.q = uint(w.b[h][rr]) | (uint(w.b[h + 1u][rr]) << 16u);
+    }
+    void deq(thread float *v, thread const Raw &r, uint, uint) const {
+        #pragma unroll
+        for (uint j = 0; j < 4; j++) {
+            float4 f = float4(s2_values((r.q >> (8u * j)) & 255u)) * float(r.d);
+            v[4 * j] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
+        }
+    }
+};
+template <uint MODE, typename WL>
+inline void pf_dense_rot(device const char *Rp, device const float *x0, device const float *x1, device const float *x2, device float *y,
+                         constant PSEG &p, threadgroup float *sm, threadgroup const uint *lut, uint2 tgp, uint tid, uint sg) {
+    uint row_tg = tgp.x * PR, tok0 = tgp.y * PT;
+    uint k = 0;
+    while (k + 1 < p.nseg && row_tg >= p.seg[k + 1].row0) k++;
+    SEG s = p.seg[k];
+    uint local0 = row_tg - s.row0;
+    uint nvalid = local0 < s.rows ? min(PR, s.rows - local0) : 0;
+    if (nvalid == 0) return;
+    WL wl{(device const typename WL::U *)(Rp + s.w_off), local0, p.cols >> 7, nvalid, lut};
+    XDense xl{s.in == 0 ? x0 : s.in == 1 ? x1 : x2, p.xts[s.in], p.ntok, tok0};
+    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg);
+    for (uint i = tid; i < PT * PR; i += 128) {
+        uint t = i / PR, r = i % PR;
+        if (tok0 + t >= p.ntok || r >= nvalid) continue;
+        y[(tok0 + t) * p.yts + s.out_off + local0 + r] = sm[t * 64 + r];
+    }
+}
 template <uint MODE>
 kernel void pf_dense_t3(device const char *Rp [[buffer(0)]], device const float *x0 [[buffer(1)]],
                         device const float *x1 [[buffer(2)]], device const float *x2 [[buffer(3)]],
@@ -6587,23 +6672,19 @@ kernel void pf_dense_t3(device const char *Rp [[buffer(0)]], device const float 
     threadgroup uint lut[512];
     for (uint i = tid; i < 512u; i += 128u) lut[i] = as_type<uint>(T3_LUT_U16[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint row_tg = tgp.x * PR, tok0 = tgp.y * PT;
-    uint k = 0;
-    while (k + 1 < p.nseg && row_tg >= p.seg[k + 1].row0) k++;
-    SEG s = p.seg[k];
-    uint local0 = row_tg - s.row0;
-    uint nvalid = local0 < s.rows ? min(PR, s.rows - local0) : 0;
-    if (nvalid == 0) return;
-    WT3 wl{(device const t3_unit *)(Rp + s.w_off), local0, p.cols >> 7, nvalid, lut};
-    XDense xl{s.in == 0 ? x0 : s.in == 1 ? x1 : x2, p.xts[s.in], p.ntok, tok0};
-    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg);
-    for (uint i = tid; i < PT * PR; i += 128) {
-        uint t = i / PR, r = i % PR;
-        if (tok0 + t >= p.ntok || r >= nvalid) continue;
-        y[(tok0 + t) * p.yts + s.out_off + local0 + r] = sm[t * 64 + r];
-    }
+    pf_dense_rot<MODE, WT3>(Rp, x0, x1, x2, y, p, sm, lut, tgp, tid, sg);
 }
 PF_INST(pf_dense_t3, device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint, uint)
+template <uint MODE>
+kernel void pf_dense_s2(device const char *Rp [[buffer(0)]], device const float *x0 [[buffer(1)]],
+                        device const float *x1 [[buffer(2)]], device const float *x2 [[buffer(3)]],
+                        device float *y [[buffer(4)]], constant PSEG &p [[buffer(5)]],
+                        uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sm[tgf_for(MODE)];
+    pf_dense_rot<MODE, WS2>(Rp, x0, x1, x2, y, p, sm, nullptr, tgp, tid, sg);
+}
+PF_INST(pf_dense_s2, device const char *, device const float *, device const float *, device const float *, device float *, constant PSEG &, uint2, uint, uint)
 
 struct WQ4KGluRp {
     device const q4k_sb4 *We; uint j0;

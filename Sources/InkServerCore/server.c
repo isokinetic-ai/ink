@@ -2962,7 +2962,7 @@ void ink_server_stop(ink_server *srv) {
 static int usage(void) {
     fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
                     "                  [--dspark|--dflash DRAFTER.gguf] [--suffix] [--seed-dir DIR] [--suffix-file FILE] [--spec K]\n"
-                    "                  [--dense q8|q6|q4|q3|t3|off] [--auto-pack] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
+                    "                  [--dense q8|q6|q4|q3|t3|s2|off] [--auto-pack] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
     return 2;
@@ -3000,6 +3000,7 @@ int ink_server_cli_main(int argc, char **argv) {
             else if (!strcmp(v, "q4") || !strcmp(v, "4")) cfg.dense_bits = 4;
             else if (!strcmp(v, "q3") || !strcmp(v, "3")) cfg.dense_bits = 3;
             else if (!strcmp(v, "t3")) cfg.dense_bits = INK_DENSE_T3;
+            else if (!strcmp(v, "s2")) cfg.dense_bits = INK_DENSE_S2;
             else if (!strcmp(v, "off") || !strcmp(v, "none") || !strcmp(v, "raw")) cfg.dense_bits = -1;
             else return usage();
         }
