@@ -25,6 +25,24 @@ layout (`INKX0004`), which older builds refuse to open.
 faster on the Neo. It takes 61 s there and reads `tools/luts/dense_act_rms.f16`, so run it from the repository root. The
 `q3` and `t3` sidecars write different text at temperature 0.
 
+**The Neo runs `--dense s2` since December 25, 2026**: plain 2-bit dense weights
+[trained with the compressed experts](#trained-with-the-compressed-experts).
+
+```sh
+ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense s2 --dense-weights training_data/dense_2bit/tq15.s2w
+```
+
+The weights file (173 MB) isn't in git; on the Neo it is `models/Inkling-2-Mini-Full-TQ15-k4.tq15.s2w`. Only the `.inkx` changes.
+The previous one is next to it as `.inkx.t3-backup`; stop the server and rename it to `.inkx` to go back. Installed model against
+`t3`, `INK_RAM_MB=3584`, two server runs each, 150–200 reply tokens:
+
+| Decode, tok/s | `t3` | `s2` |
+|---|---:|---:|
+| Two short coding prompts | 22.0–22.8 | 25.1–26.1 |
+| After a 925-token prompt | 17.5–17.6 | 19.9–20.8 |
+
+Known cost: on coding tasks `s2` hit the turn limit in 10 of 176 runs, against 1 for `t3`.
+
 ## Results
 
 | | Pruned, top-4 | Full, top-4, 4 GiB | Full, top-4, 2 GiB |
