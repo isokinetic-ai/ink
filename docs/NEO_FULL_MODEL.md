@@ -41,7 +41,7 @@ faster on the Neo. It takes 61 s there and reads `tools/luts/dense_act_rms.f16`,
 
 ## Prefill
 
-Streamed `TQ1_5` models use the ANE for prompts of 1,024 tokens or more, and take up to 2,048 tokens per pass
+Streamed `TQ1_5` models use the ANE for prompts of [320 tokens or more](#shorter-prompts-on-the-ane), and take up to 2,048 tokens per pass
 ([wider passes](#wider-passes)). Each pass sweeps all experts through the cache once. Two layers of reads are queued ahead
 (`INK_PF_AHEAD1=1` goes back to one). The table and notes here are from the earlier 1,024-token passes.
 
@@ -52,7 +52,7 @@ Streamed `TQ1_5` models use the ANE for prompts of 1,024 tokens or more, and tak
 | 1,536 | 99 | 150 |
 | 2,048 | 101 | 182 |
 
-- Below 1,024 tokens the ANE path was slower (55 against 70 tok/s at 256), so short prompts stay on the GPU.
+- With 512-token graphs the ANE path was slower at 256 tokens (55 against 70 tok/s).
 - A cached layer visit takes about 87 ms at 1,024 tokens, which caps this design near 245 tok/s with no SSD reads.
 - ANE and GPU prefill predict the actual next token equally often (49.8% and 49.3%). They agree with each other on 81%
   of top choices, the same as the M5 and Neo GPUs do.
@@ -138,10 +138,53 @@ running server pays once), seconds:
 
 - **Use `INK_RAM_MB=3584` when prompts are long.** Short coding chats decode about 7% slower than at 4,096 (25.0–26.0 against
   26.6–27.6 tok/s), which one long prompt more than repays. 3,072 is no faster at prefill and drops chat to 22 tok/s.
-- Right after a long prompt, decode runs at 12–18 tok/s, not 25. Prefill has replaced the experts decode uses most, so it misses
-  about 7 per token against 4 in a chat. Pass width makes no difference to this.
-- The server frees prefill memory after each step, and a step under 1,024 tokens stays on the GPU. It therefore takes 1,024 tokens
-  first when 2,049–3,071 remain.
+- Right after a long prompt, decode ran at 12–18 tok/s, not 25. Pass width makes no difference to this. See
+  [below](#which-experts-a-prompt-leaves-behind) for the causes.
+- The server frees prefill memory after each step, and takes 1,024 tokens first when 2,049–3,071 remain, so the leftover shares a
+  pass.
+
+### Shorter prompts on the ANE
+
+Prompts under 1,024 tokens used to stay on the GPU, so 925 tokens took as long as 1,936. They now run padded in the 1,024-token
+graph, as leftovers already did. Prefill with loaded graphs, `INK_RAM_MB=3584`, seconds:
+
+| Prompt tokens | GPU | ANE, padded |
+|---|---:|---:|
+| 128 | 2.0–2.2 | 2.2–2.3 |
+| 256 | 3.0–3.2 | 2.8–2.9 |
+| 400 | 4.5–4.6 | 3.2–3.5 |
+| 512 | 5.5–5.7 | 3.3–3.7 |
+| 700 | 8.3 | 3.8 |
+| 925 | 9.2–9.9 | 4.0–4.7 |
+
+- The ANE takes over at 320 tokens. `INK_PF_ANE_FROM=1024` restores the old limit.
+- A server's first ANE prompt also loads the graphs, once, which takes 1–5 s. A 925-token request with a 200-token reply went from
+  18–21 s to 16–17 s on a fresh server each time, apart from one 24 s run that was the first to load them.
+- Caches are bit-identical to 512-token ANE passes at 400, 600, 925 and 1,601 tokens. A failed ANE request at 700 tokens recovers to
+  the clean GPU cache.
+
+### Which experts a prompt leaves behind
+
+Prefill sweeps whole layers through the cache. Layers that weren't needed again used to be evicted oldest first, so a reply started
+with every expert of the last layers and few of the ones it needed. Now the least useful experts go first. Usefulness is how often
+the recent prompt routed to an expert, plus how often earlier replies did. This adds no SSD reads. `INK_KEEP_HOT=0` turns it off.
+
+Five real prompts of 925–5,055 tokens through the server on an M5 at 3,584 MB, first 64 reply tokens:
+
+| | Misses per token | Stalls per token |
+|---|---:|---:|
+| Oldest first | 5.3 | 5.1 |
+| Least useful first | 3.5 | 4.0 |
+
+- **The gain on the Neo is small.** Over 200 reply tokens misses fell by 15–20% on three of four prompts (and not on the 925-token
+  one), but reply speed changed by less than the noise between runs. Prefill time didn't change.
+- **Misses weren't the main cause of slow replies.** GPU time per token is 28 ms with a short prompt on a cool Neo, 32 ms once it is
+  warm, and 36–40 ms after 900 tokens or more. That is heat and attention over a longer context.
+- Reading the missing useful experts back after the prompt was tried and removed. It cost up to 2 s of prefill and missed as often.
+
+**The saved profile was wrong.** `ink-tool bench` feeds random tokens and saved their expert use to the `.inkp` file, and a server
+stopped by a signal saved nothing. So the Neo warmed its cache from 193 tokens of noise. Benchmarks no longer write the file,
+servers save about every 1,000 reply tokens, short runs no longer dilute it, and old files are ignored.
 
 ### Would compiled experts be faster?
 

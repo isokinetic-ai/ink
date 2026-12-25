@@ -107,6 +107,7 @@ int main(int argc, char **argv) {
 
     if (repeat < 1 || (repeat > 1 && (strcmp(cmd, "bench") || fill < 1 || load_cache))) return usage();
     if (!strcmp(cmd, "bench") && in_path && fill < 1) return usage();
+    if (!strcmp(cmd, "bench")) setenv("INK_PROFILE_READONLY", "1", 1);   // random tokens say nothing about real replies
     char err[512] = {0};
     double t0 = now();
     if (!strcmp(cmd, "pack")) {

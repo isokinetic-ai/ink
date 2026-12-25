@@ -7066,6 +7066,9 @@ kernel void pf_plan(device const uint *counts [[buffer(0)]], device uint2 *tiles
     args[0] = n; args[1] = 36; args[2] = 1;
     args[3] = n; args[4] = 36; args[5] = 1;
 }
+// Add one group's routed tokens per expert to the running totals that decide which experts a reply keeps.
+kernel void pf_heat(device const uint *counts [[buffer(0)]], device uint *heat [[buffer(1)]],
+                    uint e [[thread_position_in_grid]]) { heat[e] += counts[e]; }
 kernel void pf_moe_sum(device const float *z [[buffer(0)]], device const float *wts [[buffer(1)]],
                        device float *m [[buffer(2)]], constant uint &L [[buffer(3)]],
                        uint2 gid [[thread_position_in_grid]]) {

@@ -14,7 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--tool", type=Path, default=Path(".build/release/ink-tool"))
-    parser.add_argument("--lengths", nargs="+", type=int, default=[1024, 1601, 2048, 3500])
+    parser.add_argument("--lengths", nargs="+", type=int, default=[600, 1024, 1601, 2048, 3500])
     parser.add_argument("--ram-mb", type=int, help="Stream experts under this INK_RAM_MB budget")
     args = parser.parse_args()
     env = {k: v for k, v in os.environ.items() if not k.startswith("INK_")}
@@ -27,8 +27,8 @@ def main():
         reference = Path(tmp) / "reference.kv"
         actual = Path(tmp) / "default.kv"
         for n in args.lengths:
-            if n < 1024:
-                parser.error("each length must exercise at least one paired pass")
+            if n < 320:
+                parser.error("each length must be long enough for the 1,024-token graph by default")
             cmd = [args.tool, "bench", args.model, "--fill", str(n), "--n", "1"]
             if n == 1024:
                 cmd.extend(["--in", "README.md"])
@@ -45,7 +45,8 @@ def main():
                         raise SystemExit(f"missing {graph} ANE graph for {width} tokens")
                 if path == actual:
                     batches = re.findall(r"batches 64/128/256: (\d+)/(\d+)/(\d+)", result.stderr)
-                    if not any(all(int(count) for count in batch) for batch in batches):
+                    # Short prompts rarely route 256 tokens to one expert.
+                    if n >= 600 and not any(all(int(count) for count in batch) for batch in batches):
                         raise SystemExit("adaptive prefill did not exercise all three ANE widths")
             if not filecmp.cmp(reference, actual, shallow=False):
                 raise SystemExit(f"cache mismatch at {n} tokens")

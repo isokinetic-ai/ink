@@ -496,6 +496,14 @@ struct ArcPool {
     }
 };
 
+// Save which experts replies used, so the next start can load them first. INKP0001 files may hold counts from random
+// benchmark tokens, so they are ignored.
+struct ExpertProfileFile { char magic[8]; uint64_t hash; uint64_t counts[N_LAYERS][128]; };
+static const char EXPERT_PROFILE_MAGIC[] = "INKP0002";
+constexpr uint64_t PROFILE_MIN_USES = 20000;         // about 100 tokens
+constexpr uint64_t PROFILE_SAVE_EVERY = 200000;      // about 1,000 tokens
+constexpr double PROFILE_MAX_USES = 4e6;             // older replies fade once there are about 20,000 tokens
+
 struct ink_model {
     gguf_file f;
     uint64_t model_hash = 0;
@@ -580,13 +588,19 @@ struct ink_model {
     int32_t slot_of[N_LAYERS][128];
     uint16_t exp_freq[N_LAYERS][128];
     uint64_t exp_total[N_LAYERS][128] = {{0}};
-    uint64_t profile_decode_ops = 0;
+    uint64_t profile_decode_ops = 0, profile_saved_ops = 0;
     std::string profile_path;
     std::vector<CacheSlot> cache;
     uint64_t lru_clock = 0, pin_gen = 0, freq_ops = 0;
     uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0, stat_early = 0, stat_early_used = 0;
     ExpertPredictor *predictor = nullptr;
     EarlyReader *early = nullptr;
+    // Which experts the next reply will probably use, from what prompts routed to and what earlier replies used.
+    bool keep_hot = false;
+    id<MTLBuffer> heat_buf = nil;       // [N_LAYERS][128] uint32 tokens routed by the current prefill pass
+    std::vector<float> heat;            // the same over earlier passes, halving every 2,048 tokens
+    std::vector<double> reply_prior;    // decode counts loaded from the profile
+    std::vector<float> reply_value;     // [N_LAYERS * 128] estimate, refreshed by update_reply_value
 };
 
 struct AneWSeg { uint64_t w_off; uint32_t row0; uint32_t rows; };
@@ -1738,14 +1752,14 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         else if (*pe && strcmp(pe, "0") && strcmp(pe, "off") && strcmp(pe, "none")) m->profile_path = pe;
     }
     if (!m->profile_path.empty() && m->ssd_pool && m->cache_slots > 0 && !getenv("INK_NO_PREWARM")) {
-        struct ProfileFile { char magic[8]; uint64_t hash; uint64_t counts[N_LAYERS][128]; };
         if (FILE *pf = fopen(m->profile_path.c_str(), "rb")) {
-            ProfileFile pdata{};
+            ExpertProfileFile pdata{};
             bool ok = fread(&pdata, sizeof pdata, 1, pf) == 1 &&
-                      memcmp(pdata.magic, "INKP0001", 8) == 0 &&
+                      memcmp(pdata.magic, EXPERT_PROFILE_MAGIC, 8) == 0 &&
                       pdata.hash == m->model_hash;
             fclose(pf);
             if (ok) {
+                m->reply_prior.assign(&pdata.counts[0][0], &pdata.counts[0][0] + N_LAYERS * 128);
                 int32_t *gso = m->gpu_slot_of ? (int32_t *)m->gpu_slot_of.contents : nullptr;
                 const bool use_arc = (m->cache_policy == 2);
                 const int npools = m->dual_cache ? 2 : 1;
@@ -1818,6 +1832,16 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                 }
             }
         }
+    }
+    const char *keep = getenv("INK_KEEP_HOT");
+    m->keep_hot = m->cache_policy == 2 && m->ssd_pool && m->has_sidecar && !(keep && !strcmp(keep, "0"));
+    if (m->keep_hot) {
+        const size_t n = N_LAYERS * 128;
+        m->heat_buf = [m->dev newBufferWithLength:n * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        memset(m->heat_buf.contents, 0, n * sizeof(uint32_t));
+        m->heat.assign(n, 0.f);
+        m->reply_value.assign(n, 0.f);
+        m->reply_prior.resize(n, 0.0);
     }
     const char *early = getenv("INK_EARLY_READS");
     if (m->ssd_pool && m->has_sidecar && m->cache_slots > 0 && !(early && !strcmp(early, "0"))) {
@@ -1942,8 +1966,10 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
                 ap.insert_slot(ls, key, to_t2, is_scan);
             } else if (is_scan) {
                 // Belady optimal prefill eviction, tie-breaking to evict T1 scan slots before T2 hot decode slots.
+                // With keep_hot, layers that tie give up the experts a reply needs least.
                 int best_dist = -2000000000;
                 uint32_t best_t = 3u;
+                float best_v = INFINITY;
                 uint64_t best_lru = UINT64_MAX;
                 for (uint32_t cs = pbase; cs < pend; cs++) {
                     if (is_pinned_cs(cs)) continue;
@@ -1953,8 +1979,11 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
                     int d = busy ? -2000000 + belady_dist[c.layer] : belady_dist[c.layer];
                     uint32_t ls = cs - pbase;
                     uint32_t tier = (ap.s_list[ls] == 1 && ap.s_scan[ls]) ? 0u : (ap.s_list[ls] == 1 ? 1u : 2u);
-                    if (d > best_dist || (d == best_dist && (tier < best_t || (tier == best_t && c.lru < best_lru)))) {
-                        best_dist = d; best_t = tier; best_lru = c.lru; victim = cs;
+                    if (m->keep_hot) tier = 0u;
+                    const float v = m->keep_hot && c.layer >= 0 ? m->reply_value[(size_t)c.layer * 128u + (size_t)c.exp] : 0.f;
+                    if (d > best_dist || (d == best_dist && (tier < best_t || (tier == best_t &&
+                        (v < best_v || (v == best_v && c.lru < best_lru)))))) {
+                        best_dist = d; best_t = tier; best_v = v; best_lru = c.lru; victim = cs;
                     }
                 }
                 uint32_t ls = victim - pbase;
@@ -2069,6 +2098,42 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
     [iocb commit];
     if (out_iocb) *out_iocb = iocb;
     return sig;
+}
+
+// Estimate each expert's share of the next reply's routing from recent prompt tokens, plus what replies used so far (this
+// process and the saved profile). Replies count as much as the prompt once there are a few thousand tokens of them.
+// The current pass may still be adding to heat_buf, which is fine for an estimate.
+static void update_reply_value(ink_model *m) {
+    const size_t n = N_LAYERS * 128;
+    const uint32_t *now = (const uint32_t *)m->heat_buf.contents;
+    const uint64_t *decoded = &m->exp_total[0][0];
+    double prompt = 0, replies = 0;
+    for (size_t k = 0; k < n; k++) { prompt += m->heat[k] + now[k]; replies += m->reply_prior[k] + (double)decoded[k]; }
+    const double wp = 1.0 / std::max(prompt, 1.0), wr = 1.0 / (replies + 200000.0);   // about 200 uses per token
+    for (size_t k = 0; k < n; k++)
+        m->reply_value[k] = (float)((m->heat[k] + now[k]) * wp + (m->reply_prior[k] + (double)decoded[k]) * wr);
+}
+
+// Start a reply with the cache ordered by value: the least valuable tenth on probation (T1), the rest protected (T2).
+static void order_cache_for_reply(ink_model *m) {
+    for (int pool = 0; pool < (m->dual_cache ? 2 : 1); pool++) {
+        ArcPool &ap = m->arc[pool];
+        const uint32_t base = m->pool_base[pool];
+        std::vector<std::pair<float, uint32_t>> order;
+        for (uint32_t s = 0; s < m->pool_slots[pool]; s++) {
+            const auto &c = m->cache[base + s];
+            if (c.layer >= 0 && ap.s_list[s]) order.push_back({m->reply_value[(size_t)c.layer * 128u + (size_t)c.exp], s});
+        }
+        std::sort(order.begin(), order.end());
+        const size_t probation = order.size() / 10;
+        for (size_t i = 0; i < order.size(); i++) {
+            const uint32_t s = order[i].second;
+            const uint16_t key = ap.s_key[s];
+            ap.remove_slot(s, /*record_ghost=*/false);
+            ap.insert_slot(s, key, /*to_t2=*/i >= probation, /*is_scan=*/false);
+        }
+        ap.target_t1 = (uint32_t)probation;
+    }
 }
 
 static uint64_t compute_model_hash(const gguf_file *f) {
@@ -2375,34 +2440,32 @@ ink_model *ink_model_open(const char *path, char *err, size_t errlen) {
     return ink_model_open_ex(path, nullptr, err, errlen);
 }
 
+static void save_expert_profile(ink_model *m) {
+    if (!m->streaming || m->profile_path.empty() || m->profile_decode_ops < PROFILE_MIN_USES ||
+        m->profile_decode_ops == m->profile_saved_ops || getenv("INK_PROFILE_READONLY")) return;
+    ExpertProfileFile out{};
+    memcpy(out.magic, EXPERT_PROFILE_MAGIC, 8);
+    out.hash = m->model_hash;
+    double prior = 0;
+    for (double v : m->reply_prior) prior += v;
+    const double room = std::max(0.0, PROFILE_MAX_USES - (double)m->profile_decode_ops);
+    const double keep = prior > room ? room / prior : 1.0;
+    for (size_t k = 0; k < N_LAYERS * 128; k++)
+        (&out.counts[0][0])[k] = (&m->exp_total[0][0])[k] + (m->reply_prior.empty() ? 0u : (uint64_t)(m->reply_prior[k] * keep));
+    const std::string tmp = m->profile_path + "." + std::to_string(getpid()) + ".tmp";
+    FILE *wf = fopen(tmp.c_str(), "wb");
+    if (!wf) return;
+    const bool wrote = fwrite(&out, sizeof out, 1, wf) == 1;
+    if (fclose(wf) == 0 && wrote && rename(tmp.c_str(), m->profile_path.c_str()) == 0) m->profile_saved_ops = m->profile_decode_ops;
+    else unlink(tmp.c_str());
+}
+
 void ink_model_close(ink_model *m) {
     if (!m) return;
     // Both background jobs read mappings owned by this model.
     if (m->read_ahead) dispatch_group_wait(m->read_ahead, DISPATCH_TIME_FOREVER);
     if (m->shortlist_build) dispatch_group_wait(m->shortlist_build, DISPATCH_TIME_FOREVER);
-    if (m->streaming && !m->profile_path.empty() && m->profile_decode_ops >= 4096 && !getenv("INK_PROFILE_READONLY")) {
-        struct ProfileFile { char magic[8]; uint64_t hash; uint64_t counts[N_LAYERS][128]; };
-        ProfileFile pdata{};
-        memcpy(pdata.magic, "INKP0001", 8);
-        pdata.hash = m->model_hash;
-        if (FILE *rf = fopen(m->profile_path.c_str(), "rb")) {
-            ProfileFile prev{};
-            if (fread(&prev, sizeof prev, 1, rf) == 1 &&
-                memcmp(prev.magic, "INKP0001", 8) == 0 && prev.hash == m->model_hash) {
-                for (int i = 0; i < N_LAYERS; i++)
-                    for (int e = 0; e < 128; e++) pdata.counts[i][e] = prev.counts[i][e] >> 1;
-            }
-            fclose(rf);
-        }
-        for (int i = 0; i < N_LAYERS; i++)
-            for (int e = 0; e < 128; e++) pdata.counts[i][e] += m->exp_total[i][e];
-        std::string tmp = m->profile_path + "." + std::to_string(getpid()) + ".tmp";
-        if (FILE *wf = fopen(tmp.c_str(), "wb")) {
-            bool ok = fwrite(&pdata, sizeof pdata, 1, wf) == 1 && fclose(wf) == 0;
-            if (ok) rename(tmp.c_str(), m->profile_path.c_str());
-            else unlink(tmp.c_str());
-        }
-    }
+    save_expert_profile(m);
     if (@available(macOS 26.0, *)) {
         if (m->m_res4) {
             id<MTLResidencySet> rs = m->m_res4;
@@ -3597,6 +3660,11 @@ int ink_model_top_k(const ink_model *m) { return m ? (int)m->top_k : TOP_K; }
 
 // A streamed pass reads every expert once however many tokens it has, but scratch for all of them doesn't fit in the
 // Neo's memory. Wide passes therefore take their tokens through each layer in groups, while its experts are loaded.
+// Shortest streamed prompt that runs on the ANE, padded to the 1,024-token graph. The GPU is as fast near 250 tokens.
+static int streamed_ane_min() {
+    static const int v = getenv("INK_PF_ANE_FROM") ? std::max(64, std::min(atoi(getenv("INK_PF_ANE_FROM")), (int)ANE_WIDE)) : 320;
+    return v;
+}
 static uint32_t prefill_group(const ink_model *m, uint32_t tokens) {
     return tokens > ANE_WIDE && m->streaming && neo_tq15_model(m) ? ANE_WIDE : tokens;
 }
@@ -7154,7 +7222,9 @@ static bool ensure_ane_dense_ffn(ink_session *s, uint32_t L) {
 
 static bool ensure_ane_static_dense(ink_session *s, uint32_t L) {
     if (tight_ane_ram(s->m)) release_ane_dec(s);
-    const uint32_t bucket = L <= 512u ? 512u : ANE_WIDE;
+    // A loaded wide graph also takes short prompts, padded. That beats compiling and loading a second one.
+    const bool wide_loaded = s->ane_sdense && s->ane_sdense->N == ANE_WIDE && s->m->streaming;
+    const uint32_t bucket = L <= 512u && !wide_loaded ? 512u : ANE_WIDE;
     if (!s->ane_sdense) s->ane_sdense = new AneStaticDenseCtx();
     if (!s->ane_sdense->init(s->m, bucket)) {
         delete s->ane_sdense;
@@ -9161,7 +9231,8 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
         static const bool no_hit_overlap = getenv("INK_NO_HIT_OVERLAP") != nullptr;
         const TailSkipCfg &ts = get_tail_skip_cfg();
         static double st_enc = 0, st_wait = 0, st_ens = 0, st_lm = 0, st_gpu = 0;
-        static uint64_t st_toks = 0, st_restarts = 0;
+        static uint64_t st_toks = 0, st_restarts = 0, st_misses = 0, st_early = 0;
+        const uint64_t miss0 = m->stat_misses, early0 = m->stat_early;
         size_t start_vi = 0;
         bool resume_moe = false;
         uint64_t pending_io_wait = 0;
@@ -9853,14 +9924,16 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
         if (timing) {
             st_lm += SsdPool::mono_s() - t_lm0;
             st_gpu += gpu_total;
+            st_misses += m->stat_misses - miss0; st_early += m->stat_early - early0;
             st_toks++;
             if (st_toks % 64 == 0) {
                 double io_s = m->ssd_pool ? m->ssd_pool->total_io_s : 0.0;
                 uint64_t io_b = m->ssd_pool ? m->ssd_pool->total_batches : 0;
-                fprintf(stderr, "[timing %llu tok] restarts=%.1f/tok enc=%.2fms wait=%.2fms gpu=%.2fms ssd_io=%.2fms (%llu batches) ens=%.2fms lm_cpu=%.2fms\n",
+                fprintf(stderr, "[timing %llu tok] restarts=%.1f/tok enc=%.2fms wait=%.2fms gpu=%.2fms ssd_io=%.2fms (%llu batches) ens=%.2fms lm_cpu=%.2fms misses=%.1f/tok early=%.1f/tok\n",
                         (unsigned long long)st_toks, (double)st_restarts / st_toks,
                         st_enc * 1e3 / st_toks, st_wait * 1e3 / st_toks, st_gpu * 1e3 / st_toks,
-                        io_s * 1e3 / st_toks, (unsigned long long)io_b, st_ens * 1e3 / st_toks, st_lm * 1e3 / st_toks);
+                        io_s * 1e3 / st_toks, (unsigned long long)io_b, st_ens * 1e3 / st_toks, st_lm * 1e3 / st_toks,
+                        (double)st_misses / st_toks, (double)st_early / st_toks);
             }
         }
         s->gpu_seconds = gpu_total;
@@ -12504,7 +12577,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         // Short streamed prompts are SSD-bound and finish sooner on the GPU alone. Once a full pass has
         // loaded the graphs (freed again after each streamed prompt), the remainder uses them too.
         const bool ane_wide_only = m->streaming && !ane_env && !ane_static_env && !s->ane_moe && neo_tq15_model(m);
-        const int ane_min_l = getenv("INK_ANE_MIN_L") ? std::max(1, atoi(getenv("INK_ANE_MIN_L"))) : ane_wide_only ? (int)ANE_WIDE : 256;
+        const int ane_min_l = getenv("INK_ANE_MIN_L") ? std::max(1, atoi(getenv("INK_ANE_MIN_L"))) : ane_wide_only ? (m->streaming ? streamed_ane_min() : (int)ANE_WIDE) : 256;
         const int ane_moe_k_env = getenv("INK_ANE_MOE") ? atoi(getenv("INK_ANE_MOE"))
                                 : (((ane_env && strcmp(ane_env, "all") == 0) || auto_ane_all) ? 36 : 0);
         const uint32_t ane_moe_min = getenv("INK_ANE_MOE_MIN") ? (uint32_t)std::max(1, atoi(getenv("INK_ANE_MOE_MIN"))) : 16u;
@@ -12731,6 +12804,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         };
         auto enqueue_pf = [&](uint64_t cur_pin_gen = 0) {
             if (!async_pf || pf_next_sv >= streamed_vis.size()) return;
+            if (m->keep_hot) update_reply_value(m);
             size_t tvi = streamed_vis[pf_next_sv++];
             int tlayer = m->schedule[tvi].layer;
             // Protect the running visit and the one still queued behind it.
@@ -13040,6 +13114,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.tgs(L, 32);
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
                 const bool streamed = !l.pinned;
+                if (m->keep_hot) { E.use(@"pf_heat"); E.b(s->p_counts, 0); E.buf(m->heat_buf, (NSUInteger)i * 128 * sizeof(uint32_t), 1); E.tgs(1, 128); }
                 if (streamed && !first_group) {
                     // The first group loaded this visit's experts, and they stay pinned.
                 } else if (streamed && async_pf) {
@@ -13569,6 +13644,17 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         }
         if (!flush_cb(UINT64_MAX)) return -1;
         if (any_ane && ane_failed()) return PF_ANE_FAILED;
+        if (m->keep_hot) {
+            if (need_last_logits) {
+                update_reply_value(m);
+                order_cache_for_reply(m);
+                // Servers are usually stopped by a signal, so don't leave this to ink_model_close.
+                if (m->profile_decode_ops - m->profile_saved_ops >= PROFILE_SAVE_EVERY) save_expert_profile(m);
+            }
+            uint32_t *now = (uint32_t *)m->heat_buf.contents;
+            const float decay = exp2f(-(float)C / 2048.f);
+            for (size_t k = 0; k < m->heat.size(); k++) { m->heat[k] = (m->heat[k] + (float)now[k]) * decay; now[k] = 0; }
+        }
         if (m->stream_lm_head) {
             if (all_logits) {
                 if (!run_streamed_lm_head_full_prefill(s, s->p_y, S4, L, s->p_logits, &gpu_total, err, errlen)) return -1;
@@ -13682,7 +13768,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
             const bool st_moe = ane_st && (!strcmp(ane_st, "1") || !strcmp(ane_st, "all") || !strcmp(ane_st, "moe"));
             if (st_dense || st_moe) {
                 if (pf_chunk > (int)ANE_WIDE) pf_chunk = (int)ANE_WIDE;
-                if (n >= (int)ANE_WIDE && pf_chunk == PB && neo_tq15_model(s->m) && !getenv("INK_PROFILE")) {
+                if (n >= (s->m->streaming ? streamed_ane_min() : (int)ANE_WIDE) && pf_chunk == PB && neo_tq15_model(s->m) && !getenv("INK_PROFILE")) {
                     const uint32_t sn_env = getenv("INK_ANE_SMOE_N") ? (uint32_t)atoi(getenv("INK_ANE_SMOE_N")) : 0u;
                     const uint32_t smoe_n = !sn_env ? 128u : (sn_env >= 256u ? 256u : (sn_env >= 128u ? 128u : 64u));
                     const bool want_dyn_moe = !st_moe && (!ane || !strcmp(ane, "all")) && !getenv("INK_ANE_MOE") && !getenv("INK_ANE_MOE_N");
@@ -13714,7 +13800,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     bool replayed = false;
     for (int i = 0; i < n;) {
         int len = std::min(chunk, n - i);
-        if (pair_passes && len < (int)ANE_WIDE) len = std::min(PB, len);
+        if (pair_passes && len < (s->m->streaming ? streamed_ane_min() : (int)ANE_WIDE)) len = std::min(PB, len);
         bool is_last = (i + len >= n);
         s->ane_skip = replayed || s->ane_failures >= 3;
         int rc = prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen, is_last);
