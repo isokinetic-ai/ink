@@ -3580,6 +3580,7 @@ static id<MTLBuffer> pbuf(ink_model *m, size_t floats) {
 }
 
 constexpr uint32_t ANE_WIDE = 2 * PB;
+constexpr uint32_t PF_WIDE_MAX = 4 * ANE_WIDE;   // widest streamed prefill pass, see prefill_group
 // TQ1_5 on the Neo, resident or streamed: exact tree verification, and ANE dense + MoE prefill in 1024-token passes.
 // Streamed models gain twice, since each pass sweeps every layer's experts through the cache once.
 static bool neo_tq15_model(const ink_model *m) {
@@ -3594,6 +3595,20 @@ static bool neo_hybrid_model(const ink_model *m) { return !m->streaming && neo_t
 int ink_model_is_neo_hybrid(const ink_model *m) { return m && neo_hybrid_model(m); }
 int ink_model_top_k(const ink_model *m) { return m ? (int)m->top_k : TOP_K; }
 
+// A streamed pass reads every expert once however many tokens it has, but scratch for all of them doesn't fit in the
+// Neo's memory. Wide passes therefore take their tokens through each layer in groups, while its experts are loaded.
+static uint32_t prefill_group(const ink_model *m, uint32_t tokens) {
+    return tokens > ANE_WIDE && m->streaming && neo_tq15_model(m) ? ANE_WIDE : tokens;
+}
+
+// Attention's precision mode. On the Neo the fast attention kernel is quicker, but the fast expert kernels are slower
+// than their f32 versions, so streamed models use fast attention only. INK_PF sets both.
+static int pf_attn_mode(const ink_model *m) {
+    static const char *v = getenv("INK_PF_ATTN");
+    if (v) return !strcmp(v, "fast") ? 2 : !strcmp(v, "exact") ? 1 : 0;
+    return !getenv("INK_PF") && neo_tq15_model(m) ? 2 : pf_mode(m);
+}
+
 static void ensure_prefill_scratch(ink_session *s, size_t P) {
     ink_model *m = s->m;
     if (s->p_cap >= P) {
@@ -3604,19 +3619,20 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_cap = P;
     s->p_tokens = buf(m, P);
     for (int k = 0; k < 4; k++) s->p_hb[k] = pbuf(m, P * H);
-    s->p_slots = pbuf(m, 8 * P * H); s->p_mixed = pbuf(m, P * 4 * H); s->p_msgs = pbuf(m, P * 4 * H); s->p_xin = pbuf(m, P * 4 * H);
+    s->p_slots = pbuf(m, 8 * P * H);
+    if (s->dr && P > (size_t)PB) s->p_dfeat = pbuf(m, P * 4 * H);
+    s->p_lists = P > PB && neo_tq15_model(m) ? buf(m, 128 * P) : pbuf(m, 128 * P);   // the hybrid planner edits these on the CPU
+    P = prefill_group(m, (uint32_t)P);   // the rest is scratch for one group
+    s->p_mixed = pbuf(m, P * 4 * H); s->p_msgs = pbuf(m, P * 4 * H); s->p_xin = pbuf(m, P * 4 * H);
     s->p_low = pbuf(m, P * 4 * 64); s->p_proj = pbuf(m, P * P_END);
     s->p_qn = pbuf(m, P_attn * 3072); s->p_rel = pbuf(m, P_attn * 24 * 1024);
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
-    // The hybrid planner partitions assignments on the CPU after the router fence.
-    s->p_lists = P > PB && neo_tq15_model(m) ? buf(m, 128 * P) : pbuf(m, 128 * P);
     s->p_tiles = buf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
     const size_t pf_act_w = std::max<size_t>(8u * FF, 2u * (size_t)m->dense_ff);
     const size_t pf_z_w = std::max<size_t>(8u * H, (size_t)m->dense_ff);
     s->p_act = pbuf(m, P * pf_act_w); s->p_z = pbuf(m, P * pf_z_w); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
     s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
-    if (s->dr && P > (size_t)PB) s->p_dfeat = pbuf(m, P * 4 * H);
     if (s->lora) {
         s->p_lora_mid = buf(m, P * 8 * 128);
         if (s->lora->has_moe_gu) s->p_lora_gu = pbuf(m, P * 8 * 2 * FF);
@@ -8272,7 +8288,7 @@ static void record_profile(ink_session *s, const Profiler &prof, double cb_sec =
     s->prof_total += use_sec;
 }
 
-static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off = 0, id<MTLBuffer> feat_override = nil);
+static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off = 0, id<MTLBuffer> feat_override = nil, uint32_t row = 0);
 static void dspark_inject(Enc &E, ink_session *s, uint32_t L, uint32_t pos, const uint32_t *path = nullptr, id<MTLBuffer> feat_override = nil);
 
 static void flush_pending_dspark(Enc &E, ink_session *s) {
@@ -12231,7 +12247,17 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         bool need_last_logits = true) {
     ink_model *m = s->m;
     @autoreleasepool {
-        const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = (uint32_t)s->p_cap, S4 = 4 * H;
+        const uint32_t C = (uint32_t)n, G = prefill_group(m, C), pos0 = (uint32_t)s->pos, B = (uint32_t)s->p_cap, S4 = 4 * H;
+        // Each layer visit runs the pass in groups of G tokens. L, pos and g0 describe the current group.
+        // Leftover tokens go last, padded to a full ANE group. Under 128 of them the GPU is as fast.
+        uint32_t L = std::min(C, G), pos = pos0, g0 = 0, ttiles = (L + 31) / 32;
+        bool ane_group = true;
+        constexpr uint32_t ANE_REST = 128;
+        auto group_len = [&](uint32_t at) { return std::min(G, C - at); };
+        auto state_off = [&](id<MTLBuffer> b) -> size_t {   // hidden states hold the whole pass, scratch only one group
+            for (int k = 0; k < 4; k++) if (b == s->p_hb[k]) return (size_t)g0 * H;
+            return 0;
+        };
         memcpy(s->p_tokens.contents, tokens, n * sizeof(int32_t));
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         id<MTLCommandBuffer> cb = new_cb(m);
@@ -12249,7 +12275,6 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.tgs2(gx, gy, tx, bar);
         };
         const float sconv = 1.f / sqrtf(5.f), dconv = 1.f / sqrtf(9.f);
-        const uint32_t ttiles = (L + 31) / 32;
 
         auto mixb = [&](const std::vector<int> &idx, id<MTLBuffer> partial, const T *query, uint32_t nq, id<MTLBuffer> out,
                         bool raw, int write_slot, std::initializer_list<const T *> norms, uint32_t rbase, bool bar = true) {
@@ -12258,8 +12283,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             int k = 0;
             for (const T *nw : norms) pr.norm_off[k++] = nw->off();
             E.use(@"mixk_b");
-            E.b(s->p_slots, 0); E.b(partial, 1);
-            if (query) E.w(*query, 2); else E.b(partial, 2);
+            E.b(s->p_slots, 0, (size_t)g0 * H); E.b(partial, 1, state_off(partial));
+            if (query) E.w(*query, 2); else E.b(partial, 2, state_off(partial));
             E.b(out, 3); E.p(pr, 4); W0(5); E.b(s->p_rinv, 6);
             grid2(nq, L, 576, bar);
         };
@@ -12368,7 +12393,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                              id<MTLBuffer> out, bool boundary) {
             PconvParams pr{L, (uint32_t)H, (uint32_t)H, boundary ? 1u : 0u, sconv, 0, cw.off()};
             E.use(@"pf_conv_post");
-            E.b(x, 0); E.b(state, 1, soff); W0(2); E.b(resid, 3); E.b(out, 4); E.p(pr, 5);
+            E.b(x, 0); E.b(state, 1, soff); W0(2); E.b(resid, 3, state_off(resid)); E.b(out, 4, state_off(out)); E.p(pr, 5);
             grid2((H + 255) / 256, L, 256);
         };
         auto conv_save = [&](id<MTLBuffer> x, size_t xoff, uint32_t xts, uint32_t C, id<MTLBuffer> state, size_t soff, bool bar = true) {
@@ -12553,7 +12578,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             E.tgs(wp.total_rows, 128, false);
         };
         auto ane_dense_qkv = [&](int li, const Layer &l, bool global, bool bank, const In (&xin)[3]) -> bool {
-            if (use_ane_sdense && s->ane_sdense && !s->ane_sdense->failed.load(std::memory_order_acquire)) {
+            if (ane_group && use_ane_sdense && s->ane_sdense && !s->ane_sdense->failed.load(std::memory_order_acquire)) {
                 AneStaticDenseCtx *sd = s->ane_sdense;
                 const bool shared_x = !global && !bank;
                 ane_pack_x(xin[0], sd->x0, H, sd->N);
@@ -12582,7 +12607,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.disp(MTLSizeMake((8664u + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
                 return true;
             }
-            if (!use_ane || !s->ane || s->ane->failed.load(std::memory_order_acquire)) return false;
+            if (!ane_group || !use_ane || !s->ane || s->ane->failed.load(std::memory_order_acquire)) return false;
             if (l.q.rp_off == UINT64_MAX || l.rel.rp_off == UINT64_MAX || l.gate.rp_off == UINT64_MAX ||
                 l.sink.rp_off == UINT64_MAX || l.k.rp_off == UINT64_MAX || l.v.rp_off == UINT64_MAX) return false;
             if (global && (l.k_conv_proj.rp_off == UINT64_MAX || l.v_conv_proj.rp_off == UINT64_MAX)) return false;
@@ -12632,7 +12657,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             return true;
         };
         auto ane_dense_out = [&](int li, const Layer &l) -> bool {
-            if (use_ane_sdense && s->ane_sdense && !s->ane_sdense->failed.load(std::memory_order_acquire)) {
+            if (ane_group && use_ane_sdense && s->ane_sdense && !s->ane_sdense->failed.load(std::memory_order_acquire)) {
                 AneStaticDenseCtx *sd = s->ane_sdense;
                 const In xo{s->p_o, 0, 3072};
                 ane_pack_x(xo, sd->x_out, 3072, sd->N);
@@ -12657,7 +12682,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.disp(MTLSizeMake((H + 31u) / 32u, (L + 31u) / 32u, 1), MTLSizeMake(32, 8, 1));
                 return true;
             }
-            if (!use_ane || !s->ane || s->ane->failed.load(std::memory_order_acquire)) return false;
+            if (!ane_group || !use_ane || !s->ane || s->ane->failed.load(std::memory_order_acquire)) return false;
             if (l.out.rp_off == UINT64_MAX) return false;
             AneDenseCtx *ane = s->ane;
             AneQuantWP wp{};
@@ -12731,12 +12756,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         flush_pending_conv(E, s);
         E.use(k_embed(m->embd.t->type, true));
         if (m->stream_embd) {
-            if (!stage_embd(s, (const int32_t *)s->p_tokens.contents, L)) { snprintf(err, errlen, "token_embd pread failed"); return -1; }
+            if (!stage_embd(s, (const int32_t *)s->p_tokens.contents, C)) { snprintf(err, errlen, "token_embd pread failed"); return -1; }
             E.b(s->embd_tmp, 0); E.b(s->p_hb[cur], 1); E.b(s->embd_seq, 2); E.w(m->embd_norm, 3);
         } else {
             E.w(m->embd, 0); E.b(s->p_hb[cur], 1); E.b(s->p_tokens, 2); E.w(m->embd_norm, 3);
         }
-        E.tgs(L, 192);
+        E.tgs(C, 192);
 
         if (use_ane_fused && s->ane_fused && !s->ane_fused->failed.load(std::memory_order_acquire)) {
             AneFusedDensePrefillCtx *fd = s->ane_fused;
@@ -12859,7 +12884,14 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
             id<MTLBuffer> h = s->p_hb[cur];
 
-            const int write_slot = i % BLOCK == 0 ? next_slot++ : -1;
+            const int write_slot = i % BLOCK == 0 ? next_slot++ : -1, nh = next_h();
+            uint32_t slot_map[128] = {0};
+            uint64_t async_sig_val = 0, cur_pin_gen = 0, ssd_wait_after = 0;
+            for (g0 = 0; g0 < C; g0 += L) {
+            L = group_len(g0); pos = pos0 + g0; ttiles = (L + 31) / 32;
+            const bool first_group = g0 == 0, last_group = g0 + L >= C;
+            ane_group = first_group || L >= ANE_REST;
+            if (!first_group && write_slot >= 0) blocks.pop_back();   // attention doesn't see the slot this visit writes
             const T *nq = global ? &l.q_inp_norm : &l.attn_norm, *nk = global ? &l.k_inp_norm : &l.attn_norm,
                     *nv = global ? &l.v_inp_norm : &l.attn_norm;
             if (bank) mixb(blocks, h, i ? &l.attn_res_query : nullptr, global ? 3 : 1, s->p_mixed, i == 0, write_slot, {}, RI_MIXED);
@@ -12894,7 +12926,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
 
             const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
-            const int pfm = pf_mode(m);
+            const int pfm = pf_attn_mode(m);
             const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr;
             NSString *attn_base = attn_v1 ? @"pf_attn" : (pfm == 2 ? @"pf_attn2_fast" : pfm == 0 ? @"pf_attn2_f32" : @"pf_attn2");
             // Sub-slice QKV post + attention at PB (512) tokens so the sliding KV ring (WINDOW + PB = 1536)
@@ -12932,7 +12964,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 }
             }
             static const int pf_stop = getenv("INK_DEBUG_PF_STOP") ? atoi(getenv("INK_DEBUG_PF_STOP")) : -1;   // debugging
-            if ((int)vi == pf_stop) break;
+            if ((int)vi == pf_stop) goto after_visits;
 
             {
                 if (!ane_dense_out(i, l)) {
@@ -13007,12 +13039,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.b(s->p_lists, 5); E.p(cap_pk, 6);
                 E.tgs(L, 32);
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
-                uint32_t slot_map[128] = {0};
                 const bool streamed = !l.pinned;
-                uint64_t async_sig_val = 0;
-                uint64_t cur_pin_gen = 0;
-                uint64_t ssd_wait_after = 0;
-                if (streamed && async_pf) {
+                if (streamed && !first_group) {
+                    // The first group loaded this visit's experts, and they stay pinned.
+                } else if (streamed && async_pf) {
                     PfSlot &cur_ps = pf_q[pf_q_head++];
                     memcpy(slot_map, cur_ps.slot_map, sizeof slot_map);
                     cur_pin_gen = cur_ps.pin_gen;
@@ -13040,7 +13070,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     if (!flush_cb(UINT64_MAX)) return -1;
                     const uint32_t *cnts = (const uint32_t *)s->p_counts.contents;
                     uint32_t active_ids[128]; int nact = 0;
-                    for (uint32_t e = 0; e < 128; e++) if (cnts[e] > 0) active_ids[nact++] = e;
+                    for (uint32_t e = 0; e < 128; e++) if (cnts[e] > 0 || C > G) active_ids[nact++] = e;
                     int bdist[N_LAYERS];
                     compute_belady_dist(vi, bdist);
                     uint64_t wait_val = ensure_experts(m, i, active_ids, nact, slot_map, 0, 0, nullptr, nullptr, bdist);
@@ -13055,10 +13085,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 const bool rp_dn_pf = m->has_repack_moe && (no_raw || l.down.t->type == GGUF_TYPE_TQ1_5);
                 const bool has_gu_lora = s->lora && s->lora_scale != 0.f && (s->lora->L[i].gate.rank || s->lora->L[i].up.rank);
                 const bool has_dn_lora = s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank;
-                const bool ane_smoe_here = use_ane_smoe && s->ane_smoe && !s->ane_smoe->failed.load(std::memory_order_acquire) &&
+                const bool ane_smoe_here = ane_group && use_ane_smoe && s->ane_smoe && !s->ane_smoe->failed.load(std::memory_order_acquire) &&
                                            m->has_repack_moe && !streamed && !has_gu_lora && !has_dn_lora &&
                                            l.gate_up.t->type == GGUF_TYPE_TQ1_5 && l.down.t->type == GGUF_TYPE_TQ1_5;
-                const bool ane_moe_here = !ane_smoe_here && use_ane_moe && s->ane_moe && !s->ane_moe->failed.load(std::memory_order_acquire) &&
+                const bool ane_moe_here = ane_group && !ane_smoe_here && use_ane_moe && s->ane_moe && !s->ane_moe->failed.load(std::memory_order_acquire) &&
                                           m->has_repack_moe && !has_gu_lora && !has_dn_lora &&
                                           (l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5) &&
                                           (l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL || l.down.t->type == GGUF_TYPE_TQ1_5);
@@ -13241,7 +13271,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     const int k_cap = (getenv("INK_ANE_MOE") != nullptr || !m->is_pruned)
                         ? ane_moe_k_env
                         : std::min<int>(ane_moe_k_env, (int)(m->n_experts[i] * 7u / 8u));
-                    const bool split = wide_ane && L == ANE_WIDE;
+                    const bool split = wide_ane && L > PB;
                     auto heavy = split
                         ? plan_wide_experts((uint32_t *)s->p_lists.contents, B, cnts, ane_moe_min, k_cap)
                         : select_ane_experts(cnts, ane_moe_min, k_cap);
@@ -13464,7 +13494,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 }
                 if (streamed && async_pf) {
                     if (E.e) { [E.e endEncoding]; E.e = nil; }
-                    [cb encodeSignalEvent:m->gpu_ev value:async_sig_val];
+                    if (last_group) [cb encodeSignalEvent:m->gpu_ev value:async_sig_val];
                     [cb commit];
                     inflight_cbs.push_back(cb);
                     const uint32_t pb = m->pool_base[m->dual_cache ? m->layer_pool[i] : 0u];
@@ -13474,19 +13504,21 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                     visits_in_cb = 0;
                     kicked_run = false;
-                    if (m->ssd_pool && ssd_wait_after > 0) m->ssd_pool->wait_val(ssd_wait_after);
-                    enqueue_pf(cur_pin_gen);
+                    if (first_group) {   // the next layer loads while the other groups run
+                        if (m->ssd_pool && ssd_wait_after > 0) m->ssd_pool->wait_val(ssd_wait_after);
+                        enqueue_pf(cur_pin_gen);
+                    }
                 }
                 E.use(@"pf_moe_sum");
                 E.b(s->p_z, 0); E.b(s->p_wts, 1); E.b(s->p_m, 2); E.p(L, 3);
                 grid2((H + 255) / 256, L, 256);
             }
-            const int nh = next_h();
             conv_post(s->p_m, cs, s_f, l.ffn_post_conv, s->p_resid, s->p_hb[nh], false);
             conv_save(s->p_m, 0, H, H, cs, s_f);
+            id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((s->dr && C > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
+            if ((s->dr || s->tap_out) && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[nh], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L, (size_t)g0 * H, dfeat, g0);
+            }
             cur = nh;
-            id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((s->dr && L > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
-            if ((s->dr || s->tap_out) && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[cur], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L, 0, dfeat);
             visits_in_cb++;
             const int max_vis = (!m->has_neural_accel && L >= 512) ? 6 : (L >= 1024 ? 8 : 0);
             if (!E.prof && vi + 4 < m->schedule.size() && m->L[m->schedule[vi + 1].layer].pinned &&
@@ -13494,7 +13526,14 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 kick_cb();
         }
 
-        mixb(blocks, s->p_hb[cur], &m->out_res_query, 1, s->p_y, false, -1, {&m->out_norm}, RI_OUT);
+        after_visits:
+        for (g0 = 0;; g0 += L) {
+            L = group_len(g0); pos = pos0 + g0;
+            const bool last = g0 + L >= C, features = s->dr || s->tap_out;   // earlier groups' output is only for the drafter
+            if (last || features) mixb(blocks, s->p_hb[cur], &m->out_res_query, 1, s->p_y, false, -1, {&m->out_norm}, RI_OUT);
+            if (last) break;
+            if (features) dspark_tap(E, s, s->p_y, S4, 3, L, 0, s->tap_out ? s->tap_out : s->p_dfeat, g0);
+        }
         }
         after_prefill_backbone:
         const bool pf_stream_sl = m->stream_lm_head && !all_logits && need_last_logits && s->greedy_only && m->lm_q2_buf != nil;
@@ -13524,9 +13563,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
         }
         if (s->dr || s->tap_out) {
-            id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((L > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
-            dspark_tap(E, s, s->p_y, S4, 3, L, 0, dfeat);
-            if (s->dr) dspark_inject(E, s, L, pos, nullptr, dfeat);
+            id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((C > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
+            dspark_tap(E, s, s->p_y, S4, 3, L, 0, dfeat, g0);
+            if (s->dr) dspark_inject(E, s, C, pos0, nullptr, dfeat);
         }
         if (!flush_cb(UINT64_MAX)) return -1;
         if (any_ane && ane_failed()) return PF_ANE_FAILED;
@@ -13556,7 +13595,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 end = std::max(end, sp.t1);
             }
             fprintf(stderr, "ink: prefill trace, %u tokens, %.0f ms, %.0f MB read, CPU waiting %.0f ms; stage busy/idle-before ms (count):",
-                    L, 1e3 * (end - spans[0].t0), (m->stat_io_bytes - trace_io) / 1e6, 1e3 * trace_cpu);
+                    C, 1e3 * (end - spans[0].t0), (m->stat_io_bytes - trace_io) / 1e6, 1e3 * trace_cpu);
             for (auto &kv : by) fprintf(stderr, " %c %.0f/%.0f (%.0f)", kv.first, 1e3 * kv.second[0], 1e3 * kv.second[1], kv.second[2]);
             fprintf(stderr, "\n");
         }
@@ -13628,6 +13667,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     static const int env_pf_chunk = getenv("INK_PF_CHUNK") ? std::max(64, std::min(4096, atoi(getenv("INK_PF_CHUNK")))) : 0;
     int pf_chunk = PB;
     bool pair_passes = false;
+    static const int wide = getenv("INK_PF_WIDE") ? std::max(1, std::min(atoi(getenv("INK_PF_WIDE")), (int)PF_WIDE_MAX) / (int)ANE_WIDE) * (int)ANE_WIDE : 2 * (int)ANE_WIDE;
     if (!all_logits) {
         if (env_pf_chunk > 0) pf_chunk = env_pf_chunk;
         else if (!s->m->streaming || neo_tq15_model(s->m)) {
@@ -13651,7 +13691,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
                                        : (!want_dyn_moe || ensure_ane_moe(s, 256u));
                     if (ok_d && ok_m) {
                         pair_passes = true;
-                        pf_chunk = (int)ANE_WIDE;
+                        pf_chunk = s->m->streaming ? (wide > (int)ANE_WIDE ? std::min(wide, n) : (int)ANE_WIDE) : (int)ANE_WIDE;
                     }
                 }
             } else {
@@ -13674,7 +13714,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     bool replayed = false;
     for (int i = 0; i < n;) {
         int len = std::min(chunk, n - i);
-        if (pair_passes && len < chunk) len = std::min(PB, len);
+        if (pair_passes && len < (int)ANE_WIDE) len = std::min(PB, len);
         bool is_last = (i + len >= n);
         s->ane_skip = replayed || s->ane_failures >= 3;
         int rc = prefill_pass(s, tokens + i, len, all_logits ? all_logits + (size_t)i * INK_VOCAB : nullptr, err, errlen, is_last);
@@ -14334,10 +14374,10 @@ void dmm(Enc &E, const ink_session *s, std::initializer_list<DSeg> segs, id<MTLB
 }
 }  // namespace
 
-static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off, id<MTLBuffer> feat_override) {
+static void dspark_tap(Enc &E, ink_session *s, id<MTLBuffer> x, uint32_t ts, uint32_t j, uint32_t L, size_t x_off, id<MTLBuffer> feat_override, uint32_t row) {
     uint32_t p[2] = {ts, j};
     E.use(@"d_tap");
-    E.b(x, 0, x_off); E.b(feat_override ? feat_override : s->d_feat, 1); E.bytes(p, sizeof p, 2);
+    E.b(x, 0, x_off); E.b(feat_override ? feat_override : s->d_feat, 1, (size_t)row * 4 * H); E.bytes(p, sizeof p, 2);
     E.tgs3((H + 255) / 256, L, 1, 256, j == 3);
 }
 

@@ -393,6 +393,10 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
         ck_take(c, sl);
         return 1;
     }
+    // Streamed models read every expert once per pass, and a call under 1,024 tokens can't use the Neo's ANE path.
+    // Take less now if that lets the leftover share the next pass.
+    const int end = split > *at + 16 && split < n ? split : n;
+    if (max_tokens == 2048 && end - *at > 2048 && end - *at < 3072) max_tokens = 1024;
     int target = *at + max_tokens;
     if (target > n) target = n;
     int take_split = 0;

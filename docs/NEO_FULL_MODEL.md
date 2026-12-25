@@ -13,8 +13,9 @@ python tools/build_neo_full.py --top-k 4    # MLX Python, see export_neo_gguf.py
 ```
 
 This writes `models/Inkling-2-Mini-Full-TQ15-k4.gguf` (5.9 GiB) and its `.inkx` sidecar (5.0 GiB). Rebuilding
-reproduces both byte for byte. Run it with `INK_RAM_MB=4096`. The setting caps the expert cache, not the whole process:
-one 4K-context slot peaks near 5 GB, and four 16K slots reached 7.4 GiB on an M5 Max.
+reproduces both byte for byte. Run it with `INK_RAM_MB=4096`, or 3584 for [long prompts](#wider-passes). The setting
+caps the expert cache, not the whole process: one 4K-context slot peaks near 5 GB, and four 16K slots reached 7.4 GiB on an
+M5 Max.
 
 Sidecars packed before December 23, 2026 still work but decode more slowly. Running
 `ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense q3` takes 16 s on the Neo and writes the faster expert
@@ -40,8 +41,9 @@ faster on the Neo. It takes 61 s there and reads `tools/luts/dense_act_rms.f16`,
 
 ## Prefill
 
-Streamed `TQ1_5` models use the ANE for full 1,024-token passes. Each pass sweeps all experts through the cache once, so
-wider passes also halve the SSD reads. Two layers of reads are queued ahead (`INK_PF_AHEAD1=1` goes back to one).
+Streamed `TQ1_5` models use the ANE for prompts of 1,024 tokens or more, and take up to 2,048 tokens per pass
+([wider passes](#wider-passes)). Each pass sweeps all experts through the cache once. Two layers of reads are queued ahead
+(`INK_PF_AHEAD1=1` goes back to one). The table and notes here are from the earlier 1,024-token passes.
 
 | Prompt tokens | GPU only | ANE |
 |---|---:|---:|
@@ -52,13 +54,9 @@ wider passes also halve the SSD reads. Two layers of reads are queued ahead (`IN
 
 - Below 1,024 tokens the ANE path was slower (55 against 70 tok/s at 256), so short prompts stay on the GPU.
 - A cached layer visit takes about 87 ms at 1,024 tokens, which caps this design near 245 tok/s with no SSD reads.
-- The server prefills 2,048 tokens per step, so a remainder under 1,024 goes to the GPU. A 2,846-token prompt ran at
-  109–132 tok/s, up from 97.
 - ANE and GPU prefill predict the actual next token equally often (49.8% and 49.3%). They agree with each other on 81%
   of top choices, the same as the M5 and Neo GPUs do.
 - `INK_PF=fast` and loading only routed experts (`INK_SYNC_PREFILL=1`) didn't help.
-
-Check it with `tools/check_neo_prefill.py MODEL --ram-mb 4096`.
 
 ### Is the ANE path correct?
 
@@ -98,10 +96,52 @@ Graphs for old weights are never deleted. The Neo had 25 GB of them in `$(getcon
 | Read from the SSD | 2.5 GB | 1.9 GB |
 
 - **SSD reads set the pace.** Every pass sweeps all 24 layers' experts, and only about 70% fit in memory.
-- **Saving GPU time alone doesn't help.** Fast attention with `f32` experts cut GPU time from 7.8 to 6.8 s for 2,048 tokens, with
-  no loss of accuracy, but the whole prefill took longer in three of three pairs (15.7–18.5 s against 13.7–14.8 s). It was not kept.
-- The next thing to try is taking 2,048 or more tokens through each layer before moving on, which reads the experts once
-  for all of them. After that, attention and expert packing are the largest GPU costs.
+- **Saving GPU time alone didn't help here.** Fast attention with `f32` experts cut GPU time from 7.8 to 6.8 s for 2,048 tokens,
+  but at `INK_RAM_MB=4096` the whole prefill took longer in three of three pairs. The machine was swapping, which hid the
+  gain. With wider passes and a 3,584 MB cache it is worth having, and is now the default.
+
+### Wider passes
+
+A pass now takes up to 2,048 tokens through a layer visit in groups of 1,024 while that visit's experts are loaded, so scratch
+memory hardly grows (about 0.1 GB). Leftover tokens join the last pass as a group of their own, padded to the 1,024-token ANE
+graph; under 128 of them run on the GPU. `INK_PF_WIDE=1024` goes back to single-group passes, and `INK_PF_ATTN=f32` to the
+slower attention kernel.
+
+**Output.** Caches are bit-identical to passes of 512 tokens at 1,024, 1,601, 2,048 and 3,500 tokens
+(`tools/check_neo_prefill.py MODEL --ram-mb 3584`). A failed ANE request in the first or second wide pass still ends in the
+clean GPU cache. Fast attention scored a KL of 0.3546 against 0.3519 for `f32` on the 11 texts above (+0.0027 ± 0.0024).
+
+**Leftovers gained the most.** They used to sweep all experts again, once per 512 tokens. `INK_RAM_MB=3584`, one or two runs
+each, fast attention on both sides, tok/s:
+
+| Prompt tokens | 1,024-token passes | Wider passes |
+|---|---:|---:|
+| 1,601 | 129 | 183 |
+| 2,000 | 137–141 | 207 |
+| 3,500 | 172 | 192 |
+
+**Even widths gained little.** Prefilling 4,096 tokens with a 3 GB cache took 18.5–20.0 s against 20.2–22.0 s, in three of three
+pairs, although SSD reads halved. The GPU and ANE work is now the limit, at about 16 s. Passes of 4,096 were no faster.
+
+**Memory matters more than width.** At `INK_RAM_MB=4096` prefill swaps 1–5 GB on an 8 GB Neo with other apps open, and 4,096
+tokens took anywhere from 27 to 49 s with about 15 s of GPU work at either width.
+
+Whole requests through the server, 120-token reply, one fresh server per run (each includes a graph load of up to 3.5 s that a
+running server pays once), seconds:
+
+| Prompt tokens | `INK_RAM_MB` | 1,024-token passes | Wider passes |
+|---|---:|---:|---:|
+| 1,844 | 3,584 | 28.6, 37.2 | 16.9, 17.8 |
+| 2,735 | 3,584 | 28.3, 36.1 | 26.8, 27.5 |
+| 5,240 | 3,584 | 41.6, 42.3 | 41.3, 45.8 |
+| 5,240, `f32` attention in the first column | 4,096 | 54.3, 71.3 | 49.2, 54.5 |
+
+- **Use `INK_RAM_MB=3584` when prompts are long.** Short coding chats decode about 7% slower than at 4,096 (25.0–26.0 against
+  26.6–27.6 tok/s), which one long prompt more than repays. 3,072 is no faster at prefill and drops chat to 22 tok/s.
+- Right after a long prompt, decode runs at 12–18 tok/s, not 25. Prefill has replaced the experts decode uses most, so it misses
+  about 7 per token against 4 in a chat. Pass width makes no difference to this.
+- The server frees prefill memory after each step, and a step under 1,024 tokens stays on the GPU. It therefore takes 1,024 tokens
+  first when 2,049–3,071 remain.
 
 ## Drafting
 
