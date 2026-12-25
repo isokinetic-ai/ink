@@ -103,6 +103,27 @@ python3 tools/eval/run_eval.py --suite swebench --split dev --limit 5 \
     --max-turns 40 --ctx 65536 --workers 4 --server http://127.0.0.1:8080
 ```
 
+### Harbor tasks and UltraTerminal in Apple containers
+
+`--suite harbor` runs [Harbor](https://github.com/harbor-framework/harbor) task bundles, such as the 4,923 in
+[UltraTerminal](https://huggingface.co/datasets/harness-hub/UltraTerminal), in Apple `container` microVMs. No Docker is
+needed. Images that only ship for x86 run through Rosetta. Python 3.11 or later is required for this suite.
+
+```bash
+python3.11 tools/eval/ultraterminal.py training_data/ultraterminal    # fetch the 50 trial tasks (25 automation, 25 coding)
+(cd tools/eval && python3.11 -m suites.harbor ../../training_data/ultraterminal --workers 5)   # do they grade correctly here?
+python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir training_data/ultraterminal --rollouts 4 --workers 6 \
+    --ctx 32768 --max-turns 40 --eval-timeout 120 --episode-timeout 900 --temperature 0.6 --server http://127.0.0.1:8080
+```
+
+- The agent works through the harness's Bash tool inside the container, which has no network unless you pass `--network`.
+- The task's tests and solution are copied in only after the agent stops, and results left by the agent are deleted
+  first. Tasks that ask for a separate verifier are graded in a second, fresh container.
+- Run the check before using new tasks. It requires the reference solution to pass and an untouched container to fail.
+  Of the first 55 tasks tried here, 50 did both: three have no `pytest` in their image, and in two the reference
+  solution fails. Those 50 are the trial set.
+- An error starting with `infrastructure:` is a container or grader fault. Leave those attempts out of pass rates.
+
 ### Autoresearch Prompt & Settings Optimizer (`autoresearch.py`)
 Sweep minimal system prompts, SWE-bench instance prompt styles (`minimal` | `concise` | `workflow`), `reasoning_effort`, `--max-output-chars`, sampling settings, or LoRA adapters against a fixed slice and automatically generate `leaderboard.md` + `experiments.jsonl` with `KEEP` / `DISCARD` decisions:
 ```bash

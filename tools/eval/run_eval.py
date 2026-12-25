@@ -39,6 +39,7 @@ if str(EVAL_DIR) not in sys.path:
 
 from suites.automation import DEFAULT_STARTER_DIR, load_automation_tasks, run_automation_task
 from suites.base import EvalRecord, HarnessRunConfig, TaskSpec
+from suites.harbor import load_harbor_tasks, run_harbor_task
 from suites.swebench import (
     DEFAULT_CACHE_PATH,
     DEFAULT_IMAGE_TEMPLATE,
@@ -163,6 +164,8 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.append("--allow-exec")
         if container_name:
             cmd.extend(["--container", container_name])
+            if task.suite == "harbor":
+                cmd.append("--bash")
             if container_workdir:
                 cmd.extend(["--container-workdir", container_workdir])
             if cfg.container_bin:
@@ -203,7 +206,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--suite",
-        choices=["automation", "swebench", "all"],
+        choices=["automation", "swebench", "harbor", "all"],
         default="automation",
         help="Which benchmark suite(s) to run",
     )
@@ -234,6 +237,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--system-prompt-file", type=Path, default=None, help="Override InkHarness system prompt from file")
     p.add_argument("--node-compat", action="store_true")
     p.add_argument("--bash-image", help="Run Bash in a fresh offline Apple container per automation episode")
+    p.add_argument("--network", action="store_true", help="harbor: give task containers a network")
     p.add_argument("--python-ink", dest="python_bridge", action="store_true")
     p.add_argument("--python", dest="python_wasi", action="store_true")
     p.add_argument("--swift-build", action="store_true", help="Enable local Xcode builds for Swift app tasks")
@@ -337,6 +341,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             prompt_style=args.swebench_prompt_style,
         )
         tasks.extend(swe_tasks)
+
+    if args.suite == "harbor":
+        if not args.tasks_dir:
+            print("--suite harbor needs --tasks-dir", file=sys.stderr)
+            return 2
+        tasks.extend(load_harbor_tasks(args.tasks_dir, id_list, args.limit, args.offset))
 
     if not tasks:
         print("No tasks matched the given filters.", file=sys.stderr)
@@ -473,6 +483,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 cpus=args.vm_cpus,
                 memory=args.vm_memory,
             )
+        elif task.suite == "harbor":
+            rec = run_harbor_task(task, cfg, invoker, ep_dir, network=args.network)
         else:
             rec = run_automation_task(
                 task,

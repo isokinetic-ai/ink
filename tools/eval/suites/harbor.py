@@ -1,0 +1,239 @@
+"""Harbor task bundles (such as harness-hub/UltraTerminal) in Apple `container` microVMs, without Docker.
+
+A task directory holds `instruction.md`, `task.toml`, `environment/`, `tests/` and usually `solution/`. The agent works
+through the harness's Bash tool inside a fresh container with no network. Tests and solutions enter a container only after
+the agent has stopped. Tasks that ask for a separate verifier are graded in a second fresh container that receives only
+the submitted files.
+
+Check that tasks grade correctly on this machine before using them (reference solution passes, no work fails):
+
+  python3.11 -m suites.harbor TASKS_DIR [--ids A,B] [--workers N] [--out FILE]      (from tools/eval)
+
+TASKS_DIR may hold `images.json`, a map from image names in the tasks to the names to pull instead. UltraTerminal's
+cr.hf.co copies need it: `container` refuses their login server, and each row's source record names the original image.
+
+Differences from Harbor: `network_mode = "public"` and allowlists also run without a network unless --network is given,
+and docker-compose files are ignored (the ones seen only set the platform). Needs Python 3.11 or later for `tomllib`.
+"""
+from __future__ import annotations
+
+import argparse, concurrent.futures, hashlib, io, json, re, shutil, subprocess, tarfile, tempfile, threading, time, uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from apple_container import AppleContainerError, ensure_system_started, find_container_bin
+from .base import CriterionResult, EvalRecord, HarnessRunConfig, InkInvoker, TaskSpec
+
+SUITE = "harbor"
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def load_harbor_tasks(root: Path, ids: Optional[list[str]] = None, limit: Optional[int] = None, offset: int = 0) -> list[TaskSpec]:
+    import tomllib
+    out = []
+    for d in sorted(p.parent for p in Path(root).glob("*/task.toml")):
+        if ids and d.name not in ids:
+            continue
+        cfg = tomllib.loads((d / "task.toml").read_text(encoding="utf-8"))
+        meta = cfg.get("metadata", {})
+        kind = meta.get("source_pool") or ("office" if "apex_gap" in meta else meta.get("domain")) or "harbor"
+        out.append(TaskSpec(SUITE, d.name, str(kind), (d / "instruction.md").read_text(encoding="utf-8"), {"dir": str(d.resolve()), "toml": cfg}))
+    return out[offset:offset + limit if limit else None]
+
+
+def _run(cmd: list[str], timeout: float, data: Optional[bytes] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, input=data, stdin=subprocess.DEVNULL if data is None else None, capture_output=True, timeout=timeout)
+
+
+def prepare_image(d: Path, cfg: dict[str, Any], binary: str) -> str:
+    """Pull the task's image, and build its Dockerfile if it has one. The tag names the content, so a second call is free."""
+    base, env, other = cfg["environment"].get("docker_image"), d / "environment", {}
+    if (d.parent / "images.json").exists():
+        other = json.loads((d.parent / "images.json").read_text())
+    base = other.get(base, base)
+    if (env / "Dockerfile").exists():
+        h = hashlib.sha256()
+        for f in sorted(p for p in env.rglob("*") if p.is_file()):
+            h.update(str(f.relative_to(env)).encode() + b"\0" + f.read_bytes() + b"\0")
+        h.update(json.dumps(other.get(cfg["environment"].get("docker_image"), "")).encode())
+        tag = f"ink-harbor/{re.sub(r'[^a-z0-9-]+', '-', d.name.lower())[:60]}:{h.hexdigest()[:16]}"
+        cmd = [binary, "build", "--platform", "linux/amd64", "--progress", "plain", "-t", tag, "-f", "", str(env)]
+    elif base:
+        tag, cmd = base, [binary, "image", "pull", "--platform", "linux/amd64", base]
+    else:
+        raise AppleContainerError(f"{d.name}: no image and no Dockerfile")
+    with _locks_guard:
+        lock = _locks.setdefault(tag, threading.Lock())
+    with lock:
+        if _run([binary, "image", "inspect", tag], 60).returncode:
+            with tempfile.TemporaryDirectory(prefix="ink-harbor-") as tmp:
+                if "-f" in cmd:
+                    text = (env / "Dockerfile").read_text()
+                    for a, b in other.items():
+                        text = text.replace(a, b)
+                    ctx = Path(tmp) / "context"
+                    shutil.copytree(env, ctx, symlinks=True)
+                    (ctx / "Dockerfile").write_text(text)
+                    cmd[cmd.index("-f") + 1], cmd[-1] = str(ctx / "Dockerfile"), str(ctx)
+                r = _run(cmd, float(cfg["environment"].get("build_timeout_sec", 1200)))
+            if r.returncode:
+                raise AppleContainerError(f"{d.name}: preparing the image failed: {(r.stderr or r.stdout).decode('utf-8', 'replace')[-600:]}")
+    return tag
+
+
+class Box:
+    """One container from a prepared image."""
+
+    def __init__(self, image: str, cfg: dict[str, Any], binary: str, network: bool = False) -> None:
+        self.binary, self.name = binary, "ink-harbor-" + uuid.uuid4().hex[:16]
+        env = cfg["environment"]
+        cmd = [binary, "run", "-d", "--rm", "--name", self.name, "--platform", "linux/amd64", "--cpus", str(env.get("cpus", 2)),
+               "--memory", f"{env.get('memory_mb', 4096)}M", "--user", "root", "--entrypoint", "/bin/sleep"]
+        for k, v in (env.get("env") or {}).items():
+            cmd += ["--env", f"{k}={v}"]
+        r = _run(cmd + ([] if network else ["--network", "none"]) + [image, "infinity"], 180)
+        if r.returncode:
+            raise AppleContainerError(f"starting {image} failed: {r.stderr.decode('utf-8', 'replace')[-400:]}")
+        self.workdir = env.get("workdir") or self.sh("pwd").stdout.decode().strip() or "/"
+
+    def sh(self, script: str, timeout: float = 120, workdir: Optional[str] = None, data: Optional[bytes] = None) -> subprocess.CompletedProcess:
+        cmd = [self.binary, "exec", *(["-i"] if data is not None else []), *(["-w", workdir] if workdir else []), self.name, "/bin/sh", "-c", script]
+        return _run(cmd, timeout, data)
+
+    def put(self, src: Path, dest: str) -> None:
+        """Copy a directory's contents to dest."""
+        buf = io.BytesIO()
+
+        def plain(i: tarfile.TarInfo) -> tarfile.TarInfo:
+            i.uid = i.gid = 0
+            i.uname = i.gname = "root"
+            return i
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            for p in sorted(src.iterdir()):
+                t.add(p, p.name, filter=plain)
+        self.put_tar(buf.getvalue(), dest)
+
+    def put_tar(self, data: bytes, dest: str) -> None:
+        r = self.sh(f"mkdir -p '{dest}' && tar -xf - -C '{dest}'", 180, data=data)
+        if r.returncode:
+            raise AppleContainerError(f"copying into {dest} failed: {r.stderr.decode('utf-8', 'replace')[-300:]}")
+
+    def close(self) -> None:
+        for cmd in ([self.binary, "stop", "-t", "1", self.name], [self.binary, "rm", "--force", self.name]):
+            try:
+                _run(cmd, 60)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def __enter__(self) -> "Box":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+def agent_box(d: Path, cfg: dict[str, Any], image: str, binary: str, network: bool = False) -> Box:
+    box = Box(image, cfg, binary, network)
+    try:
+        if not (d / "environment/Dockerfile").exists() and (d / "environment").is_dir():
+            box.put(d / "environment", box.workdir)   # with no Dockerfile, environment/ is the starting workspace
+        hc = cfg["environment"].get("healthcheck")
+        if hc:   # some tasks do their setup here
+            r = box.sh(hc["command"], float(hc.get("timeout_sec", 600)))
+            if r.returncode:
+                raise AppleContainerError(f"{d.name}: setup failed: {(r.stderr or r.stdout).decode('utf-8', 'replace')[-400:]}")
+        return box
+    except BaseException:
+        box.close()
+        raise
+
+
+def grade(d: Path, cfg: dict[str, Any], image: str, box: Box, network: bool = False) -> tuple[float, str]:
+    """Run the task's private tests on what the agent left behind; returns (reward, end of the output)."""
+    v = cfg.get("verifier", {})
+    grader = box
+    try:
+        if v.get("environment_mode") == "separate":
+            paths = [a["source"] if isinstance(a, dict) else a for a in cfg.get("artifacts", [])] + list(v.get("artifact_paths") or [])
+            box.sh("for f in /var/lib/mimo/export_agent_diff.sh /var/lib/mimo/setup/export_agent_diff.sh; do [ -f $f ] && [ ! -s /logs/artifacts/agent.diff ] && bash $f; done; true", 300)
+            tar = box.sh("tar -cf - -C / $(for p in " + " ".join(f"'{p.lstrip('/')}'" for p in paths) + "; do [ -e \"/$p\" ] && echo \"$p\"; done) 2>/dev/null", 180)
+            grader = Box(image, cfg, box.binary, network)
+            if tar.returncode == 0 and tar.stdout:
+                grader.put_tar(tar.stdout, "/")
+        grader.sh("rm -rf /logs/verifier /tests; mkdir -p /logs/verifier /tests")   # nothing the agent wrote may pass for a result
+        grader.put(d / "tests", "/tests")
+        r = grader.sh("cd " + (grader.workdir or "/") + " && bash /tests/test.sh", float(v.get("timeout_sec", 600)) + 30)
+        tail = (r.stdout + r.stderr).decode("utf-8", "replace")[-2000:]
+        got = grader.sh("cat /logs/verifier/reward.txt 2>/dev/null || cat /logs/verifier/reward.json 2>/dev/null").stdout.decode().strip()
+        if not got:
+            raise AppleContainerError(f"{d.name}: the grader wrote no reward: {tail[-400:]}")
+        x = json.loads(got)
+        return float(x.get("reward", 0) if isinstance(x, dict) else x), tail
+    finally:
+        if grader is not box:
+            grader.close()
+
+
+def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoker, run_dir: Path, *, network: bool = False) -> EvalRecord:
+    t0 = time.monotonic()
+    d, toml, binary = Path(task.metadata["dir"]), task.metadata["toml"], find_container_bin(cfg.container_bin)
+    out = run_dir / "tasks" / task.task_id
+    host = out / "host"   # the harness wants a local folder; nothing in it reaches the container
+    host.mkdir(parents=True, exist_ok=True)
+    trace_path, trace, rc, err = out / "trace.json", None, 0, None
+    reward, resolved, tail, agent_s = 0.0, False, "", 0.0
+    try:
+        image = prepare_image(d, toml, binary)
+        with agent_box(d, toml, image, binary, network) as box:
+            t1 = time.monotonic()
+            rc, _, stderr, trace = invoke_ink(task, host, trace_path, box.name, box.workdir, None, None, False)
+            agent_s = time.monotonic() - t1
+            if rc:
+                err = stderr.strip()[-400:] or f"ink exited {rc}"
+            reward, tail = grade(d, toml, image, box, network)
+            resolved = reward >= 1
+    except (AppleContainerError, subprocess.TimeoutExpired, ValueError) as e:
+        err = f"infrastructure: {e}"[:600]   # not the model's failure; leave these out of pass rates
+    (out / "grader.txt").write_text(tail, encoding="utf-8")
+    return EvalRecord(suite=task.suite, task_id=task.task_id, category=task.category, resolved=resolved, score=1.0 if resolved else 0.0, reward=reward,
+                      elapsed_seconds=time.monotonic() - t0, trace_path=str(trace_path) if trace_path.exists() else None, error=err,
+                      criteria=[CriterionResult("tests", resolved, reward, detail=tail[-300:]).__dict__],
+                      harness_summary=(trace or {}).get("summary", {}), artifacts={"agent_seconds": round(agent_s, 1)}, transport=(trace or {}).get("transport", {}))
+
+
+def check_task(task: TaskSpec, binary: str) -> dict[str, Any]:
+    d, toml, t0, out = Path(task.metadata["dir"]), task.metadata["toml"], time.monotonic(), {"task_id": task.task_id, "kind": task.category}
+    try:
+        image = prepare_image(d, toml, binary)
+        out["image_seconds"] = round(time.monotonic() - t0, 1)
+        with agent_box(d, toml, image, binary) as box:
+            out["nothing"], _ = grade(d, toml, image, box)
+        with agent_box(d, toml, image, binary) as box:
+            box.put(d / "solution", "/solution")
+            r = box.sh("bash /solution/solve.sh", 600, box.workdir)
+            out["reference"], tail = grade(d, toml, image, box)
+            if out["reference"] < 1:
+                out["detail"] = ((r.stdout + r.stderr).decode("utf-8", "replace")[-300:] if r.returncode else "") + tail[-500:]
+    except (AppleContainerError, subprocess.TimeoutExpired, ValueError) as e:
+        out["error"] = str(e)[:600]
+    out["ok"], out["seconds"] = out.get("reference", 0) >= 1 and out.get("nothing", 1) < 1, round(time.monotonic() - t0, 1)
+    return out
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("tasks", type=Path); p.add_argument("--ids"); p.add_argument("--workers", type=int, default=3); p.add_argument("--out", type=Path)
+    a = p.parse_args(); binary = find_container_bin(); ensure_system_started(binary)
+    tasks, rows = load_harbor_tasks(a.tasks, a.ids.split(",") if a.ids else None), []
+    with concurrent.futures.ThreadPoolExecutor(a.workers) as ex:
+        for f in concurrent.futures.as_completed([ex.submit(check_task, t, binary) for t in tasks]):
+            rows.append(f.result()); print(json.dumps(rows[-1]), flush=True)
+    if a.out:
+        a.out.write_text("".join(json.dumps(r) + "\n" for r in sorted(rows, key=lambda r: r["task_id"])))
+    print(f"{sum(r['ok'] for r in rows)} of {len(rows)} tasks grade correctly here")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
