@@ -47,6 +47,15 @@ class PythonWasiTests(unittest.TestCase):
         self.assertIn("timed out", rows[3]["error"])
         self.assertEqual(rows[4]["stdout"].strip(), "False")
 
+    def test_edited_modules_are_imported_again(self):
+        rows = self.call(["open('low.py','w').write('def old(): return 1\\n'); open('top.py','w').write('from low import old\\nstate = []\\n')",
+                          "import top; top.state.append(1); print(top.old())",
+                          "import top; print(top.state)",
+                          "open('low.py','w').write('def new(): return 2\\n'); open('top.py','w').write('from low import new\\n')",
+                          "import top; print(top.new(), hasattr(top, 'old'))",
+                          "import json; print(json.dumps(1))"])
+        self.assertEqual([r["stdout"].strip() for r in rows], ["", "1", "[1]", "", "2 False", "1"])
+
     def test_bridge(self):
         result = self.call("""
 import ink, sys, os
