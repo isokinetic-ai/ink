@@ -143,6 +143,54 @@ running server pays once), seconds:
 - The server frees prefill memory after each step, and a step under 1,024 tokens stays on the GPU. It therefore takes 1,024 tokens
   first when 2,049–3,071 remain.
 
+### Would compiled experts be faster?
+
+Tested on one layer, not built into the engine. The GPU spends about 0.8 s per 1,024 tokens unpacking experts for the ANE.
+Compiling the experts into ANE programs with 2-bit weights removes that step. **Verdict: it works, but it isn't worth building
+for an 8 GB Neo.** Long prompts might reach about 400 tok/s, 1,000 is out of reach, and typical prompts would gain little or
+nothing.
+
+**Accuracy is fine.** `TQ1_5` can't be stored in a form the ANE reads without growing past 4 bits per weight. Four plain levels
+fitted to the original weights, with one scale per row, do slightly better at 2 bits. All 3,072 experts converted, top 4, 3-bit
+dense, simulated in MLX (one run each, no error bars):
+
+| Experts | Error on layer 12 weights (SQNR) | KL | KL, code |
+|---|---:|---:|---:|
+| Original | | 0.405 | 0.263 |
+| `TQ1_5` | 8.4 dB | 0.500 | 0.381 |
+| 2-bit, scale per row | 9.3 dB | 0.476 | 0.362 |
+
+The compiled experts match float math on the same weights to 45 dB, with real inputs on the Neo.
+
+**Speed and memory on the Neo.** Layers were copies of one real 64-expert half:
+
+| | |
+|---|---:|
+| Run, 256 tokens through one expert | 0.40–0.43 ms loaded, 0.52–0.58 ms while others load |
+| Run, 128 and 64 tokens | about 0.5 and 0.3–0.4 ms |
+| Load from the SSD, half a layer (128 MB) | about 100 ms |
+| Load all 24 layers (6.1 GB) | about 4.7 s |
+| Wired memory for 12 layers | 3.1 GB |
+
+- **Loads don't speed up in parallel.** Loading 1, 2 or 4 programs ahead took 4.8–5.1 s each. Runs do overlap with loads.
+- **One program holds 96 procedures but not 128**, on the Neo and the M5. A procedure is one expert at one token width, so a layer
+  needs at least two programs. Extra widths share weights but make loading slower.
+
+**Why it doesn't pay** (estimates from here on):
+
+- Layers 6–17 run three times per token. Reloading them each time means 9.4 s of loading per 2,048 tokens, a limit of 218 tok/s,
+  which is no better than today. They have to stay loaded.
+- Those 12 layers take 3.1 GB, nearly all of the 3.5 GB the GPU's expert cache uses. Both don't fit, so every long prompt would
+  empty the cache that decode needs, and refilling it takes about 2 s.
+- GPU and ANE work is now about 4.0 s per 1,024 tokens. Compiled experts save about 1.4 s of it (unpacking, and the small tiles
+  the GPU runs), which gives about 400 tok/s. Attention and mixing remain.
+- Loading the 12 layers and refilling the cache cost 2–4.4 s per prompt, so it breaks even at roughly 1,500–3,200 tokens.
+- Compiling only the hottest experts doesn't rescue it. In layer 12 the 32 most used take 48% of the traffic. Doing that for all
+  12 layers would save about 0.5 s per 1,024 tokens and cost 0.8 GB of cache.
+
+A Mac with room for both copies avoids the memory conflict. The 2-bit weights would add 6.1 GB to the 5 GB `TQ1_5` experts.
+To repeat the test: `tools/ane_expert_export.py` writes the programs and `tools/ane_expert_probe.mm` measures them.
+
 ## Drafting
 
 Drafted greedy output now matches single-token decode bit for bit on the A18 Pro, for this model and the pruned one.
