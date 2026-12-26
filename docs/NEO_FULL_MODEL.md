@@ -799,7 +799,7 @@ Saved runs, labelled turn by turn. Neo times are estimated from its measured rea
 | The `[meter: ...]` line on every tool result. It is 52 of a result's 77 tokens, and the model never uses it | every result | 1.9 s a run (10%) |
 | A first turn that only lists the files | 172 of 352 runs | 1.6 s (9%) |
 | Checking again, re-reading an unchanged file, repeating a failed edit | 57 turns | 0.9 s (5%) |
-| JSON around listings and edit confirmations | 1 in 3 results | 0.3 s (2%) |
+| JSON around listings and edit confirmations | 1 in 4 results | 0.3 s (2%) |
 
 The first two and the JSON are the harness's doing: together 3.4 s, 18%. Failed tool calls are rare, 27 of 1,249. Of those, 12 are `edit_file` with
 indentation the file doesn't have, in 8 runs, where the error doesn't show what the file does contain.
