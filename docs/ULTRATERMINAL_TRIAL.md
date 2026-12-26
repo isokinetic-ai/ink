@@ -1,0 +1,55 @@
+# UltraTerminal trial: which tasks could train the model in our harness
+
+December 25, 2026. Reinforcement learning (GRPO) learns only from tasks the model sometimes passes and sometimes fails. This trial
+ran 50 UltraTerminal tasks (25 automation, 25 coding; ids in `tools/eval/ultraterminal_trial.json`) four times each to find out
+how many of ours are like that, how long they take, and whether the grading can be trusted. How to run it: `tools/eval/README.md`.
+
+Setup: the original Inkling 2 Mini at Q4_K on the M5 Mac, 6 runs at once, our Bash profile (each command runs in the task's
+container), low reasoning, temperature 0.6, at most 40 turns and 900 s a run.
+
+## Result
+
+|  | Passed, as graded | Passed, corrected | Always | Sometimes | Never |
+|---|---|---|---|---|---|
+| Automation | 73 of 100 | 68 of 100 | 11 | 11 | 3 |
+| Coding | 74 of 100 | 77 of 100 | 13 | 10 | 2 |
+| All | 147 of 200 | 145 of 200 | 24 | 21 | 5 |
+
+The last three columns count tasks, after the corrections below. All five knowledge-work tasks always passed, so that kind
+needs harder examples. The mixed automation tasks are all multi-step record updates under a policy (rebooking, fulfilment,
+certifications, mileage, invoices). In the one failure read closely (`autom-field-service-rebooking-012-v2`), the model missed an order or took one from the
+wrong hub.
+
+## What had to be corrected
+
+- **Our fault, 3 runs.** Apple's `container` drops the final slash of a symlink's target when it unpacks an image. In
+  `format-code-task-001425` git saw that as a change, it landed in the agent's diff, and the diff would not apply. Fixed in
+  `suites/harbor.py`; replaying the four runs gives 3 passes. The task check now also fails when a container nobody touched
+  yields a diff.
+- **Passes that hid a mistake, 5 runs.** The automation tasks keep all state in `outputs/actions.jsonl` and forbid even temporary
+  wrong changes, but the model can edit that file. All four passes of `autom-fulfillment-release-035` and one of
+  `autom-field-service-rebooking-009-v2` deleted their own wrong entries, and the grader could not tell. Trained on as they are,
+  these tasks would teach the model to rewrite its audit log. Before training, the log must be out of the agent's reach, or a run
+  that edits it must score 0. The corrected column scores these 0. They were found by searching the traces for commands that
+  write to the file, which can miss some.
+- **An unfair test, 4 runs (still counted as failures).** `task_01962_5423d6` never says that a time without a `Z` or `+00:00`
+  is allowed, but a hidden test requires it. Leave the task out of training.
+
+9 of the 200 runs hit our 900 s limit (2 of them had already done the work). The tasks themselves allow 600 to 3,600 s.
+
+## Cost
+
+- The 200 runs took 3.0 hours: about 66 an hour. A run took a median of 3.6 minutes when it passed and 5.3 when it failed.
+- Median output was about 3,900 tokens. 86% of prompt tokens came from the cache.
+- So on the M5, 21 mixed tasks at 4 tries are about 1.3 hours a training step, for the runs alone. Twenty steps would be more than a
+  day with the Mac fully occupied, before any training computation.
+- Not measured: the training computation itself, and how fast an A100 serves these runs. The tasks also need containers, which a
+  Colab notebook may not be able to run; the model could run there and the containers here.
+
+21 tasks are too few to train on: the dataset's authors overfitted with 68. At this rate (21 of 50), finding 200 would mean
+screening about 480 tasks, some 29 hours on the M5 at four tries each.
+
+## Limits of this trial
+
+Four tries place a task only roughly: one passed 90% of the time still shows 4 of 4 about two times in three. The Bash profile is
+also not what the Neo runs every day (`--python --native-files`, no shell), so training on it would specialize a different setup.

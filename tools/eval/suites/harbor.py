@@ -133,6 +133,14 @@ class Box:
         self.close()
 
 
+# Apple's container drops the final slash of a symlink's target when it unpacks an image. Git then sees a change the agent
+# did not make, which ends up in its diff and stops the diff from applying, so put those links back first.
+RESTORE_LINKS = """cd "$(git -c safe.directory='*' rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null || exit 0
+git -c safe.directory='*' diff --name-only | while IFS= read -r f; do
+  [ -L "$f" ] && [ "$(git -c safe.directory='*' show ":$f")" = "$(readlink "$f")/" ] && git -c safe.directory='*' checkout -q -- "$f"
+done; true"""
+
+
 def agent_box(d: Path, cfg: dict[str, Any], image: str, binary: str, network: bool = False) -> Box:
     box = Box(image, cfg, binary, network)
     try:
@@ -143,6 +151,7 @@ def agent_box(d: Path, cfg: dict[str, Any], image: str, binary: str, network: bo
             r = box.sh(hc["command"], float(hc.get("timeout_sec", 600)))
             if r.returncode:
                 raise AppleContainerError(f"{d.name}: setup failed: {(r.stderr or r.stdout).decode('utf-8', 'replace')[-400:]}")
+        box.sh(RESTORE_LINKS, 120, workdir=box.workdir)
         return box
     except BaseException:
         box.close()
@@ -209,6 +218,8 @@ def check_task(task: TaskSpec, binary: str) -> dict[str, Any]:
         out["image_seconds"] = round(time.monotonic() - t0, 1)
         with agent_box(d, toml, image, binary) as box:
             out["nothing"], _ = grade(d, toml, image, box)
+            if diff := box.sh("grep '^diff ' /logs/artifacts/agent.diff 2>/dev/null").stdout.decode().splitlines():
+                out["unexplained_diff"] = diff[:5]   # would be blamed on the agent, and can stop its own diff from applying
         with agent_box(d, toml, image, binary) as box:
             box.put(d / "solution", "/solution")
             r = box.sh("bash /solution/solve.sh", 600, box.workdir)
@@ -217,7 +228,7 @@ def check_task(task: TaskSpec, binary: str) -> dict[str, Any]:
                 out["detail"] = ((r.stdout + r.stderr).decode("utf-8", "replace")[-300:] if r.returncode else "") + tail[-500:]
     except (AppleContainerError, subprocess.TimeoutExpired, ValueError) as e:
         out["error"] = str(e)[:600]
-    out["ok"], out["seconds"] = out.get("reference", 0) >= 1 and out.get("nothing", 1) < 1, round(time.monotonic() - t0, 1)
+    out["ok"], out["seconds"] = out.get("reference", 0) >= 1 and out.get("nothing", 1) < 1 and "unexplained_diff" not in out, round(time.monotonic() - t0, 1)
     return out
 
 

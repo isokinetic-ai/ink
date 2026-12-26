@@ -119,10 +119,11 @@ python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir training_data/ultra
 - The agent works through the harness's Bash tool inside the container, which has no network unless you pass `--network`.
 - The task's tests and solution are copied in only after the agent stops, and results left by the agent are deleted
   first. Tasks that ask for a separate verifier are graded in a second, fresh container.
-- Run the check before using new tasks. It requires the reference solution to pass and an untouched container to fail.
+- Run the check before using new tasks. It requires the reference solution to pass, and an untouched container to fail and give an empty diff.
   Of the first 55 tasks tried here, 50 did both: three have no `pytest` in their image, and in two the reference
   solution fails. Those 50 are the trial set.
 - An error starting with `infrastructure:` is a container or grader fault. Leave those attempts out of pass rates.
+- Results of the first trial, and what to fix before training on these tasks: `docs/ULTRATERMINAL_TRIAL.md`.
 
 ### Autoresearch Prompt & Settings Optimizer (`autoresearch.py`)
 Sweep minimal system prompts, SWE-bench instance prompt styles (`minimal` | `concise` | `workflow`), `reasoning_effort`, `--max-output-chars`, sampling settings, or LoRA adapters against a fixed slice and automatically generate `leaderboard.md` + `experiments.jsonl` with `KEEP` / `DISCARD` decisions:

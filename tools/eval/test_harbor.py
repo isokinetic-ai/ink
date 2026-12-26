@@ -1,5 +1,5 @@
 """Harbor suite tests without containers: a stand-in `container` command runs scripts in a temporary folder."""
-import json, os, pathlib, sys, tempfile, unittest
+import json, os, pathlib, subprocess, sys, tempfile, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 if sys.version_info < (3, 11):
     raise unittest.SkipTest("needs Python 3.11 for tomllib")
@@ -53,6 +53,17 @@ class HarborTest(unittest.TestCase):
             box.sh("echo 1 > /logs/verifier/reward.txt")
             with self.assertRaises(harbor.AppleContainerError):
                 harbor.grade(d, cfg, "i", box)
+
+    def test_links_changed_by_unpacking_the_image_are_put_back(self):
+        t = self.task(); d, cfg = pathlib.Path(t.metadata["dir"]), t.metadata["toml"]; repo = d / "environment"
+        (repo / "slash").symlink_to("inputs/"); (repo / "other").symlink_to("inputs")
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@localhost"]
+        for c in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+            subprocess.run(git + c, check=True)
+        for name, target in (("slash", "inputs"), ("other", "elsewhere")):   # the first is the unpacking fault, the second a real change
+            (repo / name).unlink(); (repo / name).symlink_to(target)
+        with harbor.agent_box(d, cfg, "i", str(self.bin)) as box:
+            self.assertEqual(box.sh("readlink slash other").stdout.decode().split(), ["inputs/", "elsewhere"])
 
     def test_images_json_replaces_the_base_image(self):
         t = self.task(dockerfile=True); (self.tasks / "images.json").write_text(json.dumps({"cr.hf.co/a/b:1": "docker.io/a/b@sha256:1"}))
