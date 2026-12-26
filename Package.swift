@@ -22,7 +22,8 @@ let package = Package(
         // Embeddable OpenAI-compatible server C core (chat template, continuous batching, KV cache, LoRA, suffix).
         .target(
             name: "InkServerCore",
-            dependencies: ["Ink"]
+            dependencies: ["Ink"],
+            linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]
         ),
         // Idiomatic Swift wrapper around InkServerCore for embedding in macOS apps.
         .target(

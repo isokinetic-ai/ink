@@ -22,6 +22,13 @@ public struct InkSuffixStats: Sendable, Codable {
     }
 }
 
+/// Keeps the Mac from sleeping by itself while `body` runs. The display may still turn off.
+public func keepingAwake<T>(_ body: () async throws -> T) async rethrows -> T {
+    ink_keep_awake_begin()
+    defer { ink_keep_awake_end() }
+    return try await body()
+}
+
 /// Embeddable OpenAI-compatible Inkling 2 Mini HTTP server.
 ///
 /// Hosts one shared Metal model with up to 16 concurrent continuous-batching slots,

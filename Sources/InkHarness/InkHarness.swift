@@ -207,6 +207,17 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         suite: String? = nil,
         onEvent: (@Sendable (HarnessEvent) -> Void)? = nil
     ) async throws -> HarnessTrace {
+        try await keepingAwake {
+            try await runTurns(prompt: prompt, taskId: taskId, suite: suite, onEvent: onEvent)
+        }
+    }
+
+    private func runTurns(
+        prompt: String,
+        taskId: String?,
+        suite: String?,
+        onEvent: (@Sendable (HarnessEvent) -> Void)?
+    ) async throws -> HarnessTrace {
         let startedAt = ISO8601DateFormatter().string(from: Date())
         let t0 = CFAbsoluteTimeGetCurrent()
         let userMsg = ChatMessage(role: "user", content: prompt)

@@ -4,6 +4,7 @@
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 //            POST /tokenize, POST /detokenize, POST /apply-template.
 // One model, N session slots (--slots, default 4): concurrent requests are batched on the GPU.
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
@@ -1742,8 +1743,34 @@ static void reclaim_memory(void) {
         fprintf(stderr, "ink-server: expert cache back to %.2f of %.2f GB\n", want / 1e9, full / 1e9);
 }
 
+static pthread_mutex_t g_awake_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_awake_n;
+static IOPMAssertionID g_awake_id[2];
+
+void ink_keep_awake_begin(void) {
+    // The first does nothing in a dark wake, where a Mac used over SSH often runs. The second covers that, on AC power.
+    const CFStringRef type[2] = {kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertNetworkClientActive};
+    pthread_mutex_lock(&g_awake_mu);
+    if (g_awake_n++ == 0 && !getenv("INK_ALLOW_SLEEP"))
+        for (int i = 0; i < 2; i++)
+            if (IOPMAssertionCreateWithName(type[i], kIOPMAssertionLevelOn, CFSTR("ink is working"), &g_awake_id[i]) != kIOReturnSuccess)
+                g_awake_id[i] = kIOPMNullAssertionID;
+    pthread_mutex_unlock(&g_awake_mu);
+}
+
+void ink_keep_awake_end(void) {
+    pthread_mutex_lock(&g_awake_mu);
+    if (g_awake_n > 0 && --g_awake_n == 0)
+        for (int i = 0; i < 2; i++) {
+            if (g_awake_id[i] != kIOPMNullAssertionID) IOPMAssertionRelease(g_awake_id[i]);
+            g_awake_id[i] = kIOPMNullAssertionID;
+        }
+    pthread_mutex_unlock(&g_awake_mu);
+}
+
 static void *sched_thread(void *arg) {
     (void)arg;
+    int awake = 0;
     // Run on performance cores so Metal command encoding runs at full speed.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     active_slot slots[16];
@@ -1762,6 +1789,12 @@ static void *sched_thread(void *arg) {
         for (int i = 0; i < g_slots; i++) if (slots[i].state != SL_FREE) n_active++;
 
         pthread_mutex_lock(&g_sched_mu);
+        if (awake && n_active == 0 && !g_q_head) {
+            pthread_mutex_unlock(&g_sched_mu);
+            ink_keep_awake_end();
+            awake = 0;
+            pthread_mutex_lock(&g_sched_mu);
+        }
         for (int idle_ms = 0, more = 1; n_active == 0 && !g_q_head && !g_stop;) {
             if (!more) { pthread_cond_wait(&g_sched_cv, &g_sched_mu); continue; }
             const int ms = idle_ms < 10000 ? YIELD_POLL_MS : 1000;   // tools start soon after a reply; later, wake up less
@@ -1788,6 +1821,12 @@ static void *sched_thread(void *arg) {
             break;
         }
 
+        if (!awake && g_q_head) {
+            pthread_mutex_unlock(&g_sched_mu);
+            ink_keep_awake_begin();
+            awake = 1;
+            pthread_mutex_lock(&g_sched_mu);
+        }
         while (g_q_head && n_active < g_slots) {
             req_job *j = g_q_head;
             g_q_head = j->next;

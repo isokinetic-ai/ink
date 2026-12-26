@@ -788,6 +788,16 @@ Seed 63 is left out because its old run took a different, longer route (166 new 
   and matrix instructions at 890.
 - **What is left** of an 86-token pass is about 880 ms of GPU work and 200 ms of waiting for the SSD.
 
+### Staying awake
+
+The Neo sleeps after a minute without input, and an 85-token reply once took 143 s because it slept for 141 of them. ink now blocks
+sleep while it works: `ink` for a whole task, tools included, and `ink-server` while it has requests. It lets go as soon as it is
+idle, and the display still turns off. `INK_ALLOW_SLEEP=1` turns this off.
+
+It needs two power assertions. `PreventUserIdleSystemSleep` covers normal use, but does nothing in a dark wake, where a Mac used over
+SSH often runs. `NetworkClientActive` covers that, on AC power only. Closing the lid or choosing Sleep can still put the Mac to
+sleep.
+
 ### Giving memory back to tools
 
 The expert cache takes 3.1 GB on the Neo. When a tool needs memory while the model waits, macOS compresses the cache and

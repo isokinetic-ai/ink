@@ -53,6 +53,11 @@ void ink_server_suffix_stats(ink_server *srv, ink_suffix_stats *out);
 // Stops the server, joins background threads, and frees model/KV/LoRA resources.
 void ink_server_stop(ink_server *srv);
 
+// Keeps the Mac from sleeping by itself between begin and end; the display may still turn off. Calls nest, from any thread.
+// The system drops it if the process exits. INK_ALLOW_SLEEP=1 turns it off.
+void ink_keep_awake_begin(void);
+void ink_keep_awake_end(void);
+
 // CLI entry point for the standalone `ink-server` executable.
 int ink_server_cli_main(int argc, char **argv);
 
