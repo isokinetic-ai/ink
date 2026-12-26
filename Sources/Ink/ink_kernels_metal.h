@@ -5381,8 +5381,8 @@ template <uint N> struct tq15_staged {
     threadgroup const half4 (*x)[N]; uint lane;
     half4 operator()(uint t, uint sb) const { return x[t][sb * 32u + lane]; }
 };
-struct tq15_rows_in {
-    device const half4 *x[4];
+template <uint N = 4u> struct tq15_rows_in {
+    device const half4 *x[N];
     half4 operator()(uint t, uint sb) const { return x[t][sb * 32u]; }
 };
 // NU units of four rows run together so they share each input load. acc[k * M + t] holds unit k for token t.
@@ -5405,8 +5405,8 @@ inline void tq15_sum(thread float4 *acc, device const U *u4, LUT lut, X in, tq15
     }
 }
 // Eight gate/up row pairs per simdgroup.
-template <uint M, uint NU, typename LUT, typename X>
-inline void tq15_gate_up_rows(device const char *We, constant MOE &p, device float *act, device const float *lora_gu,
+template <uint M, uint NU, typename P, typename LUT, typename X>
+inline void tq15_gate_up_rows(device const char *We, constant P &p, device float *act, device const float *lora_gu,
                               LUT lut, X in, thread const uint *asgn, uint j_base, uint lane) {
     device const tq15_gu_unit4 *u4 = (device const tq15_gu_unit4 *)We + (j_base >> 1);
     const tq15_lane tl(lane);
@@ -5529,7 +5529,7 @@ template<uint m>
 inline void moe_gate_up_tq15_b_rp_h_rows(device const char *We, constant MOE &p, device float *act, device const float *lora_gu,
         threadgroup const tq15_wide_lut &tg_lut, device const half4 *xh,
         thread const uint *asgn, uint j_base, uint lane) {
-    tq15_rows_in in;
+    tq15_rows_in<> in;
     for (uint t = 0; t < m; t++) in.x[t] = xh + (asgn[t] >> 3) * 576u + lane;
     tq15_gate_up_rows<m, (m == 1u ? 4u : m == 2u ? 2u : 1u)>(We, p, act, lora_gu, &tg_lut, in, asgn, j_base, lane);
 }
@@ -5728,7 +5728,7 @@ inline void moe_down_tq15_b_rp_h_rows(device const char *We, constant MOE &p, de
         threadgroup const tq15_wide_lut &tg_lut, device const half4 *ah,
         thread const uint *asgn, uint row_base, uint lane) {
     (void)p;
-    tq15_rows_in in;
+    tq15_rows_in<> in;
     for (uint t = 0; t < m; t++) in.x[t] = ah + asgn[t] * 288u + lane;
     tq15_down_rows<m, (m <= 2u ? 2u : 1u), 2>(We, z, &tg_lut, in, asgn, row_base, lane);
 }
@@ -6163,7 +6163,7 @@ kernel void pf_q8(device const char *W [[buffer(0)]], device const float *x0 [[b
     if (nvalid == 0) return;
     WQ8 wl{W + s.w_off + ulong(local0) * p.row_bytes, p.row_bytes, nvalid};
     XDense xl{s.in == 0 ? x0 : s.in == 1 ? x1 : x2, p.xts[s.in], p.ntok, tok0};
-    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg);
+    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg, p.ntok - tok0);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
         if (tok0 + t >= p.ntok || r >= nvalid) continue;
@@ -6266,7 +6266,7 @@ kernel void pf_q6_K(device const char *W [[buffer(0)]], device const float *x0 [
     if (nvalid == 0) return;
     WQ6K wl{W + s.w_off + ulong(local0) * p.row_bytes, p.row_bytes, nvalid};
     XDense xl{x0, p.xts[0], p.ntok, tok0};
-    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg);
+    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg, p.ntok - tok0);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
         if (tok0 + t >= p.ntok || r >= nvalid) continue;
@@ -6580,7 +6580,7 @@ kernel void pf_dense_rp_t(device const char *Rp [[buffer(0)]], device const floa
     if (nvalid == 0) return;
     WDenseRp<FMT> wl{Rp + s.w_off, local0, p.cols >> 8, nvalid};
     XDense xl{s.in == 0 ? x0 : s.in == 1 ? x1 : x2, p.xts[s.in], p.ntok, tok0};
-    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg);
+    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg, p.ntok - tok0);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
         if (tok0 + t >= p.ntok || r >= nvalid) continue;
@@ -6655,7 +6655,7 @@ inline void pf_dense_rot(device const char *Rp, device const float *x0, device c
     if (nvalid == 0) return;
     WL wl{(device const typename WL::U *)(Rp + s.w_off), local0, p.cols >> 7, nvalid, lut};
     XDense xl{s.in == 0 ? x0 : s.in == 1 ? x1 : x2, p.xts[s.in], p.ntok, tok0};
-    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg);
+    gemm_run<MODE>(wl, xl, p.cols, sm, tid, sg, p.ntok - tok0);
     for (uint i = tid; i < PT * PR; i += 128) {
         uint t = i / PR, r = i % PR;
         if (tok0 + t >= p.ntok || r >= nvalid) continue;
@@ -7033,6 +7033,65 @@ kernel void pf_down_tq15_rp(device const char *W [[buffer(0)]], device const flo
         if (start + t < n) z[list[start + t] * H + row0 + r] = sm[t * 64 + r];
     }
 }
+#ifdef INK_NEO_TQ15
+// Experts that only a few tokens use. A short pass has about four tokens per expert, and the tiles above always pay for
+// eight or more. Like the decode kernels, these multiply straight from the codes, for exactly the tokens there are (1 to 8).
+// gate/up takes about 20 + 11 us per token on the Neo, against 120 us for up to 8 above. They meet near 20 tokens.
+// x holds rotated half inputs, one row per token (gate/up) or per assignment (down). 8 simdgroups, 64 rows per group.
+template <uint M>
+inline void pf_gate_up_tq15_few_rows(device const char *We, constant PMOE &p, device float *act, device const float *lora_gu,
+                                     threadgroup const tq15_wide_lut &lut, device const half4 *x, thread const uint *asgn,
+                                     uint j_base, uint lane) {
+    tq15_rows_in<M> in;
+    for (uint t = 0; t < M; t++) in.x[t] = x + (asgn[t] >> 3) * (H / 4u) + lane;
+    tq15_gate_up_rows<M, (M == 1u ? 4u : M == 2u ? 2u : 1u)>(We, p, act, lora_gu, &lut, in, asgn, j_base, lane);
+}
+template <uint M>
+inline void pf_down_tq15_few_rows(device const char *We, device float *z, threadgroup const tq15_wide_lut &lut,
+                                  device const half4 *x, thread const uint *asgn, uint row_base, uint lane) {
+    tq15_rows_in<M> in;
+    for (uint t = 0; t < M; t++) in.x[t] = x + asgn[t] * 288u + lane;
+    tq15_down_rows<M, (M <= 2u ? 2u : 1u), 2>(We, z, &lut, in, asgn, row_base, lane);
+}
+#define PF_FEW(n, fn, ...) switch (n) { \
+    case 1: fn<1>(__VA_ARGS__); break; case 2: fn<2>(__VA_ARGS__); break; case 3: fn<3>(__VA_ARGS__); break; \
+    case 4: fn<4>(__VA_ARGS__); break; case 5: fn<5>(__VA_ARGS__); break; case 6: fn<6>(__VA_ARGS__); break; \
+    case 7: fn<7>(__VA_ARGS__); break; default: fn<8>(__VA_ARGS__); break; }
+kernel void pf_gate_up_tq15_few(device const char *W [[buffer(0)]], device const half4 *x [[buffer(1)]],
+                                device float *act [[buffer(2)]], constant PMOE &p [[buffer(3)]],
+                                device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
+                                device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
+                                device const float *lora_gu [[buffer(8)]],
+                                uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup tq15_wide_lut lut;
+    tq15_wide_init(lut, sg * 32u + lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint e = tiles[tgp.x].x, start = tiles[tgp.x].y, n = min(8u, counts[e] - start);
+    uint j_base = (tgp.y * 32u + sg * 4u) * 2u;
+    uint asgn[8];
+    for (uint k = 0; k < n; k++) asgn[k] = lists[e * p.cap + start + k];
+    device const char *We = W + ulong((p.use_map & 1u) ? slot_map[e] : e) * p.expert_stride;
+    PF_FEW(n, pf_gate_up_tq15_few_rows, We, p, act, lora_gu, lut, x, asgn, j_base, lane)
+}
+kernel void pf_down_tq15_few(device const char *W [[buffer(0)]], device const half4 *x [[buffer(1)]],
+                             device float *z [[buffer(2)]], constant PMOE &p [[buffer(3)]],
+                             device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
+                             device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]],
+                             uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup tq15_wide_lut lut;
+    tq15_wide_init(lut, sg * 32u + lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint e = tiles[tgp.x].x, start = tiles[tgp.x].y, n = min(8u, counts[e] - start);
+    uint row_base = (tgp.y * 8u + sg) * 8u;
+    uint asgn[8];
+    for (uint k = 0; k < n; k++) asgn[k] = lists[e * p.cap + start + k];
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
+    PF_FEW(n, pf_down_tq15_few_rows, We, z, lut, x, asgn, row_base, lane)
+}
+#undef PF_FEW
+#endif
 PF_INST(pf_gate_up_tq15_rp, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, device const float *, uint2, uint, uint)
 PF_INST(pf_down_tq15_rp, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
 
@@ -7056,15 +7115,22 @@ kernel void pf_route(device const float *logits [[buffer(0)]], device const floa
     }
 }
 // Tile plan: tiles of 32 assignments per expert, and the indirect dispatch arguments for the
-// gate/up (x 36 unit tiles) and down (x 36 row tiles) GEMMs.
+// gate/up (x 36 unit tiles) and down (x 36 row tiles) GEMMs. Experts with at most few.x assignments
+// go in tiles of 8 at few.y instead, for the pf_*_few kernels. Both round differently and the order of a list varies, so
+// an expert never uses both: repeated passes stay bit-identical.
 kernel void pf_plan(device const uint *counts [[buffer(0)]], device uint2 *tiles [[buffer(1)]],
-                    device uint *args [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+                    device uint *args [[buffer(2)]], constant uint2 &few [[buffer(3)]], uint t [[thread_position_in_grid]]) {
     if (t != 0) return;
-    uint n = 0;
-    for (uint e = 0; e < 128; e++)
-        for (uint s0 = 0; s0 < counts[e]; s0 += 32) tiles[n++] = uint2(e, s0);
+    uint n = 0, m = 0;
+    for (uint e = 0; e < 128; e++) {
+        uint c = counts[e];
+        if (c > few.x) for (uint s0 = 0; s0 < c; s0 += 32) tiles[n++] = uint2(e, s0);
+        else for (uint s0 = 0; s0 < c; s0 += 8) tiles[few.y + m++] = uint2(e, s0);
+    }
     args[0] = n; args[1] = 36; args[2] = 1;
     args[3] = n; args[4] = 36; args[5] = 1;
+    args[6] = m; args[7] = 18; args[8] = 1;
+    args[9] = m; args[10] = 36; args[11] = 1;
 }
 // Add one group's routed tokens per expert to the running totals that decide which experts a reply keeps.
 kernel void pf_heat(device const uint *counts [[buffer(0)]], device uint *heat [[buffer(1)]],

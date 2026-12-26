@@ -732,6 +732,8 @@ struct ink_session {
     id<MTLBuffer> lm_cand_buf = nil, lm_x_shared = nil; // Shared shortlist candidates + hidden rows for streamed lm_head
     std::vector<uint8_t> lm_row_scratch;       // host scratch for streamed lm_head candidate rows
     float screen_window = 0.f;                 // > 0: ink_logits need only be exact this close to the best token
+    int lm_screened_pos = -1;                  // position whose logits a prefill screened, and the hidden row they came from
+    std::vector<float> lm_hidden;
     bool greedy_only = false;                  // skip softcap + logit writes inside ink_generate
     id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
     // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
@@ -3792,6 +3794,13 @@ static int pf_attn_mode(const ink_model *m) {
     return !getenv("INK_PF") && neo_tq15_model(m) ? 2 : pf_mode(m);
 }
 
+// Experts with at most this many of a pass's tokens use the pf_*_few kernels (Neo only). Their tiles hold up to 8 tokens.
+static constexpr uint32_t PF_FEW_MAX = 32, PF_FEW_TILES = 128 * PF_FEW_MAX / 8;
+static uint32_t prefill_few(const ink_model *m) {
+    static const int v = getenv("INK_PF_FEW") ? std::max(0, std::min(atoi(getenv("INK_PF_FEW")), (int)PF_FEW_MAX)) : 20;
+    return m->neo_tq15 ? (uint32_t)v : 0u;
+}
+
 static void ensure_prefill_scratch(ink_session *s, size_t P) {
     ink_model *m = s->m;
     if (s->p_cap >= P) {
@@ -3811,7 +3820,7 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_qn = pbuf(m, P_attn * 3072); s->p_rel = pbuf(m, P_attn * 24 * 1024);
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
-    s->p_tiles = buf(m, 2 * (P * 8 / 32 + 128)); s->p_args = pbuf(m, 8);
+    s->p_tiles = buf(m, 2 * (P * 8 / 32 + 128) + 2 * PF_FEW_TILES); s->p_args = pbuf(m, 12);
     const size_t pf_act_w = std::max<size_t>(8u * FF, 2u * (size_t)m->dense_ff);
     const size_t pf_z_w = std::max<size_t>(8u * H, (size_t)m->dense_ff);
     s->p_act = pbuf(m, P * pf_act_w); s->p_z = pbuf(m, P * pf_z_w); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
@@ -7744,6 +7753,7 @@ void ink_session_reset(ink_session *s) {
     s->needs_conv_zero = true;
     std::fill(s->kv_bbox_valid.begin(), s->kv_bbox_valid.end(), 0u);
     s->tok_hist.clear();
+    s->lm_screened_pos = -1;
     s->prefix_epoch++;
 }
 
@@ -9240,6 +9250,15 @@ static bool streamed_lm_sampling_logits(ink_session *s, id<MTLBuffer> x, uint32_
         memcpy(s->b_logits.contents, kept.data(), kept.size() * sizeof(float));
     }
     return ok;
+}
+
+int ink_session_exact_logits(ink_session *s, char *err, size_t errlen) {
+    if (!s || s->lm_screened_pos < 0 || s->lm_screened_pos != s->pos) return 0;
+    memcpy(s->lm_x_shared.contents, s->lm_hidden.data(), H * sizeof(float));
+    double gpu = 0;
+    if (!run_streamed_lm_head_full_decode(s, s->lm_x_shared, 0, s->logits, 1u, &gpu, err, errlen)) return -1;
+    s->lm_screened_pos = -1;
+    return 0;
 }
 
 static void ensure_lora_scratch(ink_session *s, bool need_gu) {
@@ -13420,8 +13439,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.b(s->p_router, 0); E.w(l.router_bias, 1); E.b(s->p_ids, 2); E.b(s->p_wts, 3); E.b(s->p_counts, 4);
                 E.b(s->p_lists, 5); E.p(cap_pk, 6);
                 E.tgs(L, 32);
-                E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.tgs(1, 32);
+                const bool few = prefill_few(m) && m->has_repack_moe && l.gate_up.t->type == GGUF_TYPE_TQ1_5 && l.down.t->type == GGUF_TYPE_TQ1_5;
+                const uint32_t few_at = (uint32_t)(s->p_tiles.length / 8) - PF_FEW_TILES;
+                const uint32_t few_plan[2] = {few ? prefill_few(m) : 0u, few_at};
+                E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.bytes(few_plan, sizeof few_plan, 3); E.tgs(1, 32);
                 const bool streamed = !l.pinned;
+                struct TileSet { uint32_t big_at, nbig, few_at, nfew; } split_tiles[2] = {};   // cached experts, then the rest
+                uint64_t split_wait = 0;
                 if (m->keep_hot) { E.use(@"pf_heat"); E.b(s->p_counts, 0); E.buf(m->heat_buf, (NSUInteger)i * 128 * sizeof(uint32_t), 1); E.tgs(1, 128); }
                 if (streamed && !first_group) {
                     // The first group loaded this visit's experts, and they stay pinned.
@@ -13456,7 +13480,29 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     for (uint32_t e = 0; e < 128; e++) if (cnts[e] > 0 || C > G) active_ids[nact++] = e;
                     int bdist[N_LAYERS];
                     compute_belady_dist(vi, bdist);
+                    bool cached[128];
+                    for (uint32_t e = 0; e < 128; e++) cached[e] = m->slot_of[i][e] >= 0;
                     uint64_t wait_val = ensure_experts(m, i, active_ids, nact, slot_map, 0, 0, nullptr, nullptr, bdist);
+                    if (few && wait_val > 0 && C <= G) {
+                        // Run the cached experts while the others load. Tiles as in pf_plan.
+                        uint32_t *tl = (uint32_t *)s->p_tiles.contents, nb = 0, nf = few_at;
+                        for (int k = 0; k < 2; k++) {
+                            TileSet &ts = split_tiles[k];
+                            ts.big_at = nb; ts.few_at = nf;
+                            for (int a = 0; a < nact; a++) {
+                                const uint32_t e = active_ids[a];
+                                if (cached[e] != (k == 0)) continue;
+                                const bool f = cnts[e] <= few_plan[0];
+                                for (uint32_t s0 = 0; s0 < cnts[e]; s0 += f ? 8 : 32) {
+                                    uint32_t &at = f ? nf : nb;
+                                    tl[2 * at] = e; tl[2 * at + 1] = s0; at++;
+                                }
+                            }
+                            ts.nbig = nb - ts.big_at; ts.nfew = nf - ts.few_at;
+                        }
+                        split_wait = wait_val;
+                        wait_val = 0;
+                    }
                     cb = new_cb(m);
                     if (wait_val > 0) [cb encodeWaitForEvent:m->io_ev value:wait_val];
                     E.cb = cb;
@@ -13837,6 +13883,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 } else {
                 if (has_gu_lora)
                     E.lora_moe_gu(s->lora, s->lora_scale, i, s->p_y, ffn_off, S4, s->p_lora_mid, s->p_lora_gu, 0, nil, l.router_bias, s->p_ids, 0, true, L);
+                const size_t act_half = (size_t)L * H / 2;   // p_rel holds the rotated half inputs of gate/up, then of down
+                if (few) {   // attention's scratch is free by now
+                    const uint32_t fp[2] = {S4, (uint32_t)(H / 4)};
+                    E.use(@"fwht128_to_half");
+                    E.b(s->p_y, 0, ffn_off); E.b(s->p_rel, 1); E.bytes(fp, sizeof fp, 2);
+                    E.tgs2(18, L, 32);
+                }
                 if (l.gate_up.t->type == GGUF_TYPE_TQ1_5) {
                     uint32_t st_y = S4;
                     E.use(@"fwht128_rows");
@@ -13846,32 +13899,70 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(),
                               streamed ? m->cache_stride_for(i) : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                               B, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-                E.use(k_gate_up_pf(m, l.gate_up.t->type, rp_gu_pf));
-                if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
-                else if (rp_gu_pf) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
-                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
-                else E.w(l.gate_up, 0);
-                E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
-                if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-                E.b(has_gu_lora ? s->p_lora_gu : s->p_act, 8);
-                E.tgs_indirect(s->p_args, 0, 128);
-                if (l.down.t->type == GGUF_TYPE_TQ1_5) {
-                    uint32_t st_a = FF;
-                    E.use(@"fwht128_rows");
-                    E.b(s->p_act, 0); E.p(st_a, 1);
-                    E.tgs2(9, 8u * L, 32);
-                }
                 PmoeParams dp{FF, FF, l.down.row_bytes(),
                               streamed ? m->cache_stride_for(i) : (rp_dn_pf ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                               B, streamed ? 1u : 0u};
-                E.use(k_down_pf(m, l.down.t->type, rp_dn_pf));
-                if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
-                else if (rp_dn_pf) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
-                else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
-                else E.w(l.down, 0);
-                E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.b(s->p_tiles, 6);
-                if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-                E.tgs_indirect(s->p_args, 12, 128);
+                // Runs one tile set, or every tile pf_plan listed (null).
+                auto run_experts = [&](const TileSet *ts) {
+                    auto tiles = [&](bool f, bool down) {
+                        const uint32_t at = ts ? (f ? ts->few_at : ts->big_at) : f ? few_at : 0u;
+                        const uint32_t gy = f && !down ? 18 : 36, thr = f ? 256 : 128;
+                        E.buf(s->p_tiles, (size_t)at * 8, 6);
+                        if (!ts) E.tgs_indirect(s->p_args, (f ? 24 : 0) + (down ? 12 : 0), thr);
+                        else if (f ? ts->nfew : ts->nbig) E.tgs2(f ? ts->nfew : ts->nbig, gy, thr);
+                    };
+                    E.use(k_gate_up_pf(m, l.gate_up.t->type, rp_gu_pf));
+                    if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
+                    else if (rp_gu_pf) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
+                    else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
+                    else E.w(l.gate_up, 0);
+                    E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5);
+                    if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
+                    E.b(has_gu_lora ? s->p_lora_gu : s->p_act, 8);
+                    tiles(false, false);
+                    if (few) {
+                        E.use(@"pf_gate_up_tq15_few");
+                        E.b(s->p_rel, 1);
+                        tiles(true, false);
+                        const uint32_t fp[2] = {(uint32_t)FF, (uint32_t)(FF / 4)};
+                        E.use(@"fwht128_to_half");
+                        E.b(s->p_act, 0); E.b(s->p_rel, 1, act_half); E.bytes(fp, sizeof fp, 2);
+                        E.tgs2(9, 8u * L, 32);
+                    }
+                    if (l.down.t->type == GGUF_TYPE_TQ1_5) {
+                        uint32_t st_a = FF;
+                        E.use(@"fwht128_rows");
+                        E.b(s->p_act, 0); E.p(st_a, 1);
+                        E.tgs2(9, 8u * L, 32);
+                    }
+                    E.use(k_down_pf(m, l.down.t->type, rp_dn_pf));
+                    if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
+                    else if (rp_dn_pf) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
+                    else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
+                    else E.w(l.down, 0);
+                    E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5);
+                    if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
+                    tiles(false, true);
+                    if (few) {
+                        E.use(@"pf_down_tq15_few");
+                        E.b(s->p_rel, 1, act_half);
+                        tiles(true, true);
+                    }
+                };
+                if (split_wait) {
+                    run_experts(&split_tiles[0]);
+                    if (E.e) { [E.e endEncoding]; E.e = nil; }
+                    [cb commit];
+                    inflight_cbs.push_back(cb);
+                    note('h');
+                    cb = new_cb(m);
+                    [cb encodeWaitForEvent:m->io_ev value:split_wait];
+                    E.cb = cb;
+                    if (!E.prof) E.e = [cb computeCommandEncoder];
+                    run_experts(&split_tiles[1]);
+                } else {
+                    run_experts(nullptr);
+                }
                 if (has_dn_lora)
                     E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->p_act, 0, s->p_lora_mid, s->p_z, 0, s->p_ids, 0, l.router_bias, L);
                 }
@@ -13919,7 +14010,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         }
         }
         after_prefill_backbone:
-        const bool pf_stream_sl = m->stream_lm_head && !all_logits && need_last_logits && s->greedy_only && m->lm_q2_buf != nil;
+        // A server passes screen_window here too, so the first token of a reply doesn't read the whole layer either.
+        const bool pf_screened = !s->greedy_only && s->screen_window > 0.f && !getenv("INK_NO_LM_SHORTLIST");
+        const bool pf_stream_sl = m->stream_lm_head && !all_logits && need_last_logits && (s->greedy_only || pf_screened) && m->lm_q2_buf != nil;
         if (all_logits) {
             if (!m->stream_lm_head) {
                 if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
@@ -13967,7 +14060,19 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             if (all_logits) {
                 if (!run_streamed_lm_head_full_prefill(s, s->p_y, S4, L, s->p_logits, &gpu_total, err, errlen)) return -1;
             } else if (need_last_logits) {
-                if (pf_stream_sl) {
+                if (pf_stream_sl && pf_screened) {
+                    const float *x = (const float *)s->lm_x_shared.contents;
+                    s->lm_hidden.assign(x, x + H);
+                    const int rc = finish_streamed_lm_screened(s, 1u, s->screen_window);
+                    if (rc < 0) { snprintf(err, errlen, "pread failed in streamed lm_head prefill"); return -1; }
+                    s->lm_screened_pos = (int)(pos0 + C);
+                    if (!rc) {
+                        s->pos += n;   // the logits of the position this pass ends at
+                        const int full = ink_session_exact_logits(s, err, errlen);
+                        s->pos -= n;
+                        if (full) return -1;
+                    }
+                } else if (pf_stream_sl) {
                     if (!finish_streamed_lm_argmax(s, 1u)) { snprintf(err, errlen, "pread failed in streamed lm_head prefill"); return -1; }
                 } else {
                     if (!run_streamed_lm_head_full_decode(s, s->p_y, (size_t)(L - 1) * S4, s->logits, s->greedy_only ? 4u : 1u, &gpu_total, err, errlen)) return -1;
@@ -15834,7 +15939,7 @@ struct ink_checkpoint {
     uint32_t d_slide_slots = 0;
     int32_t last_argmax = 0;
     std::vector<int32_t> tokens;
-    std::vector<float> last_logits;
+    std::vector<float> last_logits, lm_hidden;   // lm_hidden: set if the logits are screened
     id<MTLBuffer> conv_buf = nil;
     std::vector<id<MTLBuffer>> slide_K, slide_V;
     id<MTLBuffer> d_slide_K = nil, d_slide_V = nil, d_frnn_row = nil;
@@ -15886,6 +15991,7 @@ ink_checkpoint *ink_session_checkpoint(ink_session *s, char *err, size_t errlen)
         if (s->pos > 0) {
             cp->last_logits.resize(INK_VOCAB);
             memcpy(cp->last_logits.data(), s->logits.contents, (size_t)INK_VOCAB * sizeof(float));
+            if (s->lm_screened_pos == s->pos) cp->lm_hidden = s->lm_hidden;
         }
 
         const size_t conv_bytes = m->schedule.size() * CONV_VISIT_FLOATS * 4u;
@@ -16064,6 +16170,8 @@ int ink_session_restore(ink_session *s, const ink_checkpoint *cp, char *err, siz
         if (cross_session) s->prefix_epoch++;
         ((int32_t *)s->argmax_tok.contents)[0] = cp->last_argmax;
         if (!cp->last_logits.empty()) memcpy(s->logits.contents, cp->last_logits.data(), (size_t)INK_VOCAB * sizeof(float));
+        s->lm_hidden = cp->lm_hidden;
+        s->lm_screened_pos = cp->lm_hidden.empty() ? -1 : cp->pos;
     }
     return 0;
 }
@@ -16074,6 +16182,7 @@ void ink_checkpoint_free(ink_checkpoint *cp) { delete cp; }
 int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, int n_tokens, char *err, size_t errlen) {
     if (!s || !path || !path[0]) { snprintf(err, errlen, "invalid arguments to ink_session_save"); return -1; }
     if (s->pos < 1) { snprintf(err, errlen, "cannot save empty session (pos == 0)"); return -1; }
+    if (ink_session_exact_logits(s, err, errlen)) return -1;
     if (tokens && n_tokens != s->pos) {
         snprintf(err, errlen, "token count %d does not match session pos %d", n_tokens, s->pos);
         return -1;
@@ -16324,6 +16433,7 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
     }
     close(fd);
 
+    s->lm_screened_pos = -1;
     // Ensure session global KV / DSpark buffers are large enough before direct SSD -> GPU load.
     s->pos = 0;   // avoid blitting old contents during growth
     if (!ensure_kv_cap(s, hdr.pos, 1u, err, errlen)) return -1;

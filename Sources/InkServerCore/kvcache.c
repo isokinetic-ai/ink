@@ -390,9 +390,11 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
 }
 
 int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int split,
-                         int *at, int max_tokens, kvcache_stats *st, char *err, size_t errlen) {
+                         int *at, int max_tokens, float window, kvcache_stats *st, char *err, size_t errlen) {
     kv_slot *sl = &c->slots[slot];
     if (*at >= n) {
+        // The saved logits may have been screened for a request with other sampling settings.
+        if (ink_session_exact_logits(sl->s, err, errlen)) return -1;
         ck_take(c, sl);
         return 1;
     }
@@ -413,8 +415,10 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
     }
     int len = target - *at;
     double t0 = now_s();
-    // Always compute full exact logits during prefill so checkpoints are valid for both greedy and stochastic reuse.
+    // Checkpoints must work for requests with any sampling settings. Those of ink_prefill keep what it takes to make
+    // screened logits exact later. The short passes don't, so they compute exact ones now.
     ink_session_set_greedy(sl->s, 0);
+    ink_session_set_screened(sl->s, len > 16 ? window : 0);
     int rc;
     if (len == 1) {
         rc = ink_decode(sl->s, P[*at], err, errlen);

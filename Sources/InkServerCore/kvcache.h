@@ -45,9 +45,10 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *prompt, int n, const ink_lora 
 
 // Runs up to `max_tokens` of prefill on an acquired slot (stopping at `split` to take a checkpoint
 // if split is within the chunk). Advances *at. Returns 1 when prefill is complete (*at == n),
-// 0 if more chunks remain, or -1 on error (resetting the slot).
+// 0 if more chunks remain, or -1 on error (resetting the slot). The final logits need only be exact within
+// `window` of the best token (0 = everywhere).
 int kvcache_prefill_step(kvcache *c, int slot, const int32_t *prompt, int n, int split,
-                         int *at, int max_tokens, kvcache_stats *st, char *err, size_t errlen);
+                         int *at, int max_tokens, float window, kvcache_stats *st, char *err, size_t errlen);
 
 // Returns the ink_session owned by `slot`.
 ink_session *kvcache_session(kvcache *c, int slot);

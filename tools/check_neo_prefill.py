@@ -19,6 +19,9 @@ def main():
     args = parser.parse_args()
     env = {k: v for k, v in os.environ.items() if not k.startswith("INK_")}
     env["INK_ANE_LOG"] = "1"
+    # GPU passes pick an expert's kernel by how many of the pass's tokens use it, so a different split of the prompt
+    # rounds differently. Use one kernel here, to compare the rest bit for bit.
+    env["INK_PF_FEW"] = "0"
     if args.ram_mb:
         env["INK_RAM_MB"] = str(args.ram_mb)
         # Streamed models otherwise keep passes under 1024 tokens, like the reference's, on the GPU.

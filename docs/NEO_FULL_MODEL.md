@@ -737,11 +737,56 @@ Two coding tasks, `--python --native-files`, temperature 0.6, `INK_RAM_MB=3584`,
   check on live requests. Requests with a logit bias, a penalty or a grammar still read the full layer.
 - **Task results did not change:** 171 of 176 on the 22 tasks with all fixes, against 172 without the history fix and 176 with only
   that one added. This set moves by up to 7 between runs. None of the last two hit the turn limit; 2 did before.
-- **Tool results still take about 1.9 s for 86 tokens.** A pass loads every expert, 2.2 GB, and its GPU work alone takes 1.0–1.9 s for
-  81–181 tokens. Passes under 256
+- **Tool results took about 1.9 s for 86 tokens** at this point ([faster since](#faster-short-passes)). A pass loaded every expert,
+  2.2 GB, and its GPU work alone took 1.0–1.9 s for 81–181 tokens. Passes under 256
   tokens that continue a conversation now load only the experts they use, which reads 60–78% less. The pass takes as long as before, but the
   reply after it no longer has to reload its own experts: 26.9 tok/s over 26 turns against 23.2 without. The state it leaves is identical.
   `INK_SYNC_PREFILL=0` goes back.
+
+### Faster short passes
+
+A tool result of about 100 tokens took 2.1 s to read. It spreads over about 75 experts per layer visit, some four tokens each, and
+the engine handled that badly:
+
+| Cause | Fix |
+|---|---|
+| The expert kernels compute tiles of 8 tokens or more, so an expert with one token cost as much as one with eight. | `pf_*_tq15_few` multiply for exactly the tokens there are, like the decode kernels. Used for experts with up to 20 tokens (`INK_PF_FEW`, 0 = off) |
+| The GPU waited for missing experts: 330–390 ms of an 86-token pass. | It runs the cached experts while the others load |
+| The first token of a reply still read the whole output layer from the SSD. | The same screen as for the other tokens. Checkpoints keep the hidden row, so `ink_session_exact_logits` can compute the rest if a later request needs it |
+| Dense tiles computed their padding rows. | Skipped |
+
+One `gate_up` expert on its own, µs:
+
+| Tokens | 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tile kernel | 116 | 119 | 120 | 123 | 230 | 232 | 295 | 357 |
+| `few` kernel | 31 | 36 | 59 | 108 | 168 | 217 | 323 | 434 |
+
+`tools/bench_short_prefill.c`, continuing a 1,600-token session, `INK_RAM_MB=3584`, first run of each size, ms:
+
+| Tokens | Before | After |
+|---|---:|---:|
+| 24 | 670 | 450 |
+| 43 | 825 | 570–600 |
+| 86 | 1,590 | 1,125–1,160 |
+| 181 | 2,400 | 1,960–2,010 |
+
+Two coding tasks, old and new builds alternating, temperature 0.6, usual apps open. All 16 runs passed:
+
+| | Turns | New tokens per tool result | Reading it | Replies |
+|---|---:|---:|---:|---:|
+| Before, seeds 60–62 | 28 | 102 | 2.1 s | 22.6 tok/s |
+| After, seeds 60–62 | 27 | 103 | **1.4 s** | 22.7 tok/s |
+
+Seed 63 is left out because its old run took a different, longer route (166 new tokens a turn against 106).
+
+- **Accuracy is unchanged:** KL to the original model on 18 texts of 256 tokens, in 64-token passes, is 0.3088 against 0.3105.
+- **Repeated passes are still bit-identical, but different splits of one prompt no longer are.** The two kernels round differently, so
+  `tools/check_neo_prefill.py` turns the new one off. It passes at 400 and 1,601 tokens.
+- **What didn't help:** explicit fused multiply-adds, weights scaled in half precision, other row groupings, and mixing 16-bit and
+  32-bit simdgroups. The new kernels reach about 480 billion multiply-adds a second. That style of code peaks at 620 on this GPU,
+  and matrix instructions at 890.
+- **What is left** of an 86-token pass is about 880 ms of GPU work and 200 ms of waiting for the SSD.
 
 ### Giving memory back to tools
 

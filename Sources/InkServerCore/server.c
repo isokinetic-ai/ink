@@ -1870,7 +1870,7 @@ static void *sched_thread(void *arg) {
                 req_job *j = a->job;
                 char err[512] = "";
                 int prc = kvcache_prefill_step(g_kv, a->kv_slot, j->prompt, j->n_prompt, j->split,
-                                               &a->at, 0, &j->st.kv, err, sizeof err);
+                                               &a->at, 0, 0, &j->st.kv, err, sizeof err);
                 if (prc < 0) {
                     slot_retire(a, -1, err);
                 } else {
@@ -1902,7 +1902,7 @@ static void *sched_thread(void *arg) {
             char err[512] = "";
             int chunk = n_dec > 0 ? 512 : 2048;
             int prc = kvcache_prefill_step(g_kv, a->kv_slot, j->prompt, j->n_prompt, j->split,
-                                           &a->at, chunk, &j->st.kv, err, sizeof err);
+                                           &a->at, chunk, is_fast_greedy(j) ? 1e-3f : screen_window(j), &j->st.kv, err, sizeof err);
             if (prc < 0) {
                 slot_retire(a, -1, err);
             } else if (prc > 0) {

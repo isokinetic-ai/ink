@@ -73,6 +73,8 @@ void ink_session_set_greedy(ink_session *s, int greedy_only);
 // Hint that ink_logits / ink_batch_logits need only be exact within `window` of the best token (0 = everywhere).
 // Models that stream lm_head from disk can then avoid reading the whole layer for every token.
 void ink_session_set_screened(ink_session *s, float window);
+// If the last ink_prefill (or the restored checkpoint of one) was screened, make ink_logits exact everywhere.
+int ink_session_exact_logits(ink_session *s, char *err, size_t errlen);
 
 // GPU-side stochastic sampling configuration (temperature > 0, no logit_bias/penalties/grammar).
 typedef struct {
