@@ -14,6 +14,7 @@ predictions with top-4 routing. The model runs ordinary un-rotated matrices, so 
   train_dense_2bit.py score --experts MODEL.gguf --runs A,B   the same with a model's TQ1_5 experts; run before train --experts
   train_dense_2bit.py train --name NAME --experts MODEL.gguf --traces N --resume A.safetensors
                                                      train against those experts, with tool-use traces mixed in
+  train_dense_2bit.py train ... --recovery R.npz     also train on runs that got stuck (tools/eval/recheck_tokens.py)
   train_dense_2bit.py export --name NAME             write NAME.s2w for `ink-tool pack --dense s2 --dense-weights`
   train_dense_2bit.py engine --models A.gguf,B.gguf   score packed models in the engine on the same texts, against A
 
@@ -32,7 +33,7 @@ import eval_sub2bit as E
 ap=argparse.ArgumentParser(); ap.add_argument('mode',choices=['teacher','baseline','train','control','score','export','engine']); ap.add_argument('--name',default='pilot')
 ap.add_argument('--steps',type=int,default=400); ap.add_argument('--accum',type=int,default=4); ap.add_argument('--lr',type=float,default=0.01,help='in code units; codes are 2 apart')
 ap.add_argument('--scale-lr',type=float,default=5e-4); ap.add_argument('--max-len',type=int,default=768); ap.add_argument('--eval-every',type=int,default=100); ap.add_argument('--seed',type=int,default=1)
-ap.add_argument('--resume',type=pathlib.Path); ap.add_argument('--runs',default='pilot,control'); ap.add_argument('--tool',default='.build/release/ink-tool'); ap.add_argument('--models',default=''); ap.add_argument('--experts',type=pathlib.Path,help='use the TQ1_5 experts of this GGUF instead of the original ones'); ap.add_argument('--traces',type=int,default=0,help='train: also use this many verified_v3 traces and the harness runs not kept for scoring'); ap.add_argument('--decode',action='store_true',help='engine: one token at a time instead of prefill'); ap.add_argument('--every',type=int,default=1,help='engine: score every Nth text'); A=ap.parse_args()
+ap.add_argument('--resume',type=pathlib.Path); ap.add_argument('--runs',default='pilot,control'); ap.add_argument('--tool',default='.build/release/ink-tool'); ap.add_argument('--models',default=''); ap.add_argument('--experts',type=pathlib.Path,help='use the TQ1_5 experts of this GGUF instead of the original ones'); ap.add_argument('--traces',type=int,default=0,help='train: also use this many verified_v3 traces and the harness runs not kept for scoring'); ap.add_argument('--decode',action='store_true',help='engine: one token at a time instead of prefill'); ap.add_argument('--every',type=int,default=1,help='engine: score every Nth text'); ap.add_argument('--recovery',type=pathlib.Path,help='train: recheck_tokens.py file; each window sees the whole conversation before it'); ap.add_argument('--share',type=float,default=.4,help='share of training windows from --recovery'); ap.add_argument('--recovery-test',type=pathlib.Path,help='recheck_tokens.py file to score'); A=ap.parse_args()
 D=pathlib.Path('training_data/track_b'); C=pathlib.Path('training_data/neo_dflash2_v4_full_k4'); O=pathlib.Path('training_data/dense_2bit'); O.mkdir(exist_ok=True); E.nn=nn
 
 # Differentiable replacements for the model's custom kernels, used for every score too.
@@ -55,9 +56,22 @@ t0=time.time(); m,_=mlx_lm.load(str(default_mlx_model_dir())); m.freeze()
 for l in m.layers:
     l._pre_compiled,l._post_compiled=l._pre,l._post
     def ck(f):
-        g=mx.checkpoint(lambda q,k,v,r,s:f(q,k,v,r,s,None)); return lambda q,k,v,r,s,kv=None: g(q,k,v,r,s)
+        g=mx.checkpoint(lambda q,k,v,r,s:f(q,k,v,r,s,None))
+        def attend(q,k,v,r,s,kv=None):
+            if kv is not None: k,v=kv.update_and_fetch(k,v)
+            return g(q,k,v,r,s)
+        return attend
     l.attn.attend=ck(l.attn.attend)
 
+class Fixed:   # one visit's keys, values and convolution states for the text before a training window; no gradient, never updated
+    def __init__(s,c): n=c[0].offset; s.k,s.v=c[0].keys[:,:,:n],c[0].values[:,:,:n]; s.offset=n; s.c=[c[1][i] for i in range(4)]
+    def update_and_fetch(s,k,v): return mx.concatenate([s.k,k],2),mx.concatenate([s.v,v],2)
+    def __getitem__(s,i): return s.c[i]
+    def __setitem__(s,i,x): pass
+def context(t):
+    c=m.make_cache()
+    for i in range(0,len(t),1024): h=m.model(mx.array(t[i:i+1024][None]),c); mx.eval(h,[(x[0].keys,x[0].values,[x[1][j] for j in range(4)]) for x in c])
+    c=[Fixed(x) for x in c]; return [(x,x) for x in c]
 def logp(s):
     x=m(mx.array(s[:-1][None]))[0].astype(mx.float32); return x-mx.logsumexp(x,-1,keepdims=True)
 if A.mode=='teacher':
@@ -95,6 +109,21 @@ if A.mode in('score','engine') or A.traces:
         pick=sorted(i for v in g.values() for i in v); picks[k]=set(pick); seqs=[z['tokens'][off[i]:off[i+1]].astype(np.int32) for i in pick]; masks[k]=[z['loss_mask'][off[i]:off[i+1]][1:].astype(np.float32) for i in pick]
         print(f'{k}: {len(pick)} traces from {sorted(g)}, median overlap {np.median([over(s) for s in seqs]):.2f}'); top_k(8); sets[k]=[]
         for s in seqs: q=logp(s); i=mx.argpartition(-q,kth=63,axis=-1)[:,:64]; v=mx.take_along_axis(q,i,axis=-1); mx.eval(i,v); sets[k].append((s,np.array(i),np.array(v)))
+def recovery(path):   # (tokens, first position to score, unquantized model's predictions, weights)
+    z=npz(path); off=z['offsets']; o=[]; top_k(8); f=path.with_suffix('.teacher.npz')   # saved: a million tokens take about ten minutes
+    if f.exists() and f.stat().st_mtime>path.stat().st_mtime:
+        y=npz(f); b=y['offsets']; print(f'{f.name}: saved predictions',flush=True)
+        return [(z['tokens'][off[i]:off[i+1]].astype(np.int32),int(z['start'][i])-1,y['top_ids'][b[i]:b[i+1]],y['top_logp'][b[i]:b[i+1]],z['loss_mask'][off[i]:off[i+1]][int(z['start'][i]):].astype(np.float32)) for i in range(len(off)-1)]
+    for i in range(len(off)-1):
+        s=z['tokens'][off[i]:off[i+1]].astype(np.int32); a=int(z['start'][i])-1; q=logp(s)[a:]; j=mx.argpartition(-q,kth=63,axis=-1)[:,:64]; v=mx.take_along_axis(q,j,axis=-1); mx.eval(j,v)
+        o.append((s,a,np.array(j,dtype=np.int32),np.array(v).astype(np.float16),z['loss_mask'][off[i]:off[i+1]][1:][a:].astype(np.float32)))
+        if i%20==0: mx.clear_cache()
+        if i%100==0: print(f'{path.name}: {i} of {len(off)-1} ({time.time()-t0:.0f}s)',flush=True)
+    np.savez(f,top_ids=np.concatenate([x[2] for x in o]),top_logp=np.concatenate([x[3] for x in o]),offsets=np.cumsum([0]+[len(x[4]) for x in o]))
+    print(f'{path.name}: {len(o)} runs, {sum(len(x[4]) for x in o)} positions, {int(sum(x[4].sum() for x in o))} from the assistant ({time.time()-t0:.0f}s)',flush=True); return o
+def usable(o):   # a run can end before the assistant writes anything after the starting point; its loss would be 0/0
+    r=[x for x in o if x[4].sum()>=8]; print(f'{len(o)-len(r)} of {len(o)} runs dropped: under 8 assistant tokens to score',flush=True); return r
+rec=usable(recovery(A.recovery)) if A.recovery else []; rec_test=usable(recovery(A.recovery_test)) if A.recovery_test else []
 if A.mode=='engine':
     import subprocess,tempfile
     first=None
@@ -147,7 +176,7 @@ if A.mode in('train','control') and A.traces:   # windows of tool-use traces, wi
                     if len(X)%100==0: mx.clear_cache()
         np.savez(f,tokens=np.concatenate(X),top_ids=np.concatenate(I),top_logp=np.concatenate(V),mask=np.concatenate(W),lens=np.array([len(x) for x in X])); print(f'{len(X)} trace windows, {sum(map(len,X))} tokens ({time.time()-t:.0f}s)',flush=True)
     z=npz(f); a=np.cumsum([0,*z['lens']]); b=np.cumsum([0,*(z['lens']-1)])
-    extra=[(z['tokens'][a[i]:a[i+1]],z['top_ids'][b[i]:b[i+1]],z['top_logp'][b[i]:b[i+1]],.2+.8*z['mask'][b[i]:b[i+1]].astype(np.float32)) for i in range(len(z['lens']))]   # assistant tokens count 5x
+    extra=[(z['tokens'][a[i]:a[i+1]],z['top_ids'][b[i]:b[i+1]],z['top_logp'][b[i]:b[i+1]],z['mask'][b[i]:b[i+1]].astype(np.float32)) for i in range(len(z['lens'])) if z['mask'][b[i]:b[i+1]].any()]   # assistant tokens only: on tool output the original model's predictions change with rounding (KL 1.1 against itself)
 def ev(name,route_stats=False):
     global routes
     t=time.time(); out={}; msg=[]; R=[]
@@ -159,8 +188,12 @@ def ev(name,route_stats=False):
             if routes is not None: R.append(np.array(mx.stack(routes,1)).astype(np.uint8)); routes=None
             v.append(x.item()); w.append(mk.sum().item())
         v,w=np.array(v),np.array(w)/sum(w); out[k]=v.tolist(); g=f'{k} {(v*w).sum():.4f}'
-        if 'T3' in base: d=v-np.array(base['T3'][k]); g+=f' ({(d*w).sum():+.4f}±{d.std()/len(d)**.5:.4f})'
+        if k in base.get('T3',{}): d=v-np.array(base['T3'][k]); g+=f' ({(d*w).sum():+.4f}±{d.std()/len(d)**.5:.4f})'
         msg.append(g)
+    if rec_test:
+        v=[]
+        for s,a,ti,tl,w in rec_test: x=kl_terms(logp(s)[a:],mx.array(ti),mx.array(tl.astype(np.float32)))[2]; v.append(((x*mx.array(w)).sum()/w.sum()).item())
+        out['recheck']=v; msg.append(f'recheck {np.mean(v):.4f}')
     if route_stats:
         out['misses']=misses(R); msg.append(f"misses/token {out['misses']:.2f}"); f=O/'routes_T3.npz'
         if name=='T3': np.savez_compressed(f,**{str(i):r for i,r in enumerate(R)})
@@ -262,18 +295,34 @@ M={k:[mx.zeros(P[k][j].shape) for j in(0,0,1,1)] for k in keys}
 for k in keys: lin[k].unfreeze()
 items=[(*x,None) for x in training()]+extra
 rng=random.Random(A.seed); order=[]
-def loss(_,x,ti,tl,wt):
-    p=m(x)[0].astype(mx.float32); p=p-mx.logsumexp(p,-1,keepdims=True); t,q,kl=kl_terms(p,ti,tl)
+def windows():   # one random run, one window of it starting at an assistant turn or at the first check
+    s,a,ti,tl,w=rec[rng.randrange(len(rec))]; n=len(w); at=[0]+[i for i in range(1,n) if w[i]>w[i-1]]; at=[i for i in at if w[i:i+A.max_len].sum()>=8] or [0]
+    i=min(rng.choice(at),max(0,n-A.max_len)); e=min(n,i+A.max_len); p=a+i   # position p predicts token p+1
+    return s[p:p+e-i+1],ti[i:e],tl[i:e],w[i:e],s[:p]
+def loss(_,x,ti,tl,wt,c=None):
+    p=m(x,c)[0].astype(mx.float32); p=p-mx.logsumexp(p,-1,keepdims=True); t,q,kl=kl_terms(p,ti,tl)
     rt=mx.maximum(1-t.sum(-1),1e-6); rq=mx.maximum(1-mx.exp(q).sum(-1),1e-6); v=kl+rt*mx.log(rt/rq); return v.mean() if wt is None else (v*wt).sum()/wt.sum()   # the rest of the vocabulary as one bucket
-vg=nn.value_and_grad(m,loss); warm=min(20,A.steps//10+1); hist=[]; best=None; t0=time.time(); run=[]; toks=0
+if rec:   # windows after cached context must predict the same as the whole text on assistant tokens
+    q=[]
+    for _ in range(6):
+        s,ti,tl,wt,before=windows(); n=len(before); full=logp(np.concatenate([before,s]))[n:]; x=m(mx.array(s[:-1][None]),context(before))[0].astype(mx.float32); x=x-mx.logsumexp(x,-1,keepdims=True)
+        i=mx.argpartition(-full,63,-1)[:,:64]; f,x=mx.take_along_axis(full,i,-1),mx.take_along_axis(x,i,-1); q+=np.array((mx.exp(f)*(f-x)).sum(-1))[wt>0].tolist(); del full,x,f
+    print(f'context check: KL {np.mean(q):.4f} between cached and whole context over {len(q)} assistant tokens',flush=True); assert np.mean(q)<.03
+vg=nn.value_and_grad(m,loss); warm=min(20,A.steps//10+1); hist=[]; best=None; run=[]; rrun=[]; toks=0
 print(f'{len(items)} training texts, {sum(len(i[0])-1 for i in items)} tokens',flush=True)
 def save(f): mx.save_safetensors(str(f),{f'{k[0]}.{k[1]}.{n}':(v.astype(mx.float16) if n=='u' else v) for k in keys for n,v in zip('usd',P[k])})
+if rec_test: hist.append({'step':0,**ev('start')})
+t0=time.time()
 for step in range(1,A.steps+1):
     f=step/warm if step<=warm else 0.05+0.95*0.5*(1+math.cos(math.pi*(step-warm)/max(1,A.steps-warm))); G=None
     for _ in range(A.accum):
-        if not order: order=list(range(len(items))); rng.shuffle(order)
-        s,ti,tl,wt=items[order.pop()]; v,g=vg(m,mx.array(s[:-1][None]),mx.array(ti.astype(np.int32)),mx.array(tl.astype(np.float32)),None if wt is None else mx.array(wt))
-        g=[g['model']['layers'][i]['attn'][a]['weight'].astype(mx.float32) for i,a in keys]; G=g if G is None else [a+b for a,b in zip(G,g)]; mx.eval(v,G); run.append(v.item()); toks+=len(s)-1
+        c=None
+        if rec and rng.random()<A.share: s,ti,tl,wt,before=windows(); c=context(before)
+        else:
+            if not order: order=list(range(len(items))); rng.shuffle(order)
+            s,ti,tl,wt=items[order.pop()]
+        v,g=vg(m,mx.array(s[:-1][None]),mx.array(ti.astype(np.int32)),mx.array(tl.astype(np.float32)),None if wt is None else mx.array(wt),c)
+        g=[g['model']['layers'][i]['attn'][a]['weight'].astype(mx.float32) for i,a in keys]; G=g if G is None else [a+b for a,b in zip(G,g)]; mx.eval(v,G); assert math.isfinite(v.item()),f'step {step}: loss {v.item()}'; (run if c is None else rrun).append(v.item()); toks+=len(s)-1
     # gradient for the rotated, scaled weights, then for the code units (straight through the rounding) and the scales
     gn=0
     for j,k in enumerate(keys):
@@ -282,7 +331,8 @@ for step in range(1,A.steps+1):
         a,b,c,e=M[k]; a=.9*a+.1*gu; b=.99*b+.01*gu*gu; c=.9*c+.1*gs; e=.99*e+.01*gs*gs; c1,c2=1-.9**step,1-.99**step; M[k]=[a,b,c,e]
         u=u-A.lr*f*(a/c1)/(mx.sqrt(b/c2)+1e-12); u=mx.clip(u,-6,6) if quant else u
         P[k]=[u,s-A.scale_lr*f*(c/c1)/(mx.sqrt(e/c2)+1e-12),d]; n=(gu*gu).sum(); mx.eval(P[k],M[k],n); gn+=n.item()
+    assert math.isfinite(gn),f'step {step}: gradient {gn}'
     refresh(); mx.clear_cache()
-    if step%10==0 or step==1: print(f'step {step} loss {np.mean(run):.4f} grad {gn**.5:.2e} lr {A.lr*f:.1e} peak {mx.get_peak_memory()/1e9:.0f} GB {toks/(time.time()-t0):.0f} tok/s {time.time()-t0:.0f}s',flush=True); run=[]
+    if step%10==0 or step==1: print(f'step {step} loss {np.mean(run or [0]):.4f} recovery {np.mean(rrun or [0]):.4f} grad {gn**.5:.2e} lr {A.lr*f:.1e} peak {mx.get_peak_memory()/1e9:.0f} GB {toks/(time.time()-t0):.0f} tok/s {time.time()-t0:.0f}s',flush=True); run=[]; rrun=[]
     if step%A.eval_every==0 or step==A.steps:
         save(O/f'{A.name}.safetensors'); r=ev(f'step {step}',step==A.steps); hist.append({'step':step,**r}); (O/f'{A.name}.json').write_text(json.dumps({'args':{k:str(v) for k,v in vars(A).items()},'history':hist}))

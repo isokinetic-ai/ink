@@ -646,9 +646,64 @@ Draft passes match single-token decode.
 | `tq15` | 171/176 | 10 | 109 |
 
 So lower KL did not carry over to agent behavior. Most of `tq15`'s extra errors come from one habit: after a correct edit it
-imports the changed module to check it, gets the sandbox's stale import, and keeps retrying (7 of the 10 turn limits are
+imports the changed module to check it, gets the sandbox's stale import (a bug, since fixed), and keeps retrying (7 of the 10 turn limits are
 `code_route`). The other failures are ordinary mistakes: a missing argument, a wrong regular expression, unsorted output. The difference in passes
 could be chance; the difference in turn limits is not likely to be (p ≈ 0.01).
+
+### Training out the repeated checks
+
+**The sandbox was partly to blame.** `eval_python` kept a module imported before an edit, so a correct edit looked wrong when
+checked. That is fixed (`ae65255`). The model should still not get stuck when a check misleads it, so `recheck` trains on such
+runs: small edit-and-check tasks (`tools/eval/recheck_tasks.py`) run with the old sandbox, by the original model (passing runs
+only) and by `tq15` (all runs). The unquantized model's predictions on both are the target. Half the training windows come from
+these 403 runs, each with its whole earlier conversation as context; the rest is `tq15`'s own data.
+
+```bash
+python tools/train_dense_2bit.py train --name recheck --experts MODEL.gguf --traces 700 --steps 300 --lr 0.004 --scale-lr 2e-4 \
+    --resume training_data/dense_2bit/tq15.safetensors --recovery training_data/recheck/train.npz --share 0.5 \
+    --recovery-test training_data/recheck/test.npz    # 56 minutes of steps, 72 GB
+```
+
+| KL, trainer | General | Calibration | Chat | Verified traces | Harness runs | Stuck runs |
+|---|---:|---:|---:|---:|---:|---:|
+| `tq15` | 0.349 | 0.306 | 0.372 | 0.048 | 0.115 | 0.305 |
+| `recheck` | 0.348 | 0.302 | 0.365 | 0.052 | 0.115 | **0.109** |
+
+Two changes to the trainer matter for any later run. Tool output and user text no longer count in the loss: there the original
+model's own predictions change with rounding (KL 1.1 against itself). And runs with fewer than 8 assistant tokens to score
+are dropped: a run with none gives 0/0, which turned a first attempt's weights into NaN at step 77.
+
+**108 new stuck-check tasks, old sandbox.** Class and package edits were never trained on.
+
+| | Passed | Hit the turn limit | Limit on class and package edits | Turns |
+|---|---:|---:|---:|---:|
+| `tq15` | 87 | 27 | 16 of 36 | 8.8 |
+| `recheck` | **106** | **3** | **1 of 36** | 6.9 |
+
+**Coding tasks.** The 22 tasks from the last section, 8 seeds a row, all on the engine of December 24 22:18:
+
+| | Sandbox | Seeds | Passed | Hit the turn limit |
+|---|---|---|---:|---:|
+| Original model, Q4_K, top-8 | fixed | 42–49 | 176/176 | 0 |
+| `tq15` | old | 42–49 | 169/176 | 2 |
+| `tq15` | fixed | 42–49 | 162/176 | 1 |
+| `tq15` | fixed | 50–57 | 169/176 | 0 |
+| `tq15`, `INK_PF_ATTN=f32` | fixed | 42–49 | 165/176 | 2 |
+| `tq15`, `INK_PF_ATTN=f32` | fixed | 50–57 | 169/176 | 0 |
+| `recheck` | old | 42–49 | 172/176 | 2 |
+| `recheck` | fixed | 42–49 | 170/176 | 2 |
+| `recheck` | fixed | 50–57 | 173/176 | 2 |
+
+- **The faster prefill arithmetic does not cost passes:** 331 of 352 with it, 334 of 352 without. The 162 that raised the question
+  was a low draw. Identical settings differ by up to 7 passes between seed sets, so one row of 176 cannot rank two models.
+- **`recheck` is probably a little better on ordinary tasks:** 343 of 352 against 331 (p ≈ 0.04 if every run counted as
+  independent, which runs of the same task are not). It is not worse.
+- **On these tasks turn limits no longer separate the two,** even with the old sandbox: `tq15` hit 2 there now and 10 on
+  December 24, with an older engine. The clear gain is on the stuck-check tasks.
+- **The gap to the original model remains.** `code_defaults` and `code_route` make up 36 of the 59 failures.
+
+`recheck` has not run on the Neo yet. It has the same format and size as `tq15`, and 1.59 expert misses a token against 1.57 in the
+trainer's estimate, so its speed should be the same. The weights are in `training_data/dense_2bit/`, which git ignores.
 
 ### Prefill and decode agree in accuracy
 
