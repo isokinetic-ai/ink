@@ -26,22 +26,38 @@ faster on the Neo. It takes 61 s there and reads `tools/luts/dense_act_rms.f16`,
 `q3` and `t3` sidecars write different text at temperature 0.
 
 **The Neo runs `--dense s2` since December 25, 2026**: plain 2-bit dense weights
-[trained with the compressed experts](#trained-with-the-compressed-experts).
+[trained with the compressed experts](#trained-with-the-compressed-experts), and later that day the
+[`recheck` weights](#training-out-the-repeated-checks) trained from them.
 
 ```sh
-ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense s2 --dense-weights training_data/dense_2bit/tq15.s2w
+ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense s2 --dense-weights training_data/dense_2bit/recheck.s2w
 ```
 
-The weights file (173 MB) isn't in git; on the Neo it is `models/Inkling-2-Mini-Full-TQ15-k4.tq15.s2w`. Only the `.inkx` changes.
-The previous one is next to it as `.inkx.t3-backup`; stop the server and rename it to `.inkx` to go back. Installed model against
-`t3`, `INK_RAM_MB=3584`, two server runs each, 150–200 reply tokens:
+The weights file (173 MB) isn't in git; on the Neo it is `models/Inkling-2-Mini-Full-TQ15-k4.recheck.s2w`. Only the `.inkx`
+changes. The previous ones are next to it as `.inkx.tq15-backup` and `.inkx.t3-backup`; to go back, stop the server and rename one
+to `.inkx`. `tq15` against `t3`, `INK_RAM_MB=3584`, two server runs each, 150–200 reply tokens:
 
 | Decode, tok/s | `t3` | `s2` |
 |---|---:|---:|
 | Two short coding prompts | 22.0–22.8 | 25.1–26.1 |
 | After a 925-token prompt | 17.5–17.6 | 19.9–20.8 |
 
-Known cost: on coding tasks `s2` hit the turn limit in 10 of 176 runs, against 1 for `t3`.
+`recheck` decodes at the same speed as `tq15`: 26.4–27.4 against 26.2–27.8 on the two short prompts, 21.8–22.0 against 22.2–22.8 after
+925 tokens. `tools/check_neo_prefill.py` passes at 400 and 1,601 tokens. The first long prompt after the
+switch took 5 s longer, probably to compile ANE graphs for the new weights.
+
+**Agent work is much slower than these chats.** Two coding tasks, one try each, `--python --native-files`, all passed:
+
+| Decode in replies, tok/s | `tq15` | `recheck` |
+|---|---:|---:|
+| Suffix drafting | 13.2 | 12.2 |
+| No drafting | 9.7 | 9.9 |
+
+Prefill takes another 35–45% of the model's time, because each turn adds only 100–250 tokens and reads them at 40–70 tok/s. The cause of the
+slower decode is not known; each short reply follows a prompt pass that brings in other experts, so expert reads are the
+first thing to check. Other apps on the Neo were also using 4 GB of swap.
+
+`--python` needs the sandboxed runtime from `make ink-python`; the Neo did not have it before this.
 
 ## Results
 
@@ -702,8 +718,7 @@ are dropped: a run with none gives 0/0, which turned a first attempt's weights i
   December 24, with an older engine. The clear gain is on the stuck-check tasks.
 - **The gap to the original model remains.** `code_defaults` and `code_route` make up 36 of the 59 failures.
 
-`recheck` has not run on the Neo yet. It has the same format and size as `tq15`, and 1.59 expert misses a token against 1.57 in the
-trainer's estimate, so its speed should be the same. The weights are in `training_data/dense_2bit/`, which git ignores.
+The Neo runs `recheck` since December 25, 2026, at the speed of `tq15` (see [Build](#build)). The weights are in `training_data/dense_2bit/`, which git ignores.
 
 ### Prefill and decode agree in accuracy
 
