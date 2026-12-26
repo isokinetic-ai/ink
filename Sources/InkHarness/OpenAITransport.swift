@@ -34,6 +34,9 @@ public struct ChatMessage: Sendable {
     func toJSON() -> [String: Any] {
         var obj: [String: Any] = ["role": role]
         if let content { obj["content"] = content }
+        // The model's template keeps earlier thinking. Without it the server's cached copy of the reply stops matching
+        // at the thinking, and the whole tool call is read again on the next turn.
+        if let reasoning, !reasoning.isEmpty { obj["reasoning_content"] = reasoning }
         if let toolCallId { obj["tool_call_id"] = toolCallId }
         if let name { obj["name"] = name }
         if let toolCalls, !toolCalls.isEmpty {

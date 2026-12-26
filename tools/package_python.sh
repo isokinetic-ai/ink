@@ -24,3 +24,6 @@ tar -xf "$cache/runtime.tar.xz" -C "$stage"
 cp "$stage/python.wasm" "$stage/python312.zip" "$cache/LICENSE.python" "$dest/"
 cp "$stage"/wasmtime-*/LICENSE "$dest/LICENSE.wasmtime"
 install -m 755 "$stage"/wasmtime-*/wasmtime "$dest/wasmtime"
+# Compile Python once here. Otherwise every session compiles all 28 MB again (over a second on a MacBook Neo).
+"$dest/wasmtime" compile "$dest/python.wasm" -o "$dest/python.cwasm.part"
+mv "$dest/python.cwasm.part" "$dest/python.cwasm"

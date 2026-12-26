@@ -6,6 +6,7 @@
 #import <IOSurface/IOSurface.h>
 
 #include <dispatch/dispatch.h>
+extern "C" void vvtanhf(float *, const float *, const int *);   // Accelerate; its umbrella header clashes with ours
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -549,6 +550,7 @@ struct ink_model {
     id<MTLBuffer> repack_buf = nil;
     id<MTLBuffer> dense_repack_buf = nil;
     id<MTLBuffer> pinned_moe_buf = nil;  // pinned MoE experts in streaming mode (separate from weights to stay <= maxBufferLength)
+    std::vector<float> lm_q2_scale;     // per row, |w|^2 / |w2|^2: rounding to 2 bits shrinks a row by about 1.2, a few by 1.7
     id<MTLBuffer> lm_q2_buf = nil;      // optional 2-bit/blk32 lm_head shortlist screen (138 MiB, lazy-built for greedy)
     id<MTLBuffer> lm_head_buf = nil;    // optional clean mmap slice of lm_head only (compact mmap resident mode)
     void *lm_head_mmap = nullptr;
@@ -569,6 +571,10 @@ struct ink_model {
     ArcPool arc[2];
     int cache_policy = 2;               // 0 = lru, 1 = lfu, 2 = arc (default)
     id<MTLBuffer> cache_buf = nil;
+    // The single-pool cache lives in our own mapping, so it can shrink to a prefix and give the rest back to the system.
+    uint8_t *cache_map = nullptr;
+    size_t cache_map_len = 0;
+    uint32_t cache_slots_full = 0;
     id<MTLBuffer> cache_buf_lg = nil;   // optional 2nd pool for larger experts (e.g. IQ4_NL vs Q2_0) to avoid 35% slot waste
     id<MTLBuffer> gpu_slot_of = nil;    // [N_LAYERS][128] int32 GPU mirror of local pool slot for zero-sync speculative streaming
     id<MTLSharedEvent> io_ev = nil;
@@ -725,6 +731,7 @@ struct ink_session {
     id<MTLBuffer> lm_part, argmax_tok;         // GPU-side argmax partials & output tokens [MAXB]
     id<MTLBuffer> lm_cand_buf = nil, lm_x_shared = nil; // Shared shortlist candidates + hidden rows for streamed lm_head
     std::vector<uint8_t> lm_row_scratch;       // host scratch for streamed lm_head candidate rows
+    float screen_window = 0.f;                 // > 0: ink_logits need only be exact this close to the best token
     bool greedy_only = false;                  // skip softcap + logit writes inside ink_generate
     id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
     // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
@@ -1726,7 +1733,16 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                 return false;
             }
         } else {
-            m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->cache_slots * m->slot_stride)
+            if (!use_mtlio && !getenv("INK_NO_CACHE_RESIZE")) {
+                const size_t len = (size_t)align_up((uint64_t)m->cache_slots * m->slot_stride, (uint64_t)getpagesize());
+                void *map = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+                if (map != MAP_FAILED) {
+                    m->cache_buf = [m->dev newBufferWithBytesNoCopy:map length:len options:cache_opts deallocator:nil];
+                    if (m->cache_buf) { m->cache_map = (uint8_t *)map; m->cache_map_len = len; m->cache_slots_full = m->cache_slots; }
+                    else munmap(map, len);
+                }
+            }
+            if (!m->cache_buf) m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->cache_slots * m->slot_stride)
                                               options:cache_opts];
             if (!m->cache_buf) { snprintf(err, errlen, "cannot allocate %.2f GB expert cache", (m->cache_slots * m->slot_stride) / 1e9); return false; }
         }
@@ -2114,6 +2130,104 @@ static void update_reply_value(ink_model *m) {
         m->reply_value[k] = (float)((m->heat[k] + now[k]) * wp + (m->reply_prior[k] + (double)decoded[k]) * wr);
 }
 
+// Resize the expert cache between requests. Shrinking keeps the experts replies need most, moves them to the front of the
+// mapping and gives the rest of its pages back; growing leaves the new slots empty for later passes to fill.
+// Returns the bytes given back (negative when growing), or 0 if nothing changed.
+int64_t ink_model_resize_cache(ink_model *m, uint64_t bytes) {
+    if (!m || !m->cache_map || m->cache_policy != 2) return 0;
+    const uint32_t old_n = m->cache_slots, full = m->cache_slots_full;
+    // Passes load one layer ahead, so they need two layers' experts at once.
+    const uint32_t n = (uint32_t)std::min<uint64_t>(full, std::max<uint64_t>(std::min<uint32_t>(256, full), bytes / m->slot_stride));
+    if (n == old_n) return 0;
+    if (m->early) for (auto &j : m->early->live) m->early->finish(*j);
+    publish_early_reads(m);
+    if (m->ssd_pool) m->ssd_pool->wait_val(m->io_ev_val);
+    ArcPool &ap = m->arc[0];
+    struct Kept { uint32_t slot; bool t2; };
+    std::vector<Kept> kept;   // the next to evict comes first
+    for (int32_t s = ap.t1.head; s >= 0; s = ap.s_next[s]) kept.push_back({(uint32_t)s, false});
+    for (int32_t s = ap.t2.head; s >= 0; s = ap.s_next[s]) kept.push_back({(uint32_t)s, true});
+    if (m->keep_hot) {
+        update_reply_value(m);
+        std::stable_sort(kept.begin(), kept.end(), [&](const Kept &a, const Kept &b) {
+            const auto &x = m->cache[a.slot], &y = m->cache[b.slot];
+            return m->reply_value[(size_t)x.layer * 128u + (size_t)x.exp] < m->reply_value[(size_t)y.layer * 128u + (size_t)y.exp];
+        });
+    }
+    int32_t *gso = (int32_t *)m->gpu_slot_of.contents;
+    const size_t drop = kept.size() > n ? kept.size() - n : 0;
+    for (size_t k = 0; k < drop; k++) {
+        auto &c = m->cache[kept[k].slot];
+        m->slot_of[c.layer][c.exp] = -1;
+        gso[c.layer * 128 + c.exp] = -1;
+        c = ink_model::CacheSlot{-1, -1, 0, 0, 0, false, false};
+    }
+    kept.erase(kept.begin(), kept.begin() + (long)drop);
+    std::vector<uint8_t> used(std::max(n, old_n), 0);
+    for (const auto &k : kept) used[k.slot] = 1;
+    uint32_t to = 0;
+    for (auto &k : kept) {
+        if (k.slot < n) continue;
+        while (used[to]) to++;
+        memcpy(m->cache_map + (uint64_t)to * m->slot_stride, m->cache_map + (uint64_t)k.slot * m->slot_stride, m->slot_stride);
+        m->cache[to] = m->cache[k.slot];
+        m->slot_of[m->cache[to].layer][m->cache[to].exp] = (int32_t)to;
+        gso[m->cache[to].layer * 128 + m->cache[to].exp] = (int32_t)to;
+        used[to] = 1; used[k.slot] = 0;
+        k.slot = to;
+    }
+    const size_t len = (size_t)align_up((uint64_t)n * m->slot_stride, (uint64_t)getpagesize());
+    const size_t old_len = m->cache_buf.length;
+    @autoreleasepool {
+        id<MTLBuffer> was = m->cache_buf;
+        id<MTLBuffer> now = [m->dev newBufferWithBytesNoCopy:m->cache_map length:len options:MTLResourceStorageModeShared deallocator:nil];
+        if (!now) { fprintf(stderr, "ink: cannot resize the expert cache\n"); abort(); }
+        if (@available(macOS 26.0, *)) {
+            if (m->m_res4) {
+                id<MTLResidencySet> rs = m->m_res4;
+                [rs removeAllocation:was];
+                [rs addAllocation:now];
+                [rs commit];
+            }
+        }
+        m->cache_buf = now;
+        was = nil;
+    }
+    if (len < old_len && mmap(m->cache_map + len, old_len - len, PROT_READ | PROT_WRITE,
+                              MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
+        perror("ink: giving back expert cache memory");
+    m->cache.resize(n, ink_model::CacheSlot{-1, -1, 0, 0, 0, false, false});
+    m->cache_slots = m->pool_slots[0] = n;
+    m->cache_bytes_total = (uint64_t)n * m->slot_stride;
+    ap.init(n);
+    ap.free_slots.clear();
+    for (uint32_t s = n; s-- > 0;) if (!used[s]) ap.free_slots.push_back(s);
+    for (const auto &k : kept)
+        ap.insert_slot(k.slot, (uint16_t)(m->cache[k.slot].layer * 128 + m->cache[k.slot].exp), k.t2, false);
+    return (int64_t)old_len - (int64_t)len;
+}
+
+// Metal 4 queues refuse all further work after a GPU error, such as running out of memory. Start over with a new one.
+void ink_model_recover_gpu(ink_model *m) {
+    if (!m || !m->q4) return;
+    if (m->early) for (auto &j : m->early->live) m->early->finish(*j);
+    publish_early_reads(m);
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            if (m->m_res4) [(id<MTL4CommandQueue>)m->q4 removeResidencySet:(id<MTLResidencySet>)m->m_res4];
+        }
+        m->has_mtl4 = false;
+        m->q4 = nil; m->m_res4 = nil; m->at4 = nil;
+        m->cb4[0] = m->cb4[1] = m->alloc4[0] = m->alloc4[1] = nil;
+        init_mtl4(m);
+    }
+}
+
+uint64_t ink_model_cache_bytes(const ink_model *m, uint64_t *full) {
+    if (full) *full = m && m->cache_map ? (uint64_t)m->cache_slots_full * m->slot_stride : 0;
+    return m && m->cache_map ? m->cache_bytes_total : 0;
+}
+
 // Start a reply with the cache ordered by value: the least valuable tenth on probation (T1), the rest protected (T2).
 static void order_cache_for_reply(ink_model *m) {
     for (int pool = 0; pool < (m->dual_cache ? 2 : 1); pool++) {
@@ -2479,6 +2593,7 @@ void ink_model_close(ink_model *m) {
     delete m->predictor; m->predictor = nullptr;
     m->cache_buf = nil;
     m->cache_buf_lg = nil;
+    if (m->cache_map) { munmap(m->cache_map, m->cache_map_len); m->cache_map = nullptr; }
     m->gpu_slot_of = nil;
     m->gpu_ev = nil;
     m->io_ev = nil;
@@ -7473,8 +7588,10 @@ static bool ensure_kv_cap(ink_session *s, uint32_t needed_end, uint32_t want_L, 
         }
 
         if (need_att) {
-            uint32_t new_ch = std::max<uint32_t>(want_ch, s->b_att_ch ? s->b_att_ch * 2u : want_ch);
-            uint32_t new_L = std::max<uint32_t>(eff_L, s->b_att_L);
+            // Grow only the dimension that is short: drafts lengthen a token at a time, and doubling the chunks for each
+            // of those steps once took this buffer past 1 GB.
+            const uint32_t new_ch = want_ch > s->b_att_ch ? std::max<uint32_t>(want_ch, s->b_att_ch * 2u) : s->b_att_ch;
+            const uint32_t new_L = eff_L > s->b_att_L ? (eff_L > 1 ? (uint32_t)align_up(eff_L, 8) : 1u) : s->b_att_L;
             s->b_att = pbuf(m, (size_t)new_L * N_HEAD * new_ch * 132);
             if (!s->b_att) {
                 if (err && errlen) snprintf(err, errlen, "cannot allocate attention scratch (%u x %u)", new_L, new_ch);
@@ -7634,6 +7751,7 @@ int ink_session_pos(const ink_session *s) { return s->pos; }
 const float *ink_logits(const ink_session *s) { return (const float *)s->logits.contents; }
 int32_t ink_argmax(const ink_session *s) { return ((const int32_t *)s->argmax_tok.contents)[0]; }
 const int32_t *ink_batch_argmax(const ink_session *s) { return (const int32_t *)s->argmax_tok.contents; }
+void ink_session_set_screened(ink_session *s, float window) { if (s) s->screen_window = window; }
 void ink_session_set_greedy(ink_session *s, int greedy_only) { if (s) s->greedy_only = greedy_only != 0; }
 double ink_last_gpu_seconds(const ink_session *s) { return s->gpu_seconds; }
 const float *ink_debug_buffer(const ink_session *s, const char *name, size_t *floats) {
@@ -8413,10 +8531,11 @@ struct Q6KBlockHost { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; __fp16
 static_assert(sizeof(Q6KBlockHost) == 210, "Q6KBlockHost size");
 
 static void quantize_lm_q2_rows(Q2LmStep4Host *dst, const uint8_t *wbase, size_t row0, size_t nrows,
-                                size_t cols, size_t rb, bool is_q6) {
+                                size_t cols, size_t rb, bool is_q6, float *scale = nullptr) {
     const size_t ng4 = nrows / 4, nsb = cols / 256;
     dispatch_apply(ng4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t g4) {
         Q2LmStep4Host *out = dst + g4 * nsb;
+        double full[4] = {0}, kept[4] = {0};
         for (size_t sb = 0; sb < nsb; sb++) {
             Q2LmStep4Host &tile = out[sb];
             for (int r = 0; r < 4; r++) {
@@ -8470,7 +8589,9 @@ static void quantize_lm_q2_rows(Q2LmStep4Host *dst, const uint8_t *wbase, size_t
                         float lv = (float)((int)c * 2 - 3);
                         num += wb[j] * lv;
                         den += lv * lv;
+                        full[r] += wb[j] * wb[j];
                     }
+                    if (den > 0.f) kept[r] += num * num / den;
                     tile.d[r][ib] = (__fp16)(den > 0.f ? num / den : 0.f);
                     for (int p = 0; p < 4; p++) {
                         uint16_t pk = 0;
@@ -8480,6 +8601,7 @@ static void quantize_lm_q2_rows(Q2LmStep4Host *dst, const uint8_t *wbase, size_t
                 }
             }
         }
+        if (scale) for (int r = 0; r < 4; r++) scale[row0 + g4 * 4 + (size_t)r] = kept[r] > 0 ? (float)(full[r] / kept[r]) : 1.f;
     });
 }
 
@@ -8498,11 +8620,13 @@ static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off) {
     const size_t rb = m->lm_head.row_bytes();
     constexpr size_t CHUNK_ROWS = 16384; // multiple of 4 (~30 MiB transient heap, zero page-cache bloat via F_NOCACHE)
     std::vector<uint8_t> tmp(CHUNK_ROWS * rb);
+    std::vector<float> scale(rows, 1.f);
     for (size_t r0 = 0; r0 < rows; r0 += CHUNK_ROWS) {
         const size_t nr = std::min(CHUNK_ROWS, rows - r0);
         if (!pread_all(fd, tmp.data(), nr * rb, file_off + (uint64_t)r0 * rb)) return;
-        quantize_lm_q2_rows(dst + (r0 / 4) * nsb, tmp.data(), r0, nr, cols, rb, is_q6);
+        quantize_lm_q2_rows(dst + (r0 / 4) * nsb, tmp.data(), r0, nr, cols, rb, is_q6, scale.data());
     }
+    m->lm_q2_scale = std::move(scale);
     m->lm_q2_buf = b;
     if (@available(macOS 26.0, *)) {
         if (m->m_res4) {
@@ -8688,6 +8812,8 @@ static bool finish_streamed_lm_argmax(ink_session *s, uint32_t L) {
     }
     return true;
 }
+
+static inline float softcap_cpu(float x) { return tanhf(x / 30.f) * 30.f; }
 
 static bool finish_streamed_d_cand(ink_session *s, uint32_t n, const float *w2_b) {
     ink_model *m = s->m;
@@ -8963,6 +9089,159 @@ static bool run_streamed_lm_head_full_prefill(ink_session *s, id<MTLBuffer> x, u
     return true;
 }
 
+// Finishes a streamed lm_head whose scores came from the 2-bit screen, for sampling. Every token within `window` logits
+// of the best one gets its exact logit. The rest keep corrected screen scores. Returns 1 on success, 0 if too many
+// tokens are in reach (the caller must then read the whole lm_head), or -1 on a read error.
+//
+// The window is measured after the softcap, which flattens the top: two tokens 1.5 apart there can be 20 apart before.
+static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window) {
+    ink_model *m = s->m;
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const size_t cols = (size_t)m->lm_head.cols(), rb = (size_t)m->lm_head_row_bytes;
+    // The corrected screen misses a token's raw logit by about 2 (standard deviation). 8 left no misses in tests.
+    constexpr float SLACK = 8.f;
+    constexpr size_t MAX_ROWS = 2048;
+    std::atomic<int> rc{1};
+    std::atomic<int> *rcp = &rc;
+    float *all = (float *)s->b_logits.contents;
+    const float *x_all = (const float *)s->lm_x_shared.contents;
+    const uint8_t *cand = (const uint8_t *)s->lm_cand_buf.contents;
+    const float *scale = m->lm_q2_scale.data();
+    int32_t *out_tok = (int32_t *)s->argmax_tok.contents;
+    auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    auto one = ^(size_t t) {
+        float *q = all + t * INK_VOCAB;
+        const float *x = x_all + t * H;
+        // Exact logits for `ids`, read in parallel because an uncached row costs a trip to the SSD.
+        auto exact = [&](const std::vector<uint32_t> &ids, std::vector<float> &out) {
+            out.resize(ids.size());
+            const uint32_t *ip = ids.data();
+            float *op = out.data();
+            auto range = ^(size_t k) {
+                uint8_t row[8192];
+                for (size_t i = k * 8; i < std::min(ids.size(), (k + 1) * 8); i++) {
+                    if (!pread_all(m->embd_fd, row, rb, m->lm_head_file_off + (uint64_t)ip[i] * rb)) { rcp->store(-1); return; }
+                    op[i] = dot_lm_row_cpu(row, x, cols, is_q6);
+                }
+            };
+            const size_t parts = (ids.size() + 7) / 8;
+            if (parts <= 1) range(0);
+            else dispatch_apply(parts, queue, range);
+        };
+        uint32_t top;
+        memcpy(&top, cand + t * 32768u + 4u, sizeof top);   // the screen's favourite
+        std::vector<uint32_t> ids{top};
+        std::vector<float> val;
+        exact(ids, val);
+        if (rcp->load() < 0) return;
+        const float reach = softcap_cpu(val[0]) - window;
+        const float cut = (reach > -29.99f ? atanhf(reach / 30.f) * 30.f : -INFINITY) - SLACK;
+        ids.clear();
+        for (uint32_t i = 0; i < (uint32_t)VOCAB_REAL; i++) {
+            q[i] *= scale[i];
+            if (q[i] >= cut && ids.size() <= MAX_ROWS) ids.push_back(i);
+        }
+        if (ids.size() > MAX_ROWS) { int one_ = 1; rcp->compare_exchange_strong(one_, 0); return; }
+        if (std::find(ids.begin(), ids.end(), top) == ids.end()) ids.push_back(top);
+        exact(ids, val);
+        if (rcp->load() < 0) return;
+        uint32_t best = 0;
+        for (uint32_t i = 0; i < ids.size(); i++) {
+            q[ids[i]] = val[i];
+            if (val[i] > val[best] || (val[i] == val[best] && ids[i] < ids[best])) best = i;
+        }
+        out_tok[t] = (int32_t)ids[best];
+        const int n = VOCAB_REAL;
+        for (int i = 0; i < n; i++) q[i] *= 1.f / 30.f;
+        vvtanhf(q, q, &n);
+        for (int i = 0; i < n; i++) q[i] *= 30.f;
+        for (int i = n; i < INK_VOCAB; i++) q[i] = -INFINITY;
+    };
+    if (rb > 8192 || m->lm_q2_scale.empty()) return 0;
+    if (L == 1) one(0);
+    else dispatch_apply(L, queue, one);
+    return rc.load();
+}
+
+// How far below the best token sampling can still reach, in logits. Without min-p that is the whole vocabulary, and many
+// tiny screen errors add up. Past 11 nats (1/60000 as likely as the best token) they no longer matter.
+static float sampling_window(const ink_sample_cfg *cfg) {
+    const float nats = cfg->min_p > 0.f && cfg->min_p < 1.f ? std::min(-logf(cfg->min_p), 11.f) : 11.f;
+    return nats * std::max(cfg->temperature, 0.f);
+}
+
+// INK_LM_CHECK=1: compare a screened row with the whole lm_head. Prints the total variation distance between the two
+// sampling distributions, for the common settings whose tokens all lie inside `window`.
+static void check_screened_logits(ink_session *s, uint32_t L, float window, const std::vector<float> &screened) {
+    static uint64_t rows = 0, wrong_best = 0, n[4] = {0};
+    static double worst[4] = {0}, sum[4] = {0};
+    static const float set[4][3] = {{0.6f, 0.95f, 0.02f}, {1.f, 0.95f, 0.f}, {1.f, 1.f, 0.f}, {0.6f, 1.f, 0.f}};
+    auto law = [](const float *w, const float *c, std::vector<double> &p) {
+        const float mx = *std::max_element(w, w + VOCAB_REAL);
+        p.assign(VOCAB_REAL, 0.0);
+        std::vector<int> id;
+        double tot = 0;
+        for (int i = 0; i < VOCAB_REAL; i++) {
+            const double q = exp((double)(w[i] - mx) / c[0]);
+            if (q < c[2]) continue;
+            p[i] = q; tot += q;
+            if (q > 1e-7) id.push_back(i);
+        }
+        if (c[1] < 1.f) {
+            std::sort(id.begin(), id.end(), [&](int a, int b) { return p[a] > p[b]; });
+            std::vector<double> kept(VOCAB_REAL, 0.0);
+            double acc = 0;
+            for (int i : id) { kept[i] = p[i]; acc += p[i]; if (acc >= c[1] * tot) break; }
+            p.swap(kept); tot = acc;
+        }
+        for (double &q : p) q /= tot;
+    };
+    const float *full = (const float *)s->b_logits.contents;
+    std::vector<double> a, b;
+    for (uint32_t t = 0; t < L; t++, rows++) {
+        const float *f = full + (size_t)t * INK_VOCAB, *g = screened.data() + (size_t)t * INK_VOCAB;
+        wrong_best += std::max_element(f, f + VOCAB_REAL) - f != std::max_element(g, g + VOCAB_REAL) - g;
+        for (int k = 0; k < 4; k++) {
+            const ink_sample_cfg cfg = {set[k][0], set[k][1], set[k][2], 0, 0};
+            if (sampling_window(&cfg) > window + 0.01f) continue;
+            law(f, set[k], a); law(g, set[k], b);
+            double tv = 0;
+            for (int i = 0; i < VOCAB_REAL; i++) tv += fabs(a[i] - b[i]);
+            worst[k] = std::max(worst[k], tv / 2); sum[k] += tv / 2; n[k]++;
+        }
+        if ((rows + 1) % 50) continue;
+        fprintf(stderr, "[lm check] %llu rows, %llu wrong best; distance mean/worst:", (unsigned long long)rows + 1, (unsigned long long)wrong_best);
+        for (int k = 0; k < 4; k++)
+            fprintf(stderr, " t%.1f p%.2f m%.2f %.1e/%.1e (%llu)", set[k][0], set[k][1], set[k][2], n[k] ? sum[k] / n[k] : 0.0, worst[k], (unsigned long long)n[k]);
+        fprintf(stderr, "\n");
+    }
+}
+
+// Logits for sampling from a streamed lm_head: the 2-bit screen where it is good enough, otherwise the whole layer.
+static bool streamed_lm_sampling_logits(ink_session *s, id<MTLBuffer> x, uint32_t xts, uint32_t L, bool screened,
+                                        float window, double *gpu_acc, char *err, size_t errlen) {
+    static const bool check = getenv("INK_LM_CHECK") != nullptr;
+    static std::atomic<uint64_t> n_rows{0}, n_full{0};
+    std::vector<float> kept;
+    if (screened) {
+        const int rc = finish_streamed_lm_screened(s, L, window);
+        if (rc < 0) { snprintf(err, errlen, "pread failed in streamed lm_head"); return false; }
+        if (check) {
+            const uint64_t nr = n_rows += L, nf = rc ? n_full.load() : (n_full += L);
+            if (nr % 100 < L) fprintf(stderr, "[lm check] whole lm_head needed for %llu of %llu rows\n", (unsigned long long)nf, (unsigned long long)nr);
+        }
+        if (rc && !check) return true;
+        if (rc) kept.assign((const float *)s->b_logits.contents, (const float *)s->b_logits.contents + (size_t)L * INK_VOCAB);
+    }
+    const bool ok = L == 1 ? run_streamed_lm_head_full_decode(s, x, 0, s->logits, 1u, gpu_acc, err, errlen)
+                           : run_streamed_lm_head_full_batch(s, x, 0, xts, L, s->b_logits, 1u, gpu_acc, err, errlen);
+    if (ok && !kept.empty()) {
+        check_screened_logits(s, L, window, kept);
+        memcpy(s->b_logits.contents, kept.data(), kept.size() * sizeof(float));
+    }
+    return ok;
+}
+
 static void ensure_lora_scratch(ink_session *s, bool need_gu) {
     bool changed = false;
     if (!s->lora_mid) { s->lora_mid = buf(s->m, (size_t)MAXB * 8u * 128u); changed = true; }
@@ -9137,7 +9416,9 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
     static const bool force_shortlist = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_shortlist = !samp_cfg && (s->greedy_only || force_shortlist) && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
-    if (use_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
+    // Sampling from a streamed lm_head: reading all of it takes longer than the rest of the model.
+    const bool screen_samp = !use_shortlist && m->stream_lm_head && ok_lm && (samp_cfg || s->screen_window > 0.f) && !getenv("INK_NO_LM_SHORTLIST");
+    if ((use_shortlist || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         static const bool no_spec_stream = getenv("INK_NO_SPEC_STREAM") != nullptr;
@@ -9826,7 +10107,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
 
             // output: mix + norm, lm_head + softcap (or greedy-only argmax / 2-bit shortlist)
             E.mixk(s->slots, blocks, s->hb[cur], &m->out_res_query, 1, s->y, false, -1, {&m->out_norm});
-            if (use_shortlist && m->lm_q2_buf) {
+            if ((use_shortlist || screen_samp) && m->lm_q2_buf) {
                 if (m->stream_lm_head) {
                     E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
                 } else {
@@ -9910,7 +10191,10 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
             if (use_shortlist && m->lm_q2_buf) {
                 if (!finish_streamed_lm_argmax(s, 1u)) { snprintf(err, errlen, "pread failed in streamed lm_head decode"); return -1; }
             } else {
-                if (!run_streamed_lm_head_full_decode(s, s->y, 0, s->logits, (!samp_cfg && s->greedy_only) ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+                const bool ok = !samp_cfg && s->greedy_only
+                    ? run_streamed_lm_head_full_decode(s, s->y, 0, s->logits, 4u, &gpu_total, err, errlen)
+                    : streamed_lm_sampling_logits(s, s->y, H, 1u, screen_samp && m->lm_q2_buf, samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
+                if (!ok) return -1;
                 if (samp_cfg) {
                     id<MTLCommandBuffer> scb = new_cb(m);
                     Enc SE{m, [scb computeCommandEncoder], scb, nullptr};
@@ -10035,7 +10319,8 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     static const bool force_shortlist_b = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_b = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_shortlist_b = !samp_cfg && n <= MAXB && (s->greedy_only || force_shortlist_b) && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
-    if (use_shortlist_b && !m->lm_q2_buf) ensure_lm_q2(m);
+    const bool screen_samp = !use_shortlist_b && m->stream_lm_head && ok_lm_b && (samp_cfg || s->screen_window > 0.f) && !getenv("INK_NO_LM_SHORTLIST");
+    if ((use_shortlist_b || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
@@ -10778,7 +11063,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             }
 
             mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-            if (use_shortlist_b && m->lm_q2_buf) {
+            if ((use_shortlist_b || screen_samp) && m->lm_q2_buf) {
                 if (m->stream_lm_head) {
                     E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
                 } else {
@@ -10876,7 +11161,10 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             if (use_shortlist_b && m->lm_q2_buf) {
                 if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head forward"); return -1; }
             } else {
-                if (!run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, (!samp_cfg && s->greedy_only) ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+                const bool ok = !samp_cfg && s->greedy_only
+                    ? run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, 4u, &gpu_total, err, errlen)
+                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && m->lm_q2_buf, samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
+                if (!ok) return -1;
                 if (samp_cfg) {
                     id<MTLCommandBuffer> scb = new_cb(m);
                     Enc SE{m, [scb computeCommandEncoder], scb, nullptr};
@@ -11052,7 +11340,13 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
     static const bool force_shortlist_db = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_db = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_shortlist_db = n <= MAXB && (all_greedy || force_shortlist_db) && ok_lm_db && !getenv("INK_NO_LM_SHORTLIST");
-    if (use_shortlist_db && !m->lm_q2_buf) ensure_lm_q2(m);
+    float screen_window = 0.f;
+    bool screen_samp = !use_shortlist_db && m->stream_lm_head && n <= MAXB && ok_lm_db && !getenv("INK_NO_LM_SHORTLIST");
+    for (int t = 0; t < n; t++) {
+        screen_samp = screen_samp && (sessions[t]->greedy_only || sessions[t]->screen_window > 0.f);
+        screen_window = std::max(screen_window, sessions[t]->screen_window);
+    }
+    if ((use_shortlist_db || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, (size_t)n * sizeof(int32_t));
@@ -11575,7 +11869,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         }
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-        if (use_shortlist_db && m->lm_q2_buf) {
+        if ((use_shortlist_db || screen_samp) && m->lm_q2_buf) {
             if (m->stream_lm_head)
                 E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
             else
@@ -11611,7 +11905,9 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             if (use_shortlist_db && m->lm_q2_buf) {
                 if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head decode_batch"); return -1; }
             } else {
-                if (!run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, all_greedy ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+                const bool ok = all_greedy ? run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, 4u, &gpu_total, err, errlen)
+                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && m->lm_q2_buf, screen_window, &gpu_total, err, errlen);
+                if (!ok) return -1;
             }
         }
         const float *bl = (const float *)s->b_logits.contents;
@@ -11666,7 +11962,13 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
     static const bool force_shortlist_fb = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm_fb = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_shortlist_fb = total_L <= MAXB && (all_greedy || force_shortlist_fb) && ok_lm_fb && !getenv("INK_NO_LM_SHORTLIST");
-    if (use_shortlist_fb && !m->lm_q2_buf) ensure_lm_q2(m);
+    float screen_window = 0.f;
+    bool screen_samp = !use_shortlist_fb && m->stream_lm_head && total_L <= MAXB && ok_lm_fb && !getenv("INK_NO_LM_SHORTLIST");
+    for (int t = 0; t < n; t++) {
+        screen_samp = screen_samp && (sessions[t]->greedy_only || sessions[t]->screen_window > 0.f);
+        screen_window = std::max(screen_window, sessions[t]->screen_window);
+    }
+    if ((use_shortlist_fb || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)total_L, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, (size_t)total_L * sizeof(int32_t));
@@ -12203,7 +12505,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
         }
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-        if (use_shortlist_fb && m->lm_q2_buf) {
+        if ((use_shortlist_fb || screen_samp) && m->lm_q2_buf) {
             if (m->stream_lm_head)
                 E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
             else
@@ -12239,7 +12541,9 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             if (use_shortlist_fb && m->lm_q2_buf) {
                 if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head forward_batch"); return -1; }
             } else {
-                if (!run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, all_greedy ? 4u : 1u, &gpu_total, err, errlen)) return -1;
+                const bool ok = all_greedy ? run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, 4u, &gpu_total, err, errlen)
+                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && m->lm_q2_buf, screen_window, &gpu_total, err, errlen);
+                if (!ok) return -1;
             }
         }
         const float *bl = (const float *)s->b_logits.contents;
@@ -12788,7 +13092,11 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         // Hardware-synchronized 1-layer-ahead async NVMe prefetch for streamed prefill (L >= 64, >= 256 cache slots):
         // Keeps at most ONE MTLIOCommandBuffer in flight at a time so Metal's internal IO staging pool stays <= ~250 MiB,
         // while overlapping next-layer NVMe reads behind GPU compute (and blk.18 behind the 36 pinned core visits).
-        const bool async_pf = m->streaming && L >= 64 && m->cache_slots >= 256 && !getenv("INK_SYNC_PREFILL");
+        // Loading every expert a layer ahead keeps long passes moving. A short one, such as a tool result, uses few of them,
+        // and loading the rest would push out what the reply needs: it takes as long, and replies are 16% slower.
+        const char *sync_pf = getenv("INK_SYNC_PREFILL");
+        const bool only_used = sync_pf ? strcmp(sync_pf, "0") != 0 : L < 256 && s->pos > 0;
+        const bool async_pf = m->streaming && L >= 64 && m->cache_slots >= 256 && !only_used;
         struct PfSlot { size_t vi; uint32_t slot_map[128]; uint64_t io_wait; uint64_t pin_gen; id<MTLIOCommandBuffer> iocb; };
         std::vector<size_t> streamed_vis;
         std::vector<PfSlot> pf_q;

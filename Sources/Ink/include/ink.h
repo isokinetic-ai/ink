@@ -41,6 +41,15 @@ int ink_model_has_neural_accel(const ink_model *model);
 // Resident repacked TQ1_5 model on MacBook Neo.
 int ink_model_is_neo_hybrid(const ink_model *model);
 int ink_model_top_k(const ink_model *model);
+// Shrink or grow the streamed expert cache, for example while a compiler needs the memory. Replies stay the same; missing
+// experts are read from the SSD. Call only while no session of the model is running. Returns the bytes given back
+// (negative when growing), or 0 if nothing changed or the model isn't streamed.
+int64_t ink_model_resize_cache(ink_model *model, uint64_t bytes);
+// After a GPU error, replace the GPU queue so later calls work again. Call only while no session of the model is running,
+// and reset the sessions that failed.
+void ink_model_recover_gpu(ink_model *model);
+// The cache's current size, and in full its size at open. Both are 0 when it can't be resized.
+uint64_t ink_model_cache_bytes(const ink_model *model, uint64_t *full);
 // Start optional asynchronous read-ahead before admitting server requests.
 void ink_model_prepare_server(ink_model *model, int draft);
 
@@ -61,6 +70,9 @@ const int32_t *ink_batch_argmax(const ink_session *s);
 // Hint that only GPU argmax (not full 200K logits) will be read for subsequent decode/forward calls,
 // enabling the 2-bit shortlist lm_head screen (exact greedy argmax, ~2.6x-3.5x less lm_head DRAM).
 void ink_session_set_greedy(ink_session *s, int greedy_only);
+// Hint that ink_logits / ink_batch_logits need only be exact within `window` of the best token (0 = everywhere).
+// Models that stream lm_head from disk can then avoid reading the whole layer for every token.
+void ink_session_set_screened(ink_session *s, float window);
 
 // GPU-side stochastic sampling configuration (temperature > 0, no logit_bias/penalties/grammar).
 typedef struct {

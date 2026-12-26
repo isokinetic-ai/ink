@@ -25,6 +25,16 @@ private func stderrPrint(_ s: String) {
     FileHandle.standardError.write(Data((s + "\n").utf8))
 }
 
+/// Where to keep the prompt state that every session starts with.
+private func promptCacheDir() -> String? {
+    guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+    let dir = caches.appendingPathComponent("ink/prompts")
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir.path
+    } catch { return nil }
+}
+
 @main
 struct InkHarnessCLI {
     static func main() async {
@@ -298,6 +308,10 @@ struct InkHarnessCLI {
                     contextLength: contextLimit,
                     slots: 2,
                     suffix: true,
+                    // Reading the system prompt and tools takes seconds on a small Mac, and they rarely change.
+                    cacheDir: ProcessInfo.processInfo.environment["INK_KV_DIR"] ?? promptCacheDir(),
+                    cacheMaxBytes: 1 << 30,
+                    suffixFile: "",   // don't carry one project's text into another
                     seedDirs: [workspaceURL.path]
                 )
                 let srv = try InkServer(configuration: scfg)

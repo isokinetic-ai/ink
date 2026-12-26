@@ -230,11 +230,13 @@ kvcache *kvcache_new(ink_model *m, const kvcache_opts *o, char *err, size_t errl
     kvcache *c = calloc(1, sizeof *c);
     c->m = m;
     c->o = *o;
+    c->o.dir = o->dir ? strdup(o->dir) : NULL;   // the caller may free its copy
     c->n_slots = o->max_slots < 1 ? 1 : o->max_slots > 16 ? 16 : o->max_slots;
     c->slots = calloc((size_t)c->n_slots, sizeof *c->slots);
     // Eagerly create slot 0 so startup fails fast on invalid ctx/drafter; slots 1..N-1 are lazy.
     if (ensure_slot_session(c, &c->slots[0], err, errlen)) {
         free(c->slots);
+        free((char *)c->o.dir);
         free(c);
         return NULL;
     }
@@ -258,6 +260,7 @@ void kvcache_free(kvcache *c) {
     free(c->slots);
     for (int i = 0; i < c->n_de; i++) { free(c->de[i].path); free(c->de[i].toks); }
     free(c->de);
+    free((char *)c->o.dir);
     free(c);
 }
 
@@ -395,6 +398,10 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
     }
     // Streamed models read every expert once per pass, and a call under 1,024 tokens can't use the Neo's ANE path.
     // Take less now if that lets the leftover share the next pass.
+    // The checkpoint before the last message is for other conversations that share the start of this one. A follow-up
+    // turn already resumes from the end of the last prompt, so don't spend a whole extra pass on a few hundred tokens.
+    const int cold = st->source && !strcmp(st->source, "none");
+    if (!cold && split - *at < 512) split = -1;
     const int end = split > *at + 16 && split < n ? split : n;
     if (max_tokens == 2048 && end - *at > 2048 && end - *at < 3072) max_tokens = 1024;
     int target = *at + max_tokens;
@@ -425,6 +432,11 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
     }
     *at = target;
     if (take_split || *at >= n) ck_take(c, sl);
+    // Save a new conversation's shared start (system prompt and tools) now, so later processes can load it.
+    if (take_split && cold && c->o.dir && sl->lora_tag == 0 && split >= c->o.min_save_tokens) {
+        slot_tokens(sl);
+        st->saved += disk_save(c, sl, split, &st->save_s);
+    }
     return *at >= n ? 1 : 0;
 }
 

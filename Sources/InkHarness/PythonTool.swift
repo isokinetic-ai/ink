@@ -69,9 +69,13 @@ final class PythonTool {
                 if bridge { try Data(PackageResources.ink_py).write(to: lib.appendingPathComponent("ink.py")) }
                 process.executableURL = runtime.appendingPathComponent("wasmtime")
                 process.currentDirectoryURL = sandbox.workspaceRoot
-                process.arguments = ["run", "-C", "cache=n", "-W", "max-memory-size=268435456",
-                                     "--dir", scratch.path + "::/lib", "--dir", ".::.",
-                                     runtime.appendingPathComponent("python.wasm").path,
+                // The compiled module loads in milliseconds. It is as trusted as the wasmtime binary beside it.
+                let compiled = runtime.appendingPathComponent("python.cwasm")
+                let ready = fm.isReadableFile(atPath: compiled.path)
+                process.arguments = ["run", "-C", "cache=n", "-W", "max-memory-size=268435456"]
+                    + (ready ? ["--allow-precompiled"] : [])
+                    + ["--dir", scratch.path + "::/lib", "--dir", ".::.",
+                                     (ready ? compiled : runtime.appendingPathComponent("python.wasm")).path,
                                      "-I", "-B", "-u", "-c", String(decoding: PackageResources.python_session_py, as: UTF8.self)]
                     + (bridge ? [marker] : [])
                 process.standardInput = input

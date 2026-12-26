@@ -46,16 +46,8 @@ to `.inkx`. `tq15` against `t3`, `INK_RAM_MB=3584`, two server runs each, 150–
 925 tokens. `tools/check_neo_prefill.py` passes at 400 and 1,601 tokens. The first long prompt after the
 switch took 5 s longer, probably to compile ANE graphs for the new weights.
 
-**Agent work is much slower than these chats.** Two coding tasks, one try each, `--python --native-files`, all passed:
-
-| Decode in replies, tok/s | `tq15` | `recheck` |
-|---|---:|---:|
-| Suffix drafting | 13.2 | 12.2 |
-| No drafting | 9.7 | 9.9 |
-
-Prefill takes another 35–45% of the model's time, because each turn adds only 100–250 tokens and reads them at 40–70 tok/s. The cause of the
-slower decode is not known; each short reply follows a prompt pass that brings in other experts, so expert reads are the
-first thing to check. Other apps on the Neo were also using 4 GB of swap.
+The first agent runs were much slower than these chats, for reasons that had nothing to do with the task:
+see [What slowed agent work](#what-slowed-agent-work).
 
 `--python` needs the sandboxed runtime from `make ink-python`; the Neo did not have it before this.
 
@@ -90,7 +82,7 @@ Streamed `TQ1_5` models use the ANE for prompts of [320 tokens or more](#shorter
 - A cached layer visit takes about 87 ms at 1,024 tokens, which caps this design near 245 tok/s with no SSD reads.
 - ANE and GPU prefill predict the actual next token equally often (49.8% and 49.3%). They agree with each other on 81%
   of top choices, the same as the M5 and Neo GPUs do.
-- `INK_PF=fast` and loading only routed experts (`INK_SYNC_PREFILL=1`) didn't help.
+- `INK_PF=fast` and loading only routed experts (`INK_SYNC_PREFILL=1`) didn't help on long prompts. Short follow-up passes now do the second [by default](#what-slowed-agent-work).
 
 ### Is the ANE path correct?
 
@@ -719,6 +711,55 @@ are dropped: a run with none gives 0/0, which turned a first attempt's weights i
 - **The gap to the original model remains.** `code_defaults` and `code_route` make up 36 of the 59 failures.
 
 The Neo runs `recheck` since December 25, 2026, at the speed of `tq15` (see [Build](#build)). The weights are in `training_data/dense_2bit/`, which git ignores.
+
+### What slowed agent work
+
+Agent replies ran at 12–14 tok/s on the Neo while the chat benchmarks reached 22–28. All of the causes were bugs or waste in our own code:
+
+| Cause | Effect on the Neo | Fix |
+|---|---|---|
+| Sampling at any temperature above 0 read the whole 380 MB output layer from the SSD for every token. Only greedy decoding used the 2-bit copy in RAM, and our chat benchmarks were all greedy. | 58 ms a token | Screen with the 2-bit copy, then read exact rows for every token that could be sampled |
+| When a longer draft needed a wider attention buffer, the engine also doubled its context dimension. Suffix drafts lengthen one token at a time. | 3.7 GB grew to 5.7 GB in five requests; then the GPU ran out of memory and every later request failed | Grow only the short dimension |
+| The harness dropped the model's thinking from the history, although the chat template keeps it, so the server's cached copy stopped matching. | A third more prompt to read each turn | Send `reasoning_content` back |
+| Follow-up prompts were split at the last message to take a checkpoint nobody used. | A second pass, about 1.5 s | Split only new conversations, or 512+ tokens |
+| Each Python session compiled the 28 MB interpreter again. | 1.1–1.5 s a session, now 0.16 s | `make ink-python` compiles it once |
+| Every `ink` run read the same system prompt and tools again. The disk cache never worked inside `ink`, which freed its path. | 7.3 s for the first prompt, now 1.3 s | Save that prefix in `~/Library/Caches/ink/prompts` (at most 1 GB; `INK_KV_DIR` moves it) |
+
+Two coding tasks, `--python --native-files`, temperature 0.6, `INK_RAM_MB=3584`, with the usual apps open; every run passed:
+
+| | Replies | Reading a tool result | New prompt tokens per turn |
+|---|---:|---:|---:|
+| Before (2 seeds, 14 turns) | 14.3 tok/s | 3.6 s | 166 |
+| After (3 seeds, 42 turns) | **23.2 tok/s** | **1.9 s** | 86 |
+
+- **Sampled text is unchanged.** On the M5 Max, 16 of 16 replies matched the full output layer token for token. Over 850 positions the
+  best token was always right, and the largest total difference in probability was 4e-5. `INK_LM_CHECK=1` repeats this
+  check on live requests. Requests with a logit bias, a penalty or a grammar still read the full layer.
+- **Task results did not change:** 171 of 176 on the 22 tasks with all fixes, against 172 without the history fix and 176 with only
+  that one added. This set moves by up to 7 between runs. None of the last two hit the turn limit; 2 did before.
+- **Tool results still take about 1.9 s for 86 tokens.** A pass loads every expert, 2.2 GB, and its GPU work alone takes 1.0–1.9 s for
+  81–181 tokens. Passes under 256
+  tokens that continue a conversation now load only the experts they use, which reads 60–78% less. The pass takes as long as before, but the
+  reply after it no longer has to reload its own experts: 26.9 tok/s over 26 turns against 23.2 without. The state it leaves is identical.
+  `INK_SYNC_PREFILL=0` goes back.
+
+### Giving memory back to tools
+
+The expert cache takes 3.1 GB on the Neo. When a tool needs memory while the model waits, macOS compresses the cache and
+swaps it out, although those experts are already on the SSD. The server now watches for this. If it has been idle for a second and
+macOS reports memory pressure, it keeps the quarter of the cache that replies use most and returns the rest, 2.3 GB, in about 15 ms.
+When the next request arrives it grows back into whatever is free, leaving a tenth of the memory alone.
+
+A debug build of `ink` with the engine loaded, one or two runs each:
+
+| | Build | Next 800-token request |
+|---|---:|---:|
+| Engine not loaded | 23–24 s | |
+| Cache kept (`INK_KEEP_MEMORY=1`) | 27–32 s | 11.4–16.4 s |
+| Cache given back | 27 s | 8.4 s |
+
+So the gain is mostly in the request after the tool. Replies are the same at any cache size. If the GPU still runs out of memory, that request
+fails, and the server replaces the GPU queue and starts the next one with a small cache.
 
 ### Prefill and decode agree in accuracy
 

@@ -19,6 +19,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -1026,6 +1027,20 @@ static int is_gpu_stoch(const req_job *j) {
     return !getenv("INK_NO_GPU_SAMP");
 }
 
+// How close to the best token this request's logits must be exact. Zero means everywhere: a bias, a penalty or a
+// grammar can pick a token that the model itself ranks far down.
+static float screen_window(const req_job *j) {
+    const samp_t *sp = &j->sp;
+    if ((sp->logit_bias && sp->logit_bias->t == J_OBJ && sp->logit_bias->n > 0) || sp->presence != 0 || sp->frequency != 0 ||
+        sp->blocked_first || j->gram) return 0;
+    float t = sp->policy.base;
+    if (sp->temperature > t) t = sp->temperature;
+    if (sp->policy.tool > t) t = sp->policy.tool;
+    if (sp->policy.loop > t) t = sp->policy.loop;
+    const float nats = sp->min_p > 0 && sp->min_p < 1 && -logf(sp->min_p) < 11 ? -logf(sp->min_p) : 11;
+    return nats * t + sp->policy.repeat_margin + 1e-3f;
+}
+
 static ink_sample_cfg make_gpu_samp_cfg(const req_job *j) {
     ink_sample_cfg c;
     c.temperature = j->sp.temperature;
@@ -1081,9 +1096,15 @@ static void slot_observe_suffix(active_slot *a, int nd, int acc) {
     }
 }
 
+static int g_gpu_failed;   // scheduler thread only: 1 after a GPU error, 2 if it ran out of memory
+
 static void slot_retire(active_slot *a, int rc, const char *err) {
     req_job *j = a->job;
-    if (a->s) ink_session_set_greedy(a->s, 0);
+    if (rc && err && *err) {
+        fprintf(stderr, "ink-server: request failed: %s\n", err);
+        if (strstr(err, "GPU error")) g_gpu_failed = strstr(err, "Insufficient Memory") ? 2 : g_gpu_failed ? g_gpu_failed : 1;
+    }
+    if (a->s) { ink_session_set_greedy(a->s, 0); ink_session_set_screened(a->s, 0); }
     if (a->kv_slot >= 0) kvcache_release(g_kv, a->kv_slot, rc != 0);
     if (a->dec_t0 > 0) j->st.decode_s = now_s() - a->dec_t0;
     j->st.cached = j->st.kv.reused;
@@ -1684,6 +1705,43 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
     slot_emit(a, a->next);
 }
 
+// Streamed models keep gigabytes of experts in memory. A tool such as a compiler may need that memory while the model
+// waits for it, and macOS would otherwise swap the experts out, although they are already on disk. So give most of the
+// cache back when memory runs short while idle, and take back what is free when the next request arrives.
+#define YIELD_IDLE_MS 1000   // most tool calls finish sooner and keep the whole cache
+#define YIELD_POLL_MS 250
+
+static int sysctl_int(const char *name, int fallback) {
+    int v = 0;
+    size_t n = sizeof v;
+    return sysctlbyname(name, &v, &n, NULL, 0) ? fallback : v;
+}
+
+// Returns 1 while there is still memory to give back.
+static int yield_memory(int idle_ms) {
+    uint64_t full = 0;
+    const uint64_t now = getenv("INK_KEEP_MEMORY") ? 0 : ink_model_cache_bytes(g_model, &full);
+    if (!now || now <= full / 4) return 0;
+    if (idle_ms < YIELD_IDLE_MS || sysctl_int("kern.memorystatus_vm_pressure_level", 1) < 2) return 1;
+    const int64_t freed = ink_model_resize_cache(g_model, full / 4);
+    if (freed > 0) fprintf(stderr, "ink-server: memory is short; gave back %.2f GB of expert cache\n", freed / 1e9);
+    return 0;
+}
+
+static void reclaim_memory(void) {
+    uint64_t full = 0, phys = 0;
+    const uint64_t now = ink_model_cache_bytes(g_model, &full);
+    if (!now || now >= full) return;
+    size_t n = sizeof phys;
+    if (sysctlbyname("hw.memsize", &phys, &n, NULL, 0)) return;
+    // Leave a tenth of the memory for whatever is still running.
+    const int64_t spare = (int64_t)(phys / 100) * (sysctl_int("kern.memorystatus_level", 100) - 10);
+    if (spare <= 0) return;
+    const uint64_t want = now + (uint64_t)spare < full ? now + (uint64_t)spare : full;
+    if (ink_model_resize_cache(g_model, want))
+        fprintf(stderr, "ink-server: expert cache back to %.2f of %.2f GB\n", want / 1e9, full / 1e9);
+}
+
 static void *sched_thread(void *arg) {
     (void)arg;
     // Run on performance cores so Metal command encoding runs at full speed.
@@ -1704,8 +1762,27 @@ static void *sched_thread(void *arg) {
         for (int i = 0; i < g_slots; i++) if (slots[i].state != SL_FREE) n_active++;
 
         pthread_mutex_lock(&g_sched_mu);
-        while (n_active == 0 && !g_q_head && !g_stop)
-            pthread_cond_wait(&g_sched_cv, &g_sched_mu);
+        for (int idle_ms = 0, more = 1; n_active == 0 && !g_q_head && !g_stop;) {
+            if (!more) { pthread_cond_wait(&g_sched_cv, &g_sched_mu); continue; }
+            const int ms = idle_ms < 10000 ? YIELD_POLL_MS : 1000;   // tools start soon after a reply; later, wake up less
+            const struct timespec poll = {ms / 1000, ms % 1000 * 1000000L};
+            if (pthread_cond_timedwait_relative_np(&g_sched_cv, &g_sched_mu, &poll) != ETIMEDOUT) continue;
+            if (idle_ms < 10000) idle_ms += ms;
+            pthread_mutex_unlock(&g_sched_mu);
+            more = yield_memory(idle_ms);
+            pthread_mutex_lock(&g_sched_mu);
+        }
+        if (n_active == 0 && g_q_head) {
+            pthread_mutex_unlock(&g_sched_mu);
+            if (g_gpu_failed) {
+                uint64_t full = 0;
+                ink_model_recover_gpu(g_model);
+                if (g_gpu_failed == 2 && ink_model_cache_bytes(g_model, &full)) ink_model_resize_cache(g_model, full / 4);
+                g_gpu_failed = 0;
+            }
+            reclaim_memory();
+            pthread_mutex_lock(&g_sched_mu);
+        }
         if (g_stop && n_active == 0 && !g_q_head) {
             pthread_mutex_unlock(&g_sched_mu);
             break;
@@ -1747,6 +1824,7 @@ static void *sched_thread(void *arg) {
             a->kv_slot = kv_sl;
             a->s = kvcache_session(g_kv, kv_sl);
             ink_session_set_greedy(a->s, 0);
+            ink_session_set_screened(a->s, 0);
             a->job = j;
             a->at = at;
             a->dec_t0 = 0;
@@ -1808,6 +1886,7 @@ static void *sched_thread(void *arg) {
                             a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
                         }
                         ink_session_set_greedy(a->s, is_fast_greedy(j));
+                        ink_session_set_screened(a->s, screen_window(j));
                         if (!slot_emit(a, a->next)) a->state = SL_DECODE;
                     }
                 }
@@ -1843,6 +1922,7 @@ static void *sched_thread(void *arg) {
                         slot_retire(a, -1, err);
                     } else {
                         ink_session_set_greedy(a->s, is_fast_greedy(j));
+                        ink_session_set_screened(a->s, screen_window(j));
                         if (!slot_emit(a, a->next)) {
                             a->state = SL_DECODE;
                             dec[n_dec++] = a;
