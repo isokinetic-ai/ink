@@ -85,6 +85,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     public private(set) var messages: [ChatMessage] = []
     public private(set) var fullMessages: [ChatMessage] = []
     public private(set) var lastTrace: HarnessTrace?
+    private var shownFiles = ""   // the file list last sent with a request
     private let pythonTool = PythonTool()
     private var sandbox: JSSandbox!
     private let msgLock = NSLock()
@@ -174,6 +175,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         fullMessages = [sys]
         msgLock.unlock()
         lastTrace = nil
+        shownFiles = ""
         sandbox = JSSandbox(
             workspaceRoot: configuration.workspaceRoot,
             allowExec: configuration.allowExec,
@@ -220,7 +222,13 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     ) async throws -> HarnessTrace {
         let startedAt = ISO8601DateFormatter().string(from: Date())
         let t0 = CFAbsoluteTimeGetCurrent()
-        let userMsg = ChatMessage(role: "user", content: prompt)
+        var request = prompt
+        if configuration.pythonRuntime != nil || configuration.nativeFileTools {
+            let files = FileTool.overview(of: configuration.workspaceRoot)
+            if !files.isEmpty && files != shownFiles { request += "\n\n" + files }
+            shownFiles = files
+        }
+        let userMsg = ChatMessage(role: "user", content: request)
         msgLock.withLock {
             messages.append(userMsg)
             fullMessages.append(userMsg)
@@ -407,10 +415,10 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                     Read loop stopped. The previous result is unchanged. Do not read it again.
                     Goal: \(prompt.prefix(800))
                     If done, answer now. Otherwise use \(action) for the requested change, or return the computed answer. If missing an input, read only that new input. \(python ? "" : "Only the first JavaScript return runs.")
-                    \(meter)
-                    """
+                    """ + (showsMeter ? "\n" + meter : "")
                 } else {
-                    payload = formatToolResult(res, meter: meter) + (hint.map { "\n" + $0 } ?? "")
+                    let file = configuration.nativeFileTools ? FileTool(rawValue: tc.name) : nil
+                    payload = formatToolResult(res, meter: meter, file: file, arguments: tc.arguments) + (hint.map { "\n" + $0 } ?? "")
                 }
                 let toolMsg = ChatMessage(
                     role: "tool",
@@ -609,7 +617,13 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         )
     }
 
-    private func formatToolResult(_ res: JSEvalResult, meter: String) -> String {
+    /// Only the JavaScript prompt tells the model to watch `ctx`. Elsewhere the line would just be 50 more tokens to read.
+    private var showsMeter: Bool {
+        configuration.pythonRuntime == nil && !configuration.bashTool && !configuration.nativeFileTools
+    }
+
+    private func formatToolResult(_ res: JSEvalResult, meter: String, file: FileTool?, arguments: String) -> String {
+        if let file, res.error == nil { return file.render(res.value, arguments: arguments) }
         var parts: [String] = []
         if let err = res.error {
             parts.append("ERROR: \(err)")
@@ -623,7 +637,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         if parts.isEmpty {
             parts.append(configuration.pythonRuntime == nil && !configuration.bashTool ? "(ok, undefined)" : "(ok, no output)")
         }
-        parts.append(meter)
+        if showsMeter { parts.append(meter) }
         return parts.joined(separator: "\n")
     }
 

@@ -409,7 +409,7 @@ public final class JSSandbox: @unchecked Sendable {
             let comps = text.components(separatedBy: oldStr)
             let occurrences = comps.count - 1
             if occurrences == 0 {
-                self.setError("fs.edit: oldText not found in \(path)")
+                self.setError("fs.edit: oldText not found in \(path)" + Self.nearMiss(oldStr, in: text))
                 return ["replacements": 0]
             }
             if !replaceAll && occurrences > 1 {

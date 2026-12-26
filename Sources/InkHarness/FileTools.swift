@@ -31,6 +31,80 @@ enum FileTool: String, CaseIterable {
     }
 }
 
+extension FileTool {
+    /// What the model sees of a successful result. Names the file, because results of parallel calls arrive together.
+    func render(_ value: String, arguments: String) -> String {
+        let path = (try? JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)))?["path"] ?? "file"
+        switch self {
+        case .read: return value.isEmpty ? "\(path) is empty" : "\(path):\n\(value)"
+        case .edit: return "edited \(path)"
+        case .write: return "wrote \(path)"
+        case .list:
+            guard let entries = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [[String: Any]] else { return value }
+            let names = entries.map { entry -> String in
+                let name = entry["name"] as? String ?? "", size = entry["size"] as? Int ?? 0
+                if entry["isDir"] as? Bool == true { return name + "/" }
+                return size >= 100_000 ? "\(name) (\(size / 1000) KB)" : name
+            }
+            return names.isEmpty ? "\(path) is empty" : names.sorted().joined(separator: "\n")
+        }
+    }
+
+    /// Files to show with a request, so the model needn't spend a turn listing them: all of a small folder, else its top level.
+    static func overview(of root: URL, limit: Int = 40) -> String {
+        let fm = FileManager.default, skipped: Set = ["node_modules", "__pycache__", "venv"]
+        let keys: [URLResourceKey] = [.isDirectoryKey]
+        func isDir(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: Set(keys)))?.isDirectory == true }
+        guard let top = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: .skipsHiddenFiles) else { return "" }
+        if top.isEmpty { return "The current folder is empty." }
+
+        var files: [String] = [], complete = true
+        func walk(_ entries: [URL], _ prefix: String) {
+            for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard files.count < limit else { complete = false; return }
+                let name = prefix + url.lastPathComponent
+                guard isDir(url) else { files.append(name); continue }
+                let inner = skipped.contains(url.lastPathComponent) ? nil
+                    : try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: .skipsHiddenFiles)
+                if let inner, !inner.isEmpty { walk(inner, name + "/") } else { files.append(name + "/") }
+            }
+        }
+        walk(top, "")
+        if !complete {
+            let names = top.map { $0.lastPathComponent + (isDir($0) ? "/" : "") }.sorted()
+            files = Array(names.prefix(limit)) + (names.count > limit ? ["... and \(names.count - limit) more"] : [])
+        }
+        return (complete ? "Files in the current folder:\n" : "Top level of the current folder:\n") + files.joined(separator: "\n")
+    }
+}
+
+extension JSSandbox {
+    /// After an edit whose text isn't in the file: what the file has there instead.
+    static func nearMiss(_ old: String, in text: String) -> String {
+        func trim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let core = trim(old)
+        guard !core.isEmpty, text.utf8.count < 1_000_000 else { return "" }
+        let matches = text.components(separatedBy: core).count - 1
+        let spaces = matches == 0 ? "" : " It is there without the spaces or line breaks at the start or end of oldText."
+        let lines = text.components(separatedBy: "\n"), wanted = core.components(separatedBy: "\n").map(trim)
+        var best = (score: 0, at: 0)
+        for i in lines.indices {
+            var score = 0
+            for (j, w) in wanted.enumerated() where !w.isEmpty && i + j < lines.count {
+                let line = trim(lines[i + j])
+                score += line == w ? 2 * w.count : line.contains(w) ? w.count : 0
+            }
+            if score > best.score { best = (score, i) }
+        }
+        if best.score * 3 >= core.count {   // more than a stray brace
+            let block = lines[best.at..<min(best.at + wanted.count, lines.count)].joined(separator: "\n")
+            if block.count <= 1500 { return "." + spaces + " The file has:\n" + block }
+        }
+        if text.count <= 1500 { return "." + spaces + " The whole file is:\n" + text }
+        return "." + (spaces.isEmpty ? " Read the file and copy the text exactly." : spaces)
+    }
+}
+
 extension JSEvalResult {
     static func failure(_ message: String) -> Self {
         Self(stdout: "", value: "", error: message, elapsedSeconds: 0, truncated: false)

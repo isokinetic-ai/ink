@@ -804,6 +804,24 @@ Saved runs, labelled turn by turn. Neo times are estimated from its measured rea
 The first two and the JSON are the harness's doing: together 3.4 s, 18%. Failed tool calls are rare, 27 of 1,249. Of those, 12 are `edit_file` with
 indentation the file doesn't have, in 8 runs, where the error doesn't show what the file does contain.
 
+The harness now leaves the meter out (except in the JavaScript mode, whose prompt teaches the model to trim its history by it), lists the
+files with the request, answers `edited config.json` instead of JSON, names the file in front of its text, and shows a failed edit
+what the file really contains. Four of these tasks on the Neo, three seeds each, old and new alternating with the usual apps open:
+
+| | Time per task | Turns | New tokens per tool result | Reading them |
+|---|---:|---:|---:|---:|
+| Before | 26.0 s | 4.8 | 98 | 1.38 s |
+| After | **14.9 s** | 3.4 | 37 | **0.65 s** |
+
+All 24 passed. These seeds were kind to the new version: over the full set turns barely changed (4.06 a run against 4.09).
+
+- **Quality:** 171 of 176 on the full set, against 171 and 176 before. But 4 runs hit the turn limit, where none of the last 352 had.
+- So the four tasks with the longest runs were repeated with 44 new seeds each: 167 of 176 passed against 170 with the old harness,
+  6 hit the limit against 5, with 6% fewer turns and 2% more output. That is within chance, but a small loss can't be ruled out.
+- **The stuck runs share a habit:** the model makes a coding mistake, then blames the tools (stale cache, wrong folder) instead of
+  rereading its own code. That is something to train out.
+- Nothing trims the history in the Python setup yet. The longest of 191 long runs reached 29,000 of 32,768 tokens.
+
 **Long automation tasks** (the UltraTerminal trial, 191 runs, 1,854 turns, 145 passed) used Bash, not the Python tool. Here the time
 goes into thinking:
 
