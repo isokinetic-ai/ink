@@ -788,6 +788,31 @@ Seed 63 is left out because its old run took a different, longer route (166 new 
   and matrix instructions at 890.
 - **What is left** of an 86-token pass is about 880 ms of GPU work and 200 ms of waiting for the SSD.
 
+### Where agent turns go
+
+Saved runs, labelled turn by turn. Neo times are estimated from its measured read and reply speeds, without tool time.
+
+**Short coding and automation tasks** with today's setup: 352 runs, 1,441 turns, 347 passed, about 19 s a run.
+
+| | How common | Estimated cost |
+|---|---:|---:|
+| The `[meter: ...]` line on every tool result. It is 52 of a result's 77 tokens, and the model never uses it | every result | 1.9 s a run (10%) |
+| A first turn that only lists the files | 172 of 352 runs | 1.6 s (9%) |
+| Checking again, re-reading an unchanged file, repeating a failed edit | 57 turns | 0.9 s (5%) |
+| JSON around listings and edit confirmations | 1 in 3 results | 0.3 s (2%) |
+
+The first two and the JSON are the harness's doing: together 3.4 s, 18%. Failed tool calls are rare, 27 of 1,249. Of those, 12 are `edit_file` with
+indentation the file doesn't have, in 8 runs, where the error doesn't show what the file does contain.
+
+**Long automation tasks** (the UltraTerminal trial, 191 runs, 1,854 turns, 145 passed) used Bash, not the Python tool. Here the time
+goes into thinking:
+
+- 151 turns (8%) think for over 1,000 tokens or hit the 4,096-token limit. They hold 36% of all tokens.
+- The usual cause is working through records by hand instead of writing a script, sometimes after already changing some.
+- Office tasks passed 62 of 72 without such a turn and 11 of 25 with one. Harder tasks also need more thought, so this isn't all
+  cause and effect.
+- Failed commands are 5% of turns.
+
 ### Staying awake
 
 The Neo sleeps after a minute without input, and an 85-token reply once took 143 s because it slept for 141 of them. ink now blocks
