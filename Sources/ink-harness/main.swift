@@ -12,7 +12,7 @@ private func printUsage() {
                [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
                [--allow-exec] [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
-               [--python | --python-ink | --bash] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
+               [--python | --python-ink | --bash] [--python-root /workspace] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
                [--neo | --system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
@@ -70,6 +70,7 @@ struct InkHarnessCLI {
         var detectRepeats = false
         var keepHistory = false
         var extraSystem: String? = nil
+        var pythonRoot: String?
         var tracePath: String? = nil
         var traceJSONLPath: String? = nil
         var taskId: String? = nil
@@ -180,6 +181,9 @@ struct InkHarnessCLI {
                 pythonBridge = true; python = true; i += 1
             case "--python":
                 python = true; i += 1
+            case "--python-root":
+                guard i + 1 < args.count, InkHarnessConfiguration.canNamePythonRoot(args[i + 1]) else { printUsage(); exit(2) }
+                pythonRoot = args[i + 1]; i += 2
             case "--swift-build":
                 swiftBuild = true; i += 1
             case "--native-files":
@@ -307,6 +311,7 @@ struct InkHarnessCLI {
             redirectReads: redirectReads
         )
         cfg.compactsHistory = !keepHistory
+        if let pythonRoot { cfg.pythonRoot = pythonRoot }
 
         var embedded: InkServer? = nil
         let harness: InkHarness

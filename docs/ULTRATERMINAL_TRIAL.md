@@ -53,3 +53,16 @@ screening about 480 tasks, some 29 hours on the M5 at four tries each.
 
 Four tries place a task only roughly: one passed 90% of the time still shows 4 of 4 about two times in three. The Bash profile is
 also not what the Neo runs every day (`--python --native-files`, no shell), so training on it would specialize a different setup.
+
+## With the Python tool
+
+Since December 26 the tasks also run with our everyday setup, `--python --native-files` (how it works: `tools/eval/README.md`).
+
+- 34 of the 50 tasks fit: 21 automation or finance, 13 coding (one is `task_01962_5423d6`, which should stay out of training). The
+  reference solution passes in all 34 after its files are copied out and back.
+- The runner now applies the app actions and keeps their log, so with this setup editing the log can no longer hide a mistake.
+  With the Bash profile it still can.
+- A first try of single runs with the original model at Q4_K: 7 of 8 tasks passed, and the eighth missed one of its 21 tests. These only show that the setup works. Four runs of each
+  task are needed to see which ones the model sometimes passes and sometimes fails.
+- A long tool call used to end the run on a busy machine: it reaches `ink` only when complete, and `ink` gave up after 300 s of
+  silence. The limit is now 30 minutes.

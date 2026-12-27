@@ -122,6 +122,15 @@ for p in ['../outside', 'link']:
         for row in rows[2:]:
             self.assertIn("outside workspace", row["stdout"])
 
+    def test_the_workspace_can_have_another_name(self):
+        rows = self.call(["import os, sys; print(os.getcwd(), sys.argv); open('/srv/app/a.txt', 'w').write('x')", "open('/workspace/a.txt')",
+                          "import ink; print(ink.read_file('/srv/app/a.txt'))"], "--python-ink", "--python-root", "/srv/app")
+        self.assertIn("/srv/app ['-c']", rows[0]["stdout"]); self.assertEqual(rows[0]["value"], "Wrote a.txt")
+        self.assertIn("/srv/app, can be used", rows[1]["stdout"]); self.assertIn("x", rows[2]["stdout"])
+        for bad in ("app", "/", "/lib/x", "/a/../b", "/a:b", "/a/"):
+            r = subprocess.run([str(INK), "--python", "--python-root", bad, "-p", "x"], capture_output=True, timeout=30)
+            self.assertEqual(r.returncode, 2, bad)
+
     def test_unicode_and_no_newline(self):
         result = self.call("""
 print('prefix:', end='')

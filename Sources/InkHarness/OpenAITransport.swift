@@ -165,8 +165,9 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         self.contextLimit = contextLimit
         self.embeddedServer = embeddedServer
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 300
-        cfg.timeoutIntervalForResource = 600
+        // A tool call arrives only once it is complete, so a long one on a busy machine means minutes of silence.
+        cfg.timeoutIntervalForRequest = 1800
+        cfg.timeoutIntervalForResource = 3600
         self.session = URLSession(configuration: cfg)
     }
 

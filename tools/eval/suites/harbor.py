@@ -17,11 +17,12 @@ and docker-compose files are ignored (the ones seen only set the platform). Need
 """
 from __future__ import annotations
 
-import argparse, concurrent.futures, hashlib, io, json, re, shutil, subprocess, tarfile, tempfile, threading, time, uuid
+import argparse, concurrent.futures, contextlib, dataclasses, hashlib, io, json, re, shutil, subprocess, tarfile, tempfile, threading, time, uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from apple_container import AppleContainerError, ensure_system_started, find_container_bin
+from . import local_files as lf
 from .base import CriterionResult, EvalRecord, HarnessRunConfig, InkInvoker, TaskSpec
 
 SUITE = "harbor"
@@ -188,18 +189,34 @@ def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoke
     t0 = time.monotonic()
     d, toml, binary = Path(task.metadata["dir"]), task.metadata["toml"], find_container_bin(cfg.container_bin)
     out = run_dir / "tasks" / task.task_id
-    host = out / "host"   # the harness wants a local folder; nothing in it reaches the container
+    host = out / "host"   # the Bash profile only needs it to exist; the Python profile works in it
+    local = cfg.python_wasi
+    if local and host.exists():
+        shutil.rmtree(host)   # left by an earlier attempt
     host.mkdir(parents=True, exist_ok=True)
     trace_path, trace, rc, err = out / "trace.json", None, 0, None
     reward, resolved, tail, agent_s = 0.0, False, "", 0.0
+    extra: dict[str, Any] = {}
     try:
         image = prepare_image(d, toml, binary)
         with agent_box(d, toml, image, binary, network) as box:
+            apps, shown = None, task
+            if local:
+                lf.copy_out(box, box.workdir, host)
+                before = lf.snapshot(host)
+                if lf.has_apps(d):
+                    apps, shown = lf.Apps(d / "environment/inputs/world.json", host), dataclasses.replace(task, prompt=lf.adapt(task.prompt))
+                    before[lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]   # the container keeps its own client
             t1 = time.monotonic()
-            rc, _, stderr, trace = invoke_ink(task, host, trace_path, box.name, box.workdir, None, None, False)
+            with apps or contextlib.nullcontext():
+                rc, _, stderr, trace = invoke_ink(shown, host, trace_path, None if local else box.name, box.workdir, None, cfg.extra_system, False)
             agent_s = time.monotonic() - t1
             if rc:
                 err = stderr.strip()[-400:] or f"ink exited {rc}"
+            if local:
+                extra["changed"] = lf.copy_back(box, box.workdir, host, before)[:50]
+            if apps:
+                extra["actions"], extra["edited_log"] = len(apps.log), apps.edited
             reward, tail = grade(d, toml, image, box, network)
             resolved = reward >= 1
     except (AppleContainerError, subprocess.TimeoutExpired, ValueError) as e:
@@ -208,10 +225,43 @@ def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoke
     return EvalRecord(suite=task.suite, task_id=task.task_id, category=task.category, resolved=resolved, score=1.0 if resolved else 0.0, reward=reward,
                       elapsed_seconds=time.monotonic() - t0, trace_path=str(trace_path) if trace_path.exists() else None, error=err,
                       criteria=[CriterionResult("tests", resolved, reward, detail=tail[-300:]).__dict__],
-                      harness_summary=(trace or {}).get("summary", {}), artifacts={"agent_seconds": round(agent_s, 1)}, transport=(trace or {}).get("transport", {}))
+                      harness_summary=(trace or {}).get("summary", {}), artifacts={"agent_seconds": round(agent_s, 1), **extra}, transport=(trace or {}).get("transport", {}))
 
 
-def check_task(task: TaskSpec, binary: str) -> dict[str, Any]:
+def fit_python(tasks: list[TaskSpec]) -> tuple[list[TaskSpec], dict[str, str]]:
+    """The tasks that the Python profile can do, and why it can't do the others."""
+    why = {t.task_id: lf.misfit(t.prompt, lf.workdir(t.metadata["toml"], Path(t.metadata["dir"]))) for t in tasks}
+    return [t for t in tasks if not why[t.task_id]], {k: v for k, v in why.items() if v}
+
+
+def reference_by_copy(task: TaskSpec, image: str, binary: str) -> tuple[float, str]:
+    """Do the reference solution's work in a local copy, as the Python profile would, and grade the container after it is copied back."""
+    d, toml = Path(task.metadata["dir"]), task.metadata["toml"]
+    with tempfile.TemporaryDirectory(prefix="ink-harbor-") as tmp, agent_box(d, toml, image, binary) as box:
+        host = Path(tmp) / "a"
+        host.mkdir()
+        lf.copy_out(box, box.workdir, host)
+        before = lf.snapshot(host)
+        if lf.has_apps(d):
+            lf.adapt(task.prompt)
+            with lf.Apps(d / "environment/inputs/world.json", host) as apps:
+                before[lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]
+                for line in (d / "solution/files/actions.jsonl").read_text().splitlines():
+                    e = json.loads(line)
+                    if "error" in (r := apps.handle([e["op"], e["app"], e["id"], e["fields"]])):
+                        raise ValueError(r["error"])
+        else:
+            host = Path(tmp) / "b"
+            host.mkdir()
+            with agent_box(d, toml, image, binary) as other:
+                other.put(d / "solution", "/solution")
+                other.sh("bash /solution/solve.sh", 600, other.workdir)
+                lf.copy_out(other, other.workdir, host)
+        lf.copy_back(box, box.workdir, host, before)
+        return grade(d, toml, image, box)
+
+
+def check_task(task: TaskSpec, binary: str, python: bool = False) -> dict[str, Any]:
     d, toml, t0, out = Path(task.metadata["dir"]), task.metadata["toml"], time.monotonic(), {"task_id": task.task_id, "kind": task.category}
     try:
         image = prepare_image(d, toml, binary)
@@ -224,21 +274,28 @@ def check_task(task: TaskSpec, binary: str) -> dict[str, Any]:
             box.put(d / "solution", "/solution")
             r = box.sh("bash /solution/solve.sh", 600, box.workdir)
             out["reference"], tail = grade(d, toml, image, box)
-            if out["reference"] < 1:
+            if python:
+                out["copied"], tail = reference_by_copy(task, image, binary)
+            if min(out["reference"], out.get("copied", 1)) < 1:
                 out["detail"] = ((r.stdout + r.stderr).decode("utf-8", "replace")[-300:] if r.returncode else "") + tail[-500:]
     except (AppleContainerError, subprocess.TimeoutExpired, ValueError) as e:
         out["error"] = str(e)[:600]
-    out["ok"], out["seconds"] = out.get("reference", 0) >= 1 and out.get("nothing", 1) < 1 and "unexplained_diff" not in out, round(time.monotonic() - t0, 1)
+    out["ok"], out["seconds"] = out.get("reference", 0) >= 1 and out.get("copied", 1) >= 1 and out.get("nothing", 1) < 1 and "unexplained_diff" not in out, round(time.monotonic() - t0, 1)
     return out
 
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("tasks", type=Path); p.add_argument("--ids"); p.add_argument("--workers", type=int, default=3); p.add_argument("--out", type=Path)
+    p.add_argument("--python", action="store_true", help="check the tasks the Python profile can do, including the copy out and back")
     a = p.parse_args(); binary = find_container_bin(); ensure_system_started(binary)
     tasks, rows = load_harbor_tasks(a.tasks, a.ids.split(",") if a.ids else None), []
+    if a.python:
+        tasks, left_out = fit_python(tasks)
+        for k, v in left_out.items():
+            print(f"left out {k}: {v}")
     with concurrent.futures.ThreadPoolExecutor(a.workers) as ex:
-        for f in concurrent.futures.as_completed([ex.submit(check_task, t, binary) for t in tasks]):
+        for f in concurrent.futures.as_completed([ex.submit(check_task, t, binary, a.python) for t in tasks]):
             rows.append(f.result()); print(json.dumps(rows[-1]), flush=True)
     if a.out:
         a.out.write_text("".join(json.dumps(r) + "\n" for r in sorted(rows, key=lambda r: r["task_id"])))

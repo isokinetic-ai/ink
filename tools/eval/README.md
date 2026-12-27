@@ -125,6 +125,20 @@ python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir training_data/ultra
 - An error starting with `infrastructure:` is a container or grader fault. Leave those attempts out of pass rates.
 - Results of the first trial, and what to fix before training on these tasks: `docs/ULTRATERMINAL_TRIAL.md`.
 
+**With the Python tool.** Add `--python --native-files` to run the tasks with the setup `ink` uses every day instead of Bash
+(`suites/local_files.py`):
+
+- The task's folder is copied out of its container. The agent works on the copy with Python and the file tools, and what it changed is
+  copied back before grading. Python sees the folder under its real path, such as `/app` (`ink --python-root`). `.git` and
+  `node_modules` stay in the container. A new file that starts with `#!` becomes executable, because Python here has no `chmod`.
+- The agent can't run programs in the container. It can only test what Python in the harness can run.
+- Tasks are left out, with the reason printed, if their instructions need files outside the folder, PDF, Office or image files, or
+  NumPy, SciPy or pandas. 34 of the 50 trial tasks remain: 21 automation or finance, 13 coding.
+- In tasks with simulated business apps, the agent uses `from inputs import apps` instead of the command line. The runner applies the
+  actions and keeps their log. The agent sees a copy, so editing it changes nothing, and the result records it as `edited_log`.
+  With the Bash profile the agent can still edit the real log.
+- `python3.11 -m suites.harbor TASKS --python` also checks that the reference solution passes after being copied out and back. All 34 do.
+
 ### Autoresearch Prompt & Settings Optimizer (`autoresearch.py`)
 Sweep minimal system prompts, SWE-bench instance prompt styles (`minimal` | `concise` | `workflow`), `reasoning_effort`, `--max-output-chars`, sampling settings, or LoRA adapters against a fixed slice and automatically generate `leaderboard.md` + `experiments.jsonl` with `KEEP` / `DISCARD` decisions:
 ```bash

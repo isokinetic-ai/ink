@@ -19,6 +19,8 @@ public struct InkHarnessConfiguration: Sendable {
     public var bashTool: Bool
     public var pythonBridge: Bool
     public var pythonRuntime: URL?
+    /// The path under which Python code sees the workspace.
+    public var pythonRoot = "/workspace"
     public var swiftBuild: Bool
     public var nativeFileTools: Bool
     public var redirectReads: Bool
@@ -34,6 +36,8 @@ public struct InkHarnessConfiguration: Sendable {
     public var systemPromptOverride: String?
     public var extraSystemPrompt: String?
     public var customCapabilities: [InkCapability]
+
+    public static func canNamePythonRoot(_ path: String) -> Bool { PythonTool.canName(path) }
 
     public init(
         workspaceRoot: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
@@ -110,7 +114,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             nodeCompatibility: configuration.nodeCompatibility,
             customCapabilities: configuration.customCapabilities
         )
-        if configuration.pythonRuntime != nil { sandbox.guestRoot = PythonTool.workspace }
+        if configuration.pythonRuntime != nil { sandbox.guestRoot = configuration.pythonRoot }
         let sys = ChatMessage(role: "system", content: activePrompt())
         self.messages = [sys]
         self.fullMessages = [sys]
@@ -194,7 +198,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             nodeCompatibility: configuration.nodeCompatibility,
             customCapabilities: configuration.customCapabilities
         )
-        if configuration.pythonRuntime != nil { sandbox.guestRoot = PythonTool.workspace }
+        if configuration.pythonRuntime != nil { sandbox.guestRoot = configuration.pythonRoot }
         sessionStart = CFAbsoluteTimeGetCurrent()
     }
 

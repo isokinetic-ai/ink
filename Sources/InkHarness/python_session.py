@@ -6,7 +6,8 @@ import os
 import sys
 import traceback
 
-os.chdir("/workspace")
+root = sys.argv.pop(1)    # the workspace
+os.chdir(root)
 reader, writer = sys.stdin, sys.stdout
 scope = {"__name__": "__main__"}
 if len(sys.argv) > 1:
@@ -54,7 +55,7 @@ loads, dumps = json.loads, json.dumps     # user code can replace them
 
 def watch(event, args):
     if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)) and (args[2] or 0) & os.O_WRONLY:
-        path = os.path.relpath(os.fsdecode(args[0]), "/workspace")
+        path = os.path.relpath(os.fsdecode(args[0]), root)
         if not path.startswith(".."):
             written.append(path)
 
@@ -64,13 +65,13 @@ sys.addaudithook(watch)
 
 def siblings(path):
     """What there is instead of a file that wasn't found."""
-    path = os.path.relpath(os.fsdecode(path), "/workspace")
+    path = os.path.relpath(os.fsdecode(path), root)
     if path.startswith(".."):
-        return "Only files in the current folder, /workspace, can be used. Relative paths work."
+        return f"Only files in the current folder, {root}, can be used. Relative paths work."
     folder = os.path.dirname(path)
-    while folder and not os.path.isdir(os.path.join("/workspace", folder)):
+    while folder and not os.path.isdir(os.path.join(root, folder)):
         folder = os.path.dirname(folder)
-    full = os.path.join("/workspace", folder)
+    full = os.path.join(root, folder)
     names = sorted(n + "/" * os.path.isdir(os.path.join(full, n)) for n in os.listdir(full) if not n.startswith("."))
     more = ", ..." if len(names) > 30 else ""
     return (folder or "The current folder") + (" has: " + ", ".join(names[:30]) + more if names else " is empty.")
@@ -78,7 +79,7 @@ def siblings(path):
 
 def report():
     """One line that names the files written, so that writing the wrong one shows."""
-    names = [n for n in dict.fromkeys(written) if os.path.isfile(os.path.join("/workspace", n))]
+    names = [n for n in dict.fromkeys(written) if os.path.isfile(os.path.join(root, n))]
     parts = [n + (f" ({written.count(n)} times)" if written.count(n) > 1 else "") for n in names[:10]]
     return "Wrote " + ", ".join(parts) + (f" and {len(names) - 10} more" if len(names) > 10 else "") if names else ""
 

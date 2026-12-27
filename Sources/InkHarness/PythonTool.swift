@@ -13,6 +13,13 @@ final class PythonTool {
     /// Where Python sees the workspace. When it was "/", the model often took that for a wrong working directory.
     static let workspace = "/workspace"
 
+    /// A path that can stand for the workspace. Python keeps its own files in /lib.
+    static func canName(_ path: String) -> Bool {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        return path.hasPrefix("/") && parts.count > 1 && !path.contains(":") && parts[1] != "lib"
+            && !parts.dropFirst().contains { $0.isEmpty || $0 == "." || $0 == ".." }
+    }
+
     // Treat the guest as untrusted. Accept only the same fixed file operations
     // and argument shapes that the direct native tools accept.
     private static func reply(_ frame: Data, sandbox: JSSandbox) -> Data {
@@ -66,6 +73,7 @@ final class PythonTool {
             self.bridge = bridge
             let fm = FileManager.default
             do {
+                let root = sandbox.guestRoot ?? PythonTool.workspace
                 let lib = scratch.appendingPathComponent("python3.12")
                 try fm.createDirectory(at: lib.appendingPathComponent("lib-dynload"), withIntermediateDirectories: true)
                 try fm.copyItem(at: runtime.appendingPathComponent("python312.zip"), to: scratch.appendingPathComponent("python312.zip"))
@@ -77,9 +85,9 @@ final class PythonTool {
                 let ready = fm.isReadableFile(atPath: compiled.path)
                 process.arguments = ["run", "-C", "cache=n", "-W", "max-memory-size=268435456"]
                     + (ready ? ["--allow-precompiled"] : [])
-                    + ["--dir", scratch.path + "::/lib", "--dir", ".::" + PythonTool.workspace,
+                    + ["--dir", scratch.path + "::/lib", "--dir", ".::" + root,
                                      (ready ? compiled : runtime.appendingPathComponent("python.wasm")).path,
-                                     "-I", "-B", "-u", "-c", String(decoding: PackageResources.python_session_py, as: UTF8.self)]
+                                     "-I", "-B", "-u", "-c", String(decoding: PackageResources.python_session_py, as: UTF8.self), root]
                     + (bridge ? [marker] : [])
                 process.standardInput = input
                 process.standardOutput = output

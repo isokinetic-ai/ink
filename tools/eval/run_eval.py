@@ -39,7 +39,7 @@ if str(EVAL_DIR) not in sys.path:
 
 from suites.automation import DEFAULT_STARTER_DIR, load_automation_tasks, run_automation_task
 from suites.base import EvalRecord, HarnessRunConfig, TaskSpec
-from suites.harbor import load_harbor_tasks, run_harbor_task
+from suites.harbor import fit_python, load_harbor_tasks, run_harbor_task
 from suites.swebench import (
     DEFAULT_CACHE_PATH,
     DEFAULT_IMAGE_TEMPLATE,
@@ -172,6 +172,8 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
                 cmd.extend(["--container-bin", cfg.container_bin])
             if container_setup:
                 cmd.extend(["--container-setup", container_setup])
+        elif cfg.python_wasi and container_workdir:
+            cmd.extend(["--python-root", container_workdir])
         if extra_system:
             extra_file = trace_json_path.parent / "extra_system.txt"
             extra_file.write_text(extra_system, encoding="utf-8")
@@ -346,7 +348,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.tasks_dir:
             print("--suite harbor needs --tasks-dir", file=sys.stderr)
             return 2
-        tasks.extend(load_harbor_tasks(args.tasks_dir, id_list, args.limit, args.offset))
+        found, left_out = load_harbor_tasks(args.tasks_dir, id_list, args.limit, args.offset), {}
+        if args.python_wasi:   # works on a local copy of each task's folder, see suites/local_files.py
+            found, left_out = fit_python(found)
+            for k, v in left_out.items():
+                print(f"left out {k}: {v}")
+        tasks.extend(found)
 
     if not tasks:
         print("No tasks matched the given filters.", file=sys.stderr)
@@ -435,6 +442,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "frequency_penalty": args.frequency_penalty,
         "seed": args.seed,
         "max_turns": args.max_turns,
+        "extra_system": args.extra_system,
         "redirect_reads": args.redirect_reads,
         "node_compat": args.node_compat,
         "bash_image": args.bash_image, "python_bridge": args.python_bridge,
