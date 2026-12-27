@@ -820,7 +820,7 @@ All 24 passed. These seeds were kind to the new version: over the full set turns
   6 hit the limit against 5, with 6% fewer turns and 2% more output. That is within chance, but a small loss can't be ruled out.
 - **The stuck runs share a habit:** the model makes a coding mistake, then blames the tools (stale cache, wrong folder) instead of
   rereading its own code. That is something to train out.
-- Nothing trims the history in the Python setup yet. The longest of 191 long runs reached 29,000 of 32,768 tokens.
+- The longest of 191 long runs reached 29,000 of 32,768 tokens. The next section covers what happens when it fills up.
 
 **Long automation tasks** (the UltraTerminal trial, 191 runs, 1,854 turns, 145 passed) used Bash, not the Python tool. Here the time
 goes into thinking:
@@ -831,6 +831,67 @@ goes into thinking:
   cause and effect.
 - Failed commands are 5% of turns.
 
+### Trimming long histories
+
+Before, a session that outgrew the context failed on every later request with an error. Long histories are also slow. On the Neo,
+in one chat per size:
+
+| Tokens in the history | 640 | 4,300 | 8,000 | 16,000 |
+|---|---:|---:|---:|---:|
+| Reply speed, tok/s | 21.3 | 18.7 | 16.6 | 13.3 |
+
+`ink` now trims the history (`Sources/InkHarness/Compaction.swift`), and says nothing about it until then:
+
+- **During a request**, when about 85% of the context is used or replies fall below 65% of the session's first speed. It first asks
+  the model for the facts it still needs, then clears old tool results. Calls, thoughts and the latest turns stay.
+- **Before a new request**, when about 70% of the context is used (half at 8,192) or replies are slow. Only the earlier
+  questions and answers stay.
+- The start of the prompt never changes, so its cached 621 tokens still count. Everything after it is read again, so a trim aims
+  for less than half of the context.
+- `--keep-history` turns it off. Traces record `history_trims`, and `full_messages` still holds everything.
+
+**What didn't work:**
+
+- **Asking the model to trim.** With a `trim_history` call offered in a tool result it did so 0 of 24 times, and 4 of 12 as a
+  message of its own. That would need training.
+- **Relying on its thoughts.** They held 30 of 102 facts it needed later. Asked just before the trim, it wrote down 78, in 332
+  tokens (about 14 s on the Neo). Free-form notes held 79 but took 1,104 tokens. `ink-server` has a request option for this,
+  `response_only`: with a `response_format`, it skips thinking and tool calls without changing the prompt, so the cache still fits.
+- **Earlier requests as plain questions and answers.** Without the steps between them, the model took an old request for the
+  current one 14 times in 92. One message that lists them as finished, answered by "Understood. What is next?", had 0 in 92.
+
+**Checks** on the Mac, trimming in a context of 8,192 tokens against the full history in 32,768, four seeds each:
+
+| | Trimmed, 8k | Full history, 32k |
+|---|---:|---:|
+| 20 small tasks in one session | 73 of 80 | 79 of 80 |
+| 24 questions, then all answers at once | 50 of 96 | 83 of 96 |
+| 16 reports read in one request | 64 of 64 | 31 of 64 |
+
+- **Small tasks:** none of the seven misses was in a request where a trim happened. An earlier build scored 76.
+- **24 questions:** this result is noisy. A reply tends to list either all the sites or only the latest few, in both setups. The
+  earlier build, with the same form of history, scored 84 of 96. Replaying only the last question three times per chat found 241
+  of 288 answers after trims and 215 of 288 with the full history. Three other wordings of the history found 162 to 205.
+- **Reports:** the first version left too much after a trim, so two of four runs trimmed 34 and 44 times and it scored 48 of 64.
+  Now it takes 1 to 8 trims. A context of 8,192 stays tight: in a scripted test with three files read per step, 14 of 24 steps
+  still trim (18 before). In the normal 32,768, with four files per step, it is 7 of 60.
+- The 176 short coding and automation runs scored 172, and none of them trimmed.
+
+**On the Neo**, one session of 40 small tasks in the normal context of 32,768 tokens:
+
+| | Trimmed | Full history |
+|---|---:|---:|
+| Solved | 36 of 40 | 39 of 40 |
+| Total time | 1,109 s | 965 s |
+| Time spent reading | 316 s | 138 s |
+| Reply speed, tok/s | 22.5 | 22.6 |
+
+So trimming does not make a session faster as long as it fits. Replies hardly slowed down here (20.2 tok/s at 16,000 to 24,000
+tokens), unlike in the table above, and each trim costs 20 to 26 s of reading. That run trimmed twice, at half of the context.
+Because of it, the limit between requests is now 70%. This limit has not been run in a long session on the Neo. The slowdown
+rule would not have fired in either session. Two of the four misses came before the first trim.
+
+With the context cut to 8,192 tokens, the app got all 16 reports right on the Neo in 347 s with four trims.
 ### Staying awake
 
 The Neo sleeps after a minute without input, and an 85-token reply once took 143 s because it slept for 141 of them. ink now blocks

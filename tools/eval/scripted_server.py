@@ -62,6 +62,13 @@ class MockOpenAIServer:
 
                 outer.requests.append(req_json)
                 turn_resp = outer.handler_fn(req_json)
+                if "error" in turn_resp:
+                    body = json.dumps({"error": turn_resp["error"]}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -70,6 +77,7 @@ class MockOpenAIServer:
                     "completion_tokens": 35,
                     "prompt_tokens_details": {"cached_tokens": 100},
                 }
+                usage |= turn_resp.get("usage", {})
                 if turn_resp.get("reasoning"):
                     self.wfile.write(_make_sse_chunk({"reasoning_content": turn_resp["reasoning"]}))
                 if turn_resp.get("tool_calls"):

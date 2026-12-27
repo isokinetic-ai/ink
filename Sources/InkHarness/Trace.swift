@@ -193,6 +193,7 @@ public struct HarnessTraceSummary: Sendable, Codable {
     public let shellCallsCount: Int
     public let elapsedSeconds: Double
     public let exitReason: String
+    public let historyTrims: Int?
 
     enum CodingKeys: String, CodingKey {
         case totalTurns = "total_turns"
@@ -208,6 +209,7 @@ public struct HarnessTraceSummary: Sendable, Codable {
         case shellCallsCount = "shell_calls_count"
         case elapsedSeconds = "elapsed_seconds"
         case exitReason = "exit_reason"
+        case historyTrims = "history_trims"
     }
 }
 

@@ -7,6 +7,7 @@ public enum HarnessEvent: Sendable {
     case toolCall(turn: Int, code: String)
     case toolResult(turn: Int, result: JSEvalResult, meter: String)
     case turnComplete(turn: Int, metrics: CompletionMetrics)
+    case historyTrimmed(turn: Int, facts: Int, tokensBefore: Int, tokensAfter: Int)
     case finished(answer: String, totalTurns: Int, elapsedSeconds: Double)
 }
 
@@ -28,6 +29,8 @@ public struct InkHarnessConfiguration: Sendable {
     public var maxTurns: Int
     public var evalTimeoutSeconds: Double
     public var maxOutputChars: Int
+    /// Trims the history of long sessions before it fills the context.
+    public var compactsHistory = true
     public var systemPromptOverride: String?
     public var extraSystemPrompt: String?
     public var customCapabilities: [InkCapability]
@@ -86,6 +89,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     public private(set) var fullMessages: [ChatMessage] = []
     public private(set) var lastTrace: HarnessTrace?
     private var shownFiles = ""   // the file list last sent with a request
+    private var keeper: HistoryKeeper
     private let pythonTool = PythonTool()
     private var sandbox: JSSandbox!
     private let msgLock = NSLock()
@@ -94,6 +98,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     public init(transport: InkHarnessTransport, configuration: InkHarnessConfiguration = InkHarnessConfiguration()) {
         self.transport = transport
         self.configuration = configuration
+        self.keeper = HistoryKeeper(limit: transport.contextLimit)
         self.sandbox = JSSandbox(
             workspaceRoot: configuration.workspaceRoot,
             allowExec: configuration.allowExec,
@@ -176,6 +181,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         msgLock.unlock()
         lastTrace = nil
         shownFiles = ""
+        keeper = HistoryKeeper(limit: transport.contextLimit)
         sandbox = JSSandbox(
             workspaceRoot: configuration.workspaceRoot,
             allowExec: configuration.allowExec,
@@ -222,6 +228,8 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     ) async throws -> HarnessTrace {
         let startedAt = ISO8601DateFormatter().string(from: Date())
         let t0 = CFAbsoluteTimeGetCurrent()
+        let trimFirst = configuration.compactsHistory && keeper.shouldTrimBeforeRequest
+        if trimFirst { shownFiles = "" }
         var request = prompt
         if configuration.pythonRuntime != nil || configuration.nativeFileTools {
             let files = FileTool.overview(of: configuration.workspaceRoot)
@@ -229,10 +237,25 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             shownFiles = files
         }
         let userMsg = ChatMessage(role: "user", content: request)
+        var liveTurns: [Int] = []       // turns of this request still in the history
+        var trims = 0
         msgLock.withLock {
             messages.append(userMsg)
             fullMessages.append(userMsg)
         }
+        keeper.begin(prompt, text: request)
+        keeper.add(userMsg)
+
+        func trim(turn: Int, facts: Int = 0) {
+            let before = keeper.used
+            msgLock.withLock {
+                messages = keeper.trimmed(messages, turns: liveTurns)
+                liveTurns = keeper.keptTurns
+            }
+            trims += 1
+            onEvent?(.historyTrimmed(turn: turn, facts: facts, tokensBefore: before, tokensAfter: keeper.used))
+        }
+        if trimFirst { trim(turn: 0) }
 
         let python = configuration.pythonRuntime != nil
         let bash = configuration.bashTool
@@ -255,21 +278,45 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         var capturedError: Error? = nil
 
         for turn in 1...configuration.maxTurns {
-            let snapshot = msgLock.withLock { messages }
+            if configuration.compactsHistory && turn > 1 && keeper.shouldTrim {
+                // Asked before anything goes, so the whole history is still in the server's cache.
+                let question = ChatMessage(role: "user", content: HistoryKeeper.question)
+                let history = msgLock.withLock { messages }
+                var facts = 0
+                if keeper.shouldAsk(history), let notes = try? await transport.notes(messages: history + [question], tools: tools) {
+                    keeper.note(facts: notes.facts, left: notes.left)
+                    facts = notes.facts.count
+                    totalPromptTokens += notes.metrics.promptTokens
+                    totalCachedTokens += notes.metrics.cachedTokens
+                    totalCompletionTokens += notes.metrics.completionTokens
+                    totalGenSeconds += notes.metrics.elapsedSeconds
+                    msgLock.withLock { fullMessages += [question, ChatMessage(role: "assistant", content: notes.text)] }
+                }
+                trim(turn: turn, facts: facts)
+            }
             let resp: CompletionResponse
             do {
-                resp = try await transport.complete(
-                    messages: snapshot,
-                    tools: tools,
-                    onTextDelta: { delta in onEvent?(.textDelta(delta)) },
-                    onReasoningDelta: { delta in onEvent?(.reasoningDelta(delta)) }
-                )
+                func ask() async throws -> CompletionResponse {
+                    try await transport.complete(
+                        messages: msgLock.withLock { messages },
+                        tools: tools,
+                        onTextDelta: { delta in onEvent?(.textDelta(delta)) },
+                        onReasoningDelta: { delta in onEvent?(.reasoningDelta(delta)) }
+                    )
+                }
+                do { resp = try await ask() } catch let error as HarnessTransportError
+                    where configuration.compactsHistory && error.message.contains("context_length_exceeded") {
+                    trim(turn: turn)
+                    resp = try await ask()
+                }
             } catch {
                 exitReason = "error"
                 capturedError = error
                 break
             }
             onEvent?(.turnComplete(turn: turn, metrics: resp.metrics))
+            keeper.observe(resp.metrics)
+            keeper.record(turn: turn, thought: resp.reasoning)
 
             totalPromptTokens += resp.metrics.promptTokens
             totalCachedTokens += resp.metrics.cachedTokens
@@ -336,9 +383,12 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 messages.append(assistantMsg)
                 fullMessages.append(assistantMsg)
             }
+            liveTurns.append(turn)
+            if resp.metrics.promptTokens == 0 { keeper.add(assistantMsg) }
 
             if safeToolCalls.isEmpty {
                 lastAnswer = resp.content
+                keeper.finish(lastAnswer)
                 exitReason = resp.finishReason == "length" ? "length_truncated" : "completed"
                 turnTraces.append(HarnessTurnTrace(
                     turn: turn,
@@ -420,6 +470,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                     let file = configuration.nativeFileTools ? FileTool(rawValue: tc.name) : nil
                     payload = formatToolResult(res, meter: meter, file: file, arguments: tc.arguments) + (hint.map { "\n" + $0 } ?? "")
                 }
+                keeper.record(turn: turn, tool: tc.name, code: code, result: res)
                 let toolMsg = ChatMessage(
                     role: "tool",
                     content: payload,
@@ -430,6 +481,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                     messages.append(toolMsg)
                     fullMessages.append(toolMsg)
                 }
+                keeper.add(toolMsg)
             }
 
             turnTraces.append(HarnessTurnTrace(
@@ -475,7 +527,8 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             suffixSeedCount: telem.suffixSeedCount,
             shellCallsCount: telem.shellCallsCount,
             elapsedSeconds: elapsed,
-            exitReason: exitReason
+            exitReason: exitReason,
+            historyTrims: trims == 0 ? nil : trims
         )
         let schema = python || bash || configuration.nativeFileTools
             ? try JSONSerialization.data(withJSONObject: tools, options: .sortedKeys) : nil

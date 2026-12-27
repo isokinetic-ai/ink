@@ -12,7 +12,7 @@ private func printUsage() {
                [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
                [--allow-exec] [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
-               [--python | --python-ink | --bash] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads]
+               [--python | --python-ink | --bash] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
                [--neo | --system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
@@ -68,6 +68,7 @@ struct InkHarnessCLI {
         var swiftBuild = false
         var redirectReads = false
         var detectRepeats = false
+        var keepHistory = false
         var extraSystem: String? = nil
         var tracePath: String? = nil
         var traceJSONLPath: String? = nil
@@ -181,6 +182,8 @@ struct InkHarnessCLI {
                 redirectReads = true; i += 1
             case "--detect-repeats":
                 detectRepeats = true; i += 1
+            case "--keep-history":
+                keepHistory = true; i += 1
             case "--neo":
                 guard systemPromptOverride == nil else { printUsage(); exit(2) }
                 systemPromptOverride = InkHarnessConfiguration.neoFilePrompt
@@ -279,7 +282,7 @@ struct InkHarnessCLI {
             }
             runtime = dir
         }
-        let cfg = InkHarnessConfiguration(
+        var cfg = InkHarnessConfiguration(
             workspaceRoot: workspaceURL,
             allowExec: allowExec,
             shellBackend: shellBackend,
@@ -297,6 +300,7 @@ struct InkHarnessCLI {
             detectRepeatedActions: detectRepeats,
             redirectReads: redirectReads
         )
+        cfg.compactsHistory = !keepHistory
 
         var embedded: InkServer? = nil
         let harness: InkHarness
@@ -375,6 +379,8 @@ struct InkHarnessCLI {
                 }
             case .turnComplete:
                 break
+            case .historyTrimmed(_, let facts, let before, let after):
+                if !isQuiet { stderrPrint("[history trimmed: about \(before) -> \(after) tokens, \(facts) facts noted]") }
             case .finished(_, let turns, let dt):
                 if !isQuiet {
                     FileHandle.standardOutput.write(Data("\n".utf8))

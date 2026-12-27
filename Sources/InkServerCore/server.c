@@ -374,6 +374,9 @@ static int render_chat(const jval *req, prompt_t *p, char *err, size_t errlen) {
     char efftxt[48];
     if (effort_text(eff, g_effort, efftxt, sizeof efftxt, err, errlen)) return -1;
     p->allow_think = strcmp(efftxt, "0") != 0;
+    // With a response format, "response_only" allows no thinking and no tool calls. The prompt stays the same, so its
+    // cache still matches, which a different effort or tool list would prevent.
+    if (json_bool(json_get(req, "response_only"), 0)) p->allow_think = 0;
 
     const jval *tools = json_get(req, "tools");
     const char *choice = json_str(json_get(req, "tool_choice"), "auto");
@@ -2289,6 +2292,7 @@ static void stats_json(sbuf *b, const gen_stats *st) {
     sb_printf(b, "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
                  "\"prompt_tokens_details\":{\"cached_tokens\":%d}",
               st->prompt, st->completion, st->prompt + st->completion, st->cached);
+    if (st->decode_s > 0) sb_printf(b, ",\"completion_seconds\":%.3f", st->decode_s);
     if (st->policy.rewind_enabled)
         sb_printf(b, ",\"reasoning_rewinds\":%d,\"rewound_tokens\":%d", st->policy.rewinds, st->policy.discarded);
     if (st->policy.repeat_margin > 0)
@@ -2397,7 +2401,7 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     const jval *tools_v = chat ? json_get(req, "tools") : NULL;
     ink_grammar_chat_cfg gcfg = {
         T_MODEL, T_THINK, T_TEXT, T_END, T_EOS, T_EOT, T_TOOLJSON,
-        chat, (tools_v && tools_v->t == J_ARR && tools_v->n > 0) ? 1 : 0, chat ? p.allow_think : 0,
+        chat, (tools_v && tools_v->t == J_ARR && tools_v->n > 0 && !json_bool(json_get(req, "response_only"), 0)) ? 1 : 0, chat ? p.allow_think : 0,
     };
     err[0] = '\0';
     ink_grammar *gram = ink_grammar_from_response_format(json_get(req, "response_format"), g_vidx, &gcfg, err, sizeof err);

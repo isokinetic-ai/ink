@@ -63,6 +63,8 @@ public struct CompletionMetrics: Sendable {
     public let toolTemperatureTokens: Int?
     public let completionTokens: Int
     public let elapsedSeconds: Double
+    /// Time spent writing the reply, without reading the prompt. Only ink-server reports it.
+    public var replySeconds: Double?
     public var tokensPerSecond: Double {
         elapsedSeconds > 0.001 ? Double(completionTokens) / elapsedSeconds : 0
     }
@@ -85,13 +87,23 @@ public protocol InkHarnessTransport: Sendable {
         onTextDelta: (@Sendable (String) -> Void)?,
         onReasoningDelta: (@Sendable (String) -> Void)?
     ) async throws -> CompletionResponse
+    /// Asks for the facts a task still needs. The last message is the question.
+    func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes?
     func makeSuffixBackend() -> SuffixBackend
+}
+
+public struct HistoryNotes: Sendable {
+    public let facts: [String]
+    public let left: String
+    public let text: String
+    public let metrics: CompletionMetrics
 }
 
 public extension InkHarnessTransport {
     var transportMetadata: HarnessTransportMetadata {
         HarnessTransportMetadata(model: "unknown", contextLimit: contextLimit)
     }
+    func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes? { nil }
 }
 
 public struct HarnessTransportError: Error, LocalizedError, Sendable {
@@ -191,6 +203,37 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         onTextDelta: (@Sendable (String) -> Void)?,
         onReasoningDelta: (@Sendable (String) -> Void)?
     ) async throws -> CompletionResponse {
+        try await send(messages: messages, tools: tools, changes: [:], onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
+    }
+
+    /// The reply is restricted to a list of facts. Free-form notes hold the same facts in over three times the tokens.
+    public func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes? {
+        let schema: [String: Any] = [
+            "type": "object", "additionalProperties": false, "required": ["facts", "left_to_do"],
+            "properties": ["facts": ["type": "array", "items": ["type": "string"]], "left_to_do": ["type": "string"]] as [String: Any]
+        ]
+        let reply = try await send(messages: messages, tools: tools, changes: [
+            "response_format": ["type": "json_schema", "json_schema": ["name": "notes", "schema": schema] as [String: Any]] as [String: Any],
+            "response_only": true, "reasoning_rewind": false, "max_tokens": min(maxTokens, 1024)
+        ], onTextDelta: nil, onReasoningDelta: nil)
+        struct Notes: Decodable { let facts: [String]; let left_to_do: String }
+        let text = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let notes = try? JSONDecoder().decode(Notes.self, from: Data(text.utf8)) {
+            return HistoryNotes(facts: notes.facts, left: notes.left_to_do, text: text, metrics: reply.metrics)
+        }
+        // Cut off at the limit: the finished strings are still good.
+        let strings = text.matches(of: /"(?:[^"\\]|\\.)*"/).compactMap { try? JSONDecoder().decode(String.self, from: Data($0.output.utf8)) }
+        guard text.hasPrefix("{"), strings.first == "facts", strings.count > 1 else { return nil }
+        return HistoryNotes(facts: Array(strings.dropFirst()), left: "", text: text, metrics: reply.metrics)
+    }
+
+    private func send(
+        messages: [ChatMessage],
+        tools: [[String: Any]],
+        changes: [String: Any],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> CompletionResponse {
         var body: [String: Any] = [
             "model": model,
             "messages": messages.map { $0.toJSON() },
@@ -220,6 +263,8 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             body["reasoning_effort"] = effort
         }
 
+        body.merge(changes) { $1 }
+
         let url = baseURL.appendingPathComponent("v1/chat/completions")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -245,6 +290,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         var cachedTokens = 0
         var reasoningBoosts, boostedTokens, reasoningPenalties, reasoningRewinds, rewoundTokens, toolTemperatureTokens: Int?
         var completionTokens = 0
+        var replySeconds: Double?
         var toolAcc: [Int: (id: String, name: String, args: String)] = [:]
 
         for try await line in bytes.lines {
@@ -260,6 +306,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             if let usage = obj["usage"] as? [String: Any] {
                 promptTokens = (usage["prompt_tokens"] as? Int) ?? promptTokens
                 completionTokens = (usage["completion_tokens"] as? Int) ?? completionTokens
+                replySeconds = usage["completion_seconds"] as? Double ?? replySeconds
                 reasoningBoosts = usage["reasoning_boosts"] as? Int ?? reasoningBoosts
                 reasoningPenalties = usage["reasoning_penalties"] as? Int ?? reasoningPenalties
                 reasoningRewinds = usage["reasoning_rewinds"] as? Int ?? reasoningRewinds
@@ -315,7 +362,8 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
                 boostedTokens: boostedTokens,
                 toolTemperatureTokens: toolTemperatureTokens,
                 completionTokens: completionTokens,
-                elapsedSeconds: elapsed
+                elapsedSeconds: elapsed,
+                replySeconds: replySeconds
             )
         )
     }
