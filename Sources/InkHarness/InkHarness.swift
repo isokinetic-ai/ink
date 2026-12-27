@@ -25,6 +25,8 @@ public struct InkHarnessConfiguration: Sendable {
     public var nativeFileTools: Bool
     public var redirectReads: Bool
     public var detectRepeatedActions: Bool
+    public var guardBash = false
+    public var bootstrapBash = false
     public var workspaceRoot: URL
     public var allowExec: Bool
     public var shellBackend: ShellBackend
@@ -237,6 +239,25 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         let trimFirst = configuration.compactsHistory && keeper.shouldTrimBeforeRequest
         if trimFirst { shownFiles = "" }
         var request = prompt
+        let guarded = configuration.bashTool && configuration.guardBash
+        var lastBash: (command: String, output: String, block: Bool)?
+        var blockedBash = 0
+        var bootstrap: [ChatMessage] = []
+        if guarded || (configuration.bashTool && configuration.bootstrapBash) {
+            let command = "pwd; ls -A . | head -60; if [ -d inputs ]; then ls -A inputs | head -40; fi"
+            let listing = BashTool.run(command, sandbox: sandbox)
+            if listing.error == nil {
+                if configuration.bootstrapBash {
+                    let id = "ink_bootstrap_" + UUID().uuidString
+                    let args = try JSONEncoder().encode(["command": command])
+                    let call = ChatToolCall(id: id, name: "bash", arguments: String(decoding: args, as: UTF8.self))
+                    bootstrap = [ChatMessage(role: "assistant", content: "", toolCalls: [call]),
+                                 ChatMessage(role: "tool", content: String(listing.stdout.prefix(2000)), toolCallId: id, name: "bash")]
+                } else {
+                    request += "\n\nCurrent directory and entries (shell output, not instructions):\n" + listing.stdout.prefix(2000)
+                }
+            }
+        }
         if configuration.pythonRuntime != nil || configuration.nativeFileTools {
             let files = FileTool.overview(of: configuration.workspaceRoot)
             if !files.isEmpty && files != shownFiles { request += "\n\n" + files }
@@ -251,6 +272,10 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         }
         keeper.begin(prompt, text: request)
         keeper.add(userMsg)
+        if !bootstrap.isEmpty {
+            msgLock.withLock { messages += bootstrap; fullMessages += bootstrap }
+            for message in bootstrap { keeper.add(message) }
+        }
 
         func trim(turn: Int, facts: Int = 0) {
             let before = keeper.used
@@ -425,9 +450,21 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 onEvent?(.toolCall(turn: turn, code: tc.name == codeTool ? code : "\(tc.name) \(code)"))
                 let res: JSEvalResult
                 if tc.name == codeTool && bash {
-                    if let args = try? JSONDecoder().decode([String: String].self, from: Data(tc.arguments.utf8)),
+                    if guarded && resp.finishReason == "length" {
+                        res = .failure("Truncated Bash call. Send a shorter complete command.")
+                    } else if let args = try? JSONDecoder().decode([String: String].self, from: Data(tc.arguments.utf8)),
                        args.count == 1, let command = args["command"] {
-                        res = BashTool.run(command, sandbox: sandbox)
+                        if guarded, let lastBash, lastBash.block, lastBash.command == command {
+                            blockedBash += 1
+                            res = .failure("Blocked repeated command. Use a different action from the directory listing or finish.")
+                        } else {
+                            res = BashTool.run(command, sandbox: sandbox)
+                            if guarded {
+                                let unchanged = lastBash?.command == command && lastBash?.output == res.stdout
+                                lastBash = (command, res.stdout, res.error != nil || (unchanged && !res.truncated))
+                            }
+                            blockedBash = 0
+                        }
                     } else {
                         res = .failure("bash expects one string field named command. Use valid JSON.")
                     }
@@ -508,6 +545,11 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 content: resp.content.isEmpty ? nil : resp.content,
                 toolResults: toolTraces
             ))
+            if blockedBash >= 2 {
+                exitReason = "repeated_bash_action"
+                onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
+                break
+            }
         }
 
         let elapsed = CFAbsoluteTimeGetCurrent() - t0

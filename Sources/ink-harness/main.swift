@@ -312,6 +312,8 @@ struct InkHarnessCLI {
         )
         cfg.compactsHistory = !keepHistory
         if let pythonRoot { cfg.pythonRoot = pythonRoot }
+        cfg.guardBash = ProcessInfo.processInfo.environment["INK_GUARD_BASH"] == "1"
+        cfg.bootstrapBash = ProcessInfo.processInfo.environment["INK_BOOTSTRAP_BASH"] == "1"
 
         var embedded: InkServer? = nil
         let harness: InkHarness
