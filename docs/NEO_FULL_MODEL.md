@@ -896,6 +896,52 @@ in one chat per size:
   with the full history, 25.7 s at 50%).
 
 With the context cut to 8,192 tokens, the app got all 16 reports right on the Neo in 347 s with four trims.
+### Tasks that loop
+
+In three sessions of 40 small tasks on the Neo, seven tasks repeated the same checks until the limit of 12 turns. They took 76 to
+244 s each. There were two kinds of loop.
+
+**Looking for a fault in the environment.** The model guessed a wrong file name, or wrote two results to the same file. Then it
+suspected the working directory, a cache or a read-only copy instead of its own step. The tools gave it reasons to:
+
+| Before | Now |
+|---|---|
+| `path not found or outside workspace: auto_lookup/codes.txt` | `there is no auto_lookup/codes.txt. auto_lookup has: catalog.json, order.txt`. Python's `FileNotFoundError` gets the same line. |
+| Python never said which files it wrote. | `[Wrote code_version/cli.py (2 times)]` |
+| `os.getcwd()` was `/`, which looked like the wrong place. | It is `/workspace`. The file tools accept that path too. |
+
+Later requests in the same session also cited the old error, so one loop led to others.
+
+**Thinking without end.** At low effort, almost no reply that thinks for more than about 1,000 tokens finishes. It goes back and
+forth ("Hmm. Actually, maybe...") until `max_tokens`, and after being told to act it started over. One such task took 366 s.
+`ink-server` now has a request option, `reasoning_budget`. At that many tokens it ends the thought, and the model continues from
+there with a tool call or an answer. `ink` sends 1,500 at low effort. `--reasoning-budget N` changes it, and 0 turns it off.
+
+**Checks:**
+
+| | Before | Now |
+|---|---:|---:|
+| The seven loops replayed from the first slip, solved | 9 of 28 | 15 of 28 |
+| ... of those, runs that reached the turn limit | 14 | 7 |
+| Moments before a runaway thought, replies without any action | 14 of 141 | 0 of 276 |
+| Four sessions of 40 tasks on the Mac, solved | 154 of 160 | 153 of 160 |
+| ... tasks at the turn limit, replies cut off | 2, 3 | 0, 0 |
+| 176 short runs, solved (without the budget) | 172 | 174 |
+| 40 tasks on the Neo, solved, time | 37, 1,064 s | 40, 823 s |
+
+A second task order on the Neo, which has no "before", solved 39 of 40 in 1,866 s. Four tasks with long thoughts took 876 s of that.
+One other task used all 12 turns searching for a module that doesn't exist, and still made the right edit.
+
+**What didn't help:**
+
+- **Writing two results to one file** stays unsolved: 0 of 8 replays. Saying outright that the last text replaced the first, and
+  showing the old text, didn't change that. The model often repairs the file from the wrong contents and reports success.
+- **Mixing up similar requests** also remains. In a long session, a request about `config.json` in one folder can remind the model
+  of an earlier one in another folder, and it argues about which is meant. The budget limits each such thought to about 75 s on the
+  Neo, but one task can have several.
+- **A stronger message for repeated calls**, with the request in it, solved as many replays as without. The old hint
+  (`--detect-repeats`) was there in most of these loops.
+
 ### Staying awake
 
 The Neo sleeps after a minute without input, and an 85-token reply once took 143 s because it slept for 141 of them. ink now blocks
