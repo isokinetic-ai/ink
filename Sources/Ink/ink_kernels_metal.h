@@ -11940,17 +11940,6 @@ kernel void d2_swiglu(device const float *gu [[buffer(0)]], device float *act [[
     *(device float4 *)(act + ulong(tk) * 6912u + i4 * 4u) = (g / (1.f + exp(-g))) * u;
 }
 
-// Path A Dense Unrolled SwiGLU (optional Inkling 4/25 tanh softcaps):
-// p = {DFF, L, gu_stride, softcap_flag}, grid ((DFF+255)/256, L), 256 threads.
-kernel void dense_swiglu(device const float *gu [[buffer(0)]], device float *act [[buffer(1)]],
-                         constant uint4 &p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
-    if (g.x >= p.x || g.y >= p.y) return;
-    float gt = gu[ulong(g.y) * p.z + g.x];
-    float up = gu[ulong(g.y) * p.z + p.x + g.x];
-    float v = p.w ? (softcap(gt, 4.f) * sigm(gt) * softcap(up, 25.f)) : (gt * sigm(gt) * up);
-    act[ulong(g.y) * p.x + g.x] = v;
-}
-
 // Extract exact top-16 (cand_id, unary_logit) per draft row from <= 2048 shortlisted candidates:
 // Grid (1, D), 256 threads (8 SGs).
 kernel void d2_topk16_cand(device const uint *meta [[buffer(0)]], device const uint *cand_rows [[buffer(1)]],
@@ -12668,35 +12657,6 @@ kernel void ane_scatter_y(device const half *y_in [[buffer(0)]],
             }
         }
         y_out[ulong(t) * p.y_ts + dst] = tile[tid2.y + j][tid2.x];
-    }
-}
-
-// Export FP16 ANE chunk K or V [6*1024, stride_h] into session KV cache (grid (8, L), 32 threads).
-struct AneKvExpP { uint row_off; uint stride_h; uint kv_stride; uint pos; uint ring; uint is_global; };
-template <uint KV_FMT>
-kernel void ane_kv_store(device const half *src [[buffer(0)]], device char *dst [[buffer(1)]],
-                         constant AneKvExpP &p [[buffer(2)]],
-                         uint2 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint hk = tgp.x, t = tgp.y;
-    uint r0 = p.row_off + hk * 128u + lane * 4u;
-    float4 o = float4(float(src[ulong(r0 + 0u) * p.stride_h + t]),
-                      float(src[ulong(r0 + 1u) * p.stride_h + t]),
-                      float(src[ulong(r0 + 2u) * p.stride_h + t]),
-                      float(src[ulong(r0 + 3u) * p.stride_h + t]));
-    uint slot = p.is_global ? (p.pos + t) : ((p.pos + t) % p.ring);
-    kv_store<KV_FMT>(dst, p.kv_stride, hk, slot, lane, o);
-}
-KV_INST(ane_kv_store, device const half *, device char *, constant AneKvExpP &, uint2, uint)
-
-// Export last 3 real tokens [L-3, L-2, L-1] from FP16 ANE chunk conv_raw [6*C, stride_h] into conv_buf state [3][C].
-kernel void ane_conv_save_f16(device const half *src [[buffer(0)]], device float *state [[buffer(1)]],
-                              constant uint4 &p [[buffer(2)]], // L, C, row_off, stride_h
-                              uint c [[thread_position_in_grid]]) {
-    if (c >= p.y) return;
-    ulong row = ulong(p.z + c) * p.w;
-    for (int r = 0; r < 3; r++) {
-        int t = int(p.x) - 3 + r;
-        state[uint(r) * p.y + c] = (t >= 0) ? float(src[row + uint(t)]) : 0.f;
     }
 }
 

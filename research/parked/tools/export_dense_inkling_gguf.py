@@ -11,8 +11,8 @@ visit-indexed dense SwiGLU FFN tensors (`blk.{i}.v{p}.ffn_{gate,up,down}.weight`
 in lossless `Q8_0`.
 
 Works seamlessly with checkpoints from BOTH:
-  - Local MLX `tools/distill_dense_inkling.py`
-  - Colab H100/A100 `tools/colab_distill_dense_inkling.py`
+  - Local MLX `research/parked/tools/distill_dense_inkling.py`
+  - Colab H100/A100 `research/parked/tools/colab_distill_dense_inkling.py`
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from export_neo_gguf import (

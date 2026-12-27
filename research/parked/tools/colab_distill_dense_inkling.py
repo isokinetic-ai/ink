@@ -14,7 +14,7 @@ Key features:
   - Streams a balanced multi-domain corpus from HuggingFace (FineWeb-Edu, Cosmopedia, Python/Code,
     FineMath, Glaive Function-Calling / UltraChat) packed into fixed-length sequences.
   - Chunked Top-64 KL + 12-tap normalized hidden-state MSE + CE anchor + optional ANE W4 STE QAT.
-  - Saves checkpoints 100% compatible with local MLX (`tools/distill_dense_inkling.py`).
+  - Saves checkpoints 100% compatible with local MLX (`research/parked/tools/distill_dense_inkling.py`).
 """
 
 from __future__ import annotations

@@ -1,0 +1,31 @@
+{
+  "evaluation": [
+    "finqa-intc-2013-f80e5946-v2",
+    "format-code-task-000510",
+    "autom-field-service-rebooking-012-v2",
+    "autom-field-service-rebooking-022-v2",
+    "autom-supplier-invoice-match-001",
+    "service-hr-mileage-41823",
+    "service-hr-mileage-41835",
+    "format-code-task-001661",
+    "sci-crystal-kabsch-rmsd",
+    "task_01608_86b214",
+    "task_003951_424ee2df",
+    "task_07634_71de19"
+  ],
+  "dev": [
+    "service-hr-certifications-41804",
+    "service-hr-certifications-41828",
+    "service-hr-certifications-41846",
+    "cm-territory-design-445110-45",
+    "format-code-task-001401",
+    "task_03567_570576",
+    "task_002924_5dae9761"
+  ],
+  "excluded": [
+    "autom-field-service-rebooking-009-v2",
+    "autom-fulfillment-release-035",
+    "format-code-task-001425",
+    "task_01962_5423d6"
+  ]
+}

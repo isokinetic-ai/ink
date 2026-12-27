@@ -45,7 +45,7 @@ from typing import Any
 
 import numpy as np
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from eval_sub2bit import dequant_expert_proj_mx, dequant_linear_mx
@@ -137,7 +137,7 @@ def build_combined_teacher_cache(
 
 
 # ---------------------------------------------------------------------------
-# ANE-Native Fake Quantization (matches tools/ane_prefill_probe.mm 1:1!)
+# ANE-Native Fake Quantization (matches research/parked/tools/ane_prefill_probe.mm 1:1!)
 # ---------------------------------------------------------------------------
 def fake_quant_w4_pc_mx(w_f32):
     """Per-output-row symmetric MSE-clipped INT4 ([-8, 7], FP16 scale) — matches AneDFlash2Ctx & static_w4_pc_conv."""
