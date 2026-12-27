@@ -6,7 +6,7 @@ private func printUsage() {
     let msg = """
     usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf]
                [--dir WORKSPACE] [--lora NAME] [--lora-scale 1.0] [--model-name inkling-2-mini]
-               [--reasoning-effort low] [--temperature 0.0] [--top-k K] [--top-p P] [--min-p P]
+               [--reasoning-effort low] [--reasoning-budget 1500] [--temperature 0.0] [--top-k K] [--top-p P] [--min-p P]
                [--reasoning-rewind] [--reasoning-repeat-margin M] [--tool-temperature T] [--reasoning-loop-temperature T]
                [--presence-penalty N] [--frequency-penalty N] [--seed INT] [--max-tokens 4096]
                [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
@@ -111,6 +111,12 @@ struct InkHarnessCLI {
                 options.reasoningRewind = true
                 sampling = options
                 i += 1
+            case "--reasoning-budget":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), (0...1_000_000).contains(n) else { printUsage(); exit(2) }
+                var options = sampling ?? SamplingOptions()
+                options.reasoningBudget = n
+                sampling = options
+                i += 2
             case "--top-k":
                 guard i + 1 < args.count, let k = Int(args[i + 1]), (0...Int(Int32.max)).contains(k) else {
                     printUsage(); exit(2)

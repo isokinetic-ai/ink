@@ -90,6 +90,38 @@ for p in ['../outside', 'link']:
         self.assertTrue(result["error"])
         self.assertLess(len(result["stdout"]), 550)
 
+    def test_files_written_are_named(self):
+        rows = self.call(["open('a.py','w').write('V = 7'); open('b.py','w').write('V = 8')",
+                          "for f in ['a.py', 'b.py']:\n    s = open(f).read()\n    open('b.py', 'w').write(s)",
+                          "import shutil, pathlib; print(open('a.py').read()); pathlib.Path('c').mkdir()",
+                          "shutil.copy('a.py', 'c/d.py'); pathlib.Path('e.txt').write_text('x'); open('./e.txt', 'a').close()",
+                          "try: open('no/f.txt', 'w')\nexcept OSError: pass",
+                          "import json; json.dumps = None; open('g', 'w').close()",
+                          "print(1)"])
+        self.assertEqual([r["value"] for r in rows], [
+            "Wrote a.py, b.py", "Wrote b.py (2 times)", "",
+            "Wrote c/d.py, e.txt (2 times)", "", "Wrote g", ""])
+        self.assertEqual([r.get("error") for r in rows], [None] * 7)
+
+    def test_a_missing_file_shows_the_folder(self):
+        rows = self.call(["import os; os.makedirs('d/s'); open('d/order.txt','w').close(); open('d/.x','w').close()",
+                          "open('d/codes.txt')", "open('/workspace/d/codes.txt')", "open('nope/x/y.txt')", "import os; os.chdir('d'); open('s/t')",
+                          "open('/tmp/x', 'w')"])
+        ends = [r["stdout"].strip().splitlines()[-1] for r in rows[1:]]
+        self.assertEqual(ends, ["d has: order.txt, s/", "d has: order.txt, s/", "The current folder has: d/, link", "d/s is empty.",
+                                "Only files in the current folder, /workspace, can be used. Relative paths work."])
+
+    def test_the_workspace_has_a_name(self):
+        """As "/", it looked like a wrong working directory to the model."""
+        rows = self.call(["import os; print(os.getcwd()); open('/workspace/a.txt', 'w').write('x'); print(os.listdir('.'), open('a.txt').read())",
+                          "import ink; print(ink.read_file('/workspace/a.txt')); print(len(ink.list_directory('/workspace')))",
+                          "import ink; ink.read_file('/workspace/../outside')", "import ink; ink.read_file('/workspaces/a.txt')"], "--python-ink")
+        self.assertEqual(rows[0]["stdout"].split(), ["/workspace", "['link',", "'a.txt']", "x"])
+        self.assertEqual(rows[0]["value"], "Wrote a.txt")
+        self.assertEqual(rows[1]["stdout"].split(), ["x", "2"])
+        for row in rows[2:]:
+            self.assertIn("outside workspace", row["stdout"])
+
     def test_unicode_and_no_newline(self):
         result = self.call("""
 print('prefix:', end='')

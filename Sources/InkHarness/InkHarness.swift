@@ -110,6 +110,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             nodeCompatibility: configuration.nodeCompatibility,
             customCapabilities: configuration.customCapabilities
         )
+        if configuration.pythonRuntime != nil { sandbox.guestRoot = PythonTool.workspace }
         let sys = ChatMessage(role: "system", content: activePrompt())
         self.messages = [sys]
         self.fullMessages = [sys]
@@ -193,6 +194,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             nodeCompatibility: configuration.nodeCompatibility,
             customCapabilities: configuration.customCapabilities
         )
+        if configuration.pythonRuntime != nil { sandbox.guestRoot = PythonTool.workspace }
         sessionStart = CFAbsoluteTimeGetCurrent()
     }
 
@@ -685,7 +687,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             parts.append("stdout:\n\(res.stdout)")
         }
         if !res.value.isEmpty {
-            parts.append("return:\n\(res.value)")
+            parts.append(configuration.pythonRuntime == nil ? "return:\n\(res.value)" : "[\(res.value)]")
         }
         if parts.isEmpty {
             parts.append(configuration.pythonRuntime == nil && !configuration.bashTool ? "(ok, undefined)" : "(ok, no output)")

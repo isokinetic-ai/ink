@@ -262,6 +262,9 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         if let effort = reasoningEffort, !effort.isEmpty {
             body["reasoning_effort"] = effort
         }
+        // At low effort, a thought this long almost never ends by itself. The model goes back and forth until max_tokens.
+        let budget = sampling?.reasoningBudget ?? (reasoningEffort == "low" ? 1500 : 0)
+        if budget > 0 { body["reasoning_budget"] = budget }
 
         body.merge(changes) { $1 }
 

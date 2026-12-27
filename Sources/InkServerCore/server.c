@@ -555,6 +555,7 @@ typedef struct {
     sampling_policy policy;
     float temperature, top_p, min_p, presence, frequency;
     int top_k;
+    int think_budget;  // tokens of thinking after which the thought is closed, 0 = no limit
     int blocked_first; // token ID plus one, only for the replacement draw
     uint64_t rng;
     const jval *logit_bias;
@@ -919,6 +920,7 @@ typedef struct {
     int passes, drafted, accepted, batched_steps;
     int d2_passes, d2_drafted, d2_accepted, d2_hits;
     int root_alternates, root_recovered, root_missed;
+    int thoughts_closed;    // by the thinking budget
     double prefill_s, decode_s;
     kvcache_stats kv;
 } gen_stats;
@@ -2177,12 +2179,15 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
                     ink_grammar *gram, const ink_lora *lora, float lora_scale, uint64_t lora_tag,
                     gen_stats *st, char *err, size_t errlen) {
     // Hold back only the rewindable reasoning suffix. Never retract streamed tokens.
-    int32_t *history = sp->policy.rewind_enabled ? malloc((size_t)(n_prompt + max_new) * sizeof *history) : NULL;
-    if (sp->policy.rewind_enabled && !history) { snprintf(err, errlen, "rewind allocation failed"); return -1; }
+    // Also kept with a thinking budget, to continue from the same tokens once the thought is closed.
+    const int budget = g->chat && !gram ? sp->think_budget : 0;
+    const int keep = sp->policy.rewind_enabled || budget;
+    int32_t *history = keep ? malloc((size_t)(n_prompt + max_new + 2) * sizeof *history) : NULL;
+    if (keep && !history) { snprintf(err, errlen, "history allocation failed"); return -1; }
     if (history) memcpy(history, prompt, (size_t)n_prompt * sizeof *history);
     int32_t *generated = history ? history + n_prompt : NULL;
     sampling_policy detector = sp->policy;
-    int sent = 0, cut = 0;
+    int sent = 0, cut = 0, thought = 0, closed = 0;
     req_job job;
     memset(&job, 0, sizeof job);
     job.prompt = prompt;
@@ -2227,16 +2232,19 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
             emitted++;
             if (generated) {
                 generated[emitted-1] = tok;
-                if (emitted < max_new)
+                if (sp->policy.rewind_enabled && emitted < max_new)
                     cut = repeat_boundary(&detector, generated, emitted-1, tok);
                 if (ink_token_is_control(g_tok, tok)) {
                     detector.channel = tok == T_THINK ? AS_REASONING : AS_NORMAL;
                     detector.reasoning_start = emitted;
                 }
-                int limit = cut ? cut : detector.channel == AS_REASONING ? emitted - 192 : emitted;
+                if (detector.channel == AS_REASONING) thought++;
+                closed = budget && !cut && detector.channel == AS_REASONING && thought >= budget && max_new - emitted > 64;
+                int limit = cut ? cut : sp->policy.rewind_enabled && !closed && detector.channel == AS_REASONING ? emitted - 192 : emitted;
                 while (sent < limit && !local_stop) local_stop = on_token(g, generated[sent++]);
+                if (local_stop) closed = 0;
             } else local_stop = on_token(g, tok);
-            if (cut || local_stop) {
+            if (cut || closed || local_stop) {
                 local_stop = 1;
                 pthread_mutex_lock(&job.mu);
                 job.cancel = 1;
@@ -2250,7 +2258,7 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
         }
     }
 
-    if (generated && !cut)
+    if (generated && !cut && !closed)
         while (sent < emitted && !local_stop) local_stop = on_token(g, generated[sent++]);
     *st = job.st;
     st->policy = job.sp.policy;
@@ -2260,16 +2268,27 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
     free(job.out);
     pthread_cond_destroy(&job.cv);
     pthread_mutex_destroy(&job.mu);
-    if (cut && !rc) {
+    if ((cut || closed) && !rc) {
         // Re-submit the exact retained IDs so the KV cache matches the new branch.
         // Debit all draws, including the abandoned branch, from the original budget.
         samp_t retry = *sp;
         retry.policy.rewind_enabled = 0;
-        retry.policy.channel = AS_REASONING;
-        retry.blocked_first = generated[cut] + 1;
+        if (cut) {
+            retry.policy.channel = AS_REASONING;
+            retry.blocked_first = generated[cut] + 1;
+        } else {
+            // End the thought and open the next message, which must be a tool call or text. A later thought gets little room.
+            generated[emitted] = T_END;
+            generated[emitted + 1] = T_MODEL;
+            on_token(g, T_END);
+            on_token(g, T_MODEL);
+            cut = emitted + 2;
+            retry.blocked_first = T_THINK + 1;
+            retry.think_budget = 128;
+        }
         retry.rng = job.sp.rng;
         gen_stats tail = {0};
-        rc = generate(g, history, n_prompt + cut, split, max_new - emitted, &retry,
+        rc = generate(g, history, n_prompt + cut, split, max_new - (closed ? cut : emitted), &retry,
                       NULL, lora, lora_scale, lora_tag, &tail, err, errlen);
         st->completion += tail.completion;
         st->decode_s += tail.decode_s;
@@ -2279,8 +2298,13 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
         st->accepted += tail.accepted;
         st->batched_steps += tail.batched_steps;
         st->policy.tool_tokens += tail.policy.tool_tokens;
-        st->policy.rewinds = 1;
-        st->policy.discarded = emitted - cut;
+        if (closed) {
+            st->thoughts_closed = 1 + tail.thoughts_closed;
+        } else {
+            st->policy.rewinds = 1;
+            st->policy.discarded = emitted - cut;
+            st->thoughts_closed = tail.thoughts_closed;
+        }
     }
     free(history);
     return rc;
@@ -2293,6 +2317,7 @@ static void stats_json(sbuf *b, const gen_stats *st) {
                  "\"prompt_tokens_details\":{\"cached_tokens\":%d}",
               st->prompt, st->completion, st->prompt + st->completion, st->cached);
     if (st->decode_s > 0) sb_printf(b, ",\"completion_seconds\":%.3f", st->decode_s);
+    if (st->thoughts_closed) sb_printf(b, ",\"thoughts_closed\":%d", st->thoughts_closed);
     if (st->policy.rewind_enabled)
         sb_printf(b, ",\"reasoning_rewinds\":%d,\"rewound_tokens\":%d", st->policy.rewinds, st->policy.discarded);
     if (st->policy.repeat_margin > 0)
@@ -2313,6 +2338,12 @@ static int parse_sampling(const jval *req, samp_t *sp, char *err, size_t errlen)
         return -1;
     }
     sp->policy.rewind_enabled = json_bool(rewind_opt, 0);
+    const jval *think = json_get(req, "reasoning_budget");
+    sp->think_budget = (int)json_num(think, 0);
+    if (think && think->t != J_NULL && !(think->t == J_NUM && think->num >= 1 && think->num <= 1e6)) {
+        snprintf(err, errlen, "reasoning_budget must be a number of tokens");
+        return -1;
+    }
     sp->policy.repeat_margin = (float)json_num(json_get(req, "reasoning_repeat_margin"), 0);
     if (json_get(req, "reasoning_repeat_margin") &&
         !(sp->policy.repeat_margin > 0 && sp->policy.repeat_margin <= 5)) {

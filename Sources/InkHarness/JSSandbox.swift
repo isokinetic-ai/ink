@@ -259,6 +259,9 @@ public final class JSSandbox: @unchecked Sendable {
         return (String(s[..<idx]) + "\n... [truncated \(s.count - maxOutputChars) chars]", true)
     }
 
+    /// The workspace's path as Python code sees it, which the model may pass to the file tools too.
+    var guestRoot: String?
+
     /// Resolves `relPath` strictly inside `workspaceRoot`, preventing traversal or symlink escapes.
     /// When running with an Apple container shell backend, maps the container workdir prefix
     /// (e.g. `/testbed/...`) transparently onto `workspaceRoot`.
@@ -271,6 +274,9 @@ public final class JSSandbox: @unchecked Sendable {
             } else if cleaned.hasPrefix(wd + "/") {
                 cleaned = String(cleaned.dropFirst(wd.count + 1))
             }
+        }
+        if let guest = guestRoot, cleaned == guest || cleaned.hasPrefix(guest + "/") {
+            cleaned = "." + cleaned.dropFirst(guest.count)
         }
         let candidate: URL
         if cleaned.isEmpty || cleaned == "." {
@@ -311,6 +317,21 @@ public final class JSSandbox: @unchecked Sendable {
         return p
     }
 
+    /// Says which it is, and what the folder has instead. After "not found or outside workspace" the model often looked for a
+    /// wrong working directory rather than a wrong name.
+    private func notFound(_ path: String) -> String {
+        guard let url = resolveInWorkspace(path) else { return "path outside workspace: \(path)" }
+        var dir = url.deletingLastPathComponent(), isDir: ObjCBool = false
+        while !fm.fileExists(atPath: dir.path, isDirectory: &isDir) || !isDir.boolValue { dir.deleteLastPathComponent() }
+        guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles) else {
+            return "there is no \(path)"
+        }
+        let names = entries.map { $0.lastPathComponent + ((try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true ? "/" : "") }.sorted()
+        let place = relativePath(of: dir)
+        return "there is no \(path). " + (place == "." ? "The current folder" : place)
+            + (names.isEmpty ? " is empty." : " has: " + names.prefix(30).joined(separator: ", ") + (names.count > 30 ? ", ..." : ""))
+    }
+
     private func setError(_ msg: String) {
         ctx.exception = JSValue(newErrorFromMessage: msg, in: ctx)
     }
@@ -347,7 +368,7 @@ public final class JSSandbox: @unchecked Sendable {
         let readFn: @convention(block) (String, JSValue, JSValue) -> Any = { [weak self] path, startVal, endVal in
             guard let self else { return [:] }
             guard let url = self.resolveInWorkspace(path, mustExist: true) else {
-                self.setError("fs.read: path not found or outside workspace: \(path)")
+                self.setError("fs.read: " + self.notFound(path))
                 return [:]
             }
             guard let text = try? String(contentsOf: url, encoding: .utf8) else {
@@ -394,7 +415,7 @@ public final class JSSandbox: @unchecked Sendable {
         let editFn: @convention(block) (String, String, String, JSValue) -> Any = { [weak self] path, oldStr, newStr, allVal in
             guard let self else { return [:] }
             guard let url = self.resolveInWorkspace(path, mustExist: true) else {
-                self.setError("fs.edit: file not found or outside workspace: \(path)")
+                self.setError("fs.edit: " + self.notFound(path))
                 return [:]
             }
             guard !oldStr.isEmpty else {
@@ -441,7 +462,7 @@ public final class JSSandbox: @unchecked Sendable {
             guard let self else { return [] }
             let rel = (!dirVal.isUndefined && !dirVal.isNull) ? (dirVal.toString() ?? ".") : "."
             guard let url = self.resolveInWorkspace(rel, mustExist: true) else {
-                self.setError("fs.list: directory not found or outside workspace: \(rel)")
+                self.setError("fs.list: " + self.notFound(rel))
                 return []
             }
             guard let items = try? self.fm.contentsOfDirectory(

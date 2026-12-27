@@ -471,6 +471,15 @@ exit 0
             self.assertIs(srv.requests[0]["reasoning_rewind"], True)
             self.assertEqual(json.loads(trace.read_text())["transport"]["sampling"], {"reasoning_rewind": True})
 
+    def test_reasoning_budget(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+            for flags in ([], ["--reasoning-budget", "300"], ["--reasoning-budget", "0"], ["--reasoning-effort", "high"]):
+                subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--quiet", *flags, "-p", "test"], check=True, timeout=30)
+            self.assertEqual([r.get("reasoning_budget") for r in srv.requests], [1500, 300, None, None])
+
     def test_node_disabled_by_default(self):
         ink = REPO_ROOT / ".build/release/ink"
         if not ink.exists():

@@ -7,6 +7,8 @@ public struct SamplingOptions: Sendable, Codable {
     public var toolTemperature: Double?
     public var reasoningRepeatMargin: Double?
     public var reasoningRewind: Bool?
+    /// Tokens of thinking before the server ends the thought. 0 = no limit.
+    public var reasoningBudget: Int?
     public var reasoningLoopTemperature: Double?
     public var presencePenalty: Double?
     public var frequencyPenalty: Double?
@@ -15,7 +17,7 @@ public struct SamplingOptions: Sendable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case reasoningRepeatMargin = "reasoning_repeat_margin"
-        case reasoningRewind = "reasoning_rewind"
+        case reasoningRewind = "reasoning_rewind", reasoningBudget = "reasoning_budget"
         case toolTemperature = "tool_temperature", reasoningLoopTemperature = "reasoning_loop_temperature"
         case topK = "top_k"
         case topP = "top_p", minP = "min_p"

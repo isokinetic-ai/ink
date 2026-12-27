@@ -45,6 +45,16 @@ class ToolResultTests(unittest.TestCase):
         self.assertEqual(results[4:], ["edited a.py", "wrote d.txt"])
         self.assertEqual(files["a.py"], "V = 9\n")
 
+    def test_a_missing_file_shows_the_folder(self):
+        _, results, _ = self.run_calls({"d/order.txt": "K", "d/s/x": ""},
+            [[("read_file", {"path": p}) for p in ("d/codes.txt", "nope/x.txt", "d/order.txt/x", "../x", "/etc/nothing")]
+             + [("list_directory", {"path": "e"}), ("edit_file", {"path": "d/s/y", "old_text": "a", "new_text": "b"})]])
+        self.assertEqual([r.split("fs.")[1] for r in results], [
+            "read: there is no d/codes.txt. d has: order.txt, s/", "read: there is no nope/x.txt. The current folder has: d/",
+            "read: there is no d/order.txt/x. d has: order.txt, s/", "read: path outside workspace: ../x",
+            "read: path outside workspace: /etc/nothing", "list: there is no e. The current folder has: d/",
+            "edit: there is no d/s/y. d/s has: x"])
+
     def test_failed_edits_show_the_real_text(self):
         line = '{"web": {"limit": 3}, "jobs": {"limit": 3}}'
         code = "x = 1\n" * 400 + "def f():\n  if y:\n    return 2\n" + "z = 1\n" * 400

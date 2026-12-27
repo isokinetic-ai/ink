@@ -10,6 +10,9 @@ final class PythonTool {
         ] as [String: Any]]
     }
 
+    /// Where Python sees the workspace. When it was "/", the model often took that for a wrong working directory.
+    static let workspace = "/workspace"
+
     // Treat the guest as untrusted. Accept only the same fixed file operations
     // and argument shapes that the direct native tools accept.
     private static func reply(_ frame: Data, sandbox: JSSandbox) -> Data {
@@ -74,7 +77,7 @@ final class PythonTool {
                 let ready = fm.isReadableFile(atPath: compiled.path)
                 process.arguments = ["run", "-C", "cache=n", "-W", "max-memory-size=268435456"]
                     + (ready ? ["--allow-precompiled"] : [])
-                    + ["--dir", scratch.path + "::/lib", "--dir", ".::.",
+                    + ["--dir", scratch.path + "::/lib", "--dir", ".::" + PythonTool.workspace,
                                      (ready ? compiled : runtime.appendingPathComponent("python.wasm")).path,
                                      "-I", "-B", "-u", "-c", String(decoding: PackageResources.python_session_py, as: UTF8.self)]
                     + (bridge ? [marker] : [])
@@ -114,7 +117,7 @@ final class PythonTool {
             var failure: String?
             let prefix = Data(marker.utf8)
             // User output and RPC share stdout. Only a marked, complete line is a request.
-            var completed = false
+            var completed = false, wrote = ""
             receive: while DispatchTime.now() < deadline {
                 if !pending.isEmpty {
                     let n = pending.withUnsafeBytes { write(writer, $0.baseAddress, $0.count) }
@@ -138,7 +141,11 @@ final class PythonTool {
                         if byte == 10 {
                             if frame.starts(with: end) {
                                 completed = true
-                                if !frame.elementsEqual(end + Data("ok\n".utf8)) { failure = "Python exception" }
+                                let rest = frame.dropFirst(end.count)
+                                if !rest.starts(with: Data("ok".utf8)) { failure = "Python exception" }
+                                if let quote = rest.firstIndex(of: UInt8(ascii: "\"")) {
+                                    wrote = (try? JSONDecoder().decode(String.self, from: Data(rest[quote...]))) ?? ""
+                                }
                                 frame.removeAll()
                                 break receive
                             }
@@ -161,7 +168,7 @@ final class PythonTool {
             let text = String(decoding: bytes, as: UTF8.self)
             let clipped = text.count > cap || bytes.count > cap * 4
             return JSEvalResult(stdout: String(text.prefix(cap)) + (clipped ? "\n... [truncated]" : ""),
-                                value: "", error: failure, elapsedSeconds: Date().timeIntervalSince(start), truncated: clipped)
+                                value: wrote, error: failure, elapsedSeconds: Date().timeIntervalSince(start), truncated: clipped)
         }
     }
 }
