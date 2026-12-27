@@ -879,17 +879,21 @@ in one chat per size:
 
 **On the Neo**, one session of 40 small tasks in the normal context of 32,768 tokens:
 
-| | Trimmed | Full history |
-|---|---:|---:|
-| Solved | 36 of 40 | 39 of 40 |
-| Total time | 1,109 s | 965 s |
-| Time spent reading | 316 s | 138 s |
-| Reply speed, tok/s | 22.5 | 22.6 |
+| Trim between requests at | 50% | 70% (now) | never |
+|---|---:|---:|---:|
+| Solved | 36 of 40 | 37 of 40 | 39 of 40 |
+| Trims | 2 | 1 | 0 |
+| Total time | 1,109 s | 1,064 s | 965 s |
+| Time spent reading | 316 s | 236 s | 138 s |
+| Reply speed, tok/s | 22.5 | 20.9 | 22.6 |
+| Total time without the tasks that hit the turn limit | 707 s | 790 s | 721 s |
 
-So trimming does not make a session faster as long as it fits. Replies hardly slowed down here (20.2 tok/s at 16,000 to 24,000
-tokens), unlike in the table above, and each trim costs 20 to 26 s of reading. That run trimmed twice, at half of the context.
-Because of it, the limit between requests is now 70%. This limit has not been run in a long session on the Neo. The slowdown
-rule would not have fired in either session. Two of the four misses came before the first trim.
+- One run each, so the differences in score may be chance. Seven of the eight misses hit the limit of 12 turns, in all three
+  setups. They took 76 to 244 s each. The eighth, after the trim at 70%, was a misspelled word in a file.
+- Trimming does not make a session faster as long as it fits. Each trim costs 20 to 32 s of reading, and replies hardly slowed
+  down without it (20.2 tok/s at 16,000 to 24,000 tokens), unlike in the table above.
+- At 70%, the history reached 25,646 tokens before the trim at request 30, and requests 31 to 40 took 10.3 s each (15.6 s
+  with the full history, 25.7 s at 50%).
 
 With the context cut to 8,192 tokens, the app got all 16 reports right on the Neo in 347 s with four trims.
 ### Staying awake
