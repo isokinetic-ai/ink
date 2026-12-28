@@ -12415,10 +12415,11 @@ struct SpecMiss {
     uint layer;
     uint total_disps;
     uint n_ids;
-    uint pad[3];
+    uint avoided;   // visits that went on without their missing experts
+    uint pad[2];
     uint ids[8];
 };
-struct SpecCheckP { uint visit; uint layer; uint gate_from; uint pad; };
+struct SpecCheckP { uint visit; uint layer; uint gate_from; uint pad; float budget; };
 
 kernel void spec_zero_u3_if_miss(device uint *dst [[buffer(0)]], device const SpecMiss *miss [[buffer(1)]],
                                  constant uint &L [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
@@ -12427,10 +12428,44 @@ kernel void spec_zero_u3_if_miss(device uint *dst [[buffer(0)]], device const Sp
     if (t < L) dst[t * 8192u + 3u + c] = 0u; // byte offset t*32768 + 12
 }
 
+// Whether a visit can go on without waiting for its missing experts: the best K resident ones score at most `budget` less in
+// total. If so, the scores of absent experts are cleared, so every later kernel of the visit picks the resident ones too.
+// Runs on one simdgroup.
+inline bool avoid_stall(device float *logits, device const float *bias, device const int *sm, uint lane, uint K, float budget,
+                        thread uint *ids) {
+    float sc[4], key[4], absent = -1e38f;
+    uint here = 0;
+    for (uint j = 0; j < 4; j++) {
+        uint e = lane + 32 * j;
+        bool in = sm[e] >= 0;
+        sc[j] = sigm(logits[e]) + bias[e];
+        key[j] = in ? sc[j] : -1e38f;
+        if (in) here++; else absent = max(absent, bias[e]);
+    }
+    if (simd_sum(here) < K) return false;
+    absent = simd_max(absent);
+    float want = 0.f, have = 0.f, last = 0.f;
+    for (uint k = 0; k < K; k++) want += simd_sum((lane == ids[k] % 32) ? sc[ids[k] / 32] : 0.f);
+    uint alt[8];
+    for (uint k = 0; k < K; k++) {
+        float best = key[0]; uint bj = 0;
+        for (uint j = 1; j < 4; j++) if (key[j] > best) { best = key[j]; bj = j; }
+        last = simd_max(best);
+        uint win = simd_min((best == last) ? (lane + 32 * bj) : 0xFFFFFFFFu);
+        if (lane == win % 32) key[win / 32] = -1e38f;
+        alt[k] = win; have += last;
+    }
+    // A cleared score still leaves the bias, which must not beat a chosen expert.
+    if (want - have >= budget || absent >= last) return false;
+    for (uint j = 0; j < 4; j++) if (sm[lane + 32 * j] < 0) logits[lane + 32 * j] = -1e30f;
+    for (uint k = 0; k < K; k++) ids[k] = alt[k];
+    return true;
+}
+
 // Single-token decode cache check (1 TG x 256 threads): runs right after router (mv_f32).
 // On 8/8 hit: sets visit's 128-bit hit mask and lets subsequent indirect dispatches run uninterrupted.
 // On any miss: records miss->visit/layer/ids and zeroes grids[gate_from .. total_disps) in parallel.
-kernel void spec_check_cache(device const float *logits [[buffer(0)]],
+kernel void spec_check_cache(device float *logits [[buffer(0)]],
                              device const float *bias [[buffer(1)]],
                              device const int *gpu_slot_of [[buffer(2)]],
                              device SpecMiss *miss [[buffer(3)]],
@@ -12449,6 +12484,12 @@ kernel void spec_check_cache(device const float *logits [[buffer(0)]],
     if (sg == 0u) {
         uint ids[8]; float wts[8];
         topK(logits, bias, lane, K, ids, wts);
+        if (p.budget > 0.f) {
+            device const int *slots = gpu_slot_of + p.layer * 128u;
+            bool cold = false;
+            for (uint k = 0u; k < K; k++) cold = cold || slots[ids[k]] < 0;
+            if (cold && avoid_stall(logits, bias, slots, lane, K, p.budget, ids) && lane == 0u) miss->avoided++;
+        }
         if (lane < 8u) tg_ids[lane] = ids[lane];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -12493,10 +12534,12 @@ kernel void spec_check_cache_b(device const uint *active [[buffer(0)]],
                                device uint *hit_mask [[buffer(4)]],
                                constant SpecCheckP &p [[buffer(5)]],
                                uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint tg_miss;
-    if (tid == 0u) tg_miss = miss->missed;
+    // Two flags: thread 0 may set tg_miss before slower threads have read tg_done. With one flag those threads returned
+    // without clearing their share of the grids, and later visits ran on after the miss and overwrote this one's routing.
+    threadgroup uint tg_done, tg_miss;
+    if (tid == 0u) tg_done = miss->missed;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tg_miss != 0u) return;
+    if (tg_done != 0u) return;
     if (tid == 0u) {
         uint nact = min(active[128], 128u);
         uint any_miss = 0u;

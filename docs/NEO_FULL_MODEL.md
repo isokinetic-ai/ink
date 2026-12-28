@@ -385,7 +385,7 @@ which stalled runs for minutes, and timings from those runs were up to 70% slowe
 The engine loads `MODEL.gguf.inkr` when it exists, a 33 MB predictor written by `tools/train_expert_prefetch.py`. Before
 each pass it predicts the experts, and four extra threads start reading the uncached ones. A slot becomes visible to the
 GPU only after its read finishes and between command buffers, so predictions can't change output: replies matched and
-`tools/check_tree_exact.cc` found no differing row. `INK_EARLY_READS=0` turns it off.
+`tools/check_tree_exact.cc` found no differing row. `INK_EARLY_READS=0` turns it off. Since December 28, single-token passes only read guesses of 50% and up.
 
 Single-token passes on the Neo (4,096 MB, no drafter):
 
@@ -606,8 +606,8 @@ ink-tool pack MODEL.gguf --dense s2 --dense-weights training_data/dense_2bit/pil
 | Prefill of 1,024 tokens, GPU | 3.2 s | 3.2 s |
 
 The two models write different replies, so part of the gain may come from the text. Draft passes match single-token decode bit
-for bit, also at `INK_RAM_MB=2048`. One run of that check failed on a file read and more than ten repeats passed; the cause is
-unknown, and failed reads now print the reason.
+for bit, also at `INK_RAM_MB=2048`. One run of that check failed on a file read and more than ten repeats passed. The likely cause
+is [a race that was fixed on December 28](STALL_BUDGET.md#a-bug-these-tasks-found).
 
 **Quality with `TQ1_5` experts.** The pilot weights lose their advantage. KL on the same texts:
 
@@ -989,6 +989,8 @@ So a single greedy run can change with how the prompt was split between prefill 
 
 ### What fewer SSD reads are worth
 
+[Skipping waits for experts](STALL_BUDGET.md) avoids about half of the stalls below, off by default.
+
 December 28, engine `d593506`, `recheck` weights, usual apps open, no drafting. Two agent prompts of about 2,000 tokens, first 64
 tokens of each reply. Greedy, so every row decodes the same tokens. One run per prompt and size.
 
@@ -1003,7 +1005,8 @@ tokens of each reply. Greedy, so every row decodes the same tokens. One run per 
 - **A miss costs about 1.5 ms.** If a cache policy avoids 19% of misses, expect about 5 ms (8%) at 2,048 MB, 3 ms (6%) at 2,560 and
   1 ms (2%) at 3,584. These are estimates. The larger gain may be the same speed from a smaller cache.
 - **4,096 MB is too much with apps open.** It misses least and is as slow as 2,048. Memory pressure is the likely cause.
-- **The predictor's reads are missing from `SSD read`** and from `stat_io_bytes`. Counting them, one prompt read:
+- **The predictor's reads were missing from `SSD read`** in this engine (fixed since, and it now skips weak guesses). Counting them, one
+  prompt read:
 
 | `INK_RAM_MB` | Predictor | Reads per token | Time outside the GPU |
 |---|---|---:|---:|

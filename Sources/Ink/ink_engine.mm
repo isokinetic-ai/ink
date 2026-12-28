@@ -593,7 +593,8 @@ struct ink_model {
     std::string profile_path;
     std::vector<CacheSlot> cache;
     uint64_t lru_clock = 0, pin_gen = 0, freq_ops = 0;
-    uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0, stat_early = 0, stat_early_used = 0;
+    uint64_t stat_hits = 0, stat_misses = 0, stat_io_bytes = 0, stat_early = 0, stat_early_used = 0, stat_avoided = 0;
+    float stall_budget = 0.f;  // router score a visit may give up to avoid waiting for an expert (INK_STALL_BUDGET)
     ExpertPredictor *predictor = nullptr;
     EarlyReader *early = nullptr;
     // Which experts the next reply will probably use, from what prompts routed to and what earlier replies used.
@@ -1804,6 +1805,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         m->reply_value.assign(n, 0.f);
         m->reply_prior.resize(n, 0.0);
     }
+    if (const char *b = getenv("INK_STALL_BUDGET")) m->stall_budget = std::max(0.f, (float)atof(b));
     const char *early = getenv("INK_EARLY_READS");
     if (m->ssd_pool && m->has_sidecar && m->cache_slots > 0 && !(early && !strcmp(early, "0"))) {
         auto *pred = new ExpertPredictor;
@@ -2004,6 +2006,7 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
             j->layer = layer; j->exp = e; j->slot = victim;
             m->early->add(std::move(j));
             m->stat_early++;
+            m->stat_io_bytes += m->sidecar_blob[layer];
             continue;
         }
         if (gso) gso[layer * 128 + e] = (int32_t)local_slot;
@@ -2615,12 +2618,16 @@ size_t ink_memory_report(const ink_model *m, char *out, size_t outlen) {
         double hr = tot ? 100.0 * (double)m->stat_hits / (double)tot : 0.0;
         char dtag[32] = "";
         if (m->has_repack_dense) snprintf(dtag, sizeof dtag, ", dense=%s", dense_fmt_name(m->repack_dense_fmt));
+        char etag[128] = "";
+        int en = 0;
+        if (m->early) en = snprintf(etag, sizeof etag, " (%llu early expert reads, %llu used)", (unsigned long long)m->stat_early, (unsigned long long)m->stat_early_used);
+        if (m->stall_budget > 0.f) snprintf(etag + en, sizeof etag - (size_t)en, ", %llu waits avoided", (unsigned long long)m->stat_avoided);
         n = snprintf(out, outlen,
                      "memory: %.2f GiB phys_footprint (%.2f GB pinned + %.2f GB cache, %u/24 layers pinned, %s%s); "
-                     "cache hits %llu/%llu (%.1f%%), SSD read %.1f MB\n",
+                     "cache hits %llu/%llu (%.1f%%), SSD read %.1f MB%s\n",
                      phys_gb, m->resident_bytes / 1e9, m->cache_bytes_total / 1e9, m->n_pinned_layers,
                      m->has_sidecar ? "inkx" : "gguf", dtag,
-                     (unsigned long long)m->stat_hits, (unsigned long long)tot, hr, m->stat_io_bytes / 1e6);
+                     (unsigned long long)m->stat_hits, (unsigned long long)tot, hr, m->stat_io_bytes / 1e6, etag);
     } else {
         char rptag[64] = "";
         if (m && m->has_repack_moe && m->has_repack_dense && !m->dense_in_ram)
@@ -7727,7 +7734,7 @@ static bool run_streamed_lm_head_full_prefill(ink_session *s, id<MTLBuffer> x, u
 
 // Finishes a streamed lm_head whose scores came from the 2-bit screen, for sampling. Every token within `window` logits
 // of the best one gets its exact logit. The rest keep corrected screen scores. Returns 1 on success, 0 if too many
-// tokens are in reach (the caller must then read the whole lm_head), or -1 on a read error.
+// tokens are in reach (the caller must then read the whole lm_head), -1 on a read error, or -2 if the scores aren't numbers.
 //
 // The window is measured after the softcap, which flattens the top: two tokens 1.5 apart there can be 20 apart before.
 static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window) {
@@ -7766,6 +7773,7 @@ static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window)
         };
         uint32_t top;
         memcpy(&top, cand + t * 32768u + 4u, sizeof top);   // the screen's favourite
+        if (top >= (uint32_t)INK_VOCAB) { rcp->store(-2); return; }
         std::vector<uint32_t> ids{top};
         std::vector<float> val;
         exact(ids, val);
@@ -7861,7 +7869,7 @@ static bool streamed_lm_sampling_logits(ink_session *s, id<MTLBuffer> x, uint32_
     std::vector<float> kept;
     if (screened) {
         const int rc = finish_streamed_lm_screened(s, L, window);
-        if (rc < 0) { snprintf(err, errlen, "pread failed in streamed lm_head"); return false; }
+        if (rc < 0) { snprintf(err, errlen, rc == -2 ? "the model's scores are not numbers" : "pread failed in streamed lm_head"); return false; }
         if (check) {
             const uint64_t nr = n_rows += L, nf = rc ? n_full.load() : (n_full += L);
             if (nr % 100 < L) fprintf(stderr, "[lm check] whole lm_head needed for %llu of %llu rows\n", (unsigned long long)nf, (unsigned long long)nr);
@@ -7987,10 +7995,11 @@ struct SpecMissHost {
     uint32_t layer;
     uint32_t total_disps;
     uint32_t n_ids;
-    uint32_t pad[3];
+    uint32_t avoided;
+    uint32_t pad[2];
     uint32_t ids[8];
 };
-struct SpecCheckPHost { uint32_t visit, layer, gate_from, pad; };
+struct SpecCheckPHost { uint32_t visit, layer, gate_from, pad; float budget; };
 
 static void apply_spec_hits(ink_model *m, size_t v0, size_t v1, const uint32_t *hit_mask) {
     const bool use_arc = (m->cache_policy == 2);
@@ -8030,7 +8039,8 @@ static void start_early_reads(ink_session *s, const int32_t *tokens, const int32
     ink_model *m = s->m;
     if (!m->predictor) return;
     // Wide passes need many more experts, so weak guesses there evict useful ones and compete with demand reads.
-    const float floor_p = n == 1 ? 0.1f : 0.35f;
+    static const float one = getenv("INK_EARLY_FLOOR") ? (float)atof(getenv("INK_EARLY_FLOOR")) : 0.5f;
+    const float floor_p = n == 1 ? one : 0.35f;
     const size_t limit = 16;
     publish_early_reads(m);
     m->predictor->advance(s, s->pos);
@@ -8422,7 +8432,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                         }
                     } else if (streamed) {
                         if (spec_stream) {
-                            SpecCheckPHost scp{(uint32_t)vi, (uint32_t)i, E.gate_count + 1u, m->top_k};
+                            SpecCheckPHost scp{(uint32_t)vi, (uint32_t)i, E.gate_count + 1u, m->top_k, m->stall_budget};
                             E.use(@"spec_check_cache");
                             E.b(s->router, 0); E.w(l.router_bias, 1); E.buf(m->gpu_slot_of, 0, 2);
                             E.b(s->spec_miss, 3); E.b(s->spec_grids, 4); E.b(s->spec_hits, 5); E.p(scp, 6);
@@ -8679,6 +8689,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
             const size_t done_vi = sm_hdr->missed ? (size_t)sm_hdr->visit : m->schedule.size();
             for (const auto &bu : bbox_updates) if (bu.first <= done_vi) s->kv_bbox_valid[bu.first] = bu.second;
             apply_spec_hits(m, start_vi, done_vi, (const uint32_t *)s->spec_hits.contents);
+            m->stat_avoided += sm_hdr->avoided; sm_hdr->avoided = 0;
             if (!sm_hdr->missed) break;
             st_restarts++;
             double t_ens0 = timing ? SsdPool::mono_s() : 0.0;
