@@ -81,6 +81,7 @@ class ScreenTest(unittest.TestCase):
         plan = json.loads((screen.HERE / "ultraterminal_screen.json").read_text()); ids = [t["id"] for t in plan["tasks"]]
         self.assertEqual(len(ids), len(set(ids))); self.assertGreater(len(ids), plan["main"])
         self.assertFalse(set(ids) & set(json.loads((screen.HERE / "ultraterminal_trial.json").read_text())["tasks"]))
+        self.assertFalse(set(ids) & set(plan["held_out_elsewhere"]))
         self.assertAlmostEqual(sum(screen.split(i) == "test" for i in ids) / len(ids), .2, delta=.05)
 
 

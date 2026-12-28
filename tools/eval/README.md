@@ -132,13 +132,16 @@ python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir training_data/ultra
   on the copies with Python and the file tools, and what it changed is copied back before grading. Python sees the folders under their
   real paths (`ink --python-root` and `--add-dir`). A named folder that doesn't exist yet is copied empty. `.git` and
   `node_modules` stay in the container. A new file that starts with `#!` becomes executable, because Python here has no `chmod`.
-- The agent can't run programs in the container. It can only test what Python in the harness can run.
-- Tasks are left out, with the reason printed, if their instructions need system folders such as `/usr/bin`, PDF, Office, image, audio or video files, or
+- Add `--commands` to let Python run Bash commands in the container (`bash()`, `subprocess`). Changed files are copied both ways around
+  each command. Files over 20 MB that a command writes stay in the container. Only tasks with pictures, sound or video are then left
+  out. Without it, the agent can only test what Python in the harness can run.
+- Without `--commands`, tasks are left out, with the reason printed, if their instructions need system folders such as `/usr/bin`, PDF, Office, image, audio or video files, or
   NumPy, SciPy or pandas. 39 of the 50 trial tasks remain: 21 automation or finance, 18 coding.
 - In tasks with simulated business apps, the agent uses `from inputs import apps` instead of the command line. The runner applies the
   actions and keeps their log. The agent sees a copy, so editing it changes nothing, and the result records it as `edited_log`.
   With the Bash profile the agent can still edit the real log.
-- `python3.11 -m suites.harbor TASKS --python` also checks that the reference solution passes after being copied out and back. All 39 do. `ultraterminal_run.sh` does a whole run on a Mac kept for it, and always builds the server first.
+- `ultraterminal_run.sh NAME WORKERS screen` looks for tasks that the model sometimes passes; see `screen.py`.
+- `python3.11 -m suites.harbor TASKS --python` (or `--commands`) also checks that the reference solution passes after being copied out and back. All 39 do. `ultraterminal_run.sh` does a whole run on a Mac kept for it, and always builds the server first.
 
 ### Autoresearch Prompt & Settings Optimizer (`autoresearch.py`)
 Sweep minimal system prompts, SWE-bench instance prompt styles (`minimal` | `concise` | `workflow`), `reasoning_effort`, `--max-output-chars`, sampling settings, or LoRA adapters against a fixed slice and automatically generate `leaderboard.md` + `experiments.jsonl` with `KEEP` / `DISCARD` decisions:
