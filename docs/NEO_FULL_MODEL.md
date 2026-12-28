@@ -987,6 +987,54 @@ This is noise, not a loss. KL against the original model, first 256 tokens of 22
 
 So a single greedy run can change with how the prompt was split between prefill and decode. Compare models over many seeds.
 
+### What fewer SSD reads are worth
+
+December 28, engine `d593506`, `recheck` weights, usual apps open, no drafting. Two agent prompts of about 2,000 tokens, first 64
+tokens of each reply. Greedy, so every row decodes the same tokens. One run per prompt and size.
+
+| `INK_RAM_MB` | Misses per token | Predictor's reads per token | GPU, ms | Everything else, ms | Total, ms |
+|---|---:|---:|---:|---:|---:|
+| 2,048 | 17.8 | 15.9 | 34.8 | 32.2 | 67.0 |
+| 2,560 | 11.4 | 15.1 | 35.3 | 24.2 | 59.4 |
+| 3,072 | 6.9 | 13.4 | 36.6 | 17.0 | 53.5 |
+| 3,584 | 3.3 | 9.3 | 39.5 | 9.8 | 49.4 |
+| 4,096 | 1.4 | 5.4 | 35.7 | 32.3 | 67.9 |
+
+- **A miss costs about 1.5 ms.** If a cache policy avoids 19% of misses, expect about 5 ms (8%) at 2,048 MB, 3 ms (6%) at 2,560 and
+  1 ms (2%) at 3,584. These are estimates. The larger gain may be the same speed from a smaller cache.
+- **4,096 MB is too much with apps open.** It misses least and is as slow as 2,048. Memory pressure is the likely cause.
+- **The predictor's reads are missing from `SSD read`** and from `stat_io_bytes`. Counting them, one prompt read:
+
+| `INK_RAM_MB` | Predictor | Reads per token | Time outside the GPU |
+|---|---|---:|---:|
+| 3,584 | on | 11.8 | 8.8 ms |
+| 3,584 | off | 6.8 | 9.8 ms |
+| 2,048 | on | 33.4 | 31.2 ms |
+| 2,048 | off | 25.5 | 32.0 ms |
+
+  So it saves about 1 ms and reads 31–74% more. It was trained on December 23, before the dense weights changed. Studies that
+  count only misses leave this traffic out, so compare cache policies with `INK_EARLY_READS=0` too.
+- **Misses don't pile up after a prompt.** They stay at 2–4 per token through a reply of 150.
+- **An 8,000-token history** takes 45–47 ms of GPU time per token, against about 37 for 2,000.
+
+**LoRA adapters are cheap here.** Random adapters on six attention projections of every layer, same prompt, one run each:
+
+| | Memory | GPU, ms per token | Prefill, tok/s |
+|---|---:|---:|---:|
+| None, first and last run | | 36.9, 41.7 | 238, 218 |
+| Rank 8 | 11 MB | 42.8 | 209 |
+| Rank 16 | 14 MB | 42.1 | 213 |
+| Rank 32 | 20 MB | 43.3 | 206 |
+
+- Against the last run, on an equally warm Neo, that is at most 1.5 ms and 5% of prefill. One run each can't rank the sizes.
+- Sessions with an adapter aren't saved to disk (`kvcache.c`), so a new process reads the system prompt again.
+- `tools/eval/train_mlx_lora.py` trains on the 4-bit model. An adapter for the Neo should be trained on its own 2-bit dense and
+  `TQ1_5` weights: dense weights trained against other experts lost their advantage once those were swapped.
+
+```bash
+INK_PROFILE_READONLY=1 INK_STREAM_TIMING=1 INK_RAM_MB=2560 ink-tool generate MODEL.gguf --tokens "$TOKENS" --n 160
+```
+
 ## Which experts to keep
 
 `tools/expert_routing.py` replays agent traces through the unpruned model. Top-1 agreement with full top-8 routing on 11
