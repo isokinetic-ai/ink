@@ -1,7 +1,8 @@
 #!/bin/zsh -l
 # run.sh NAME WORKERS ROLLOUTS EXTRA...   UltraTerminal with the Python tool, original Q4_K model.
+# run.sh NAME WORKERS screen EXTRA...     look for tasks that sometimes pass, see screen.py; touch NAME/pause to pause
 # Safe to run again with the same NAME: finished tries are kept (--resume).
-n=$1; w=$2; r=$3; shift 3
+n=$1; w=$2; r=$3; shift 3; me=${0:A}; again=("$n" "$w" "$r" "$@")
 R=~/Sources/ink; T=~/ink-runs/ultraterminal; O=$T/$n; mkdir -p $O; cd $R; p=18190
 if curl -sf -m 1 http://127.0.0.1:$p/health >/dev/null; then echo "port $p is in use"; exit 1; fi
 # Always build both. An old server once ran a whole baseline.
@@ -19,7 +20,16 @@ sys.exit(0 if json.load(r)["usage"].get("thoughts_closed") else 1)
 P
 caffeinate -is -w $$ &
 date +"start %F %T"
-python3.11 tools/eval/run_eval.py --ink-bin $R/.build/release/ink --suite harbor --python --native-files --tasks-dir $T/tasks \
-  --server http://127.0.0.1:$p --ctx 32768 --workers $w --rollouts $r --max-turns 40 --max-tokens 4096 --eval-timeout 120 \
-  --episode-timeout 4500 --seed 100 --temperature 0.6 --top-p 0.95 --min-p 0.02 --out $O --resume "$@"
-echo "exit $?"; date +"end %F %T"
+set -- --ink-bin $R/.build/release/ink --python --native-files --server http://127.0.0.1:$p --ctx 32768 --workers $w --max-turns 40 \
+  --max-tokens 4096 --eval-timeout 120 --episode-timeout 4500 --seed 100 --temperature 0.6 --top-p 0.95 --min-p 0.02 "$@"
+if [ $r = screen ]; then
+  rm -f $O/pause
+  python3.11 tools/eval/screen.py $O --tasks-dir $T/screen-tasks --prior $T/baseline2/results.jsonl "$@"
+else
+  python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir $T/tasks --rollouts $r --out $O --resume "$@"
+fi
+x=$?
+if [ $r = screen ] && [ $x = 3 ] && [ ${INK_RESTARTS:-0} -lt 10 ]; then   # the server died
+  echo "restarting the server"; kill $sp 2>/dev/null; wait $sp; sleep 20; INK_RESTARTS=$((${INK_RESTARTS:-0} + 1)) exec $me "${again[@]}"
+fi
+echo "exit $x"; date +"end %F %T"; exit $x

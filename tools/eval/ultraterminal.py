@@ -72,6 +72,27 @@ def fetch(row, out, revision):
     return row["task_id"], tomllib.loads((dest / "task.toml").read_text())["environment"].get("docker_image")
 
 
+def get_tasks(rows, out, revision):
+    """Fetch these tasks and add their images to OUT/images.json."""
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / "images.json"
+    m = json.loads(f.read_text()) if f.exists() else {}
+    with concurrent.futures.ThreadPoolExecutor(6) as ex:
+        have = list(ex.map(lambda r: fetch(r, out, revision), rows))
+        want = {image: json.loads(r["source_record_json"])["docker_image"] for r, (_, image) in zip(rows, have)
+                if image and image.startswith("cr.hf.co/") and image not in m}
+
+        def same(kv):
+            return content(kv[0]) == content(kv[1])
+        good = dict(zip(want, ex.map(same, want.items())))
+    m.update({k: split_image(v)[3] for k, v in want.items() if good[k]})
+    f.write_text(json.dumps(m, indent=1) + "\n")
+    for k, ok in good.items():
+        if not ok:
+            print(f"warning: {k} differs from {want[k]}; its tasks cannot run here")
+    print(f"{len(have)} tasks in {out}, {sum(good.values())} of {len(good)} new images matched to their originals", flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", type=pathlib.Path); p.add_argument("--ids"); p.add_argument("--revision"); a = p.parse_args()
@@ -83,26 +104,7 @@ def main():
             sys.exit(f"{t}: not in the dataset")
         if rows[t]["training_admissible"] is False:
             sys.exit(f"{t}: marked not for training ({rows[t]['usage']})")
-    a.out.mkdir(parents=True, exist_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(6) as ex:
-        have = list(ex.map(lambda t: fetch(rows[t], a.out, rev), ids))
-        want = {}
-        for t, image in have:
-            if image and image.startswith("cr.hf.co/"):
-                want[image] = json.loads(rows[t]["source_record_json"])["docker_image"]
-
-        def same(kv):
-            return content(kv[0]) == content(kv[1])
-        good = dict(zip(want, ex.map(same, want.items())))
-    f = a.out / "images.json"
-    m = json.loads(f.read_text()) if f.exists() else {}
-    m.update({k: split_image(v)[3] for k, v in want.items() if good[k]})
-    f.write_text(json.dumps(m, indent=1) + "\n")
-    for k, ok in good.items():
-        if not ok:
-            print(f"warning: {k} differs from {want[k]}; its tasks cannot run here")
-    print(f"{len(have)} tasks in {a.out}, {sum(good.values())} of {len(good)} images matched to their originals")
-
+    get_tasks([rows[t] for t in ids], a.out, rev)
 
 if __name__ == "__main__":
     main()

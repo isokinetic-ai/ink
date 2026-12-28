@@ -317,6 +317,43 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
+def make_config(args: argparse.Namespace) -> HarnessRunConfig:
+    return HarnessRunConfig(
+        ink_bin=args.ink_bin.resolve(),
+        server_url=args.server,
+        model_name=args.model_name,
+        lora=args.lora,
+        lora_scale=args.lora_scale,
+        reasoning_effort=args.reasoning_effort,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        min_p=args.min_p,
+        reasoning_rewind=args.reasoning_rewind,
+        reasoning_repeat_margin=args.reasoning_repeat_margin,
+        reasoning_loop_temperature=args.reasoning_loop_temperature,
+        tool_temperature=args.tool_temperature,
+        presence_penalty=args.presence_penalty,
+        frequency_penalty=args.frequency_penalty,
+        seed=args.seed,
+        max_tokens=args.max_tokens,
+        context_limit=args.ctx,
+        max_turns=args.max_turns,
+        eval_timeout=args.eval_timeout,
+        max_output_chars=args.max_output_chars,
+        episode_timeout=args.episode_timeout,
+        allow_exec=args.allow_exec,
+        container_bin=args.container_bin,
+        system_prompt_file=args.system_prompt_file.resolve() if args.system_prompt_file else None,
+        extra_system=args.extra_system,
+        redirect_reads=args.redirect_reads,
+        node_compat=args.node_compat,
+        bash_image=args.bash_image, python_bridge=args.python_bridge,
+        python_wasi=args.python_wasi,
+        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats,
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     id_list = [x.strip() for x in args.ids.split(",") if x.strip()] if args.ids else None
@@ -386,40 +423,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     results_jsonl = run_dir / "results.jsonl"
     traces_jsonl = run_dir / "traces.jsonl"
 
-    cfg = HarnessRunConfig(
-        ink_bin=args.ink_bin.resolve(),
-        server_url=args.server,
-        model_name=args.model_name,
-        lora=args.lora,
-        lora_scale=args.lora_scale,
-        reasoning_effort=args.reasoning_effort,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        top_p=args.top_p,
-        min_p=args.min_p,
-        reasoning_rewind=args.reasoning_rewind,
-        reasoning_repeat_margin=args.reasoning_repeat_margin,
-        reasoning_loop_temperature=args.reasoning_loop_temperature,
-        tool_temperature=args.tool_temperature,
-        presence_penalty=args.presence_penalty,
-        frequency_penalty=args.frequency_penalty,
-        seed=args.seed,
-        max_tokens=args.max_tokens,
-        context_limit=args.ctx,
-        max_turns=args.max_turns,
-        eval_timeout=args.eval_timeout,
-        max_output_chars=args.max_output_chars,
-        episode_timeout=args.episode_timeout,
-        allow_exec=args.allow_exec,
-        container_bin=args.container_bin,
-        system_prompt_file=args.system_prompt_file.resolve() if args.system_prompt_file else None,
-        extra_system=args.extra_system,
-        redirect_reads=args.redirect_reads,
-        node_compat=args.node_compat,
-        bash_image=args.bash_image, python_bridge=args.python_bridge,
-        python_wasi=args.python_wasi,
-        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats,
-    )
+    cfg = make_config(args)
 
     manifest = {
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),

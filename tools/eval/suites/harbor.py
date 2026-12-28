@@ -47,18 +47,25 @@ def _run(cmd: list[str], timeout: float, data: Optional[bytes] = None) -> subpro
     return subprocess.run(cmd, input=data, stdin=subprocess.DEVNULL if data is None else None, capture_output=True, timeout=timeout)
 
 
+def image_name(d: Path, cfg: dict[str, Any]) -> str:
+    """The tag that prepare_image gives an image it builds; it names the content."""
+    env, base = d / "environment", cfg["environment"].get("docker_image")
+    other = json.loads((d.parent / "images.json").read_text()) if (d.parent / "images.json").exists() else {}
+    h = hashlib.sha256()
+    for f in sorted(p for p in env.rglob("*") if p.is_file()):
+        h.update(str(f.relative_to(env)).encode() + b"\0" + f.read_bytes() + b"\0")
+    h.update(json.dumps(other.get(base, "")).encode())
+    return f"ink-harbor/{re.sub(r'[^a-z0-9-]+', '-', d.name.lower())[:60]}:{h.hexdigest()[:16]}"
+
+
 def prepare_image(d: Path, cfg: dict[str, Any], binary: str) -> str:
-    """Pull the task's image, and build its Dockerfile if it has one. The tag names the content, so a second call is free."""
+    """Pull the task's image, and build its Dockerfile if it has one. A second call is free."""
     base, env, other = cfg["environment"].get("docker_image"), d / "environment", {}
     if (d.parent / "images.json").exists():
         other = json.loads((d.parent / "images.json").read_text())
     base = other.get(base, base)
     if (env / "Dockerfile").exists():
-        h = hashlib.sha256()
-        for f in sorted(p for p in env.rglob("*") if p.is_file()):
-            h.update(str(f.relative_to(env)).encode() + b"\0" + f.read_bytes() + b"\0")
-        h.update(json.dumps(other.get(cfg["environment"].get("docker_image"), "")).encode())
-        tag = f"ink-harbor/{re.sub(r'[^a-z0-9-]+', '-', d.name.lower())[:60]}:{h.hexdigest()[:16]}"
+        tag = image_name(d, cfg)
         cmd = [binary, "build", "--platform", "linux/amd64", "--progress", "plain", "-t", tag, "-f", "", str(env)]
     elif base:
         tag, cmd = base, [binary, "image", "pull", "--platform", "linux/amd64", base]
