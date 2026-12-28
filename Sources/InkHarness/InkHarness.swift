@@ -396,12 +396,21 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 break
             }
 
-            // Sanitize tool_calls arguments so a malformed JSON string from the model
-            // never causes `ink-server` to return HTTP 400 on the subsequent turn.
+            // Arguments that aren't JSON make the server refuse the next request. A call that was cut off or garbled stays in the
+            // history without arguments: the model copies whatever stands in for them, and once wrote all its calls that way.
+            var broken: [String: String] = [:]   // what to say instead of running the call
             let safeToolCalls: [ChatToolCall] = resp.toolCalls.map { tc in
                 if let data = tc.arguments.data(using: .utf8),
                    (try? JSONSerialization.jsonObject(with: data)) != nil {
                     return tc
+                }
+                let cut = resp.finishReason == "length"
+                if cut || tc.name != codeTool || tc.arguments.drop(while: \.isWhitespace).hasPrefix("{") {
+                    broken[tc.id] = !cut ? "The arguments were not valid JSON, so nothing ran."
+                        : "This call was cut off after \(resp.metrics.completionTokens) tokens, so nothing ran. "
+                        + (bash ? "Send a shorter command, and write long files in parts."
+                           : "Write a long file in parts: write the first part, then append the others with \(codeTool), one call for each.")
+                    return ChatToolCall(id: tc.id, name: tc.name, arguments: "{}")
                 }
                 let wrappedObj: [String: Any] = ["code": tc.arguments]
                 let safeJSON = (try? JSONSerialization.data(withJSONObject: wrappedObj))
@@ -454,7 +463,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 let code = tc.name == codeTool ? extractCode(from: tc) : tc.arguments
                 onEvent?(.toolCall(turn: turn, code: tc.name == codeTool ? code : "\(tc.name) \(code)"))
                 let res: JSEvalResult
-                if tc.name == codeTool && bash {
+                if tc.name == codeTool && bash && (guarded || broken[tc.id] == nil) {
                     if guarded && resp.finishReason == "length" {
                         res = .failure("Truncated Bash call. Send a shorter complete command.")
                     } else if let args = try? JSONDecoder().decode([String: String].self, from: Data(tc.arguments.utf8)),
@@ -473,6 +482,8 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                     } else {
                         res = .failure("bash expects one string field named command. Use valid JSON.")
                     }
+                } else if let message = broken[tc.id] {
+                    res = .failure(message)
                 } else if tc.name == codeTool, let runtime = configuration.pythonRuntime {
                     res = pythonTool.run(code, runtime: runtime, sandbox: sandbox, bridge: configuration.pythonBridge)
                 } else if tc.name == codeTool {

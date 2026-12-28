@@ -67,6 +67,27 @@ Since December 26 the tasks also run with our everyday setup, `--python --native
 - A long tool call used to end the run on a busy machine: it reaches `ink` only when complete, and `ink` gave up after 300 s of
   silence. The limit is now 30 minutes.
 
+### Baseline: 34 tasks, four tries each
+
+December 27, 2026, original model at Q4_K on the M4 Mac mini (32 GB), 4 tries at once, at most 40 turns and 75 minutes a try,
+otherwise as in the Bash trial. It took 6.7 hours. Bash is corrected as above.
+
+|  | Passed with Python | Passed with Bash | Always | Sometimes | Never |
+|---|---|---|---|---|---|
+| Automation and finance (21) | 69 of 84 | 52 of 84 | 14 | 6 | 1 |
+| Coding (13) | 30 of 52 | 34 of 52 | 3 | 8 | 2 |
+| All (34) | 99 of 136 | 86 of 136 | 17 | 14 | 3 |
+
+- The last three columns are for Python. "Never" includes `task_01962_5423d6`, whose test is unfair.
+- Rebooking and fulfilment gained most. The three certification tasks went from 8 to 2 of 12: in all ten failures the model made a
+  renewal record for someone who was only waitlisted. In the two read closely, it had decided that a waiting list counts as an
+  enrolment. That is the model's reading of the task, not a fault of the setup.
+- No try edited the action log. Two tries, both of `task_07634_71de19`, reached the time limit after their work was done.
+- **Our fault, 7 tries.** A reply may have 4,096 tokens. A `write_file` or `eval_python` call that ran into the limit was kept in the
+  history as `{"code": "<the broken text>"}` and answered with "write_file expects string fields: path, content". The model sent the
+  whole file again, up to three times in a row, and then wrote even short calls in the broken shape. These replies took 10% of
+  all model time. Three of the seven tries failed. Now the history keeps the call without arguments, and the model is told it was cut off and to write the file in parts.
+
 ## More than one folder
 
 Many tasks work in one folder and read or write another, most often `/app` and `/home/user`. Until December 27 those were left out.

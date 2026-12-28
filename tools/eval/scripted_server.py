@@ -82,7 +82,7 @@ class MockOpenAIServer:
                     self.wfile.write(_make_sse_chunk({"reasoning_content": turn_resp["reasoning"]}))
                 if turn_resp.get("tool_calls"):
                     self.wfile.write(_make_sse_chunk({"tool_calls": turn_resp["tool_calls"]}))
-                    self.wfile.write(_make_sse_chunk({}, finish_reason="tool_calls", usage=usage))
+                    self.wfile.write(_make_sse_chunk({}, finish_reason=turn_resp.get("finish_reason", "tool_calls"), usage=usage))
                 else:
                     if turn_resp.get("content", "done"):
                         self.wfile.write(_make_sse_chunk({"content": turn_resp.get("content", "done")}))

@@ -70,6 +70,26 @@ class ToolResultTests(unittest.TestCase):
         self.assertLess(len(results[2]), 200)
         self.assertEqual(files, {"c.json": line, "m.py": code})
 
+    def test_calls_that_were_cut_off(self):
+        """The broken text must not stay in the history: the model copied the shape it was stored in."""
+        half, call = '{"name":"write_file","args":{"content":"x = 1\\ny', lambda i, n, a: {"index": i, "id": f"c{n}{a[:3]}", "function": {"name": n, "arguments": a}}
+        replies = [{"tool_calls": [call(0, "read_file", '{"path": "a"}'), call(1, "write_file", half)], "finish_reason": "length"},
+                   {"tool_calls": [call(0, "eval_js", 'fs.write("a", "bad")')], "finish_reason": "length"},
+                   {"tool_calls": [call(0, "edit_file", '{"path" "a"}')]},
+                   {"tool_calls": [call(0, "eval_js", 'return 40 + 2')]}]
+        with tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(lambda req: (replies + [{"content": "done"}])[len(srv.requests) - 1]) as srv:
+            (Path(tmp) / "a").write_text("A")
+            subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", "--native-files", "-p", "Go."], check=True, timeout=30)
+            messages, left = srv.requests[-1]["messages"], (Path(tmp) / "a").read_text()
+        self.assertEqual(left, "A")
+        calls = [c["function"] for m in messages for c in m.get("tool_calls") or []]
+        self.assertEqual([json.loads(c["arguments"]) for c in calls], [{"path": "a"}, {}, {}, {}, {"code": "return 40 + 2"}])
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertEqual(results[0], "a:\nA")
+        for r in results[1:3]:
+            self.assertRegex(r, r"cut off after \d+ tokens, so nothing ran. Write a long file in parts: .* with eval_js, one call for each.")
+        self.assertIn("not valid JSON", results[3]); self.assertIn("42", results[4])
+
     def test_large_and_empty_folders(self):
         user, _, _ = self.run_calls({f"pkg/f{i}.py": "" for i in range(60)} | {"README.md": "", "node_modules/x/y.js": ""}, [])
         self.assertEqual(user, "Do it.\n\nTop level of the current folder:\nREADME.md\nnode_modules/\npkg/")
