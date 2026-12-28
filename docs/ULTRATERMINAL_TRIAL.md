@@ -109,3 +109,14 @@ Now the runner copies the other folders named in the instructions too, and `ink 
 - Excel and Word files still rule out 371 tasks.
 - In a first run with the model (again with the outdated server), 6 of 10 such tasks passed. Two failures needed a compiler or a video
   tool, and in a third the model spent 35 turns decoding a video by hand. Tasks with audio or video files are now left out too.
+
+## Python in place of a Bash tool
+
+Since December 28 Python can run Bash commands (`--commands`), in the task's container during these runs.
+
+- Two tasks that need a compiled Rust or C++ program had failed 4 of 4 tries. Each passed the first time with commands.
+- In 8 first tries the model sent plain shell commands as Python code 7 times, so those now run as they are.
+- 47 of the 50 trial tasks fit, up from 39, and all 47 grade correctly. In the whole dataset 1,994 tasks fit by their instructions. Only
+  tasks with pictures, sound or video are left out, besides those marked not for training and the cyber splits.
+- `ultraterminal_screen.json` lists 500 tasks to screen, and substitutes. It leaves out the trial tasks and the 12 that the `core` project holds out.
+- In five containers looked at, the compilers that the task needs were already there.
