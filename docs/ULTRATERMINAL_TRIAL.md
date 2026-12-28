@@ -67,7 +67,11 @@ Since December 26 the tasks also run with our everyday setup, `--python --native
 - A long tool call used to end the run on a busy machine: it reaches `ink` only when complete, and `ink` gave up after 300 s of
   silence. The limit is now 30 minutes.
 
-### Baseline: 34 tasks, four tries each
+### First baseline: 34 tasks, four tries each, with an outdated server
+
+**Provisional, being repeated.** The Mac mini's `ink-server` was a build of December 5, because `make ink-python` builds only `ink`.
+It ignored `reasoning_budget`, so 28 or more thoughts ran past the limit of 1,500 tokens, 9 of them up to the end of the reply, and it
+lacked 45 later commits to the engine and server. The Bash trial had a newer server, so the two columns below are not a fair comparison.
 
 December 27, 2026, original model at Q4_K on the M4 Mac mini (32 GB), 4 tries at once, at most 40 turns and 75 minutes a try,
 otherwise as in the Bash trial. It took 6.7 hours. Bash is corrected as above.
@@ -93,7 +97,7 @@ otherwise as in the Bash trial. It took 6.7 hours. Bash is corrected as above.
 Many tasks work in one folder and read or write another, most often `/app` and `/home/user`. Until December 27 those were left out.
 Now the runner copies the other folders named in the instructions too, and `ink --add-dir` shows them to Python and the file tools.
 
-- By their instructions, about 1,540 tasks of the dataset can now be tried, up from about 1,000. That leaves out tasks marked not for
+- By their instructions, about 1,420 tasks of the dataset can now be tried, up from about 1,000. That leaves out tasks marked not for
   training, the held-out panel, the cyber split and the exploit-writing pool (`mimo_cyber`), whose programs the agent can't run.
 - Of 20 such tasks picked at random from four pools, 18 grade correctly after the copy out and back. One needs a package installed, and
   in one the reference solution fails here anyway. The check leaves both out.
@@ -101,3 +105,5 @@ Now the runner copies the other folders named in the instructions too, and `ink 
 - Passing this check does not mean a task suits the Python tool. Some ask for a Rust project or a shell script, which the agent can
   write but not run. Screening will show how often the model manages that.
 - Excel and Word files still rule out 371 tasks.
+- In a first run with the model (again with the outdated server), 6 of 10 such tasks passed. Two failures needed a compiler or a video
+  tool, and in a third the model spent 35 turns decoding a video by hand. Tasks with audio or video files are now left out too.

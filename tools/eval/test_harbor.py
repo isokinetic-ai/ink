@@ -134,7 +134,7 @@ class HarborTest(unittest.TestCase):
         self.assertEqual([lf.folder_of(p) for p in ("/home/user/a/b", "/data/x", "/usr/local/bin/x", "/usr/bin/gcc", "/proc/1", "/var/log/a.log")],
                          ["/home/user", "/data", "/usr/local/bin", None, None, "/var/log"])
         self.assertIsNotNone(lf.misfit("x", "/"))
-        for text in ("Fix `/analyze.py`", "run /usr/bin/gcc", "Fill in report.docx", "Uses NumPy"):
+        for text in ("Fix `/analyze.py`", "run /usr/bin/gcc", "Fill in report.docx", "Watch `clip.mp4`", "Uses NumPy"):
             self.assertIsNotNone(lf.misfit(text, "/app"), text)
         self.assertIsNotNone(lf.misfit("x", None))
         with self.assertRaises(ValueError): lf.adapt("other instructions")

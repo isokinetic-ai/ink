@@ -116,7 +116,7 @@ def misfit(prompt: str, root: Optional[str]) -> Optional[str]:
     for p in outside(prompt, root):
         if not folder_of(p) or re.fullmatch(r"/[\w-]+\.\w+", p):
             return f"it uses {p}, which can't be shared"
-    if m := re.search(r"\.(?:pdf|xlsx|docx|pptx|png|jpe?g)\b", text):
+    if m := re.search(r"\.(?:pdf|xlsx|docx|pptx|png|jpe?g|gif|bmp|mp[34]|wav|flac|ogg|avi|webm)\b", text):
         return f"it uses {m[0]} files"
     if m := re.search(r"\b(?:numpy|scipy|pandas)\b", text, re.I):
         return f"it needs {m[0]}"
