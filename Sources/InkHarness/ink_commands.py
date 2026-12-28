@@ -70,6 +70,19 @@ def bash(command, timeout=LIMIT, cwd=None):
     return code
 
 
+def is_bash(source):
+    """Whether code that isn't Python is a Bash command: Bash can parse it, and it starts with a program that exists."""
+    words = [w for w in source.split("\n") if w.strip() and not w.lstrip().startswith("#")]
+    first = words[0].split()[0] if words else ""
+    if not first or first in ("import", "from", "def", "class", "with", "try:", "print", "return", "assert", "async", "@"):
+        return False
+    if "=" in first and not first.startswith("="):   # A=1 make
+        first = next((w for w in words[0].split() if "=" not in w), "")
+    check = "true" if first.startswith(("(", "{", "[")) and len(words[0].split()) > 1 else f"type -t -- {shlex.quote(first)}"
+    # A here-document without an end gets only a warning from Bash.
+    return _exec(f"{check} > /dev/null && ! {{ bash -n 2>&1 || echo x; }} | grep -q .", stdin=source.encode())[0] == 0
+
+
 def _bytes(value, encoding, errors):
     return value.encode(encoding or "utf-8", errors or "strict") if isinstance(value, str) else bytes(value)
 

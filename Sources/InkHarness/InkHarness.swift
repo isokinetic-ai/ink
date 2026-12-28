@@ -642,10 +642,11 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             if configuration.commands != nil {
                 return """
                 Work in the current folder. eval_python is both your shell and your Python 3.12. Variables, imports, os.chdir() and os.environ persist between calls.
-                - bash("command") runs any Bash command, prints its output and returns the exit code. Use it for programs, tests, compilers and git, and for files outside the current folder. For quotes or several lines, use bash(r\"""...\""").
-                - subprocess.run works too, when you need the output as a value.
+                - Send a Bash command as it is, such as: grep -rn "TODO" src | head. Use this for programs, tests, compilers and git, and for files outside the current folder. Don't mix the two languages in one call.
+                - Inside Python code, bash("command") prints the output and returns the exit code, and subprocess.run gives you the output as a value.
+                - eval_python has only the standard library. Run a script with python3 in Bash to use installed packages.
                 - For parsing, calculations and changes to many files, write Python instead of sed or awk.
-                - Start servers in the background: bash("server > server.log 2>&1 &").
+                - Start servers in the background: server > server.log 2>&1 &
                 \(files)
                 Inspect the input first. After a change, run the real thing: build it, run the project's tests, or run the finished program as its user would. Read any errors, fix them and run it again. Once it works, briefly report the result.
                 """ + folders + extra

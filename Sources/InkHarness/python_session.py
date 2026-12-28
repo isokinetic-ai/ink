@@ -1,10 +1,13 @@
 """Line-oriented WASI session. Never expose the control stream as input()."""
+import ast
+import builtins
 import importlib
 import importlib.machinery
 import json
 import os
 import sys
 import traceback
+import warnings
 
 root, *shared = sys.argv.pop(1).split(":")    # the workspace, and other folders that can be used
 os.chdir(root)
@@ -15,6 +18,7 @@ if commands:
     del sys.argv[1]
     import ink_commands
     scope["bash"] = ink_commands.bash
+    warnings.filterwarnings("ignore", category=SyntaxWarning)   # "\\|" in a pattern for grep works as meant
 elif len(sys.argv) > 1:
     import ink
     scope["ink"] = ink
@@ -101,17 +105,41 @@ def report():
     return "Wrote " + ", ".join(parts) + (f" and {len(names) - 10} more" if len(names) > 10 else "") if names else ""
 
 
+def parse(source):
+    """Python code ready to run, or None for a Bash command sent as it is, such as: grep -rn TODO src | head"""
+    try:
+        tree = ast.parse(source, "<ink>")
+    except SyntaxError:
+        if commands and ink_commands.is_bash(source):
+            return None
+        raise
+    # "ls", "make" and "ls -la" are also Python, but only for names that exist.
+    if commands and len(tree.body) == 1 and isinstance(tree.body[0], ast.Expr):
+        nodes = list(ast.walk(tree.body[0].value))
+        names = [n.id for n in nodes if isinstance(n, ast.Name)]
+        plain = (ast.Name, ast.BinOp, ast.UnaryOp, ast.Attribute, ast.operator, ast.unaryop, ast.expr_context, ast.Constant)
+        if names and all(isinstance(n, plain) for n in nodes) and not any(n in scope or hasattr(builtins, n) for n in names) and ink_commands.is_bash(source):
+            return None
+    return compile(tree, "<ink>", "exec")
+
+
 for line in reader:
     token, source = loads(line)
     status = "ok"
     try:
         refresh()
         written.clear()
-        exec(compile(source, "<ink>", "exec"), scope)
+        code = parse(source)
+        if code is None:
+            ink_commands.bash(source)
+        else:
+            exec(code, scope)
     except BaseException as exc:
         status = "error"
         traceback.print_exception(type(exc), exc, exc.__traceback__.tb_next, file=writer)
-        if isinstance(exc, FileNotFoundError) and isinstance(exc.filename, (str, bytes)):
+        if commands and isinstance(exc, ModuleNotFoundError):
+            print("eval_python has only the standard library. To use installed packages, save a script and run it with bash('python3 script.py').", file=writer)
+        if isinstance(exc, FileNotFoundError) and isinstance(exc.filename, (str, bytes)) and exc.strerror != "No such program":
             try:
                 print(siblings(exc.filename), file=writer)
             except OSError:

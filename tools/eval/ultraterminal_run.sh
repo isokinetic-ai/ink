@@ -24,7 +24,7 @@ set -- --ink-bin $R/.build/release/ink --python --native-files --commands --serv
   --max-tokens 4096 --eval-timeout 120 --episode-timeout 4500 --seed 100 --temperature 0.6 --top-p 0.95 --min-p 0.02 "$@"
 if [ $r = screen ]; then
   rm -f $O/pause
-  python3.11 tools/eval/screen.py $O --tasks-dir $T/screen-tasks --prior $T/baseline2/results.jsonl "$@"
+  python3.11 tools/eval/screen.py $O --tasks-dir $T/screen-tasks --prior $T/baseline3/results.jsonl "$@"
 else
   python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir $T/tasks --rollouts $r --out $O --resume "$@"
 fi

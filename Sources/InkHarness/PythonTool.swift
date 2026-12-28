@@ -32,7 +32,7 @@ final class PythonTool {
     static var commandSchema: [String: Any] {
         ["type": "function", "function": [
             "name": "eval_python",
-            "description": "Your shell and your Python 3.12. bash(\"command\") runs any Bash command, prints its output and returns the exit code. Variables, imports, os.chdir() and os.environ persist between calls. Use print() for Python output.",
+            "description": "Your shell and your Python 3.12. Send Python code, or a Bash command as it is. In Python, bash(\"command\") also runs one, prints its output and returns the exit code. Variables, imports, os.chdir() and os.environ persist between calls. Use print() for Python output.",
             "parameters": ["type": "object", "properties": ["code": ["type": "string"]],
                            "required": ["code"]]
         ] as [String: Any]]

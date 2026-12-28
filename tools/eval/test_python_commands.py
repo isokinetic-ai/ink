@@ -35,6 +35,19 @@ class CommandTests(unittest.TestCase):
         self.assertIn("characters left out", out[3]); self.assertTrue(out[3].startswith("1\n2\n") and out[3].endswith("4999\n5000")); self.assertIn("exit code", out[4])
         self.assertIn("bash(", self.request["messages"][0]["content"])
 
+    def test_plain_bash(self):
+        out = self.outs("grep -n two a.txt | head -20", "cat > made.txt <<'EOF'\nline 'one'\nEOF", "print(open('made.txt').read())", "ls", "ls -la", "cd / && pwd",
+                        "for f in *.txt; do echo \"<$f>\"; done", "# look\nA=1 python3 -c \"import os; print(os.environ['A'])\"", "ls = 7", "ls - 2; print(ls - 2)",
+                        "import subprocess; print(subprocess.run(['grep','one\\|two','a.txt'],capture_output=True,text=True).stdout)")
+        self.assertEqual(out[0], "2:two"); self.assertEqual(out[2], "line 'one'"); self.assertEqual(out[3].split(), ["a.txt", "made.txt"]); self.assertIn("made.txt", out[4])
+        self.assertEqual([out[5], out[6].split(), out[7], out[9]], ["/", ["<a.txt>", "<made.txt>"], "1", "5"]); self.assertEqual(out[10].split(), ["one", "two"])
+        rows = self.call(["print('a' 'b", "x = = 3", "for i in range(3)\n  print(i)", "frobnicate all", "import numpy", "open('nope')", "import subprocess; subprocess.run(['nope'])", "echo 'open"])
+        for r in rows:
+            self.assertTrue(r["error"], r)
+        for r in rows[:4] + rows[7:]:
+            self.assertIn("SyntaxError", r["stdout"])
+        self.assertIn("python3 script.py", rows[4]["stdout"]); self.assertIn("has: a.txt", rows[5]["stdout"]); self.assertNotIn("has: a.txt", rows[6]["stdout"])
+
     def test_what_persists(self):
         out = self.outs("import os; os.mkdir('sub'); os.chdir('sub'); os.environ['WHO'] = 'me'", "bash('pwd; echo $WHO')",
                         "open('new.py','w').write('print(6*7)')", "bash('python3 new.py > ans')", "print(open('ans').read())")
