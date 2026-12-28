@@ -224,5 +224,69 @@ class HarborTest(unittest.TestCase):
         self.assertEqual(ultraterminal.split_image("ghcr.io/a/b:t"), ("ghcr.io", "a/b", "t", "ghcr.io/a/b:t"))
 
 
+
+class LocalBox:
+    """Stands in for a container: its folders are real ones."""
+    def __init__(self, bin):
+        self.env = {**os.environ, "PATH": f"{bin}:{os.environ['PATH']}", "COPYFILE_DISABLE": "1"}
+
+    def sh(self, script, timeout=60, workdir=None, data=None):
+        return subprocess.run(["/bin/bash", "-c", script], cwd=workdir, input=data, capture_output=True, timeout=timeout, env=self.env)
+
+    def put_tar(self, data, dest):
+        subprocess.run(["tar", "-xf", "-", "-C", dest], input=data, check=True)
+
+
+class ShellTest(unittest.TestCase):
+    """Python's Bash commands and the local copies stay in step."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); base = pathlib.Path(tmp.name).resolve()
+        self.there, self.here, bin = base / "app", base / "copy", base / "bin"
+        for d in (self.there / "sub", self.there / ".git", bin): d.mkdir(parents=True)
+        (self.there / "a.txt").write_text("a"); (self.there / "sub/b.txt").write_text("b"); (self.there / ".git/x").write_text("x")
+        t = bin / "timeout"; t.write_text("#!/usr/bin/perl\nshift; shift; my $t = shift; my $p = fork; if (!$p) { setpgrp; exec @ARGV }\n"
+                                          "$SIG{ALRM} = sub { kill 'KILL', -$p; exit 124 }; alarm $t; waitpid $p, 0; exit($? & 127 ? 128 + ($? & 127) : $? >> 8);\n"); t.chmod(0o755)
+        self.box = LocalBox(bin); self.copies = lf.Copies(self.box, "Fix a.txt", str(self.there), self.here, True)
+        home = lf.Shell.HOME; lf.Shell.HOME = str(base / "home"); self.addCleanup(setattr, lf.Shell, "HOME", home)
+        self.shell = lf.Shell(self.box, self.copies)
+
+    def run_(self, command, **k):
+        import base64
+        r = self.shell.run({"command": command, "cwd": str(self.there), "env": {}, "timeout": 20.0, **k})
+        return r["code"], base64.b64decode(r["out"]).decode(), base64.b64decode(r["err"]).decode(), r["timed_out"]
+
+    def test_both_ways(self):
+        (self.here / "new.sh").write_text("#!/bin/sh\necho $1 $V; cat"); (self.here / "a.txt").unlink()
+        import base64
+        self.assertEqual(self.run_("ls; ./new.sh 'q w'; echo e >&2; exit 3", env={"V": "it's"}, stdin=base64.b64encode(b"in").decode()), (3, "new.sh\nsub\nq w it's\nin", "e\n", False))
+        self.run_("mv sub/b.txt c.txt; mkdir -p d/e; echo x > d/e/f; ln -s c.txt l; rm new.sh; rmdir sub; cat .git/x > g")
+        self.assertEqual(sorted(p.name for p in self.here.iterdir()), ["c.txt", "d", "g", "l"])      # a moved file keeps its old time
+        self.assertEqual((self.here / "c.txt").read_text(), "b"); self.assertEqual(os.readlink(self.here / "l"), "c.txt"); self.assertEqual((self.here / "g").read_text(), "x")
+        (self.here / "c.txt").write_text("B"); self.assertEqual(self.run_("cat l")[1], "B")
+        self.run_("rm l; mkdir l; touch l/z; rm -r d; echo file > d")                                 # links and folders become something else
+        self.assertTrue((self.here / "l/z").is_file()); self.assertFalse((self.here / "l").is_symlink()); self.assertEqual((self.here / "d").read_text(), "file\n")
+        self.assertEqual(self.copies.back(self.box), ["a.txt", "c.txt", "d", "g", "l", "l/z", "sub", "sub/b.txt"]); self.assertTrue((self.there / ".git/x").exists())
+
+    def test_limits(self):
+        self.assertEqual(self.run_("echo first; sleep 9", timeout=1.0), (124, "first\n", "", True))
+        self.assertEqual(self.run_("(sleep 1; echo late > late) & echo now")[1], "now\n")
+        import time; time.sleep(1.3); self.run_("true"); self.assertEqual((self.here / "late").read_text(), "late\n")
+        self.assertEqual(self.run_("echo " + "y" * 200000)[1], "y" * 200000 + "\n")
+        self.run_(f"head -c {lf.FETCH_MB * 1048576 + 9} /dev/zero > big; echo s > small"); self.assertEqual([(self.here / n).exists() for n in ("big", "small")], [False, True])
+        self.copies.back(self.box); self.assertTrue((self.there / "big").exists())                    # what wasn't fetched isn't deleted
+
+    @unittest.skipUnless((INK.parent / "InkPython/wasmtime").exists(), "run make ink-python first")
+    def test_from_ink(self):
+        from scripted_server import MockOpenAIServer
+        code = "open('p.py','w').write('print(open(\"a.txt\").read()*2)'); import subprocess; print(subprocess.check_output(['python3','p.py'])); bash('echo hi > made')\nprint(open('made').read())"
+        with self.shell, MockOpenAIServer(lambda r: {"content": "ok"} if len(r["messages"]) > 2 else {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "eval_python", "arguments": json.dumps({"code": code})}}]}) as srv:
+            t = self.here.parent / "t.json"
+            subprocess.run([INK, "--server", srv.url, "--dir", self.here, "--quiet", "--python", "--native-files", "--python-root", self.there, "--command-runner", self.shell.program, "--trace", t, "-p", "x"], check=True, timeout=60)
+        self.assertEqual(json.loads(t.read_text())["turns"][0]["tool_results"][0]["stdout"].split(), ["b'aa\\n'", "hi"]); self.assertIsNone(self.shell.error)
+
+    def test_what_fits(self):
+        self.assertIsNone(lf.misfit("Compile /usr/src/x.c with numpy to out.xlsx", "/app", True)); self.assertIsNotNone(lf.misfit("Watch /app/a.mp4", "/app", True))
+
+
 if __name__ == "__main__":
     unittest.main()

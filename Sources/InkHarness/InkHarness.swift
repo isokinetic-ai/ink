@@ -21,6 +21,8 @@ public struct InkHarnessConfiguration: Sendable {
     public var pythonRuntime: URL?
     /// The path under which Python code sees the workspace.
     public var pythonRoot = "/workspace"
+    /// Lets Python run Bash commands, so that it can stand in for a Bash tool.
+    public var commands: CommandBackend?
     public var swiftBuild: Bool
     public var nativeFileTools: Bool
     public var redirectReads: Bool
@@ -296,7 +298,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         let python = configuration.pythonRuntime != nil
         let bash = configuration.bashTool
         let codeTool = bash ? "bash" : python ? "eval_python" : "eval_js"
-        var tools = (configuration.nativeFileTools ? FileTool.allCases.map { $0.schema } : []) + [bash ? BashTool.schema : python ? PythonTool.schema : Self.evalJSToolSchema()]
+        var tools = (configuration.nativeFileTools ? FileTool.allCases.map { $0.schema } : []) + [bash ? BashTool.schema : python ? (configuration.commands != nil ? PythonTool.commandSchema : PythonTool.schema) : Self.evalJSToolSchema()]
         if configuration.swiftBuild { tools.append(SwiftBuildTool.schema) }
         var history = ActionHistory()
         var lastAnswer = ""
@@ -485,7 +487,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 } else if let message = broken[tc.id] {
                     res = .failure(message)
                 } else if tc.name == codeTool, let runtime = configuration.pythonRuntime {
-                    res = pythonTool.run(code, runtime: runtime, sandbox: sandbox, bridge: configuration.pythonBridge)
+                    res = pythonTool.run(code, runtime: runtime, sandbox: sandbox, bridge: configuration.pythonBridge, commands: configuration.commands)
                 } else if tc.name == codeTool {
                     res = sandbox.evaluate(code)
                 } else if configuration.swiftBuild && tc.name == "build_swift" {
@@ -635,11 +637,24 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 ? "Use the separate read_file, list_directory, edit_file and write_file tools for file operations."
                 : !configuration.pythonBridge ? "Use open() or pathlib for file operations."
                 : "The ink module is already imported. ink.read_file(path) returns text, ink.list_directory('.') returns entries, ink.edit_file(path, old_text, new_text) replaces one match, and ink.write_file(path, content) writes text. Combine operations in one script."
+            let folders = configuration.folders.isEmpty ? "" : "\nThese folders can be used too, by full path: " + configuration.folders.map(\.path).joined(separator: ", ") + "."
+            let extra = configuration.extraSystemPrompt.map { "\n" + $0 } ?? ""
+            if configuration.commands != nil {
+                return """
+                Work in the current folder. eval_python is both your shell and your Python 3.12. Variables, imports, os.chdir() and os.environ persist between calls.
+                - bash("command") runs any Bash command, prints its output and returns the exit code. Use it for programs, tests, compilers and git, and for files outside the current folder. For quotes or several lines, use bash(r\"""...\""").
+                - subprocess.run works too, when you need the output as a value.
+                - For parsing, calculations and changes to many files, write Python instead of sed or awk.
+                - Start servers in the background: bash("server > server.log 2>&1 &").
+                \(files)
+                Inspect the input first. After a change, run the real thing: build it, run the project's tests, or run the finished program as its user would. Read any errors, fix them and run it again. Once it works, briefly report the result.
+                """ + folders + extra
+            }
             return """
             Work in the current folder. Use eval_python for Python 3.12 scripts. Variables and imports persist between calls. Use print() for output and relative paths. The standard library is available. No shell, network or pip.
             \(files)
             Inspect the input, make the requested changes, verify once, then briefly report the result.
-            """ + (configuration.folders.isEmpty ? "" : "\nThese folders can be used too, by full path: " + configuration.folders.map(\.path).joined(separator: ", ") + ".") + (configuration.extraSystemPrompt.map { "\n" + $0 } ?? "")
+            """ + folders + extra
         }
         guard configuration.nativeFileTools else { return buildSystemPrompt() }
         let instructions = "Prefer read_file, list_directory, edit_file and write_file for file operations. Use eval_js for computation. Use relative paths. Verify changes once, then finish."

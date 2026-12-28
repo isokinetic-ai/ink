@@ -205,24 +205,37 @@ def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoke
     try:
         image = prepare_image(d, toml, binary)
         with agent_box(d, toml, image, binary, network) as box:
-            apps, shown = None, task
+            apps, shell, shown = None, None, task
             if local:
-                copies = lf.Copies(box, task.prompt, box.workdir, host)
+                copies = lf.Copies(box, task.prompt, box.workdir, host, cfg.commands)
                 host = copies.workspace
                 if copies.shared:
                     shown = dataclasses.replace(task, metadata={**task.metadata, "add_dirs": copies.shared})
                     extra["folders"] = list(copies.shared)
                 if lf.has_apps(d):
                     apps, shown = lf.Apps(d / "environment/inputs/world.json", host), dataclasses.replace(shown, prompt=lf.adapt(task.prompt))
-                    copies.before[box.workdir][lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]   # the container keeps its own client
+                    # The container keeps its own client, or the agent could write the log with it.
+                    copies.before[box.workdir][lf.CLIENT] = copies.original[box.workdir][lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]
+                    client = box.sh(f"cat {lf.CLIENT}", workdir=box.workdir).stdout
+                    if cfg.commands:
+                        box.sh(f"cat > {lf.CLIENT}", workdir=box.workdir, data=lf.IN_CONTAINER.encode())
+                if cfg.commands:
+                    shell = lf.Shell(box, copies)
+                    shown = dataclasses.replace(shown, metadata={**shown.metadata, "command_runner": shell.program})
             t1 = time.monotonic()
-            with apps or contextlib.nullcontext():
+            with apps or contextlib.nullcontext(), shell or contextlib.nullcontext():
                 rc, _, stderr, trace = invoke_ink(shown, host, trace_path, None if local else box.name, box.workdir, None, cfg.extra_system, False)
             agent_s = time.monotonic() - t1
             if rc:
                 err = stderr.strip()[-400:] or f"ink exited {rc}"
+            if shell:
+                extra["commands"] = shell.count
+                if shell.error:
+                    raise AppleContainerError(f"running a command failed: {shell.error}")
             if local:
                 extra["changed"] = copies.back(box)[:50]
+                if apps and shell:
+                    box.sh(f"cat > {lf.CLIENT}", workdir=box.workdir, data=client)
             if apps:
                 extra["actions"], extra["edited_log"] = len(apps.log), apps.edited
             reward, tail = grade(d, toml, image, box, network)
@@ -236,17 +249,18 @@ def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoke
                       harness_summary=(trace or {}).get("summary", {}), artifacts={"agent_seconds": round(agent_s, 1), **extra}, transport=(trace or {}).get("transport", {}))
 
 
-def fit_python(tasks: list[TaskSpec]) -> tuple[list[TaskSpec], dict[str, str]]:
+def fit_python(tasks: list[TaskSpec], commands: bool = False) -> tuple[list[TaskSpec], dict[str, str]]:
     """The tasks that the Python profile can do, and why it can't do the others."""
-    why = {t.task_id: lf.misfit(t.prompt, lf.workdir(t.metadata["toml"], Path(t.metadata["dir"]))) for t in tasks}
+    why = {t.task_id: lf.misfit(t.prompt, lf.workdir(t.metadata["toml"], Path(t.metadata["dir"])), commands) for t in tasks}
     return [t for t in tasks if not why[t.task_id]], {k: v for k, v in why.items() if v}
 
 
-def reference_by_copy(task: TaskSpec, image: str, binary: str) -> tuple[float, str]:
-    """Do the reference solution's work in a local copy, as the Python profile would, and grade the container after it is copied back."""
+def reference_by_copy(task: TaskSpec, image: str, binary: str, commands: bool = False) -> tuple[float, str]:
+    """Do the reference solution's work in a local copy, as the Python profile would, and grade the container after it is copied back.
+    With commands, run it as one, and pass every file it changed through the copies."""
     d, toml = Path(task.metadata["dir"]), task.metadata["toml"]
     with tempfile.TemporaryDirectory(prefix="ink-harbor-") as tmp, agent_box(d, toml, image, binary) as box:
-        copies = lf.Copies(box, task.prompt, box.workdir, Path(tmp) / "a")
+        copies = lf.Copies(box, task.prompt, box.workdir, Path(tmp) / "a", commands)
         host = copies.workspace
         if lf.has_apps(d):
             lf.adapt(task.prompt)
@@ -256,6 +270,12 @@ def reference_by_copy(task: TaskSpec, image: str, binary: str) -> tuple[float, s
                     e = json.loads(line)
                     if "error" in (r := apps.handle([e["op"], e["app"], e["id"], e["fields"]])):
                         raise ValueError(r["error"])
+        elif commands:
+            with lf.Shell(box, copies) as shell:
+                box.put(d / "solution", "/solution")
+                shell.run({"command": "bash /solution/solve.sh", "cwd": box.workdir, "env": {}, "timeout": 600.0})
+                for p, host in copies.places.items():   # write everything back once more
+                    copies.before[p] = {k: v for k, v in copies.before[p].items() if v == copies.original[p].get(k)}
         else:
             with agent_box(d, toml, image, binary) as other:
                 other.put(d / "solution", "/solution")
@@ -269,7 +289,7 @@ def reference_by_copy(task: TaskSpec, image: str, binary: str) -> tuple[float, s
         return grade(d, toml, image, box)
 
 
-def check_task(task: TaskSpec, binary: str, python: bool = False) -> dict[str, Any]:
+def check_task(task: TaskSpec, binary: str, python: bool = False, commands: bool = False) -> dict[str, Any]:
     d, toml, t0, out = Path(task.metadata["dir"]), task.metadata["toml"], time.monotonic(), {"task_id": task.task_id, "kind": task.category}
     try:
         image = prepare_image(d, toml, binary)
@@ -283,7 +303,7 @@ def check_task(task: TaskSpec, binary: str, python: bool = False) -> dict[str, A
             r = box.sh("bash /solution/solve.sh", 600, box.workdir)
             out["reference"], tail = grade(d, toml, image, box)
             if python:
-                out["copied"], tail = reference_by_copy(task, image, binary)
+                out["copied"], tail = reference_by_copy(task, image, binary, commands)
             if min(out["reference"], out.get("copied", 1)) < 1:
                 out["detail"] = ((r.stdout + r.stderr).decode("utf-8", "replace")[-300:] if r.returncode else "") + tail[-500:]
     except (AppleContainerError, subprocess.TimeoutExpired, ValueError) as e:
@@ -296,14 +316,15 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("tasks", type=Path); p.add_argument("--ids"); p.add_argument("--workers", type=int, default=3); p.add_argument("--out", type=Path)
     p.add_argument("--python", action="store_true", help="check the tasks the Python profile can do, including the copy out and back")
-    a = p.parse_args(); binary = find_container_bin(); ensure_system_started(binary)
+    p.add_argument("--commands", action="store_true", help="as --python, for runs in which Python can start Bash commands")
+    a = p.parse_args(); a.python |= a.commands; binary = find_container_bin(); ensure_system_started(binary)
     tasks, rows = load_harbor_tasks(a.tasks, a.ids.split(",") if a.ids else None), []
     if a.python:
-        tasks, left_out = fit_python(tasks)
+        tasks, left_out = fit_python(tasks, a.commands)
         for k, v in left_out.items():
             print(f"left out {k}: {v}")
     with concurrent.futures.ThreadPoolExecutor(a.workers) as ex:
-        for f in concurrent.futures.as_completed([ex.submit(check_task, t, binary, a.python) for t in tasks]):
+        for f in concurrent.futures.as_completed([ex.submit(check_task, t, binary, a.python, a.commands) for t in tasks]):
             rows.append(f.result()); print(json.dumps(rows[-1]), flush=True)
     if a.out:
         a.out.write_text("".join(json.dumps(r) + "\n" for r in sorted(rows, key=lambda r: r["task_id"])))

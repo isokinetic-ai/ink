@@ -10,7 +10,12 @@ root, *shared = sys.argv.pop(1).split(":")    # the workspace, and other folders
 os.chdir(root)
 reader, writer = sys.stdin, sys.stdout
 scope = {"__name__": "__main__"}
-if len(sys.argv) > 1:
+commands = len(sys.argv) > 1 and sys.argv[1] == "commands"
+if commands:
+    del sys.argv[1]
+    import ink_commands
+    scope["bash"] = ink_commands.bash
+elif len(sys.argv) > 1:
     import ink
     scope["ink"] = ink
 sys.stdin = sys.__stdin__ = None
@@ -75,6 +80,8 @@ def siblings(path):
     """What there is instead of a file that wasn't found."""
     path = place(path)
     if not path:
+        if commands:
+            return f"Python can open files in {', '.join([root] + shared)}. Use bash() for files anywhere else."
         if shared:
             return f"Only files in the current folder, {root}, and in {', '.join(shared)} can be used."
         return f"Only files in the current folder, {root}, can be used. Relative paths work."

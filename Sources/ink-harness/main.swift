@@ -12,7 +12,8 @@ private func printUsage() {
                [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
                [--allow-exec] [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
-               [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]... [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
+               [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]...
+               [--commands | --commands-network | --command-runner PROGRAM] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
                [--neo | --system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
@@ -72,6 +73,7 @@ struct InkHarnessCLI {
         var extraSystem: String? = nil
         var pythonRoot: String?
         var folders: [SharedFolder] = []
+        var commands: CommandBackend?
         var tracePath: String? = nil
         var traceJSONLPath: String? = nil
         var taskId: String? = nil
@@ -188,6 +190,13 @@ struct InkHarnessCLI {
                     stderrPrint("ink: --add-dir \(args[i + 1]): there is no such folder, or its path can't be used"); exit(2)
                 }
                 folders.append(folder); i += 2
+            case "--commands":
+                commands = .local(network: false); i += 1
+            case "--commands-network":
+                commands = .local(network: true); i += 1
+            case "--command-runner":
+                guard i + 1 < args.count, FileManager.default.isExecutableFile(atPath: args[i + 1]) else { printUsage(); exit(2) }
+                commands = .runner(args[i + 1]); i += 2
             case "--python-root":
                 guard i + 1 < args.count, InkHarnessConfiguration.canNamePythonRoot(args[i + 1]) else { printUsage(); exit(2) }
                 pythonRoot = args[i + 1]; i += 2
@@ -287,6 +296,15 @@ struct InkHarnessCLI {
         if !folders.isEmpty && (containerName != nil || !(python || nativeFiles)) {
             stderrPrint("ink: --add-dir requires --python or --native-files, without a container"); exit(2)
         }
+        if commands != nil && (!python || pythonBridge) { stderrPrint("ink: --commands requires --python"); exit(2) }
+        if case .local? = commands {
+            // Commands see the real folders, so Python must use the same paths.
+            let real = workspaceURL.resolvingSymlinksInPath().path
+            guard pythonRoot == nil, folders.allSatisfy({ $0.path == $0.location.path }), InkHarnessConfiguration.canNamePythonRoot(real) else {
+                stderrPrint("ink: --commands can't be used with other names for folders (--python-root, --add-dir FOLDER::PATH)"); exit(2)
+            }
+            pythonRoot = real
+        }
         var runtime: URL?
         if python {
             guard !pythonBridge || !nativeFiles else { stderrPrint("ink: choose --python-ink or --native-files"); exit(2) }
@@ -323,6 +341,7 @@ struct InkHarnessCLI {
         cfg.compactsHistory = !keepHistory
         if let pythonRoot { cfg.pythonRoot = pythonRoot }
         cfg.folders = folders
+        cfg.commands = commands
         cfg.guardBash = ProcessInfo.processInfo.environment["INK_GUARD_BASH"] == "1"
         cfg.bootstrapBash = ProcessInfo.processInfo.environment["INK_BOOTSTRAP_BASH"] == "1"
 

@@ -34,7 +34,7 @@ let package = Package(
         .target(
             name: "InkHarness",
             dependencies: ["InkServer"],
-            resources: [.embedInCode("python_session.py"), .embedInCode("ink.py"), .embedInCode("neo_prompt.txt"), .embedInCode("node_compat.js")],
+            resources: [.embedInCode("python_session.py"), .embedInCode("ink.py"), .embedInCode("ink_commands.py"), .embedInCode("neo_prompt.txt"), .embedInCode("node_compat.js")],
             linkerSettings: [.linkedFramework("JavaScriptCore"), .linkedFramework("Foundation")]
         ),
         .executableTarget(name: "InkHarnessCLI", dependencies: ["InkHarness", "InkServer"], path: "Sources/ink-harness"),

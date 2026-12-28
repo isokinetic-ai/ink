@@ -33,6 +33,7 @@ class HarnessRunConfig:
     bash_image: str | None = None
     python_bridge: bool = False
     python_wasi: bool = False
+    commands: bool = False
     native_files: bool = False
     swift_build: bool = False
     detect_repeats: bool = False

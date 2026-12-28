@@ -176,6 +176,8 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.extend(["--python-root", container_workdir])
             for name, place in task.metadata.get("add_dirs", {}).items():
                 cmd.extend(["--add-dir", f"{place}::{name}"])
+            if runner := task.metadata.get("command_runner"):
+                cmd.extend(["--command-runner", str(runner)])
         if extra_system:
             extra_file = trace_json_path.parent / "extra_system.txt"
             extra_file.write_text(extra_system, encoding="utf-8")
@@ -244,6 +246,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--network", action="store_true", help="harbor: give task containers a network")
     p.add_argument("--python-ink", dest="python_bridge", action="store_true")
     p.add_argument("--python", dest="python_wasi", action="store_true")
+    p.add_argument("--commands", action="store_true", help="with --suite harbor --python: Python's bash() and subprocess run in the task's container")
     p.add_argument("--swift-build", action="store_true", help="Enable local Xcode builds for Swift app tasks")
     p.add_argument("--native-files", action="store_true")
     p.add_argument("--redirect-reads", action="store_true")
@@ -300,6 +303,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     if args.bash_image and (args.suite != "automation" or args.python_wasi or args.native_files or
                             args.node_compat or args.allow_exec or args.system_prompt_file):
         p.error("--bash-image is a standalone automation profile")
+    if args.commands and not (args.suite == "harbor" and args.python_wasi):
+        p.error("--commands requires --suite harbor --python")
     if args.python_wasi and (args.allow_exec or args.node_compat):
         p.error("--python cannot be combined with --allow-exec or --node-compat")
     if args.top_k is not None and not 0 <= args.top_k <= 2147483647:
@@ -349,7 +354,7 @@ def make_config(args: argparse.Namespace) -> HarnessRunConfig:
         redirect_reads=args.redirect_reads,
         node_compat=args.node_compat,
         bash_image=args.bash_image, python_bridge=args.python_bridge,
-        python_wasi=args.python_wasi,
+        python_wasi=args.python_wasi, commands=args.commands,
         native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats,
     )
 
@@ -389,7 +394,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
         found, left_out = load_harbor_tasks(args.tasks_dir, id_list, args.limit, args.offset), {}
         if args.python_wasi:   # works on a local copy of each task's folder, see suites/local_files.py
-            found, left_out = fit_python(found)
+            found, left_out = fit_python(found, args.commands)
             for k, v in left_out.items():
                 print(f"left out {k}: {v}")
         tasks.extend(found)
@@ -455,7 +460,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "redirect_reads": args.redirect_reads,
         "node_compat": args.node_compat,
         "bash_image": args.bash_image, "python_bridge": args.python_bridge,
-        "python_wasi": args.python_wasi,
+        "python_wasi": args.python_wasi, "commands": args.commands,
         "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats,
         "ctx": args.ctx,
     }

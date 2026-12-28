@@ -220,11 +220,11 @@ class Live(Screen):
         try:
             ultraterminal.get_tasks([self.rows[task["id"]]], self.dir, self.revision)
             spec = self.spec(task)
-            _, why = harbor.fit_python([spec])
+            _, why = harbor.fit_python([spec], self.args.commands)
             if why:
                 return {**out, "misfit": why[task["id"]]}
             self.builds += (self.dir / task["id"] / "environment/Dockerfile").exists()
-            return {**out, **harbor.check_task(spec, self.binary, python=True)}
+            return {**out, **harbor.check_task(spec, self.binary, python=True, commands=self.args.commands)}
         except Exception as e:   # the network, or a task with an unexpected shape
             return {**out, "error": f"{type(e).__name__}: {e}"[:600], "seconds": round(time.monotonic() - t0, 1)}
 

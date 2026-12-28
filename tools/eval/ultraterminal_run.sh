@@ -20,7 +20,7 @@ sys.exit(0 if json.load(r)["usage"].get("thoughts_closed") else 1)
 P
 caffeinate -is -w $$ &
 date +"start %F %T"
-set -- --ink-bin $R/.build/release/ink --python --native-files --server http://127.0.0.1:$p --ctx 32768 --workers $w --max-turns 40 \
+set -- --ink-bin $R/.build/release/ink --python --native-files --commands --server http://127.0.0.1:$p --ctx 32768 --workers $w --max-turns 40 \
   --max-tokens 4096 --eval-timeout 120 --episode-timeout 4500 --seed 100 --temperature 0.6 --top-p 0.95 --min-p 0.02 "$@"
 if [ $r = screen ]; then
   rm -f $O/pause

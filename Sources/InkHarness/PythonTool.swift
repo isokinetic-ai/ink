@@ -29,6 +29,15 @@ final class PythonTool {
         ] as [String: Any]]
     }
 
+    static var commandSchema: [String: Any] {
+        ["type": "function", "function": [
+            "name": "eval_python",
+            "description": "Your shell and your Python 3.12. bash(\"command\") runs any Bash command, prints its output and returns the exit code. Variables, imports, os.chdir() and os.environ persist between calls. Use print() for Python output.",
+            "parameters": ["type": "object", "properties": ["code": ["type": "string"]],
+                           "required": ["code"]]
+        ] as [String: Any]]
+    }
+
     /// Where Python sees the workspace. When it was "/", the model often took that for a wrong working directory.
     static let workspace = "/workspace"
 
@@ -65,11 +74,11 @@ final class PythonTool {
 
     func reset() { lock.withLock { session = nil } }
 
-    func run(_ code: String, runtime: URL, sandbox: JSSandbox, bridge: Bool) -> JSEvalResult {
+    func run(_ code: String, runtime: URL, sandbox: JSSandbox, bridge: Bool, commands: CommandBackend? = nil) -> JSEvalResult {
         lock.withLock {
             let start = Date()
             do {
-                let active = try session ?? Session(runtime: runtime, sandbox: sandbox, bridge: bridge)
+                let active = try session ?? Session(runtime: runtime, sandbox: sandbox, bridge: bridge, commands: commands)
                 let result = try active.execute(code, sandbox: sandbox, start: start)
                 session = active.broken ? nil : active
                 return result
@@ -86,10 +95,12 @@ final class PythonTool {
         let marker = "\u{1e}" + UUID().uuidString
         let input = Pipe(), output = Pipe()
         let bridge: Bool
+        let commands: CommandTool?
         var broken = false
 
-        init(runtime: URL, sandbox: JSSandbox, bridge: Bool) throws {
+        init(runtime: URL, sandbox: JSSandbox, bridge: Bool, commands: CommandBackend?) throws {
             self.bridge = bridge
+            self.commands = commands.map { CommandTool($0, sandbox: sandbox) }
             let fm = FileManager.default
             do {
                 let root = sandbox.guestRoot ?? PythonTool.workspace
@@ -97,6 +108,7 @@ final class PythonTool {
                 try fm.createDirectory(at: lib.appendingPathComponent("lib-dynload"), withIntermediateDirectories: true)
                 try fm.copyItem(at: runtime.appendingPathComponent("python312.zip"), to: scratch.appendingPathComponent("python312.zip"))
                 if bridge { try Data(PackageResources.ink_py).write(to: lib.appendingPathComponent("ink.py")) }
+                if commands != nil { try Data(PackageResources.ink_commands_py).write(to: lib.appendingPathComponent("ink_commands.py")) }
                 process.executableURL = runtime.appendingPathComponent("wasmtime")
                 process.currentDirectoryURL = sandbox.workspaceRoot
                 // The compiled module loads in milliseconds. It is as trusted as the wasmtime binary beside it.
@@ -110,7 +122,7 @@ final class PythonTool {
                     + ["--dir", scratch.path + "::/lib", "--dir", ".::" + root,
                                      (ready ? compiled : runtime.appendingPathComponent("python.wasm")).path,
                                      "-I", "-B", "-u", "-c", String(decoding: PackageResources.python_session_py, as: UTF8.self), names]
-                    + (bridge ? [marker] : [])
+                    + (commands != nil ? ["commands", marker] : bridge ? [marker] : [])
                 process.standardInput = input
                 process.standardOutput = output
                 process.standardError = output
@@ -140,7 +152,7 @@ final class PythonTool {
             _ = fcntl(writer, F_SETNOSIGPIPE, 1)
             _ = fcntl(writer, F_SETFL, O_NONBLOCK)
             _ = fcntl(reader, F_SETFL, O_NONBLOCK)
-            let deadline = DispatchTime.now() + limit
+            var deadline = DispatchTime.now() + limit
             let cap = min(max(1, sandbox.maxOutputChars), 16_777_216)
             var bytes = Data(), frame = Data()
             var chunk = [UInt8](repeating: 0, count: 8192)
@@ -179,7 +191,15 @@ final class PythonTool {
                                 frame.removeAll()
                                 break receive
                             }
-                            if bridge && frame.starts(with: prefix) && pending.isEmpty {
+                            if let commands, frame.starts(with: prefix), pending.isEmpty {
+                                // Python waits meanwhile, so the time doesn't count against its own limit.
+                                let began = DispatchTime.now().uptimeNanoseconds
+                                let parts = try? JSONSerialization.jsonObject(with: Data(frame.dropFirst(prefix.count))) as? [Any]
+                                let request = parts?.count == 2 && parts?[0] as? String == "exec" ? parts?[1] as? [String: Any] : nil
+                                let answer = request.map(commands.reply) ?? ["error": "Invalid command request"]
+                                pending = try JSONSerialization.data(withJSONObject: answer) + Data([10])
+                                deadline = deadline + .nanoseconds(Int(DispatchTime.now().uptimeNanoseconds - began))
+                            } else if bridge && frame.starts(with: prefix) && pending.isEmpty {
                                 pending = PythonTool.reply(Data(frame.dropFirst(prefix.count)), sandbox: sandbox)
                             } else {
                                 bytes.append(frame.prefix(max(0, cap * 4 + 1 - bytes.count)))

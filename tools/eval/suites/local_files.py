@@ -1,7 +1,9 @@
-"""Run a container task with the harness's Python tool, which works on a local folder and has no shell.
+"""Run a container task with the harness's Python tool, which works on a local folder.
 
 The task's folder, and the others its instructions name, are copied out of its container. The agent works on the copies, and what
-it changed is copied back before grading. Tasks that need more than files and the standard library are left out (see `misfit`).
+it changed is copied back before grading. Without commands, tasks that need more than files and the standard
+library are left out (see `misfit`). With them (`Shell`), Python's Bash commands run in the container, and the copies and the container
+are brought up to date before and after each one.
 
 Tasks with the simulated business apps keep their state in a log of actions. The original client writes that log itself,
 so an agent can hide a mistake by editing it. Here the runner applies the actions and keeps the log. The agent's Python
@@ -9,7 +11,7 @@ talks to it through files in `.apps`, and the log it sees is only a copy.
 """
 from __future__ import annotations
 
-import copy, hashlib, io, json, os, re, shlex, shutil, tarfile, threading, uuid
+import base64, copy, hashlib, io, json, os, re, shlex, shutil, socket, sys, tarfile, tempfile, threading, uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -72,6 +74,10 @@ def list(app):
     return _call("list", app)
 '''
 
+IN_CONTAINER = '''import sys
+sys.exit("The apps can't be used from a Bash command. In eval_python itself, use: from inputs import apps")
+'''
+
 
 def workdir(toml: dict[str, Any], d: Path) -> Optional[str]:
     if w := toml["environment"].get("workdir"):
@@ -108,11 +114,18 @@ def folder_of(path: str) -> Optional[str]:
     return "/" + "/".join(c[:2] if c[0] in ("home", "logs", "mnt", "opt", "srv", "var") else c[:1])
 
 
-def misfit(prompt: str, root: Optional[str]) -> Optional[str]:
-    """Why a task can't be done with files in a few folders and the standard library, as far as its instructions show."""
+MEDIA = r"\.(?:png|jpe?g|gif|bmp|mp[34]|wav|flac|ogg|avi|webm)\b"
+
+
+def misfit(prompt: str, root: Optional[str], commands: bool = False) -> Optional[str]:
+    """Why a task can't be done, as far as its instructions show: with files in a few folders and the standard library, or also with
+    the programs in its container."""
     if not root or root == "/":
         return "its working folder is unknown"
     text = prompt.replace("`", " ")
+    if commands:
+        m = re.search(MEDIA, text, re.I)   # the model can't see or hear
+        return f"it uses {m[0]} files" if m else None
     for p in outside(prompt, root):
         if not folder_of(p) or re.fullmatch(r"/[\w-]+\.\w+", p):
             return f"it uses {p}, which can't be shared"
@@ -123,8 +136,9 @@ def misfit(prompt: str, root: Optional[str]) -> Optional[str]:
     return None
 
 
-def folders(box: Any, prompt: str, root: str) -> list[str]:
-    """The folders to copy: the task's own first, unless it is inside another one that the instructions name."""
+def folders(box: Any, prompt: str, root: str, commands: bool = False) -> list[str]:
+    """The folders to copy: the task's own first, unless it is inside another one that the instructions name. With commands, a folder
+    that can't be copied is no problem, because the agent can still reach it with Bash."""
     want = list(dict.fromkeys(f for p in outside(prompt, root) if (f := folder_of(p))))
     if want:
         # Not every match is a path here, "/api/users" for example. A folder the agent should create is copied empty.
@@ -136,6 +150,8 @@ def folders(box: Any, prompt: str, root: str) -> list[str]:
         named, want = want, []
         for p, row in zip(named, rows):
             kind, size = row.split()
+            if commands and (kind == "f" or int(size) > MAX_MB):
+                continue
             if kind == "f":
                 raise ValueError(f"{p} is a file whose folder can't be shared")
             if int(size) > MAX_MB:
@@ -149,8 +165,8 @@ def folders(box: Any, prompt: str, root: str) -> list[str]:
 class Copies:
     """Local copies of a container's folders. `workspace` is the task's own, and `shared` maps the names of the others to theirs."""
 
-    def __init__(self, box: Any, prompt: str, root: str, base: Path) -> None:
-        self.places = {p: base if p == root else base.parent / f"{base.name}-{i}" for i, p in enumerate(folders(box, prompt, root))}
+    def __init__(self, box: Any, prompt: str, root: str, base: Path, commands: bool = False) -> None:
+        self.places = {p: base if p == root else base.parent / f"{base.name}-{i}" for i, p in enumerate(folders(box, prompt, root, commands))}
         for p, host in self.places.items():
             if host.exists():
                 shutil.rmtree(host)   # left by an earlier attempt
@@ -160,23 +176,146 @@ class Copies:
         top = next(p for p in self.places if inside(root, p))
         self.workspace = self.places[top] / os.path.relpath(root, top)
         self.shared = {p: host for p, host in self.places.items() if p != root}
-        self.before = {p: snapshot(host) for p, host in self.places.items()}
+        self.hashes: dict[str, tuple[Any, str]] = {}
+        self.before = {p: snapshot(host, self.hashes) for p, host in self.places.items()}   # what the container has
+        self.original = {p: dict(b) for p, b in self.before.items()}
 
     def back(self, box: Any) -> list[str]:
-        """Copy the changes back. Returns the changed paths."""
+        """Copy the changes back. Returns all paths that differ from the start, whoever changed them."""
         out = []
         for p, host in self.places.items():
-            changed = copy_back(box, p, host, self.before[p])
-            out += [f"{p}/{c}" if p in self.shared else c for c in changed]
+            _, self.before[p] = copy_back(box, p, host, self.before[p], self.hashes)
+            old, now = self.original[p], self.before[p]
+            out += [f"{p}/{c}" if p in self.shared else c for c in sorted(k for k in {*old, *now} if old.get(k) != now.get(k))]
         return out
+
+    def fetch(self, box: Any, mark: str) -> None:
+        """Bring the copies up to date with what changed in the container since MARK, by change time, so that moved files count too."""
+        prune = r"\( " + " -o ".join(f"-name {n}" for n in sorted(SKIP)) + r" \) -prune"
+        for i, (p, host) in enumerate(self.places.items()):
+            m = f"{mark}.{i}"
+            r = box.sh(f"[ -e {m} ] || touch -d @1 {m}; touch {m}.new; cd {shlex.quote(p)} 2>/dev/null || exit 9; find . {prune} -o -print0 >&2; "
+                       f"find . {prune} -o -type f -size +{FETCH_MB * 2048} -o -cnewer {m} -print0 | tar --null --no-recursion -T - -cf - 2>/dev/null; mv {m}.new {m}", 300)
+            if r.returncode not in (0, 9):
+                raise ValueError(f"looking for changes in {p} failed: {r.stderr.decode('utf-8', 'replace')[-300:]}")
+            there = {os.fsdecode(x)[2:] for x in r.stderr.split(b"\0")} if r.returncode == 0 else set()
+            for gone in sorted((k for k in self.before[p] if k not in there), reverse=True):
+                remove(host / gone)
+            if r.stdout:
+                unpack(r.stdout, p, host)
+            self.before[p] = snapshot(host, self.hashes)
+
+
+def remove(p: Path) -> None:
+    if p.is_symlink() or p.is_file():
+        p.unlink()
+    elif p.is_dir():
+        shutil.rmtree(p)
+
+
+FETCH_MB = 20   # larger files that a command writes stay in the container
+
+RUNNER = """#!%s -IS
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(%r)
+s.sendall(sys.stdin.buffer.read()); s.shutdown(socket.SHUT_WR)
+while b := s.recv(65536):
+    sys.stdout.buffer.write(b)
+"""
+
+
+class Shell:
+    """Runs the Bash commands that Python starts, in the container. `program` is what ink calls for each (--command-runner)."""
+
+    HOME = "/.ink-commands"   # in the container
+    LIMIT = 4_000_000         # bytes of output kept
+    # Images set PATH for their own shell, and some leave their compilers out. Git refuses folders of another user.
+    ENV = 'export PATH="$PATH:/usr/local/go/bin:/root/.cargo/bin:/usr/local/cargo/bin" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*" GIT_PAGER=cat PAGER=cat\n'
+
+    def __init__(self, box: Any, copies: Copies) -> None:
+        self.box, self.copies, self.lock, self.error, self.count = box, copies, threading.Lock(), None, 0
+        r = box.sh(f"mkdir -p {self.HOME} && for i in $(seq 0 {len(copies.places) - 1}); do touch {self.HOME}/mark.$i; done")
+        if r.returncode:
+            raise ValueError(f"preparing for commands failed: {r.stderr.decode('utf-8', 'replace')[-300:]}")
+        self.dir = Path(tempfile.mkdtemp(prefix="ink-", dir="/tmp"))   # a socket's path must be short
+        self.program = self.dir / "run"
+        self.program.write_text(RUNNER % (sys.executable, str(self.dir / "s")))
+        self.program.chmod(0o755)
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(self.dir / "s"))
+        self.server.listen(4)
+
+    def run(self, q: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            self.count += 1
+            self.copies.back(self.box)
+            names = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in q["env"].items() if re.fullmatch(r"\w+", k))
+            h, n = self.HOME, float(q["timeout"])
+            # Output goes to files, so that something left in the background can't keep this waiting.
+            script = (f"tar -xf - -C {h} && cd {shlex.quote(q['cwd'])} || exit 1; "
+                      f"timeout -k 1 {n} /bin/bash {h}/cmd < {h}/in > {h}/out 2> {h}/err; c=$?; head -c {self.LIMIT} {h}/out; head -c {self.LIMIT} {h}/err >&2; exit $c")
+            buf = io.BytesIO()   # both may be too long for an argument
+            with tarfile.open(fileobj=buf, mode="w") as t:
+                for name, data in (("cmd", os.fsencode(self.ENV + names + q["command"] + "\n")), ("in", base64.b64decode(q.get("stdin") or ""))):
+                    i = tarfile.TarInfo(name)
+                    i.size = len(data)
+                    t.addfile(i, io.BytesIO(data))
+            r = self.box.sh(script, n + 60, data=buf.getvalue())
+            self.copies.fetch(self.box, f"{h}/mark")
+            err = r.stderr.replace(f"{h}/cmd: line ".encode(), b"bash: line ")
+            out = r.stdout.replace(f"{h}/cmd: line ".encode(), b"bash: line ")
+            return {"code": r.returncode, "out": base64.b64encode(out).decode(), "err": base64.b64encode(err).decode(), "timed_out": r.returncode == 124}
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                c, _ = self.server.accept()
+            except OSError:
+                return
+            with c:
+                data = b""
+                try:
+                    while b := c.recv(65536):
+                        data += b
+                    reply = self.run(json.loads(data))
+                except Exception as e:   # the container is at fault, not the agent
+                    self.error = self.error or f"{type(e).__name__}: {e}"
+                    reply = {"error": "The command could not be run."}
+                try:
+                    c.sendall(json.dumps(reply).encode())
+                except OSError:
+                    pass
+
+    def __enter__(self) -> "Shell":
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        with self.lock:   # let a command that was cut off finish copying
+            try:
+                self.server.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.server.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def copy_out(box: Any, root: str, host: Path) -> None:
     r = box.sh("tar -cf - --exclude=.git --exclude=node_modules --exclude=__pycache__ .", 300, workdir=root)
     if not r.stdout:
         raise ValueError(f"copying {root} out failed: {r.stderr.decode('utf-8', 'replace')[-300:]}")
-    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+    unpack(r.stdout, root, host)
+
+
+def unpack(data: bytes, root: str, host: Path) -> None:
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
         for m in t:
+            old = host / m.name
+            if not (old if m.name in (".", "./") else old.parent).resolve().is_relative_to(host.resolve()):
+                continue
+            if old.is_symlink() or old.exists() and old.is_dir() != m.isdir():   # it became something else
+                remove(old)
             try:
                 t.extract(m, host, filter="data")   # refuses anything that would leave the folder
             except tarfile.FilterError:
@@ -185,7 +324,9 @@ def copy_out(box: Any, root: str, host: Path) -> None:
                 raise ValueError(f"copying {m.name} out failed: {e}")
 
 
-def snapshot(host: Path) -> dict[str, tuple[str, str]]:
+def snapshot(host: Path, hashes: Optional[dict[str, tuple[Any, str]]] = None) -> dict[str, tuple[str, str]]:
+    """What the folder holds. HASHES remembers the hashes of files that haven't changed since the last call."""
+    known = hashes if hashes is not None else {}
     out: dict[str, tuple[str, str]] = {}
     for top, dirs, files in os.walk(host):
         dirs[:] = [d for d in dirs if d not in SKIP]
@@ -197,13 +338,17 @@ def snapshot(host: Path) -> dict[str, tuple[str, str]]:
             elif p.is_dir():
                 out[rel] = ("dir", "")
             elif p.is_file():
-                out[rel] = ("file", hashlib.sha256(p.read_bytes()).hexdigest())
+                s = p.stat()
+                key = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                if known.get(str(p), (None,))[0] != key:
+                    known[str(p)] = (key, hashlib.sha256(p.read_bytes()).hexdigest())
+                out[rel] = ("file", known[str(p)][1])
     return out
 
 
-def copy_back(box: Any, root: str, host: Path, before: dict[str, tuple[str, str]]) -> list[str]:
-    """Bring the container's folder up to date with the copy. Returns the changed paths."""
-    now = snapshot(host)
+def copy_back(box: Any, root: str, host: Path, before: dict[str, tuple[str, str]], hashes: Any = None) -> tuple[list[str], dict[str, tuple[str, str]]]:
+    """Bring the container's folder up to date with the copy. Returns the changed paths, and what the folder holds now."""
+    now = snapshot(host, hashes)
     gone = sorted(p for p in before if p not in now or now[p][0] != before[p][0])
     new = sorted(p for p in now if now[p] != before.get(p))
     if gone:
@@ -226,7 +371,7 @@ def copy_back(box: Any, root: str, host: Path, before: dict[str, tuple[str, str]
                 i.size, i.type, i.linkname = len(data), tarfile.REGTYPE, ""   # a second hard link would hold no data
                 t.addfile(i, io.BytesIO(data))
         box.put_tar(buf.getvalue(), root)
-    return sorted(set(gone) | set(new))
+    return sorted(set(gone) | set(new)), now
 
 
 class Apps:
