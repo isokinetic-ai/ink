@@ -261,6 +261,8 @@ public final class JSSandbox: @unchecked Sendable {
 
     /// The workspace's path as Python code sees it, which the model may pass to the file tools too.
     var guestRoot: String?
+    /// Other folders the agent can use, by the path it knows them under.
+    var folders: [SharedFolder] = []
 
     /// Resolves `relPath` strictly inside `workspaceRoot`, preventing traversal or symlink escapes.
     /// When running with an Apple container shell backend, maps the container workdir prefix
@@ -275,12 +277,19 @@ public final class JSSandbox: @unchecked Sendable {
                 cleaned = String(cleaned.dropFirst(wd.count + 1))
             }
         }
-        if let guest = guestRoot, cleaned == guest || cleaned.hasPrefix(guest + "/") {
-            cleaned = "." + cleaned.dropFirst(guest.count)
-        }
+        var top = workspaceRoot
         let candidate: URL
-        if cleaned.isEmpty || cleaned == "." {
+        // As in Python, the longest matching name wins when one folder is inside another.
+        func covers(_ name: String) -> Bool { cleaned == name || cleaned.hasPrefix(name + "/") }
+        let guest = guestRoot.flatMap { covers($0) ? $0 : nil }
+        let shared = folders.filter { covers($0.path) }.max { $0.path.count < $1.path.count }
+        if let shared, shared.path.count > guest?.count ?? 0 {
+            top = shared.location
+            candidate = top.appendingPathComponent("." + cleaned.dropFirst(shared.path.count)).standardizedFileURL
+        } else if cleaned.isEmpty || cleaned == "." {
             candidate = workspaceRoot
+        } else if let guest {
+            candidate = workspaceRoot.appendingPathComponent("." + cleaned.dropFirst(guest.count)).standardizedFileURL
         } else if cleaned.hasPrefix("/") {
             candidate = URL(fileURLWithPath: cleaned).standardizedFileURL
         } else {
@@ -300,7 +309,7 @@ public final class JSSandbox: @unchecked Sendable {
         for component in missing.reversed() {
             resolved.appendPathComponent(component)
         }
-        let rootPath = workspaceRoot.path
+        let rootPath = top.path
         let resPath = resolved.path
         guard resPath == rootPath || resPath.hasPrefix(rootPath + "/") else {
             return nil
@@ -314,6 +323,9 @@ public final class JSSandbox: @unchecked Sendable {
         let p = url.resolvingSymlinksInPath().path
         if p == root { return "." }
         if p.hasPrefix(root + "/") { return String(p.dropFirst(root.count + 1)) }
+        for f in folders where p == f.location.path || p.hasPrefix(f.location.path + "/") {
+            return f.path + p.dropFirst(f.location.path.count)
+        }
         return p
     }
 
@@ -497,7 +509,8 @@ public final class JSSandbox: @unchecked Sendable {
 
         let removeFn: @convention(block) (String) -> Any = { [weak self] path in
             guard let self else { return [:] }
-            guard let url = self.resolveInWorkspace(path, mustExist: true), url != self.workspaceRoot else {
+            guard let url = self.resolveInWorkspace(path, mustExist: true), url != self.workspaceRoot,
+                  !self.folders.contains(where: { $0.location == url }) else {
                 self.setError("fs.remove: invalid path: \(path)")
                 return ["removed": false]
             }

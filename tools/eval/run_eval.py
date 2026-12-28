@@ -174,6 +174,8 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
                 cmd.extend(["--container-setup", container_setup])
         elif cfg.python_wasi and container_workdir:
             cmd.extend(["--python-root", container_workdir])
+            for name, place in task.metadata.get("add_dirs", {}).items():
+                cmd.extend(["--add-dir", f"{place}::{name}"])
         if extra_system:
             extra_file = trace_json_path.parent / "extra_system.txt"
             extra_file.write_text(extra_system, encoding="utf-8")

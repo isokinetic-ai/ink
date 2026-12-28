@@ -51,12 +51,12 @@ extension FileTool {
     }
 
     /// Files to show with a request, so the model needn't spend a turn listing them: all of a small folder, else its top level.
-    static func overview(of root: URL, limit: Int = 40) -> String {
+    static func overview(of root: URL, name: String = "the current folder", limit: Int = 40) -> String {
         let fm = FileManager.default, skipped: Set = ["node_modules", "__pycache__", "venv"]
         let keys: [URLResourceKey] = [.isDirectoryKey]
         func isDir(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: Set(keys)))?.isDirectory == true }
         guard let top = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: .skipsHiddenFiles) else { return "" }
-        if top.isEmpty { return "The current folder is empty." }
+        if top.isEmpty { return (name.hasPrefix("/") ? name : "The current folder") + " is empty." }
 
         var files: [String] = [], complete = true
         func walk(_ entries: [URL], _ prefix: String) {
@@ -74,7 +74,7 @@ extension FileTool {
             let names = top.map { $0.lastPathComponent + (isDir($0) ? "/" : "") }.sorted()
             files = Array(names.prefix(limit)) + (names.count > limit ? ["... and \(names.count - limit) more"] : [])
         }
-        return (complete ? "Files in the current folder:\n" : "Top level of the current folder:\n") + files.joined(separator: "\n")
+        return (complete ? "Files in \(name):\n" : "Top level of \(name):\n") + files.joined(separator: "\n")
     }
 }
 

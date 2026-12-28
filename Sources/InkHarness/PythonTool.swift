@@ -1,5 +1,24 @@
 import Foundation
 
+/// A folder besides the workspace that the agent can read and change.
+public struct SharedFolder: Equatable, Sendable {
+    /// The path the agent uses for it.
+    public let path: String
+    /// Where it is.
+    public let location: URL
+
+    /// From `FOLDER` or `FOLDER::PATH`. Nil when the folder doesn't exist or the path can't be used.
+    public init?(_ argument: String) {
+        let parts = argument.components(separatedBy: "::")
+        let url = URL(fileURLWithPath: (parts[0] as NSString).expandingTildeInPath).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard parts.count <= 2, !parts[0].isEmpty, FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        path = parts.count == 2 ? parts[1] : url.path
+        location = url.resolvingSymlinksInPath()
+        guard PythonTool.canName(path), !location.path.contains("::") else { return nil }
+    }
+}
+
 final class PythonTool {
     static var schema: [String: Any] {
         ["type": "function", "function": [
@@ -83,11 +102,14 @@ final class PythonTool {
                 // The compiled module loads in milliseconds. It is as trusted as the wasmtime binary beside it.
                 let compiled = runtime.appendingPathComponent("python.cwasm")
                 let ready = fm.isReadableFile(atPath: compiled.path)
+                let shared = sandbox.folders.flatMap { ["--dir", $0.location.path + "::" + $0.path] }
+                let names = ([root] + sandbox.folders.map(\.path)).joined(separator: ":")
                 process.arguments = ["run", "-C", "cache=n", "-W", "max-memory-size=268435456"]
                     + (ready ? ["--allow-precompiled"] : [])
+                    + shared
                     + ["--dir", scratch.path + "::/lib", "--dir", ".::" + root,
                                      (ready ? compiled : runtime.appendingPathComponent("python.wasm")).path,
-                                     "-I", "-B", "-u", "-c", String(decoding: PackageResources.python_session_py, as: UTF8.self), root]
+                                     "-I", "-B", "-u", "-c", String(decoding: PackageResources.python_session_py, as: UTF8.self), names]
                     + (bridge ? [marker] : [])
                 process.standardInput = input
                 process.standardOutput = output

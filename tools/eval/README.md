@@ -128,11 +128,12 @@ python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir training_data/ultra
 **With the Python tool.** Add `--python --native-files` to run the tasks with the setup `ink` uses every day instead of Bash
 (`suites/local_files.py`):
 
-- The task's folder is copied out of its container. The agent works on the copy with Python and the file tools, and what it changed is
-  copied back before grading. Python sees the folder under its real path, such as `/app` (`ink --python-root`). `.git` and
+- The task's folder is copied out of its container, and so are the others its instructions name, such as `/home/user`. The agent works
+  on the copies with Python and the file tools, and what it changed is copied back before grading. Python sees the folders under their
+  real paths (`ink --python-root` and `--add-dir`). A named folder that doesn't exist yet is copied empty. `.git` and
   `node_modules` stay in the container. A new file that starts with `#!` becomes executable, because Python here has no `chmod`.
 - The agent can't run programs in the container. It can only test what Python in the harness can run.
-- Tasks are left out, with the reason printed, if their instructions need files outside the folder, PDF, Office or image files, or
+- Tasks are left out, with the reason printed, if their instructions need system folders such as `/usr/bin`, PDF, Office or image files, or
   NumPy, SciPy or pandas. 34 of the 50 trial tasks remain: 21 automation or finance, 13 coding.
 - In tasks with simulated business apps, the agent uses `from inputs import apps` instead of the command line. The runner applies the
   actions and keeps their log. The agent sees a copy, so editing it changes nothing, and the result records it as `edited_log`.

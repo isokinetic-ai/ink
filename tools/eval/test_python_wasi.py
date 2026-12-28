@@ -131,6 +131,41 @@ for p in ['../outside', 'link']:
             r = subprocess.run([str(INK), "--python", "--python-root", bad, "-p", "x"], capture_output=True, timeout=30)
             self.assertEqual(r.returncode, 2, bad)
 
+    def test_other_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, logs = Path(tmp) / "d", Path(tmp) / "l"
+            data.mkdir(); logs.mkdir(); (data / "in.csv").write_text("a,b"); (data / "out").symlink_to("/etc")
+            flags = ["--python-root", "/app", "--add-dir", f"{data}::/data", "--add-dir", f"{logs}::/home/user"]
+            rows = self.call(["print(open('/data/in.csv').read()); open('/home/user/x.txt', 'w').write('1'); open('y', 'w').close()",
+                              "open('/data/nope')", "open('/srv/x')", "print(open('/data/out/hosts').read())", "open('/data/../l/x.txt')",
+                              "import ink; ink.write_file('/data/new/n.txt', 'hi'); print(ink.read_file('/data/new/n.txt'), [e['name'] for e in ink.list_directory('/home/user')])",
+                              "ink.read_file('/data/zip')", "ink.read_file('/data/out/hosts')", "ink.read_file('/data/../l/x.txt')", "ink.read_file('/srv/x')"],
+                             "--python-ink", *flags)
+            self.assertEqual((logs / "x.txt").read_text() + (data / "new/n.txt").read_text(), "1hi")
+        out = [r["stdout"].strip().splitlines()[-1] for r in rows]
+        self.assertEqual((out[0], rows[0]["value"]), ("a,b", "Wrote /home/user/x.txt, y"))
+        self.assertEqual(out[1], "/data has: in.csv, out")
+        self.assertEqual(out[2], "Only files in the current folder, /app, and in /data, /home/user can be used.")
+        self.assertEqual(out[5], "hi ['x.txt']")
+        self.assertIn("there is no /data/zip. /data has: in.csv, new/, out", out[6])
+        for i in (3, 4, 7, 8, 9):
+            self.assertTrue(rows[i]["error"], (i, out[i]))
+        for i in (7, 8, 9):
+            self.assertIn("outside workspace", out[i])
+        for bad in ("/no/such/folder", f"{INK.parent}::data", f"{INK.parent}::/lib", f"{INK.parent}::/a::b"):
+            r = subprocess.run([str(INK), "--python", "--add-dir", bad, "-p", "x"], capture_output=True, timeout=30)
+            self.assertEqual(r.returncode, 2, bad)
+
+    def test_other_folders_are_named_in_the_request(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(lambda req: seen.append(req["messages"]) or {"content": "done"}) as srv:
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            a.mkdir(); b.mkdir(); (b / "in.csv").write_text("x")
+            subprocess.run([str(INK), "--server", srv.url, "--dir", str(a), "--quiet", "--python", "--native-files", "--add-dir", str(b), "-p", "go"],
+                           check=True, timeout=30, capture_output=True)
+        self.assertIn(f"These folders can be used too, by full path: {b}.", seen[0][0]["content"])
+        self.assertIn(f"The current folder is empty.\n\nFiles in {b}:\nin.csv", seen[0][1]["content"])
+
     def test_unicode_and_no_newline(self):
         result = self.call("""
 print('prefix:', end='')

@@ -28,6 +28,8 @@ public struct InkHarnessConfiguration: Sendable {
     public var guardBash = false
     public var bootstrapBash = false
     public var workspaceRoot: URL
+    /// Other folders the agent can use, by full path.
+    public var folders: [SharedFolder] = []
     public var allowExec: Bool
     public var shellBackend: ShellBackend
     public var maxTurns: Int
@@ -117,6 +119,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             customCapabilities: configuration.customCapabilities
         )
         if configuration.pythonRuntime != nil { sandbox.guestRoot = configuration.pythonRoot }
+        sandbox.folders = configuration.folders
         let sys = ChatMessage(role: "system", content: activePrompt())
         self.messages = [sys]
         self.fullMessages = [sys]
@@ -201,6 +204,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             customCapabilities: configuration.customCapabilities
         )
         if configuration.pythonRuntime != nil { sandbox.guestRoot = configuration.pythonRoot }
+        sandbox.folders = configuration.folders
         sessionStart = CFAbsoluteTimeGetCurrent()
     }
 
@@ -259,7 +263,8 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             }
         }
         if configuration.pythonRuntime != nil || configuration.nativeFileTools {
-            let files = FileTool.overview(of: configuration.workspaceRoot)
+            let files = ([FileTool.overview(of: configuration.workspaceRoot)]
+                + configuration.folders.map { FileTool.overview(of: $0.location, name: $0.path) }).filter { !$0.isEmpty }.joined(separator: "\n\n")
             if !files.isEmpty && files != shownFiles { request += "\n\n" + files }
             shownFiles = files
         }
@@ -623,7 +628,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             Work in the current folder. Use eval_python for Python 3.12 scripts. Variables and imports persist between calls. Use print() for output and relative paths. The standard library is available. No shell, network or pip.
             \(files)
             Inspect the input, make the requested changes, verify once, then briefly report the result.
-            """ + (configuration.extraSystemPrompt.map { "\n" + $0 } ?? "")
+            """ + (configuration.folders.isEmpty ? "" : "\nThese folders can be used too, by full path: " + configuration.folders.map(\.path).joined(separator: ", ") + ".") + (configuration.extraSystemPrompt.map { "\n" + $0 } ?? "")
         }
         guard configuration.nativeFileTools else { return buildSystemPrompt() }
         let instructions = "Prefer read_file, list_directory, edit_file and write_file for file operations. Use eval_js for computation. Use relative paths. Verify changes once, then finish."

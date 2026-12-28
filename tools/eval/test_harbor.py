@@ -16,7 +16,7 @@ case $cmd in
  image) [ "$1" = inspect ] && { [ -e "$FAKE_ROOT/image" ]; exit; }; touch "$FAKE_ROOT/image";;
  build) while [ $# -gt 1 ]; do [ "$1" = -f ] && cp "$2" "$FAKE_ROOT/Dockerfile"; shift; done; touch "$FAKE_ROOT/image";;
  run) while [ "$1" != --name ]; do shift; done; mkdir -p "$FAKE_ROOT/$2/logs/verifier" "$FAKE_ROOT/$2/work";;
- exec) [ "$1" = -i ] && shift; [ "$1" = -w ] && shift 2; R="$FAKE_ROOT/$1"; s=$(printf %s "$4" | sed -E "s#(^|[ '\"])/(logs|tests|work|solution)#\1$R/\2#g; s#-C '?/'? #-C $R #; s#-C '/'#-C '$R'#; s#-C / #-C $R #; s#\"/[\$]p\"#\"$R/\$p\"#"); cd "$R/work"; R=$R exec /bin/bash -c "$s";;
+ exec) [ "$1" = -i ] && shift; w=/work; [ "$1" = -w ] && { w=$2; shift 2; }; R="$FAKE_ROOT/$1"; s=$(printf %s "$4" | sed -E "s#(^|[ '\"])/(logs|tests|work|solution|data|home)#\1$R/\2#g; s#-C '?/'? #-C $R #; s#-C '/'#-C '$R'#; s#-C / #-C $R #; s#\"/[\$]p\"#\"$R/\$p\"#"); cd "$R/${w#$R}" || exit; R=$R exec /bin/bash -c "$s";;
 esac'''
 
 
@@ -129,10 +129,44 @@ class HarborTest(unittest.TestCase):
 
     def test_which_tasks_suit_the_python_profile(self):
         self.assertIsNone(lf.misfit("Fix `/app/x.py` and https://a.b/c/d, a/b.", "/app"))
-        for text in ("Read `/data/x.csv`", "write /application", "Fill in report.docx", "Uses NumPy"):
+        self.assertIsNone(lf.misfit("In `/app`. Read `/data/x.csv`, start with `#!/usr/bin/env python3`. See /tests/test_a.py", "/app"))
+        self.assertEqual(lf.outside("Work in /app. Use /app/x and /data/a.csv, /data/a.csv. The grader writes /logs/verifier/r.json", "/app"), ["/data/a.csv"])
+        self.assertEqual([lf.folder_of(p) for p in ("/home/user/a/b", "/data/x", "/usr/local/bin/x", "/usr/bin/gcc", "/proc/1", "/var/log/a.log")],
+                         ["/home/user", "/data", "/usr/local/bin", None, None, "/var/log"])
+        self.assertIsNotNone(lf.misfit("x", "/"))
+        for text in ("Fix `/analyze.py`", "run /usr/bin/gcc", "Fill in report.docx", "Uses NumPy"):
             self.assertIsNotNone(lf.misfit(text, "/app"), text)
         self.assertIsNotNone(lf.misfit("x", None))
         with self.assertRaises(ValueError): lf.adapt("other instructions")
+
+    def test_other_folders_in_the_instructions_are_copied_too(self):
+        from suites.base import HarnessRunConfig
+        t = self.task(); d = pathlib.Path(t.metadata["dir"])
+        t.prompt = "Copy /data/in.txt to /home/user/out.txt. The route is /api/users."
+        t.metadata["toml"]["environment"]["healthcheck"] = {"command": "mkdir -p /data && echo 7 > /data/in.txt && echo old > /data/drop"}
+        (d / "tests/test.sh").write_text('[ "$(cat "$R/home/user/out.txt")" = 7 ] && [ ! -e "$R/data/drop" ] && [ ! -e "$R/api" ] && echo 1 > "$R/logs/verifier/reward.txt" || echo 0 > "$R/logs/verifier/reward.txt"')
+        (d / "solution/solve.sh").write_text('mkdir -p "$R/home/user"; cp "$R/data/in.txt" "$R/home/user/out.txt"; rm "$R/data/drop"')
+        def invoke(task, host, *rest):
+            dirs = task.metadata["add_dirs"]
+            self.assertEqual(sorted(dirs), ["/data", "/home/user"])
+            (dirs["/home/user"] / "out.txt").write_text((dirs["/data"] / "in.txt").read_text()); (dirs["/data"] / "drop").unlink()
+            return 0, "", "", {}
+        r = harbor.run_harbor_task(t, HarnessRunConfig(self.bin, "unused", container_bin=str(self.bin), python_wasi=True), invoke, self.root / "run")
+        self.assertIsNone(r.error); self.assertTrue(r.resolved, r)
+        self.assertEqual(r.artifacts["changed"], ["/data/drop", "/home/user/out.txt"])
+        c = harbor.check_task(t, str(self.bin), python=True)
+        self.assertEqual((c.get("copied"), c["ok"]), (1.0, True), c)
+
+    def test_a_named_folder_around_the_workspace_holds_it(self):
+        class Box:
+            def sh(self, script, *a, **k):
+                import types
+                return types.SimpleNamespace(returncode=1, stdout=b"d 1\n", stderr=b"")
+        c = lf.Copies(Box(), "Use /srv/app/data/x", "/srv/app/code", self.root / "host")
+        self.assertEqual((list(c.shared), c.workspace), (["/srv/app"], self.root / "host-0/code"))
+        with self.assertRaises(ValueError):
+            Box.sh = lambda *a, **k: __import__("types").SimpleNamespace(returncode=0, stdout=b"d 9999\n", stderr=b"")
+            lf.folders(Box(), "Use /data/x", "/app")
 
     @unittest.skipUnless((INK.parent / "InkPython/wasmtime").exists(), "run make ink-python first")
     def test_apps_from_the_real_python_tool(self):
@@ -159,6 +193,26 @@ class HarborTest(unittest.TestCase):
         box = next(self.root.glob("ink-harbor-*/client")).parent
         self.assertEqual(json.loads((box / "log").read_text()), {"op": "update", "app": "orders", "id": "a", "fields": {"state": "done"}})
         self.assertEqual((box / "client").read_text(), "old client")
+
+    @unittest.skipUnless((INK.parent / "InkPython/wasmtime").exists(), "run make ink-python first")
+    def test_other_folders_from_the_real_python_tool(self):
+        from run_eval import make_ink_invoker
+        from suites.base import HarnessRunConfig
+        from test_eval_suite import MockOpenAIServer
+        t = self.task(); t.prompt = "Copy /data/in.txt to /home/user/out.txt."
+        t.metadata["toml"]["environment"]["healthcheck"] = {"command": "mkdir -p /data && echo 7 > /data/in.txt"}
+        pathlib.Path(t.metadata["dir"], "tests/test.sh").write_text('[ "$(cat "$R/home/user/out.txt")" = 7 ] && echo 1 > "$R/logs/verifier/reward.txt" || echo 0 > "$R/logs/verifier/reward.txt"')
+        calls = [("read_file", {"path": "/data/in.txt"}), ("eval_python", {"code": "open('/home/user/out.txt', 'w').write(open('/data/in.txt').read())"})]
+        def model(req):
+            i = sum(m["role"] == "tool" for m in req["messages"])
+            return {"content": "done"} if i == len(calls) else {"tool_calls": [{"index": 0, "id": f"c{i}", "function": {"name": calls[i][0], "arguments": json.dumps(calls[i][1])}}]}
+        with MockOpenAIServer(model) as srv:
+            cfg = HarnessRunConfig(INK, srv.url, container_bin=str(self.bin), python_wasi=True, native_files=True)
+            r = harbor.run_harbor_task(t, cfg, make_ink_invoker(cfg), self.root / "run")
+            sent = srv.requests[-1]["messages"]
+        self.assertIsNone(r.error); self.assertTrue(r.resolved, [m.get("content") for m in sent])
+        self.assertIn("Files in /data:\nin.txt\n\n/home/user is empty.", sent[1]["content"])
+        self.assertEqual((r.artifacts["folders"], r.artifacts["changed"]), (["/data", "/home/user"], ["/home/user/out.txt"]))
 
     def test_no_network_unless_asked(self):
         t = self.task(); harbor.check_task(t, str(self.bin))

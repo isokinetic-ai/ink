@@ -66,3 +66,17 @@ Since December 26 the tasks also run with our everyday setup, `--python --native
   task are needed to see which ones the model sometimes passes and sometimes fails.
 - A long tool call used to end the run on a busy machine: it reaches `ink` only when complete, and `ink` gave up after 300 s of
   silence. The limit is now 30 minutes.
+
+## More than one folder
+
+Many tasks work in one folder and read or write another, most often `/app` and `/home/user`. Until December 27 those were left out.
+Now the runner copies the other folders named in the instructions too, and `ink --add-dir` shows them to Python and the file tools.
+
+- By their instructions, about 1,540 tasks of the dataset can now be tried, up from about 1,000. That leaves out tasks marked not for
+  training, the held-out panel, the cyber split and the exploit-writing pool (`mimo_cyber`), whose programs the agent can't run.
+- Of 20 such tasks picked at random from four pools, 18 grade correctly after the copy out and back. One needs a package installed, and
+  in one the reference solution fails here anyway. The check leaves both out.
+- Five more trial tasks fit, 39 of 50. All 39 grade correctly with this code.
+- Passing this check does not mean a task suits the Python tool. Some ask for a Rust project or a shell script, which the agent can
+  write but not run. Screening will show how often the model manages that.
+- Excel and Word files still rule out 371 tasks.

@@ -12,7 +12,7 @@ private func printUsage() {
                [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
                [--allow-exec] [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
-               [--python | --python-ink | --bash] [--python-root /workspace] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
+               [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]... [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
                [--neo | --system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
@@ -71,6 +71,7 @@ struct InkHarnessCLI {
         var keepHistory = false
         var extraSystem: String? = nil
         var pythonRoot: String?
+        var folders: [SharedFolder] = []
         var tracePath: String? = nil
         var traceJSONLPath: String? = nil
         var taskId: String? = nil
@@ -181,6 +182,12 @@ struct InkHarnessCLI {
                 pythonBridge = true; python = true; i += 1
             case "--python":
                 python = true; i += 1
+            case "--add-dir":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                guard let folder = SharedFolder(args[i + 1]) else {
+                    stderrPrint("ink: --add-dir \(args[i + 1]): there is no such folder, or its path can't be used"); exit(2)
+                }
+                folders.append(folder); i += 2
             case "--python-root":
                 guard i + 1 < args.count, InkHarnessConfiguration.canNamePythonRoot(args[i + 1]) else { printUsage(); exit(2) }
                 pythonRoot = args[i + 1]; i += 2
@@ -277,6 +284,9 @@ struct InkHarnessCLI {
             stderrPrint("ink: --bash requires --container and cannot be combined with setup commands, custom prompts or other tool profiles")
             exit(2)
         }
+        if !folders.isEmpty && (containerName != nil || !(python || nativeFiles)) {
+            stderrPrint("ink: --add-dir requires --python or --native-files, without a container"); exit(2)
+        }
         var runtime: URL?
         if python {
             guard !pythonBridge || !nativeFiles else { stderrPrint("ink: choose --python-ink or --native-files"); exit(2) }
@@ -312,6 +322,7 @@ struct InkHarnessCLI {
         )
         cfg.compactsHistory = !keepHistory
         if let pythonRoot { cfg.pythonRoot = pythonRoot }
+        cfg.folders = folders
         cfg.guardBash = ProcessInfo.processInfo.environment["INK_GUARD_BASH"] == "1"
         cfg.bootstrapBash = ProcessInfo.processInfo.environment["INK_BOOTSTRAP_BASH"] == "1"
 

@@ -91,6 +91,7 @@ Build with `make ink-python`. This downloads checksum-pinned [CPython 3.12.12 fo
 
 - `ink --python --dir /path/to/task -p "…"` exposes one persistent `eval_python` tool. Use ordinary `open()`, `pathlib`, and standard library modules.
 - `ink --python --native-files` adds four independent file tools.
+- `--add-dir FOLDER` lets Python and the file tools read and change another folder too, by its full path. Repeat it for more folders. `--add-dir FOLDER::PATH` shows the folder under a different path. Everything else stays out of reach. In Swift, set `folders` in `InkHarnessConfiguration`.
 - `ink --python-ink` selects the optional `ink` module previously preloaded by `--python`. Swift callers can set `pythonBridge: true`. The module supplies `read_file`, `list_directory`, `edit_file` and `write_file`.
 - `ink --bash --container NAME --container-workdir /work` exposes one Bash tool in a running Apple container. Commands use fresh shells and require GNU timeout and Bash in the guest. The caller controls networking and mounts. There is no host Bash fallback.
 - Without a profile flag, Ink retains its JavaScriptCore behavior.

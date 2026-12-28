@@ -1,7 +1,7 @@
 """Run a container task with the harness's Python tool, which works on a local folder and has no shell.
 
-The task's folder is copied out of its container, the agent works on the copy, and what it changed is copied back before
-grading. Tasks whose instructions need more than that folder and the standard library are left out (see `misfit`).
+The task's folder, and the others its instructions name, are copied out of its container. The agent works on the copies, and what
+it changed is copied back before grading. Tasks that need more than files and the standard library are left out (see `misfit`).
 
 Tasks with the simulated business apps keep their state in a log of actions. The original client writes that log itself,
 so an agent can hide a mistake by editing it. Here the runner applies the actions and keeps the log. The agent's Python
@@ -9,7 +9,7 @@ talks to it through files in `.apps`, and the log it sees is only a copy.
 """
 from __future__ import annotations
 
-import copy, hashlib, io, json, os, re, tarfile, threading, uuid
+import copy, hashlib, io, json, os, re, shlex, shutil, tarfile, threading, uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -81,19 +81,94 @@ def workdir(toml: dict[str, Any], d: Path) -> Optional[str]:
     return found[-1] if found else None
 
 
+PLACES = {"app", "data", "etc", "home", "logs", "mnt", "opt", "output", "root", "srv", "tmp", "usr", "var", "work", "workdir", "workspace"}
+SYSTEM = {"bin", "boot", "dev", "lib", "lib64", "proc", "run", "sbin", "sys", "usr"}   # but /usr/local/bin can be copied
+MAX_MB = 300   # in one folder
+
+
+def inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def outside(prompt: str, root: str) -> list[str]:
+    """The paths in the instructions that aren't in the task's own folder."""
+    text = re.sub(r"#!\S+|/dev/null\b", " ", prompt.replace("`", " "))
+    found = [p.rstrip(".") for p in re.findall(r"(?<![\w.:/<>*)\]-])/[a-z][\w.-]*(?:/[\w.-]+)*", text)]
+    # The grader puts its files in these two. Agents have no use for them.
+    return [p for p in dict.fromkeys(found) if not any(inside(p, f) for f in (root, "/tests", "/logs/verifier")) and p != "/logs"]
+
+
+def folder_of(path: str) -> Optional[str]:
+    """The folder to copy for a path: /home/user, not all of /home. None for the system's own."""
+    c = path.split("/")[1:]
+    if c[:2] == ["usr", "local"] and len(c) > 2:
+        return "/usr/local/" + c[2]
+    if c[0] in SYSTEM:
+        return None
+    return "/" + "/".join(c[:2] if c[0] in ("home", "logs", "mnt", "opt", "srv", "var") else c[:1])
+
+
 def misfit(prompt: str, root: Optional[str]) -> Optional[str]:
-    """Why a task can't be done with files in its folder and the standard library, as far as its instructions show."""
-    if not root:
+    """Why a task can't be done with files in a few folders and the standard library, as far as its instructions show."""
+    if not root or root == "/":
         return "its working folder is unknown"
     text = prompt.replace("`", " ")
-    for p in re.findall(r"(?<![\w.:/<>*)\]-])/[a-z][\w.-]*(?:/[\w.-]+)*", text):
-        if p != root and not p.startswith(root.rstrip("/") + "/"):
-            return f"it uses {p.rstrip('.')}, outside {root}"
+    for p in outside(prompt, root):
+        if not folder_of(p) or re.fullmatch(r"/[\w-]+\.\w+", p):
+            return f"it uses {p}, which can't be shared"
     if m := re.search(r"\.(?:pdf|xlsx|docx|pptx|png|jpe?g)\b", text):
         return f"it uses {m[0]} files"
     if m := re.search(r"\b(?:numpy|scipy|pandas)\b", text, re.I):
         return f"it needs {m[0]}"
     return None
+
+
+def folders(box: Any, prompt: str, root: str) -> list[str]:
+    """The folders to copy: the task's own first, unless it is inside another one that the instructions name."""
+    want = list(dict.fromkeys(f for p in outside(prompt, root) if (f := folder_of(p))))
+    if want:
+        # Not every match is a path here, "/api/users" for example. A folder the agent should create is copied empty.
+        script = 'for p in "$@"; do if [ -d "$p" ]; then echo "d $(du -sm "$p" | cut -f1)"; elif [ -e "$p" ]; then echo "f 0"; else echo "- 0"; fi; done'
+        r = box.sh(f"set -- {' '.join(shlex.quote(p) for p in want)}; {script}", 120)
+        rows = r.stdout.decode("utf-8", "replace").splitlines()
+        if len(rows) != len(want):
+            raise ValueError(f"looking at the folders failed: {r.stderr.decode('utf-8', 'replace')[-300:]}")
+        named, want = want, []
+        for p, row in zip(named, rows):
+            kind, size = row.split()
+            if kind == "f":
+                raise ValueError(f"{p} is a file whose folder can't be shared")
+            if int(size) > MAX_MB:
+                raise ValueError(f"{p} is too big to copy ({size} MB)")
+            if kind == "d" or p.split("/")[1] in PLACES:
+                want.append(p)
+    tops = [root] + want
+    return [p for i, p in enumerate(tops) if not any(inside(p, q) and p != q for q in tops)]
+
+
+class Copies:
+    """Local copies of a container's folders. `workspace` is the task's own, and `shared` maps the names of the others to theirs."""
+
+    def __init__(self, box: Any, prompt: str, root: str, base: Path) -> None:
+        self.places = {p: base if p == root else base.parent / f"{base.name}-{i}" for i, p in enumerate(folders(box, prompt, root))}
+        for p, host in self.places.items():
+            if host.exists():
+                shutil.rmtree(host)   # left by an earlier attempt
+            host.mkdir(parents=True)
+            if box.sh(f"test -d {shlex.quote(p)}").returncode == 0:
+                copy_out(box, p, host)
+        top = next(p for p in self.places if inside(root, p))
+        self.workspace = self.places[top] / os.path.relpath(root, top)
+        self.shared = {p: host for p, host in self.places.items() if p != root}
+        self.before = {p: snapshot(host) for p, host in self.places.items()}
+
+    def back(self, box: Any) -> list[str]:
+        """Copy the changes back. Returns the changed paths."""
+        out = []
+        for p, host in self.places.items():
+            changed = copy_back(box, p, host, self.before[p])
+            out += [f"{p}/{c}" if p in self.shared else c for c in changed]
+        return out
 
 
 def copy_out(box: Any, root: str, host: Path) -> None:

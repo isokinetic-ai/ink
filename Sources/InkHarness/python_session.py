@@ -6,7 +6,7 @@ import os
 import sys
 import traceback
 
-root = sys.argv.pop(1)    # the workspace
+root, *shared = sys.argv.pop(1).split(":")    # the workspace, and other folders that can be used
 os.chdir(root)
 reader, writer = sys.stdin, sys.stdout
 scope = {"__name__": "__main__"}
@@ -53,10 +53,18 @@ written = []     # workspace files that code opened for writing
 loads, dumps = json.loads, json.dumps     # user code can replace them
 
 
+def place(path):
+    """The path from the workspace, or the full path in another folder. None anywhere else."""
+    path = os.path.normpath(os.path.join(os.getcwd(), os.fsdecode(path)))
+    if path == root or path.startswith(root + "/"):
+        return os.path.relpath(path, root)
+    return path if any(path == s or path.startswith(s + "/") for s in shared) else None
+
+
 def watch(event, args):
     if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)) and (args[2] or 0) & os.O_WRONLY:
-        path = os.path.relpath(os.fsdecode(args[0]), root)
-        if not path.startswith(".."):
+        path = place(args[0])
+        if path:
             written.append(path)
 
 
@@ -65,8 +73,10 @@ sys.addaudithook(watch)
 
 def siblings(path):
     """What there is instead of a file that wasn't found."""
-    path = os.path.relpath(os.fsdecode(path), root)
-    if path.startswith(".."):
+    path = place(path)
+    if not path:
+        if shared:
+            return f"Only files in the current folder, {root}, and in {', '.join(shared)} can be used."
         return f"Only files in the current folder, {root}, can be used. Relative paths work."
     folder = os.path.dirname(path)
     while folder and not os.path.isdir(os.path.join(root, folder)):

@@ -17,7 +17,7 @@ and docker-compose files are ignored (the ones seen only set the platform). Need
 """
 from __future__ import annotations
 
-import argparse, concurrent.futures, contextlib, dataclasses, hashlib, io, json, re, shutil, subprocess, tarfile, tempfile, threading, time, uuid
+import argparse, concurrent.futures, contextlib, dataclasses, hashlib, io, json, re, shlex, shutil, subprocess, tarfile, tempfile, threading, time, uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -191,8 +191,6 @@ def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoke
     out = run_dir / "tasks" / task.task_id
     host = out / "host"   # the Bash profile only needs it to exist; the Python profile works in it
     local = cfg.python_wasi
-    if local and host.exists():
-        shutil.rmtree(host)   # left by an earlier attempt
     host.mkdir(parents=True, exist_ok=True)
     trace_path, trace, rc, err = out / "trace.json", None, 0, None
     reward, resolved, tail, agent_s = 0.0, False, "", 0.0
@@ -202,11 +200,14 @@ def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoke
         with agent_box(d, toml, image, binary, network) as box:
             apps, shown = None, task
             if local:
-                lf.copy_out(box, box.workdir, host)
-                before = lf.snapshot(host)
+                copies = lf.Copies(box, task.prompt, box.workdir, host)
+                host = copies.workspace
+                if copies.shared:
+                    shown = dataclasses.replace(task, metadata={**task.metadata, "add_dirs": copies.shared})
+                    extra["folders"] = list(copies.shared)
                 if lf.has_apps(d):
-                    apps, shown = lf.Apps(d / "environment/inputs/world.json", host), dataclasses.replace(task, prompt=lf.adapt(task.prompt))
-                    before[lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]   # the container keeps its own client
+                    apps, shown = lf.Apps(d / "environment/inputs/world.json", host), dataclasses.replace(shown, prompt=lf.adapt(task.prompt))
+                    copies.before[box.workdir][lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]   # the container keeps its own client
             t1 = time.monotonic()
             with apps or contextlib.nullcontext():
                 rc, _, stderr, trace = invoke_ink(shown, host, trace_path, None if local else box.name, box.workdir, None, cfg.extra_system, False)
@@ -214,7 +215,7 @@ def run_harbor_task(task: TaskSpec, cfg: HarnessRunConfig, invoke_ink: InkInvoke
             if rc:
                 err = stderr.strip()[-400:] or f"ink exited {rc}"
             if local:
-                extra["changed"] = lf.copy_back(box, box.workdir, host, before)[:50]
+                extra["changed"] = copies.back(box)[:50]
             if apps:
                 extra["actions"], extra["edited_log"] = len(apps.log), apps.edited
             reward, tail = grade(d, toml, image, box, network)
@@ -238,26 +239,26 @@ def reference_by_copy(task: TaskSpec, image: str, binary: str) -> tuple[float, s
     """Do the reference solution's work in a local copy, as the Python profile would, and grade the container after it is copied back."""
     d, toml = Path(task.metadata["dir"]), task.metadata["toml"]
     with tempfile.TemporaryDirectory(prefix="ink-harbor-") as tmp, agent_box(d, toml, image, binary) as box:
-        host = Path(tmp) / "a"
-        host.mkdir()
-        lf.copy_out(box, box.workdir, host)
-        before = lf.snapshot(host)
+        copies = lf.Copies(box, task.prompt, box.workdir, Path(tmp) / "a")
+        host = copies.workspace
         if lf.has_apps(d):
             lf.adapt(task.prompt)
             with lf.Apps(d / "environment/inputs/world.json", host) as apps:
-                before[lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]
+                copies.before[box.workdir][lf.CLIENT] = lf.snapshot(host)[lf.CLIENT]
                 for line in (d / "solution/files/actions.jsonl").read_text().splitlines():
                     e = json.loads(line)
                     if "error" in (r := apps.handle([e["op"], e["app"], e["id"], e["fields"]])):
                         raise ValueError(r["error"])
         else:
-            host = Path(tmp) / "b"
-            host.mkdir()
             with agent_box(d, toml, image, binary) as other:
                 other.put(d / "solution", "/solution")
                 other.sh("bash /solution/solve.sh", 600, other.workdir)
-                lf.copy_out(other, other.workdir, host)
-        lf.copy_back(box, box.workdir, host, before)
+                for p, place in copies.places.items():
+                    shutil.rmtree(place)
+                    place.mkdir()
+                    if other.sh(f"test -d {shlex.quote(p)}").returncode == 0:
+                        lf.copy_out(other, p, place)
+        copies.back(box)
         return grade(d, toml, image, box)
 
 
