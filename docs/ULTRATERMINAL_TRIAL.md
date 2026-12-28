@@ -67,30 +67,32 @@ Since December 26 the tasks also run with our everyday setup, `--python --native
 - A long tool call used to end the run on a busy machine: it reaches `ink` only when complete, and `ink` gave up after 300 s of
   silence. The limit is now 30 minutes.
 
-### First baseline: 34 tasks, four tries each, with an outdated server
+### Baseline: 39 tasks, four tries each
 
-**Provisional, being repeated.** The Mac mini's `ink-server` was a build of December 5, because `make ink-python` builds only `ink`.
-It ignored `reasoning_budget`, so 28 or more thoughts ran past the limit of 1,500 tokens, 9 of them up to the end of the reply, and it
-lacked 45 later commits to the engine and server. The Bash trial had a newer server, so the two columns below are not a fair comparison.
+December 28, 2026, original model at Q4_K on the M4 Mac mini (32 GB), commit `bf9980a`, 4 tries at once, at most 40 turns and 75
+minutes a try, otherwise as in the Bash trial. It took 9.1 hours: 113 of 156 passed. By task: 20 always, 15 sometimes, 4 never.
 
-December 27, 2026, original model at Q4_K on the M4 Mac mini (32 GB), 4 tries at once, at most 40 turns and 75 minutes a try,
-otherwise as in the Bash trial. It took 6.7 hours. Bash is corrected as above.
+The 34 tasks that also ran with Bash (corrected as above):
 
 |  | Passed with Python | Passed with Bash | Always | Sometimes | Never |
 |---|---|---|---|---|---|
 | Automation and finance (21) | 69 of 84 | 52 of 84 | 14 | 6 | 1 |
-| Coding (13) | 30 of 52 | 34 of 52 | 3 | 8 | 2 |
-| All (34) | 99 of 136 | 86 of 136 | 17 | 14 | 3 |
+| Coding (13) | 34 of 52 | 34 of 52 | 5 | 7 | 1 |
+| All (34) | 103 of 136 | 86 of 136 | 19 | 13 | 2 |
 
-- The last three columns are for Python. "Never" includes `task_01962_5423d6`, whose test is unfair.
-- Rebooking and fulfilment gained most. The three certification tasks went from 8 to 2 of 12: in all ten failures the model made a
-  renewal record for someone who was only waitlisted. In the two read closely, it had decided that a waiting list counts as an
-  enrolment. That is the model's reading of the task, not a fault of the setup.
-- No try edited the action log. Two tries, both of `task_07634_71de19`, reached the time limit after their work was done.
-- **Our fault, 7 tries.** A reply may have 4,096 tokens. A `write_file` or `eval_python` call that ran into the limit was kept in the
-  history as `{"code": "<the broken text>"}` and answered with "write_file expects string fields: path, content". The model sent the
-  whole file again, up to three times in a row, and then wrote even short calls in the broken shape. These replies took 10% of
-  all model time. Three of the seven tries failed. Now the history keeps the call without arguments, and the model is told it was cut off and to write the file in parts.
+- The last three columns are for Python. The two setups also differed in machine, time limit (900 s for Bash) and harness version, so
+  the difference is not due to the tool alone.
+- The three certification tasks passed 3 of 12 (Bash: 8 of 12). The model gives a waitlisted person a renewal record, which only
+  an enrolled one should get. That is its reading of the task, not a fault of the setup.
+- The five added tasks passed 10 of 20. Two never pass: they need a Rust and a C++ program, which the agent can write but not build.
+  The other two that never pass are `task_01962_5423d6`, whose test is unfair, and `service-hr-certifications-41828`.
+- **Cut-off calls.** Five tries hit the limit of 4,096 tokens in a tool call and were told so. All went on with working calls, and
+  four passed. Before the fix the model could send the same file up to three times and then copy the broken shape.
+- No try edited the action log. One reached the time limit.
+
+**An earlier run does not count.** On December 27 the mini's `ink-server` was a build of December 5, because `make ink-python`
+builds only `ink`. It ignored `reasoning_budget`, and thoughts ran up to 4,096 tokens. It scored 99 of 136 on the 34 tasks: the same 69 for
+automation, 30 for coding. That difference is small enough to be chance. `tools/eval/ultraterminal_run.sh` now builds both.
 
 ## More than one folder
 
