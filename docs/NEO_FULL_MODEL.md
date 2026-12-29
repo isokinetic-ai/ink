@@ -637,6 +637,29 @@ instruction, and AND plus popcount multiplies them with inputs rounded to 4-6 bi
 `quality.py` scores a format in the full model, and `kernels.py` writes kernels for `tools/neo_kernel_probe`. With that encoder,
 codes with plain sign bits reach 8.0 dB, so the 6.9-7.5 above came from the first encoder.
 
+### Smaller experts, December 28
+
+Compressing all experts takes 0.5 to 4 minutes on the M5 Max, so sizes were compared in the full model instead of by weight error.
+Two bit planes, one-byte scales, Neo S2 dense weights, top 4. Tasks are 50 automation and coding tasks with seeds 42 to 44, run on the M5
+with the experts unpacked into a 4-bit GGUF, so they test the weights and not the new kernels. **Not in the engine yet.**
+
+| Experts | Bits | All 3,072 | Neo, one visit | Misses a token, 3.1 / 1.6 GB | KL, code / harness | Tasks |
+|---|---:|---:|---:|---:|---:|---:|
+| `TQ1_5` | 1.625 | 5.0 GB | 192 us | 4.0 / 21 | 0.053 / 0.115 | 149 of 150 |
+| 1.25, healed | 1.315 | 4.0 GB | 143 us | 1.5 / 16 | 0.065 / 0.139 | 148 |
+| 1.0 gate and up, 1.25 down, healed | 1.148 | 3.5 GB | about 129 us | 0.4 / 12 | 0.067 / 0.142 | 145 |
+| 1.0, healed | 1.065 | 3.3 GB | 124 us | 0.03 / 10 | 0.068 / 0.149 | 140 |
+| 1.0, before healing | 1.065 | 3.3 GB | 124 us | 0.02 / 9 | 0.080 / 0.211 | not run |
+
+- KL is against the unquantized top-8 model. Original experts score 0.059 / 0.115 with the same dense weights, which were trained
+  with `TQ1_5` in place. Misses come from a least-recently-used replay without early reads. Neo times are probe medians for gate, up
+  and down of four experts, including input rounding, with random weights.
+- **Healing** retrained the dense weights around the 1-bit experts for 160 steps (45 minutes, 72 GB). All healed rows use those weights.
+- **Calibration matters at 1 bit and not at 1.6.** Weighting errors by real inputs, and letting later blocks absorb earlier blocks' errors,
+  cut the 1-bit code KL from 0.148 to 0.076. On `TQ1_5` it raised KL slightly.
+- **More bits for a few experts** helps, but choosing them by measured error didn't: 300 chosen and 300 random experts at 1.25 bits gave
+  the same KL (0.0666 and 0.0662 on code).
+
 ### Training for plain 2-bit weights
 
 `tools/train_dense_2bit.py` trains the dense weights as plain 2-bit codes, with experts and routers frozen, to match the
