@@ -736,6 +736,12 @@ How it works:
   8-bit rounding of the saved ones) and the kernels with a plain product (22 dB, from the 5-bit inputs).
 - Saved contexts are tied to the exact weights, so one size refuses another's.
 
+**The default model** of `ink-server` is `$INK_MODEL`, or `TQ1_5` without it. The new sizes get the same Neo defaults: one slot, 8,192 tokens of
+context, S2, and no suffix drafting. With `--suffix` the 1-bit model wrote 32.2 tokens/s instead of 31.2 (2,560 MB, 16 tasks each).
+The Neo is set to 1 bit at 2,560 MB in `~/.zshenv`. To run today's `TQ1_5` there instead:
+
+    INK_RAM_MB=3584 .build/release/ink-server models/Inkling-2-Mini-Full-TQ15-k4.gguf
+
 **Healing overnight.** `tools/xor_trellis/heal_night.sh` continues from the last night's weights with a new text order, trains for a given number of
 hours, scores, packs a new `.inkx` beside the current one, and runs the 50 tasks with three seeds through the engine. It replaces nothing in use.
 

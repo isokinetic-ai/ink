@@ -3114,7 +3114,7 @@ void ink_server_stop(ink_server *srv) {
 // ------------------------------------------------------------------ CLI main
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink-server [MODEL.gguf] [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
+    fprintf(stderr, "usage: ink-server [MODEL.gguf, or $INK_MODEL] [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
                     "                  [--dspark|--dflash DRAFTER.gguf] [--suffix] [--seed-dir DIR] [--suffix-file FILE] [--spec K]\n"
                     "                  [--dense q8|q6|q4|q3|t3|s2|off] [--auto-pack] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
@@ -3126,10 +3126,13 @@ int ink_server_cli_main(int argc, char **argv) {
     ink_server_config cfg;
     ink_server_config_default(&cfg);
     const int implicit = argc < 2 || argv[1][0] == '-';
-    const char *neo = "Inkling-2-Mini-Full-TQ15-k4.gguf";
-    cfg.model_path = implicit ? "models/Inkling-2-Mini-Full-TQ15-k4.gguf" : argv[1];
+    const char *chosen = getenv("INK_MODEL");
+    cfg.model_path = !implicit ? argv[1] : chosen && *chosen ? chosen : "models/Inkling-2-Mini-Full-TQ15-k4.gguf";
     const char *base = strrchr(cfg.model_path, '/');
-    if (!strcmp(base ? base + 1 : cfg.model_path, neo)) {
+    base = base ? base + 1 : cfg.model_path;
+    // The full model with 1.6, 1 or 1.25-bit experts.
+    if (!strcmp(base, "Inkling-2-Mini-Full-TQ15-k4.gguf") || !strcmp(base, "Inkling-2-Mini-Full-X100-k4.gguf") ||
+        !strcmp(base, "Inkling-2-Mini-Full-X125-k4.gguf")) {
         cfg.slots = 1;
         cfg.ctx = 8192;
         // Draft verification at this small cache size can cost more than
