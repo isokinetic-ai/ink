@@ -228,6 +228,7 @@ struct PmoeParams { uint32_t ff, xts; uint64_t row_bytes, expert_stride; uint32_
 struct PconvParams { uint32_t L, C, xts, boundary; float scale; uint32_t pad; uint64_t conv_off; };
 struct QkvpParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
 struct AttpParams { uint32_t pos, L, slot_mod, is_global, kv_stride, pad; };
+struct KvWindowParams { uint32_t first, last, mod, kv_stride, out_stride; };
 struct Cp1Params { uint64_t conv_off; float scale; uint32_t add_resid, pad; };
 struct CpbParams { uint64_t conv_off; float scale; uint32_t add_resid, L, is_tree, xts, pad, anc[16]; };
 struct LoraASeg { uint32_t r_off, r_pad4, in_idx, mid_off; uint64_t a_off; };
@@ -524,6 +525,7 @@ struct ink_model {
     bool tq15_interleaved = false;     // sidecar expert_fmt 2: compile the TQ1_5 kernels for interleaved rows
     uint32_t xor_code[2] = {0, 0};     // sidecar expert_fmt 3: experts are XOR codes, whatever type the GGUF says
     uint64_t kv_hash = 0;              // model_hash with the sidecar's weights: saved contexts belong to exact weights
+    id<MTLBuffer> rel_half = nil;      // see rel_bias_half
     bool neo_tq15 = false;             // Apple A18 Pro with >= 30 KiB TG mem (INK_NEO_TQ15 compiled in)
     id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
     dispatch_semaphore_t sem4 = nil;
@@ -746,7 +748,7 @@ struct ink_session {
     id<MTLBuffer> hist_buf;                    // contiguous Private [N_VISITS][HIST_VISIT_FLOATS]
     // prefill scratch: allocated transiently in ink_prefill (sized to min(n, PB)) and released after
     id<MTLBuffer> p_tokens, p_hb[4], p_slots, p_mixed, p_msgs, p_xin, p_low, p_proj, p_qn, p_rel, p_o, p_a, p_resid, p_y;
-    id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh, p_dfeat;
+    id<MTLBuffer> p_router, p_ids, p_wts, p_counts, p_lists, p_tiles, p_args, p_act, p_z, p_m, p_rinv, p_logits, p_qh, p_dfeat, p_kw, p_vw;
     size_t p_cap = 0;
     AneDenseCtx *ane = nullptr;                // transient ANE dense prefill context (released after ink_prefill)
     AneMoeCtx *ane_moe = nullptr;              // transient ANE hybrid MoE prefill context (released after ink_prefill)
@@ -945,7 +947,7 @@ static bool neo_hybrid_model(const ink_model *m);
 // Prefill GEMM mode (docs/INKLING.md, "Prefill"):
 //   0 = f32   (exact FP32 simdgroup_float8x8 + pf_attn2_f32; default on M1-M4 where matmul2d lowers to shader ALUs)
 //   1 = exact (hi/lo-split half matmul2d + pf_attn2; default on Apple10/M5+ with dedicated GPU Neural Accelerators)
-//   2 = fast  (plain half matmul2d + 64x64 pf_attn2_fast; default on A18 Pro Neo hybrid)
+//   2 = fast  (plain half matmul2d + 64x64 pf_attn_fast; default on A18 Pro Neo hybrid)
 static int pf_mode(const ink_model *m) {
     const char *v = getenv("INK_PF");
     if (v && !strcmp(v, "fast")) return 2;
@@ -989,7 +991,6 @@ static NSString *k_kv(NSString *base, int fmt) {
     if ([base isEqualToString:@"pf_attn"]) return fmt == KV_F16 ? @"pf_attn_f16" : fmt == KV_Q8 ? @"pf_attn_q8" : @"pf_attn_q4";
     if ([base isEqualToString:@"pf_attn2_f32"]) return fmt == KV_F16 ? @"pf_attn2_f32_f16" : fmt == KV_Q8 ? @"pf_attn2_f32_q8" : @"pf_attn2_f32_q4";
     if ([base isEqualToString:@"pf_attn2"]) return fmt == KV_F16 ? @"pf_attn2_f16" : fmt == KV_Q8 ? @"pf_attn2_q8" : @"pf_attn2_q4";
-    if ([base isEqualToString:@"pf_attn2_fast"]) return fmt == KV_F16 ? @"pf_attn2_fast_f16" : fmt == KV_Q8 ? @"pf_attn2_fast_q8" : @"pf_attn2_fast_q4";
     return [base stringByAppendingString:fmt == KV_F16 ? @"_f16" : fmt == KV_Q8 ? @"_q8" : @"_q4"];
 }
 static inline id<MTLCommandBuffer> new_cb(ink_model *m) {
@@ -3866,6 +3867,27 @@ static uint32_t prefill_few(const ink_model *m) {
     return m->neo_tq15 ? (uint32_t)v : 0u;
 }
 
+// Every layer's position biases in half precision, 1,024 distances x 16 (0.8 MB).
+static id<MTLBuffer> rel_bias_half(ink_model *m) {
+    if (!m->rel_half) {
+        m->rel_half = [m->dev newBufferWithLength:(size_t)N_LAYERS * 32768 options:MTLResourceStorageModeShared];
+        for (int i = 0; i < N_LAYERS; i++) {
+            const float *src = (const float *)((const char *)m->weights.contents + m->L[i].rel_bias.off());
+            _Float16 *dst = (_Float16 *)m->rel_half.contents + (size_t)i * 16384;
+            for (int k = 0; k < 16384; k++) dst[k] = src[k];
+        }
+    }
+    return m->rel_half;
+}
+// Keys the unpacked attention window holds: a local layer's, or a global layer's whole context up to 6,144 (24 MB in all).
+static uint32_t ensure_kv_window(ink_session *s, uint32_t end) {
+    constexpr uint32_t LOCAL = 1728, MOST = 6144;
+    const uint32_t keys = std::max(LOCAL, std::min(MOST, (uint32_t)align_up(end, 1024)));
+    const size_t floats = (size_t)keys * 8 * 128 / 2;
+    if (!s->p_kw || s->p_kw.length < floats * 4) { s->p_kw = pbuf(s->m, floats); s->p_vw = pbuf(s->m, floats); }
+    return (uint32_t)(s->p_kw.length / 2048);
+}
+
 static void ensure_prefill_scratch(ink_session *s, size_t P) {
     ink_model *m = s->m;
     if (s->p_cap >= P) {
@@ -3883,12 +3905,12 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     P = prefill_group(m, (uint32_t)P);   // the rest is scratch for one group
     s->p_mixed = pbuf(m, P * 4 * H); s->p_msgs = pbuf(m, P * 4 * H); s->p_xin = pbuf(m, P * 4 * H);
     s->p_low = pbuf(m, P * 4 * 64); s->p_proj = pbuf(m, P * P_END);
-    s->p_qn = pbuf(m, P_attn * 3072); s->p_rel = pbuf(m, P_attn * 24 * 1024);
+    s->p_qn = pbuf(m, P_attn * 3072); s->p_rel = pbuf(m, pf_attn_mode(m) == 2 ? align_up(P_attn, 64) * 12 * 1024 : P_attn * 24 * 1024);
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, all * H); s->p_y = pbuf(m, P * 4 * H);
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, all * 8); s->p_wts = pbuf(m, all * 8); s->p_counts = buf(m, 128);
     s->p_tiles = buf(m, m->xor_code[0] ? 2 * (all * m->top_k / 8 + 128) : 2 * (P * 8 / 32 + 128) + 2 * PF_FEW_TILES); s->p_args = pbuf(m, 12);
     s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
-    s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
+    s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for pf_attn_fast (<= 3 MB)
     if (s->lora) {
         s->p_lora_mid = buf(m, P * 8 * 128);
         if (s->lora->has_moe_gu) s->p_lora_gu = pbuf(m, P * 8 * 2 * FF);
@@ -6194,7 +6216,7 @@ static void release_prefill_scratch(ink_session *s) {
     for (int k = 0; k < 4; k++) s->p_hb[k] = nil;
     s->p_slots = s->p_mixed = s->p_msgs = s->p_xin = s->p_low = s->p_proj = s->p_qn = s->p_rel = nil;
     s->p_o = s->p_a = s->p_resid = s->p_y = s->p_router = s->p_ids = s->p_wts = s->p_counts = nil;
-    s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = s->p_qh = s->p_dfeat = nil;
+    s->p_lists = s->p_tiles = s->p_args = s->p_act = s->p_z = s->p_m = s->p_rinv = s->p_qh = s->p_dfeat = s->p_kw = s->p_vw = nil;
     s->p_lora_mid = s->p_lora_gu = nil;
 }
 
@@ -11328,6 +11350,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         static const bool no_joint = getenv("INK_PF_JOINT") && !strcmp(getenv("INK_PF_JOINT"), "0");
         const bool joint = C > G && C <= 2 * G && zs == 4 && !no_joint;
         const uint32_t wrap = joint ? G : 0u;
+        const uint32_t kv_window_keys = pf_attn_mode(m) == 2 ? ensure_kv_window(s, pos0 + C) : 0u;
         memcpy(s->p_tokens.contents, tokens, n * sizeof(int32_t));
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         id<MTLCommandBuffer> cb = new_cb(m);
@@ -11874,9 +11897,9 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             const uint32_t kv_stride = global ? s->kv_cap : (uint32_t)RING;
             const int pfm = pf_attn_mode(m);
             const bool attn_v1 = getenv("INK_DEBUG_ATTN_V1") != nullptr;
-            NSString *attn_base = attn_v1 ? @"pf_attn" : (pfm == 2 ? @"pf_attn2_fast" : pfm == 0 ? @"pf_attn2_f32" : @"pf_attn2");
+            NSString *attn_base = attn_v1 ? @"pf_attn" : (pfm == 0 ? @"pf_attn2_f32" : @"pf_attn2");
             // Sub-slice QKV post + attention at PB (512) tokens so the sliding KV ring (WINDOW + PB = 1536)
-            // never aliases and transient p_rel (48 MiB) / p_qh (3 MiB) stay capped even for wide chunks (1024-2048).
+            // never aliases and transient p_rel (12 to 48 MiB) / p_qh (3 MiB) stay capped even for wide chunks (1024-2048).
             for (uint32_t t0 = 0; t0 < L; t0 += (uint32_t)PB) {
                 const uint32_t sl = std::min<uint32_t>((uint32_t)PB, L - t0);
                 const uint32_t spos = pos + t0;
@@ -11887,7 +11910,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.use(k_kv(@"pf_qkv_post", s->kv_fmt));
                 W0(0); E.b(s->p_proj, 1, proj_off); E.b(cs, 2, cs_base); E.b(s->K[vi], 3); E.b(s->V[vi], 4);
                 E.b(s->p_qn, 5); E.b(s->p_rel, 6); E.p(qp, 7);
-                grid2(136, sl, 32);
+                const bool fast = pfm == 2 && !attn_v1;
+                grid2(fast ? 40 : 136, sl, 32);   // the other 96 make the position scores
                 {
                     uint32_t pk[4] = {sl, KV_DIM, P_END, 0};
                     E.use(@"pf_conv_save"); E.b(s->p_proj, 0, proj_off + P_K); E.b(cs, 1, cs_base); E.bytes(pk, sizeof pk, 2);
@@ -11897,10 +11921,26 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 }
                 const uint32_t L_pad = ((sl + 63u) / 64u) * 64u;
                 AttpParams ap{spos, sl, global ? 0u : (uint32_t)RING, global ? 1u : 0u, kv_stride, L_pad};
-                E.use(k_kv(attn_base, s->kv_fmt));
-                E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3);
+                bool window = false;
+                if (fast) {
+                    E.use(@"pf_rel");
+                    W0(0); E.b(s->p_proj, 1, proj_off); E.b(s->p_rel, 2); E.p(qp, 3); E.buf(rel_bias_half(m), (NSUInteger)i * 32768, 4);
+                    grid2(24, (sl + 63) / 64, 128);
+                    const uint32_t first = global || spos < 1023 ? 0u : (spos - 1023) & ~127u, keys = align_up(spos + sl - first, 64);
+                    window = keys <= kv_window_keys;
+                    if (window) {
+                        KvWindowParams kw{first, spos + sl - 1, global ? 0u : (uint32_t)RING, kv_stride, kv_window_keys};
+                        E.use(k_kv(@"pf_kv_window", s->kv_fmt));
+                        E.b(s->K[vi], 0); E.b(s->V[vi], 1); E.b(s->p_kw, 2); E.b(s->p_vw, 3); E.p(kw, 4);
+                        grid2(16, keys, 32);
+                        ap.kv_stride = kv_window_keys;
+                    }
+                }
+                E.use(window ? @"pf_attn_window" : k_kv(fast ? @"pf_attn_fast" : attn_base, s->kv_fmt));
+                if (window) { E.b(s->p_qn, 0); E.b(s->p_kw, 1); E.b(s->p_vw, 2); E.b(s->p_rel, 3); }
+                else { E.b(s->p_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->p_rel, 3); }
                 E.b(s->p_proj, 4, proj_off); E.b(s->p_o, 5, o_off); E.p(ap, 6);
-                if (!attn_v1 && pfm == 2) {
+                if (fast) {
                     E.b(s->p_qh, 7);
                     grid2(N_HEAD, (sl + 63) / 64, 256);
                 } else if (attn_v1) {

@@ -775,6 +775,29 @@ KL is unchanged (Neural Engine: 1-bit .0122/.0824, 1.25-bit .0136/.0715). With a
 without joined groups. `check_neo_prefill.py --experts ane|gpu` compares with 512-token passes. Its `ane` mode needs lengths whose last pass isn't
 short, such as 2,048: short last passes use other kernels. `tools/neo_kernel_probe/xor_experts.mm` times the kernels.
 
+**Attention in prompts.** Attention took a third of the GPU's time in a 2,048-token pass. These kernels run when `INK_PF_ATTN=fast`, the default on
+the Neo. Per-kernel totals for 2,048 tokens there:
+
+| | Before | After |
+|---|---:|---:|
+| Attention | 1,385 ms | 922 ms |
+| Query, key and value preparation | 496 ms | 121 ms |
+| Position scores | (in the line above) | 90 ms |
+| Unpacking the context | (in the first line) | 64 ms |
+| **Together** | **1,881 ms** | **1,197 ms** |
+
+A whole 2,048-token prompt, with the Neural Engine, in four alternating pairs: 7.2, 7.4, 7.7 and 12.1 s before (the slowest was the first
+run of the session), 6.6, 6.9, 7.3 and 7.7 s after. GPU work fell from 6.1 to 5.6 s. 10,000 tokens, one run each: 47.3 to 41.3 s.
+
+- **Keys and values are unpacked once a slice** (`pf_kv_window`), not again for every 64 queries and each of the three query heads that share them.
+  The window holds up to 6,144 tokens (24 MB). Global layers past that unpack their own, as before.
+- **Position scores are one matrix product** in half precision (`pf_rel`): 0.4 ms a slice, down from 2.3. Halving that table saves the 24 MB back.
+- **The softmax rescales its sums only when a score passes the reference by 2^11**, not at every new maximum. Scores stay in full precision.
+- Slower or no better: plain 8x8 matrix tiles (2.3 times slower), 128 queries at a time, 128 keys at a time.
+
+On a 7,000-token text, KL against full-precision attention averages lower than the old kernel's in every range. Against the unquantized model it is
+unchanged. `tools/neo_kernel_probe/prefill_attention.mm` times the kernels.
+
 **Healing overnight.** `tools/xor_trellis/heal_night.sh` continues from the last night's weights with a new text order, trains for a given number of
 hours, scores, packs a new `.inkx` beside the current one, and runs the 50 tasks with three seeds through the engine. It replaces nothing in use.
 

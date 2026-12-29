@@ -8356,159 +8356,163 @@ template [[host_name("pf_attn2_f16")]] kernel void pf_attn2_t<true, KV_F16>(devi
 template [[host_name("pf_attn2_q8")]] kernel void pf_attn2_t<true, KV_Q8>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
 template [[host_name("pf_attn2_q4")]] kernel void pf_attn2_t<true, KV_Q4>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, uint2, uint, uint, uint);
 
-// High-throughput fast flash attention on Metal 4 tensor units: 64 queries x 64 keys, 8 simdgroups (256 threads).
-// Stages Qh (16 KB/TG) in L1-cached device half (qh_buf), freeing the full 32 KB TG memory for 64x128 KVt (16 KB)
-// + 64x64 St (16 KB, aliased as Ph 8 KB + fac 0.25 KB). Halves loop iterations, barriers, and cO rescalings vs 64x32.
+// Fast prefill attention: 64 queries x 64 keys a step, 8 simdgroups. The matrix products run near the GPU's peak, so this keeps the rest
+// small. Keys and values come from pf_kv_window, which unpacks a slice's window once instead of once per 64 queries and query head.
+// The softmax reference moves only when a score passes it by 2^11, so the running sums are rarely rescaled.
+// Without WINDOW each step unpacks its own keys, for contexts whose window would take too much memory.
+struct KVWIN { uint first, last, mod, kv_stride, out_stride; };
 template <uint KV_FMT>
-kernel void pf_attn2_fast_t(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
-                            device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
-                            device const float *proj [[buffer(4)]], device float *o [[buffer(5)]],
-                            constant ATTP &p [[buffer(6)]], device half *qh_buf [[buffer(7)]],
-                            uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void pf_kv_window(device const char *K [[buffer(0)]], device const char *V [[buffer(1)]], device half4 *ko [[buffer(2)]],
+                         device half4 *vo [[buffer(3)]], constant KVWIN &p [[buffer(4)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {   // (16, keys) x 32
+    const uint hk = g.x & 7u, key = p.first + g.y, slot = p.mod ? key % p.mod : key;
+    device half4 *o = (g.x < 8u ? ko : vo) + (ulong(hk) * p.out_stride + g.y) * 32u + lane;
+    *o = key <= p.last ? kv_load_h4<KV_FMT>(g.x < 8u ? K : V, p.kv_stride, hk, slot, lane) : half4(0.h);
+}
+KV_INST(pf_kv_window, device const char *, device const char *, device half4 *, device half4 *, constant KVWIN &, uint2, uint)
+
+// Position scores of every query and distance as one matrix product, [head][token][distance]: grid (24, tokens / 64) x 128.
+kernel void pf_rel(device const char *W [[buffer(0)]], device const float *proj [[buffer(1)]], device half *rel [[buffer(2)]],
+                   constant QKVP &p [[buffer(3)]], device half *bias [[buffer(4)]], uint2 tgp [[threadgroup_position_in_grid]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half vt[64 * 16];
+    const uint h = tgp.x, g0 = tgp.y * 64u, two = lane >> 4, c = lane & 15u;
+    device const float *g = (device const float *)(W + p.relclip_off) + h * 16u;
+    for (uint r = sg * 2u; r < 64u; r += 8u) {
+        const uint t = g0 + r + two;
+        const float tau = p.is_global ? 1.f + 0.1f * log(max(float(p.pos + t + 1u) / 8192.f, 1.f)) : 1.f;
+        const float v = t < p.L ? proj[ulong(t) * 8664u + 3072u + h * 16u + c] * g[c] : 0.f;
+        float n = v * v;
+        #pragma unroll
+        for (uint m = 1u; m < 16u; m <<= 1) n += simd_shuffle_xor(n, ushort(m));
+        vt[(r + two) * 16u + c] = half(v * min(8.f / (sqrt(n) + 1e-6f), 1.f) * tau);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = matmul2d_descriptor(64, 1024, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a = tensor<threadgroup half, extents<int32_t, 16, 64>, tensor_inline>(vt, extents<int32_t, 16, 64>());
+    auto b = tensor<device half, extents<int32_t, 16, 1024>, tensor_inline>(bias, extents<int32_t, 16, 1024>());
+    auto o = tensor<device half, extents<int32_t, 1024, 64>, tensor_inline>(rel + (ulong(h) * ((p.L + 63u) & ~63u) + g0) * 1024u, extents<int32_t, 1024, 64>());
+    op.run(a, b, o);
+}
+
+template <bool C, typename A, typename B> struct pick { typedef A type; };
+template <typename A, typename B> struct pick<false, A, B> { typedef B type; };
+template <uint KV_FMT, bool WINDOW>
+kernel void pf_attn_fast_t(device const float *q [[buffer(0)]], device char *K [[buffer(1)]], device char *V [[buffer(2)]],
+                           device const half *rel [[buffer(3)]], device const float *proj [[buffer(4)]], device float *o [[buffer(5)]],
+                           constant ATTP &p [[buffer(6)]], device half *qh_buf [[buffer(7)]], uint2 tgp [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
     constexpr float LOG2E = 1.4426950408889634f;
-    threadgroup float tg[64 * 64 + 64 * 64];     // exact 32,768 B: KVt (16 KB) + St (16 KB -> Ph 8 KB + fac 0.25 KB + sg_scale)
-    threadgroup half *KVt = (threadgroup half *)tg;
-    threadgroup float *St = tg + 64 * 64;
-    threadgroup half *Ph = (threadgroup half *)St;
-    threadgroup float *fac = St + 2048;
-    threadgroup float *sg_scale = fac + 64;
-    uint h = tgp.x, hk = h / 3, g0 = tgp.y * 64u;
-    uint L_pad = p.pad;
-    device half *Qh = qh_buf + (ulong(h) * L_pad + g0) * 128u;
+    typedef typename pick<WINDOW, float, half>::type score;
+    threadgroup score St[64 * 64];
+    threadgroup half *Ph = (threadgroup half *)St, KVt[WINDOW ? 1 : 64 * 128];
+    threadgroup float fac[64];
+    threadgroup uint grew[8];
+    const uint h = tgp.x, hk = h / 3u, g0 = tgp.y * 64u;
+    device half *Qh = qh_buf + (ulong(h) * p.pad + g0) * 128u;
     const float scale = rsqrt(128.f);
-    for (uint r = tid / 32; r < 64; r += 8) {
-        uint d4 = (tid % 32) * 4;
-        float4 qv = g0 + r < p.L ? *(device const float4 *)(q + (g0 + r) * 3072 + h * 128 + d4) * scale : float4(0.f);
-        *(device half4 *)(Qh + r * 128 + d4) = half4(qv);
+    for (uint i = tid; i < 64u * 32u; i += 256u) {
+        const uint r = i / 32u, d = i % 32u;
+        ((device half4 *)Qh)[i] = g0 + r < p.L ? half4(((device const float4 *)(q + (g0 + r) * 3072u + h * 128u))[d] * scale) : 0.h;
     }
     threadgroup_barrier(mem_flags::mem_device);
-    constexpr auto descQKm = matmul2d_descriptor(64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-    constexpr auto descPV  = matmul2d_descriptor(64, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<descQKm, execution_simdgroups<8>> opQKm;
+    constexpr auto descQK = matmul2d_descriptor(64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto descPV = matmul2d_descriptor(64, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
     matmul2d<descPV, execution_simdgroups<8>> opPV;
-    auto tQh = tensor<device half, extents<int32_t, 128, 64>, tensor_inline>(Qh, extents<int32_t, 128, 64>());
-    auto tK  = tensor<threadgroup half, extents<int32_t, 128, 64>, tensor_inline>(KVt, extents<int32_t, 128, 64>());
-    auto tS  = tensor<threadgroup float, extents<int32_t, 64, 64>, tensor_inline>(St, extents<int32_t, 64, 64>());
-    auto tPh = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(Ph, extents<int32_t, 64, 64>());
-    auto tV  = tensor<threadgroup half, extents<int32_t, 128, 64>, tensor_inline>(KVt, extents<int32_t, 128, 64>());
-    auto cO  = opPV.template get_destination_cooperative_tensor<decltype(tPh), decltype(tV), float>();
+    typedef extents<int32_t, 128, 64> RowsT;
+    typedef typename pick<WINDOW, device half, threadgroup half>::type KVMem;
+    typedef tensor<KVMem, RowsT, tensor_inline> KVTensor;
+    auto tQ = tensor<device half, RowsT, tensor_inline>(Qh, RowsT());
+    auto tS = tensor<threadgroup score, extents<int32_t, 64, 64>, tensor_inline>(St, extents<int32_t, 64, 64>());
+    auto tP = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(Ph, extents<int32_t, 64, 64>());
+    auto cO = opPV.template get_destination_cooperative_tensor<decltype(tP), KVTensor, float>();
     #pragma unroll
     for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.f;
 
-    uint row = tid >> 2, part = tid & 3u, kbase = part * 16u;
-    bool rowvalid = g0 + row < p.L;
-    uint qpos = p.pos + g0 + row;
-    float m = -INFINITY, l = 0.f;
-    if (rowvalid) { m = proj[(g0 + row) * 8664 + 6528 + h]; l = 1.f; }
-    uint qfirst = p.pos + g0, qlast = p.pos + min(g0 + 64u, p.L) - 1u;
-    uint lo = p.is_global ? 0u : (qfirst >= 1023u ? qfirst - 1023u : 0u);
-    device const float *relq = rowvalid ? (rel + (g0 + row) * 24 * 1024 + h * 1024) : rel;
+    const uint row = tid >> 2, part = tid & 3u, qpos = p.pos + g0 + row;
+    const bool ok = g0 + row < p.L;
+    const uint qfirst = p.pos + g0, qlast = p.pos + min(g0 + 64u, p.L) - 1u;
+    const uint lo = p.is_global || qfirst < 1023u ? 0u : qfirst - 1023u;
+    const uint first = p.is_global || p.pos < 1023u ? 0u : (p.pos - 1023u) & ~127u;   // of the window, as the engine sets it
+    device const half *relq = ok ? rel + (ulong(h) * p.pad + g0 + row) * 1024u : rel;
+    float m = -INFINITY, l = 0.f;   // the sink
+    if (ok) { m = proj[(g0 + row) * 8664u + 6528u + h]; l = 1.f; }
+    auto load = [&](device const char *src, uint kb) {
+        for (uint i = tid; i < 64u * 32u; i += 256u) {
+            const uint key = kb + i / 32u, slot = p.slot_mod ? key % p.slot_mod : key;
+            ((threadgroup half4 *)KVt)[i] = key <= qlast ? kv_load_h4<KV_FMT>(src, p.kv_stride, hk, slot, i % 32u) : half4(0.h);
+        }
+    };
     for (uint kb = lo & ~63u; kb <= qlast; kb += 64u) {
-        for (uint ri = 0; ri < 8; ri++) {
-            uint r = (tid / 32) + ri * 8;
-            uint key = kb + r;
-            uint slot = p.slot_mod ? key % p.slot_mod : key;
-            uint ln = tid % 32, d4 = ln * 4;
-            *(threadgroup half4 *)(KVt + r * 128 + d4) = key <= qlast ? kv_load_h4<KV_FMT>(K, p.kv_stride, hk, slot, ln) : half4(0.h);
+        KVMem *Kb, *Vb;
+        if constexpr (WINDOW) {
+            const ulong at = (ulong(hk) * p.kv_stride + (kb - first)) * 128u;
+            Kb = (device half *)K + at; Vb = (device half *)V + at;
+        } else {
+            Kb = Vb = KVt;
+            load(K, kb);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        KVTensor tK(Kb, RowsT()), tV(Vb, RowsT());
+        opQK.run(tQ, tK, tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        opQKm.run(tQh, tK, tS);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint ri = 0; ri < 8; ri++) {
-            uint r = (tid / 32) + ri * 8;
-            uint key = kb + r;
-            uint slot = p.slot_mod ? key % p.slot_mod : key;
-            uint ln = tid % 32, d4 = ln * 4;
-            *(threadgroup half4 *)(KVt + r * 128 + d4) = key <= qlast ? kv_load_h4<KV_FMT>(V, p.kv_stride, hk, slot, ln) : half4(0.h);
-        }
-        float sv[16];
-        float bm = -INFINITY;
-        bool interior = p.is_global && (kb + 63u <= qfirst) && (qfirst - (kb + 63u) >= 1024u);
-        if (rowvalid) {
-            if (interior) {
-                #pragma unroll
-                for (uint j = 0; j < 16; j++) {
-                    float x = St[row * 64 + kbase + j];
-                    sv[j] = x; bm = max(bm, x);
-                }
-            } else {
-                for (uint j = 0; j < 16; j++) {
-                    uint key = kb + kbase + j;
-                    bool vis = key <= qpos && key >= lo && (p.is_global || qpos - key < 1024);
-                    float x = -INFINITY;
-                    if (vis) {
-                        uint d = qpos - key;
-                        x = St[row * 64 + kbase + j] + (d < 1024 ? relq[d] : 0.f);
-                    }
-                    sv[j] = x; bm = max(bm, x);
-                }
+        if constexpr (!WINDOW) load(V, kb);
+        float sv[16], bm = -INFINITY;
+        if (p.is_global && kb + 63u <= qfirst && qfirst - (kb + 63u) >= 1024u) {   // past the position scores
+            #pragma unroll
+            for (uint j = 0; j < 16u; j++) { float x = ok ? float(St[row * 64u + part * 16u + j]) : -INFINITY; sv[j] = x; bm = max(bm, x); }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < 16u; j++) {
+                const uint d = qpos - (kb + part * 16u + j);   // keys after the query wrap around
+                const bool vis = ok && kb + part * 16u + j <= qpos && (p.is_global || d < 1024u);
+                float x = vis ? float(St[row * 64u + part * 16u + j]) + (d < 1024u ? float(relq[min(d, 1023u)]) : 0.f) : -INFINITY;
+                sv[j] = x; bm = max(bm, x);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         bm = max(bm, simd_shuffle_xor(bm, 1));
         bm = max(bm, simd_shuffle_xor(bm, 2));
         float f = 1.f;
-        if (rowvalid) {
-            float mn = max(m, bm);
-            f = exp2((m - mn) * LOG2E);
-            float sum = 0.f;
-            if (interior) {
-                #pragma unroll
-                for (uint j = 0; j < 16; j++) {
-                    float e = exp2((sv[j] - mn) * LOG2E);
-                    Ph[row * 64 + kbase + j] = half(e);
-                    sum += e;
-                }
-            } else {
-                for (uint j = 0; j < 16; j++) {
-                    float e = sv[j] == -INFINITY ? 0.f : exp2((sv[j] - mn) * LOG2E);
-                    Ph[row * 64 + kbase + j] = half(e);
-                    sum += e;
-                }
-            }
-            sum += simd_shuffle_xor(sum, 1);
-            sum += simd_shuffle_xor(sum, 2);
-            l = l * f + sum; m = mn;
-            if (part == 0) fac[row] = f;
-        } else {
-            for (uint j = 0; j < 16; j++) Ph[row * 64 + kbase + j] = 0.h;
-            if (part == 0) fac[row] = 1.f;
-        }
-        bool sg_chg = simd_any(f != 1.f);
-        if (lane == 0) sg_scale[sg] = sg_chg ? 1.f : 0.f;
+        if (bm > m + 8.f) { f = exp2((m - bm) * LOG2E); m = bm; }
+        if (part == 0u) fac[row] = f;
+        const bool any = simd_any(f != 1.f);
+        if (lane == 0u) grew[sg] = any;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((sg_scale[0] + sg_scale[1] + sg_scale[2] + sg_scale[3] +
-             sg_scale[4] + sg_scale[5] + sg_scale[6] + sg_scale[7]) != 0.f) {
+        float sum = 0.f;
+        #pragma unroll
+        for (uint j = 0; j < 16u; j++) { float e = exp2((sv[j] - m) * LOG2E); Ph[row * 64u + part * 16u + j] = half(e); sum += e; }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        l = l * f + sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (grew[0] + grew[1] + grew[2] + grew[3] + grew[4] + grew[5] + grew[6] + grew[7]) {
             #pragma unroll
-            for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
-                if (cO.is_valid_element(i)) {
-                    auto idx = cO.get_multidimensional_index(i);
-                    cO[i] *= fac[idx[1]];
-                }
-            }
+            for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] *= fac[cO.get_multidimensional_index(i)[1]];
         }
-        opPV.run(tPh, tV, cO);
+        opPV.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (part == 0) fac[row] = rowvalid ? 1.f / l : 0.f;
+    if (part == 0u) fac[row] = ok ? 1.f / l : 0.f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
-        if (cO.is_valid_element(i)) {
-            auto idx = cO.get_multidimensional_index(i);
-            uint d = idx[0], r = idx[1];
-            if (g0 + r < p.L) {
-                float gv = proj[(g0 + r) * 8664 + 3456 + h * 128 + d];
-                o[(g0 + r) * 3072 + h * 128 + d] = cO[i] * fac[r] / (1.f + exp(-gv));
-            }
-        }
+        if (!cO.is_valid_element(i)) continue;
+        auto idx = cO.get_multidimensional_index(i);
+        const uint d = idx[0], r = idx[1];
+        if (g0 + r < p.L) o[(g0 + r) * 3072u + h * 128u + d] = cO[i] * fac[r] / (1.f + exp(-proj[(g0 + r) * 8664u + 3456u + h * 128u + d]));
     }
 }
-template [[host_name("pf_attn2_fast")]] kernel void pf_attn2_fast_t<KV_F32>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, device half *, uint2, uint, uint, uint);
-template [[host_name("pf_attn2_fast_f16")]] kernel void pf_attn2_fast_t<KV_F16>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, device half *, uint2, uint, uint, uint);
-template [[host_name("pf_attn2_fast_q8")]] kernel void pf_attn2_fast_t<KV_Q8>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, device half *, uint2, uint, uint, uint);
-template [[host_name("pf_attn2_fast_q4")]] kernel void pf_attn2_fast_t<KV_Q4>(device const float *, device const char *, device const char *, device const float *, device const float *, device float *, constant ATTP &, device half *, uint2, uint, uint, uint);
+#define ATT_FAST(name, FMT, WIN) template [[host_name(name)]] kernel void pf_attn_fast_t<FMT, WIN>(device const float *, device char *, device char *, \
+    device const half *, device const float *, device float *, constant ATTP &, device half *, uint2, uint, uint, uint);
+ATT_FAST("pf_attn_window", KV_F16, true)
+ATT_FAST("pf_attn_fast", KV_F32, false)
+ATT_FAST("pf_attn_fast_f16", KV_F16, false)
+ATT_FAST("pf_attn_fast_q8", KV_Q8, false)
+ATT_FAST("pf_attn_fast_q4", KV_Q4, false)
+#undef ATT_FAST
 
 kernel void copy_f32(device const float *a [[buffer(0)]], device float *out [[buffer(1)]],
                      constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
