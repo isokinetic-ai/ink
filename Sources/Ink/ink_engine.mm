@@ -201,7 +201,7 @@ struct QkvParams { uint32_t pos, is_global, slot; float tau, conv_scale; uint32_
 struct Att2Params { uint32_t pos, slot_mod, lo, c0, chunk, nchunks, kv_stride, pad; };
 struct KvBboxParams { uint32_t blk0, nblks, kv_stride, blk_stride; };
 struct BboxSelParams { uint32_t recent_lo, last_blk, top_k, blk_stride, max_sel, q_stride, proj_stride, pad; };
-constexpr uint32_t ATT_CHUNK = 64, ATT_CHUNK_GLOBAL = 256, ATT_BBOX_MAX_SEL = 256;
+constexpr uint32_t ATT_CHUNK = 64, ATT_CHUNK_GLOBAL = 256 /* also every chunk of attn_rows */, ATT_BBOX_MAX_SEL = 256;
 enum { KV_F32 = 0, KV_F16 = 1, KV_Q8 = 2, KV_Q4 = 3 };
 inline size_t kv_head_bytes(int fmt) { return fmt == KV_F32 ? 512u : fmt == KV_F16 ? 256u : fmt == KV_Q8 ? 136u : 80u; }
 inline size_t kv_slot_floats(int fmt) { return kv_head_bytes(fmt) * 8u / 4u; }
@@ -547,6 +547,7 @@ struct ink_model {
     id<MTLBuffer> pinned_moe_buf = nil;  // pinned MoE experts in streaming mode (separate from weights to stay <= maxBufferLength)
     std::vector<float> lm_q2_scale;     // per row, |w|^2 / |w2|^2: rounding to 2 bits shrinks a row by about 1.2, a few by 1.7
     id<MTLBuffer> lm_q2_buf = nil;      // optional 2-bit/blk32 lm_head shortlist screen (138 MiB, lazy-built for greedy)
+    id<MTLBuffer> lm_sp_buf = nil;      // the same 2-bit rows as two bit planes, used instead when the lm_head is streamed (see lm_sp_scan)
     id<MTLBuffer> lm_head_buf = nil;    // optional clean mmap slice of lm_head only (compact mmap resident mode)
     void *lm_head_mmap = nullptr;
     size_t lm_head_mmap_len = 0;
@@ -722,6 +723,7 @@ struct ink_session {
     id<MTLBuffer> spec_grids = nil, spec_miss = nil, spec_hits = nil; // zero-sync speculative streaming scratch
     id<MTLBuffer> spec_hit_active = nil, spec_miss_active = nil;      // hit-overlap active expert lists [129]
     id<MTLBuffer> lm_part, argmax_tok;         // GPU-side argmax partials & output tokens [MAXB]
+    id<MTLBuffer> lm_sp_x = nil;               // input bit planes and kept rows of the bit-plane shortlist
     id<MTLBuffer> lm_cand_buf = nil, lm_x_shared = nil; // Shared shortlist candidates + hidden rows for streamed lm_head
     std::vector<uint8_t> lm_row_scratch;       // host scratch for streamed lm_head candidate rows
     float screen_window = 0.f;                 // > 0: ink_logits need only be exact this close to the best token
@@ -955,6 +957,12 @@ static int select_kv_fmt(bool prefer_q4 = false) {
     if (v && !strcmp(v, "q4")) return KV_Q4;
     return prefer_q4 ? KV_Q4 : KV_Q8;
 }
+static bool att_rows(int kv_fmt) {
+    static const bool off = getenv("INK_NO_ATT_ROWS") != nullptr;
+    return kv_fmt == KV_Q4 && !off;
+}
+static NSString *att_rows_k(uint32_t L) { return L == 1 ? @"attn_rows_1" : L == 2 ? @"attn_rows_2" : @"attn_rows_4"; }
+static uint32_t att_rows_groups(uint32_t L) { return L <= 2 ? 1u : (L + 3u) / 4u; }
 static NSString *k_kv(NSString *base, int fmt) {
     if (fmt == KV_F32) return base;
     if ([base isEqualToString:@"qkv_post"]) return fmt == KV_F16 ? @"qkv_post_f16" : fmt == KV_Q8 ? @"qkv_post_q8" : @"qkv_post_q4";
@@ -1132,6 +1140,7 @@ static void init_mtl4(ink_model *m) {
         if (m->repack_buf) [rset addAllocation:m->repack_buf];
         if (m->pinned_moe_buf) [rset addAllocation:m->pinned_moe_buf];
         if (m->lm_q2_buf) [rset addAllocation:m->lm_q2_buf];
+        if (m->lm_sp_buf) [rset addAllocation:m->lm_sp_buf];
         if (m->lm_head_buf) [rset addAllocation:m->lm_head_buf];
         if (m->cache_buf) [rset addAllocation:m->cache_buf];
         if (m->cache_buf_lg) [rset addAllocation:m->cache_buf_lg];
@@ -1211,7 +1220,21 @@ static void collect_dense_tensors(ink_model *m, std::vector<T *> &out, bool skip
 
 static uint64_t dense_repack_total_bytes(const ink_model *m, uint32_t dense_fmt);
 static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, size_t errlen);
-static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off);
+static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off, bool tiles = false);
+static id<MTLBuffer> lm_short(const ink_model *m) { return m->lm_sp_buf ?: m->lm_q2_buf; }
+constexpr uint32_t LMSP_STRIDE = 5376, LMSP_K = 2048, LMSP_COUNT = 651, LMSP_CAND = 1280, LMSP_VAL = 3328;    // as in the kernels
+// Sampling that only reaches a few logits below the best token (min-p) can start from the sign-plane shortlist too.
+// Rows within 4 of the best ranked 654th or better in 1,036 states sampled at temperature 1.2. Otherwise score every row.
+static bool lm_sp_full(float window) {
+    static const bool all = getenv("INK_LM_ALL_ROWS") != nullptr;
+    return all || !(window > 0.f && window <= 4.f);
+}
+// How far below the best token sampling can still reach, in logits. Without min-p that is the whole vocabulary, and many
+// tiny screen errors add up. Past 11 nats (1/60000 as likely as the best token) they no longer matter.
+static float sampling_window(const ink_sample_cfg *cfg) {
+    const float nats = cfg->min_p > 0.f && cfg->min_p < 1.f ? std::min(-logf(cfg->min_p), 11.f) : 11.f;
+    return nats * std::max(cfg->temperature, 0.f);
+}
 
 static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, int dense_bits,
                             const char *sc_opt, bool no_sidecar, bool auto_pack, char *err, size_t errlen) {
@@ -1600,7 +1623,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     m->resident_bytes = w_bytes + dense_rp_bytes + m->pinned_moe_bytes;
     if (m->stream_lm_head) {
         build_lm_q2_from_fd(m, m->f.fd, m->lm_head_file_off);
-        if (m->lm_q2_buf) m->resident_bytes += (uint64_t)m->lm_q2_buf.length;
+        if (id<MTLBuffer> lb = lm_short(m)) m->resident_bytes += (uint64_t)lb.length;
     }
     if (m->f.base) { munmap((void *)m->f.base, m->f.size); m->f.base = nullptr; }
     if (m->f.fd > 0) { close(m->f.fd); m->f.fd = -1; }
@@ -2455,7 +2478,7 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
                     m->resident_bytes = w_bytes + m->repack_size +
                         (m->dense_in_ram && m->dense_repack_buf ? (uint64_t)m->dense_repack_buf.length : 0ull) +
                         (m->lm_head_buf ? (uint64_t)m->lm_head_buf.length : 0ull) +
-                        (m->lm_q2_buf ? (uint64_t)m->lm_q2_buf.length : 0ull);
+                        (lm_short(m) ? (uint64_t)lm_short(m).length : 0ull);
                     if (m->f.base) { munmap((void *)m->f.base, m->f.size); m->f.base = nullptr; }
                     if (m->f.fd > 0) { close(m->f.fd); m->f.fd = -1; }
                 } else {
@@ -2554,6 +2577,7 @@ void ink_model_close(ink_model *m) {
     m->repack_buf = nil;
     m->pinned_moe_buf = nil;
     m->lm_q2_buf = nil;
+    m->lm_sp_buf = nil;
     m->lm_head_buf = nil;
     if (m->lm_head_mmap) { munmap(m->lm_head_mmap, m->lm_head_mmap_len); m->lm_head_mmap = nullptr; }
     m->router_bias_buf = nil;
@@ -6088,7 +6112,7 @@ static void refresh_res4(ink_session *s) {
         add(s->b_xh); add(s->b_xs);
         add(s->b_router); add(s->b_ids); add(s->b_wts); add(s->b_counts); add(s->b_lists);
         add(s->b_active); add(s->b_act); add(s->b_z); add(s->b_logits); add(s->b_rinv); add(s->b_att);
-        add(s->lm_part); add(s->argmax_tok); add(s->lm_cand_buf); add(s->lm_x_shared);
+        add(s->lm_part); add(s->argmax_tok); add(s->lm_cand_buf); add(s->lm_x_shared); add(s->lm_sp_x);
 #ifdef INK_HEAD_PROBE
         add(s->head_probe);
 #endif
@@ -6325,7 +6349,8 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     if (m->stream_lm_head) {
         s->lm_cand_buf = buf(m, (size_t)MAXB * (32768u / 4u));
         s->lm_x_shared = buf(m, (size_t)MAXB * H);
-        if (!s->lm_cand_buf || !s->lm_x_shared) { snprintf(err, errlen, "cannot allocate streamed lm_head buffers"); delete s; return nullptr; }
+        s->lm_sp_x = buf(m, (size_t)MAXB * LMSP_STRIDE);
+        if (!s->lm_cand_buf || !s->lm_x_shared || !s->lm_sp_x) { snprintf(err, errlen, "cannot allocate streamed lm_head buffers"); delete s; return nullptr; }
     }
     if (!ensure_kv_cap(s, (uint32_t)std::min(max_ctx, tight_mem ? 512 : 4096), 1u, err, errlen)) { delete s; return nullptr; }
     refresh_res4(s);
@@ -6776,10 +6801,84 @@ struct Enc {
         mvs({{&m->lm_head, {0, 0}}}, xo, xz, logits, 0, ep, nullptr, 0, nil, 0, nil, part);
         return ((uint32_t)m->lm_head.rows() / 4 + 3) / 4;
     }
+    // The shortlist from bit planes, for L <= 16 rows of x. full: a good score for every row (sampling), else only the best
+    // rows matter (greedy). Leaves the same candidate lists in `scratch` as the tile version.
+    void lm_head_planes(id<MTLBuffer> x, size_t xoff, uint32_t xts, uint32_t L, id<MTLBuffer> scores, id<MTLBuffer> part,
+                        id<MTLBuffer> scratch, id<MTLBuffer> x_shared, id<MTLBuffer> sp_x, bool full) {
+        constexpr uint32_t TGS = (VOCAB_REAL + 255u) / 256u;
+        const uint32_t nparts = TGS * 8u;
+        struct { uint32_t rows, L, xts, nparts; } sp{(uint32_t)m->lm_head.rows(), L, xts, nparts};
+        const float margin = 12.5f;
+        const bool old_bar = auto_barrier;
+        auto each = [&](auto &&fn) { for (uint32_t t = 0; t < L; t++) fn(t, (size_t)t * 32768u, (size_t)t * LMSP_STRIDE); if (old_bar) barrier(); };
+        auto_barrier = false;
+        use(@"lm_sp_prep");
+        b(x, 0, xoff); b(sp_x, 1); p(sp, 2);
+        tgs(L, 128, false);
+        uint32_t cp[2] = {L, xts};
+        use(@"lm_copy_x");
+        b(x, 0, xoff); b(x_shared, 1); bytes(cp, sizeof cp, 2);
+        tgs((L * H + 255u) / 256u, 256, false);
+        if (old_bar) barrier();
+        for (uint32_t t = 0; t < L;) {
+            const uint32_t n = L - t >= 8u ? 8u : L - t >= 4u ? 4u : L - t >= 2u ? 2u : 1u;
+            use([NSString stringWithFormat:full ? @"lm_sp_full_%u" : @"lm_sp_scan_%u", n]);
+            buf(m->lm_sp_buf, 0, 0); b(sp_x, 1, (size_t)t * LMSP_STRIDE); b(scores, 2, (size_t)t * INK_VOCAB);
+            buf(part, (size_t)t * nparts * 8u, 3); p(sp, 4);
+            tgs(TGS, 256, false);
+            t += n;
+        }
+        if (old_bar) barrier();
+        each([&](uint32_t t, size_t so, size_t) {
+            use(@"lm_q2_max");
+            buf(part, (size_t)t * nparts * 8u, 0); buf(scratch, so, 1); p(nparts, 2);
+            tgs(1, 1024, false);
+        });
+        if (!full) {
+            each([&](uint32_t t, size_t so, size_t xo) {
+                use(@"lm_sp_hist");
+                b(scores, 0, (size_t)t * INK_VOCAB); buf(scratch, so, 1); buf(sp_x, (xo + 656u) * 4u, 2);
+                tgs(64, 256, false);
+            });
+            each([&](uint32_t, size_t so, size_t xo) {
+                use(@"lm_sp_cut");
+                buf(scratch, so, 0); b(sp_x, 1, xo);
+                tgs(1, 32, false);
+            });
+            each([&](uint32_t t, size_t, size_t xo) {
+                use(@"lm_sp_keep");
+                b(scores, 0, (size_t)t * INK_VOCAB); b(sp_x, 1, xo);
+                tgs(128, 256, false);
+            });
+            each([&](uint32_t t, size_t, size_t xo) {
+                use(@"lm_sp_score");
+                buf(m->lm_sp_buf, 0, 0); b(sp_x, 1, xo); buf(part, (size_t)t * nparts * 8u, 2); p(sp, 3);
+                tgs(LMSP_K / 256u, 256, false);
+            });
+            each([&](uint32_t t, size_t so, size_t) {
+                const uint32_t np = LMSP_K / 32u;
+                use(@"lm_q2_max");
+                buf(part, (size_t)t * nparts * 8u, 0); buf(scratch, so, 1); p(np, 2);
+                tgs(1, 1024, false);
+            });
+            each([&](uint32_t, size_t so, size_t xo) {
+                use(@"lm_sp_filter");
+                b(sp_x, 0, xo); buf(scratch, so, 1); buf(scratch, so + 64u, 2); p(margin, 3);
+                tgs(LMSP_K / 256u, 256, false);
+            });
+        }
+        each([&](uint32_t, size_t so, size_t) {
+            use(@"lm_q2_plan");
+            buf(scratch, so, 0); buf(scratch, so + 64u, 1);
+            tgs(1, 32, false);
+        });
+        auto_barrier = old_bar;
+    }
     // Two-stage 2-bit shortlist lm_head (138 MiB screen + exact Q6_K/Q8_0 on candidates -> out_tok[0]).
     // When m->stream_lm_head is active, stops after lm_q2_plan into Shared scratch + copies hidden row into x_shared.
     void lm_head_shortlist_decode(id<MTLBuffer> x, size_t xoff, id<MTLBuffer> scores, id<MTLBuffer> part,
-                                  id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok, id<MTLBuffer> x_shared = nil) {
+                                  id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok, id<MTLBuffer> x_shared = nil, id<MTLBuffer> sp_x = nil, bool full = false) {
+        if (m->lm_sp_buf && x_shared && sp_x) { lm_head_planes(x, xoff, (uint32_t)H, 1u, scores, part, scratch, x_shared, sp_x, full); return; }
         constexpr size_t META_OFF = 0u;
         constexpr size_t CAND_OFF = 64u;
         constexpr size_t CPART_OFF = 16384u;
@@ -6822,7 +6921,8 @@ struct Enc {
     // Batched two-stage 2-bit shortlist lm_head for L <= 16 greedy verify tokens (reads 138 MiB once).
     // When m->stream_lm_head is active, stops after lm_q2_plan into Shared scratch + copies L hidden rows into x_shared.
     void lm_head_shortlist_batch(id<MTLBuffer> x, uint32_t xts, uint32_t L, id<MTLBuffer> scores, id<MTLBuffer> part,
-                                 id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok, id<MTLBuffer> x_shared = nil) {
+                                 id<MTLBuffer> scratch, id<MTLBuffer> argmax_tok, id<MTLBuffer> x_shared = nil, id<MTLBuffer> sp_x = nil, bool full = false) {
+        if (m->lm_sp_buf && x_shared && sp_x) { lm_head_planes(x, 0, xts, L, scores, part, scratch, x_shared, sp_x, full); return; }
         static const bool no_q2_tc = getenv("INK_NO_Q2_TC") != nullptr;
         const uint32_t rows = (uint32_t)m->lm_head.rows();
         const uint32_t cols = (uint32_t)m->lm_head.cols();
@@ -7248,15 +7348,43 @@ static void quantize_lm_q2_rows(Q2LmStep4Host *dst, const uint8_t *wbase, size_t
     });
 }
 
-static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off) {
+// Split tiles into the layout lm_sp_scan reads.
+static void lm_q2_to_planes(uint8_t *base, const Q2LmStep4Host *src, size_t rows, size_t r0, size_t nr, size_t nsb) {
+    const size_t words = nsb * 8;
+    uint32_t *hi = (uint32_t *)base, *lo = hi + rows * words;
+    __fp16 *d = (__fp16 *)(lo + rows * words), *mean = d + rows * words;
+    dispatch_apply(nr / 4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t g4) {
+        for (size_t r = 0; r < 4; r++) {
+            const size_t row = r0 + g4 * 4 + r;
+            double sq = 0;
+            for (size_t w = 0; w < words; w++) {
+                const Q2LmStep4Host &t = src[g4 * nsb + w / 8];
+                uint32_t h = 0, l = 0;
+                for (size_t c = 0; c < 32; c++) {
+                    const uint32_t code = (t.q[r][(w % 8) * 4 + c / 8] >> (2 * (c % 8))) & 3u;
+                    h |= (code >> 1) << c; l |= (code & 1u) << c;
+                }
+                hi[row * words + w] = h; lo[row * words + w] = l;
+                const float dv = (float)t.d[r][w % 8];
+                d[row * words + w] = (__fp16)dv;
+                sq += (double)dv * dv;
+            }
+            mean[row] = (__fp16)(2.0 * sqrt(sq / (double)words));
+        }
+    });
+}
+
+static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off, bool tiles) {
     const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
     const bool is_q8 = m->lm_head.t->type == GGUF_TYPE_Q8_0;
-    if (m->lm_q2_buf || fd < 0 || (!is_q6 && !is_q8)) return;
+    static const bool no_planes = getenv("INK_NO_LM_PLANES") != nullptr;
+    const bool planes = !tiles && !no_planes && m->lm_head.cols() == 2304;
+    if ((planes ? m->lm_sp_buf : m->lm_q2_buf) || fd < 0 || (!is_q6 && !is_q8)) return;
     if (getenv("INK_NO_LM_SHORTLIST")) return;
     const size_t rows = (size_t)m->lm_head.rows(), cols = (size_t)m->lm_head.cols();
     if (rows % 4 != 0 || cols % 256 != 0) return;
     const size_t ng4 = rows / 4, nsb = cols / 256;
-    const size_t nbytes = ng4 * nsb * sizeof(Q2LmStep4Host);
+    const size_t nbytes = planes ? rows * (cols / 4 + cols / 16 + 2) : ng4 * nsb * sizeof(Q2LmStep4Host);
     id<MTLBuffer> b = [m->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
     if (!b) return;
     Q2LmStep4Host *dst = (Q2LmStep4Host *)b.contents;
@@ -7264,13 +7392,15 @@ static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off) {
     constexpr size_t CHUNK_ROWS = 16384; // multiple of 4 (~30 MiB transient heap, zero page-cache bloat via F_NOCACHE)
     std::vector<uint8_t> tmp(CHUNK_ROWS * rb);
     std::vector<float> scale(rows, 1.f);
+    std::vector<Q2LmStep4Host> tt(planes ? CHUNK_ROWS / 4 * nsb : 0);
     for (size_t r0 = 0; r0 < rows; r0 += CHUNK_ROWS) {
         const size_t nr = std::min(CHUNK_ROWS, rows - r0);
         if (!pread_all(fd, tmp.data(), nr * rb, file_off + (uint64_t)r0 * rb)) return;
-        quantize_lm_q2_rows(dst + (r0 / 4) * nsb, tmp.data(), r0, nr, cols, rb, is_q6, scale.data());
+        quantize_lm_q2_rows(planes ? tt.data() : dst + (r0 / 4) * nsb, tmp.data(), r0, nr, cols, rb, is_q6, scale.data());
+        if (planes) lm_q2_to_planes((uint8_t *)b.contents, tt.data(), rows, r0, nr, nsb);
     }
     m->lm_q2_scale = std::move(scale);
-    m->lm_q2_buf = b;
+    (planes ? m->lm_sp_buf : m->lm_q2_buf) = b;
     if (@available(macOS 26.0, *)) {
         if (m->m_res4) {
             id<MTLResidencySet> rs = m->m_res4;
@@ -7320,9 +7450,9 @@ void ink_model_prepare_server(ink_model *m, int draft) {
     }
 }
 
-static void ensure_lm_q2(ink_model *m) {
+static void ensure_lm_q2(ink_model *m, bool tiles = false) {     // tiles: the drafter kernels read that layout
     if (m->stream_lm_head) {
-        if (!m->lm_q2_buf) build_lm_q2_from_fd(m, m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd, m->lm_head_file_off);
+        build_lm_q2_from_fd(m, m->lm_nocache_fd >= 0 ? m->lm_nocache_fd : m->embd_fd, m->lm_head_file_off, tiles);
         return;
     }
     if (m->lm_q2_buf) return;
@@ -7750,6 +7880,7 @@ static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window)
     const float *x_all = (const float *)s->lm_x_shared.contents;
     const uint8_t *cand = (const uint8_t *)s->lm_cand_buf.contents;
     const float *scale = m->lm_q2_scale.data();
+    const bool listed = m->lm_sp_buf && !lm_sp_full(window);    // the shader kept a list instead of scoring every row
     int32_t *out_tok = (int32_t *)s->argmax_tok.contents;
     auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     auto one = ^(size_t t) {
@@ -7781,20 +7912,29 @@ static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window)
         const float reach = softcap_cpu(val[0]) - window;
         const float cut = (reach > -29.99f ? atanhf(reach / 30.f) * 30.f : -INFINITY) - SLACK;
         ids.clear();
-        for (uint32_t i = 0; i < (uint32_t)VOCAB_REAL; i++) {
+        size_t max_rows = MAX_ROWS;
+        if (listed) {
+            const uint32_t *sp = (const uint32_t *)s->lm_sp_x.contents + t * LMSP_STRIDE;
+            const uint32_t n = std::min(sp[LMSP_COUNT], LMSP_K);
+            const float *v = (const float *)(sp + LMSP_VAL);
+            for (uint32_t i = 0; i < n; i++) if (v[i] * scale[sp[LMSP_CAND + i]] >= cut) ids.push_back(sp[LMSP_CAND + i]);
+            max_rows = LMSP_K * 3 / 4;  // with more close rows than this, some could be missing from the list
+        } else for (uint32_t i = 0; i < (uint32_t)VOCAB_REAL; i++) {
             q[i] *= scale[i];
             if (q[i] >= cut && ids.size() <= MAX_ROWS) ids.push_back(i);
         }
-        if (ids.size() > MAX_ROWS) { int one_ = 1; rcp->compare_exchange_strong(one_, 0); return; }
+        if (ids.size() > max_rows) { int one_ = 1; rcp->compare_exchange_strong(one_, 0); return; }
         if (std::find(ids.begin(), ids.end(), top) == ids.end()) ids.push_back(top);
         exact(ids, val);
         if (rcp->load() < 0) return;
         uint32_t best = 0;
+        if (listed) std::fill(q, q + INK_VOCAB, -INFINITY);
         for (uint32_t i = 0; i < ids.size(); i++) {
-            q[ids[i]] = val[i];
+            q[ids[i]] = listed ? softcap_cpu(val[i]) : val[i];
             if (val[i] > val[best] || (val[i] == val[best] && ids[i] < ids[best])) best = i;
         }
         out_tok[t] = (int32_t)ids[best];
+        if (listed) return;
         const int n = VOCAB_REAL;
         for (int i = 0; i < n; i++) q[i] *= 1.f / 30.f;
         vvtanhf(q, q, &n);
@@ -7807,12 +7947,6 @@ static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window)
     return rc.load();
 }
 
-// How far below the best token sampling can still reach, in logits. Without min-p that is the whole vocabulary, and many
-// tiny screen errors add up. Past 11 nats (1/60000 as likely as the best token) they no longer matter.
-static float sampling_window(const ink_sample_cfg *cfg) {
-    const float nats = cfg->min_p > 0.f && cfg->min_p < 1.f ? std::min(-logf(cfg->min_p), 11.f) : 11.f;
-    return nats * std::max(cfg->temperature, 0.f);
-}
 
 // INK_LM_CHECK=1: compare a screened row with the whole lm_head. Prints the total variation distance between the two
 // sampling distributions, for the common settings whose tokens all lie inside `window`.
@@ -8073,7 +8207,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
     const bool use_shortlist = !samp_cfg && (s->greedy_only || force_shortlist) && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
     // Sampling from a streamed lm_head: reading all of it takes longer than the rest of the model.
     const bool screen_samp = !use_shortlist && m->stream_lm_head && ok_lm && (samp_cfg || s->screen_window > 0.f) && !getenv("INK_NO_LM_SHORTLIST");
-    if ((use_shortlist || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
+    if ((use_shortlist || screen_samp) && !lm_short(m)) ensure_lm_q2(m);
     @autoreleasepool {
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         static const bool no_spec_stream = getenv("INK_NO_SPEC_STREAM") != nullptr;
@@ -8343,13 +8477,15 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                             E.tgs(N_HEAD, 128);
                         } else {
                             const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                            const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                            const bool rows = att_rows(s->kv_fmt);
+                            const uint32_t ch = global || rows ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
                             const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
                             Att2Params ap{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
-                            E.use(k_kv(@"attn_split", s->kv_fmt));
+                            const AttbParams rp{pos, ap.slot_mod, c0, ch, nch, global ? 1u : 0u, 1u, kv_stride, 0u, 0u, {0}, {0}};
+                            E.use(rows ? att_rows_k(1) : k_kv(@"attn_split", s->kv_fmt));
                             E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
-                            E.b(s->proj, 5); E.b(s->o, 6); E.p(ap, 7);
-                            E.tgs2(8, nch, 96);
+                            E.b(s->proj, 5); E.b(s->o, 6); if (rows) E.p(rp, 7); else E.p(ap, 7);
+                            if (rows) E.tgs3(8, nch, 1, 256); else E.tgs2(8, nch, 96);
                             if (nch > 1) {
                                 E.use(@"attn_combine");
                                 E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
@@ -8647,9 +8783,9 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
 
             // output: mix + norm, lm_head + softcap (or greedy-only argmax / 2-bit shortlist)
             E.mixk(s->slots, blocks, s->hb[cur], &m->out_res_query, 1, s->y, false, -1, {&m->out_norm});
-            if ((use_shortlist || screen_samp) && m->lm_q2_buf) {
+            if ((use_shortlist || screen_samp) && lm_short(m)) {
                 if (m->stream_lm_head) {
-                    E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+                    E.lm_head_shortlist_decode(s->y, 0, s->logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared, s->lm_sp_x, !use_shortlist && lm_sp_full(samp_cfg ? sampling_window(samp_cfg) : s->screen_window));
                 } else {
                     if (spec_stream) {
                         id<MTLBuffer> saved_gate = E.gate_buf; E.gate_buf = nil;
@@ -8729,12 +8865,12 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
         }
         double t_lm0 = timing ? SsdPool::mono_s() : 0.0;
         if (m->stream_lm_head) {
-            if (use_shortlist && m->lm_q2_buf) {
+            if (use_shortlist && lm_short(m)) {
                 if (!finish_streamed_lm_argmax(s, 1u)) { snprintf(err, errlen, "pread failed in streamed lm_head decode"); return -1; }
             } else {
                 const bool ok = !samp_cfg && s->greedy_only
                     ? run_streamed_lm_head_full_decode(s, s->y, 0, s->logits, 4u, &gpu_total, err, errlen)
-                    : streamed_lm_sampling_logits(s, s->y, H, 1u, screen_samp && m->lm_q2_buf, samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
+                    : streamed_lm_sampling_logits(s, s->y, H, 1u, screen_samp && lm_short(m), samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
                 if (!ok) return -1;
                 if (samp_cfg) {
                     id<MTLCommandBuffer> scb = new_cb(m);
@@ -8861,7 +8997,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     const bool ok_lm_b = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_shortlist_b = !samp_cfg && n <= MAXB && (s->greedy_only || force_shortlist_b) && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
     const bool screen_samp = !use_shortlist_b && m->stream_lm_head && ok_lm_b && (samp_cfg || s->screen_window > 0.f) && !getenv("INK_NO_LM_SHORTLIST");
-    if ((use_shortlist_b || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
+    if ((use_shortlist_b || screen_samp) && !lm_short(m)) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
@@ -9306,16 +9442,17 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                             E.tgs2(N_HEAD, L, 128);
                         } else {
                             const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                            const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                            const bool rows = att_rows(s->kv_fmt);
+                            const uint32_t ch = global || rows ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
                             const uint32_t c0 = min_lo / ch, c1 = (pos + L - 1u) / ch, nch = c1 - c0 + 1u;
                             AttbParams ap{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, L, kv_stride,
                                           is_tree ? 1u : 0u, 0u, {0}, {0}};
                             if (is_tree) { memcpy(ap.depth, t_depth, sizeof t_depth); memcpy(ap.mask, t_mask, sizeof t_mask); }
                             const uint32_t qgroups = (L + 7) / 8, sgs = std::min<uint32_t>(L, 8u);
-                            E.use(k_kv(@"attn_split_b", s->kv_fmt));
+                            E.use(rows ? att_rows_k(L) : k_kv(@"attn_split_b", s->kv_fmt));
                             E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
                             E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
-                            E.tgs3(8, nch, qgroups, sgs * 32);
+                            if (rows) E.tgs3(8, nch, att_rows_groups(L), 256); else E.tgs3(8, nch, qgroups, sgs * 32);
                             if (nch > 1) {
                                 E.use(@"attn_combine_b");
                                 E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
@@ -9488,9 +9625,9 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             }
 
             mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-            if ((use_shortlist_b || screen_samp) && m->lm_q2_buf) {
+            if ((use_shortlist_b || screen_samp) && lm_short(m)) {
                 if (m->stream_lm_head) {
-                    E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+                    E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared, s->lm_sp_x, !use_shortlist_b && lm_sp_full(samp_cfg ? sampling_window(samp_cfg) : s->screen_window));
                 } else {
                     if (spec_stream) {
                         id<MTLBuffer> saved_gate = E.gate_buf; E.gate_buf = nil;
@@ -9583,12 +9720,12 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             resume_moe = true;
         }
         if (m->stream_lm_head) {
-            if (use_shortlist_b && m->lm_q2_buf) {
+            if (use_shortlist_b && lm_short(m)) {
                 if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head forward"); return -1; }
             } else {
                 const bool ok = !samp_cfg && s->greedy_only
                     ? run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, 4u, &gpu_total, err, errlen)
-                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && m->lm_q2_buf, samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
+                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && lm_short(m), samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
                 if (!ok) return -1;
                 if (samp_cfg) {
                     id<MTLCommandBuffer> scb = new_cb(m);
@@ -9771,7 +9908,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         screen_samp = screen_samp && (sessions[t]->greedy_only || sessions[t]->screen_window > 0.f);
         screen_window = std::max(screen_window, sessions[t]->screen_window);
     }
-    if ((use_shortlist_db || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
+    if ((use_shortlist_db || screen_samp) && !lm_short(m)) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, (size_t)n * sizeof(int32_t));
@@ -10127,15 +10264,17 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                         E.tgs3(8, nch, 1, 96);
                     } else {
                         const uint32_t lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                        const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                        const bool rows = att_rows(st->kv_fmt);
+                            const uint32_t ch = global || rows ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
                         const uint32_t c0 = lo / ch, c1 = pos / ch, nch = c1 - c0 + 1u;
                         aps[t] = Att2Params{pos, global ? 0u : (uint32_t)RING, lo, c0, ch, nch, kv_stride, 0};
                         if (nch > 1) any_combine = true;
-                        E.use(k_kv(@"attn_split", st->kv_fmt));
+                        const AttbParams rp{pos, aps[t].slot_mod, c0, ch, nch, global ? 1u : 0u, 1u, kv_stride, 0u, 0u, {0}, {0}};
+                        E.use(rows ? att_rows_k(1) : k_kv(@"attn_split", st->kv_fmt));
                         E.b(s->b_qn, 0, (size_t)t * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
                         E.b(s->b_rel, 3, (size_t)t * 24 * 1024); E.b(st->att_scratch, 4);
-                        E.b(s->b_proj, 5, (size_t)t * P_END); E.b(s->b_o, 6, (size_t)t * 3072); E.p(aps[t], 7);
-                        E.tgs3(8, nch, 1, 96);
+                        E.b(s->b_proj, 5, (size_t)t * P_END); E.b(s->b_o, 6, (size_t)t * 3072); if (rows) E.p(rp, 7); else E.p(aps[t], 7);
+                        E.tgs3(8, nch, 1, rows ? 256 : 96);
                     }
                 }
                 E.barrier();
@@ -10292,9 +10431,9 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         }
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-        if ((use_shortlist_db || screen_samp) && m->lm_q2_buf) {
+        if ((use_shortlist_db || screen_samp) && lm_short(m)) {
             if (m->stream_lm_head)
-                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared, s->lm_sp_x, !use_shortlist_db && lm_sp_full(screen_window));
             else
                 E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
         } else if (!m->stream_lm_head) {
@@ -10325,11 +10464,11 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
         }
         if (!flush_cb(UINT64_MAX)) return -1;
         if (m->stream_lm_head) {
-            if (use_shortlist_db && m->lm_q2_buf) {
+            if (use_shortlist_db && lm_short(m)) {
                 if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head decode_batch"); return -1; }
             } else {
                 const bool ok = all_greedy ? run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, 4u, &gpu_total, err, errlen)
-                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && m->lm_q2_buf, screen_window, &gpu_total, err, errlen);
+                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && lm_short(m), screen_window, &gpu_total, err, errlen);
                 if (!ok) return -1;
             }
         }
@@ -10391,7 +10530,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
         screen_samp = screen_samp && (sessions[t]->greedy_only || sessions[t]->screen_window > 0.f);
         screen_window = std::max(screen_window, sessions[t]->screen_window);
     }
-    if ((use_shortlist_fb || screen_samp) && !m->lm_q2_buf) ensure_lm_q2(m);
+    if ((use_shortlist_fb || screen_samp) && !lm_short(m)) ensure_lm_q2(m);
     @autoreleasepool {
         const uint32_t L = (uint32_t)total_L, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, (size_t)total_L * sizeof(int32_t));
@@ -10746,16 +10885,17 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                         E.tgs3(8, nch, lt, 96);
                     } else {
                         const uint32_t min_lo = global ? 0u : (pos >= (uint32_t)WINDOW ? pos - WINDOW + 1 : 0u);
-                        const uint32_t ch = global ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
+                        const bool rows = att_rows(st->kv_fmt);
+                            const uint32_t ch = global || rows ? ATT_CHUNK_GLOBAL : ATT_CHUNK;
                         const uint32_t c0 = min_lo / ch, c1 = (pos + lt - 1u) / ch, nch = c1 - c0 + 1u;
                         aps[t] = AttbParams{pos, global ? 0u : (uint32_t)RING, c0, ch, nch, global ? 1u : 0u, lt, kv_stride, 0u, 0u, {0}, {0}};
                         if (nch > 1) any_combine = true;
                         const uint32_t qgroups = (lt + 7) / 8, sgs = std::min<uint32_t>(lt, 8u);
-                        E.use(k_kv(@"attn_split_b", st->kv_fmt));
+                        E.use(rows ? att_rows_k(lt) : k_kv(@"attn_split_b", st->kv_fmt));
                         E.b(s->b_qn, 0, (size_t)o * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
                         E.b(s->b_rel, 3, (size_t)o * 24 * 1024); E.b(st->b_att, 4);
                         E.b(s->b_proj, 5, (size_t)o * P_END); E.b(s->b_o, 6, (size_t)o * 3072); E.p(aps[t], 7);
-                        E.tgs3(8, nch, qgroups, sgs * 32);
+                        if (rows) E.tgs3(8, nch, att_rows_groups(lt), 256); else E.tgs3(8, nch, qgroups, sgs * 32);
                     }
                 }
                 E.barrier();
@@ -10926,9 +11066,9 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
         }
 
         mixb(blocks, s->b_hb[cur], &m->out_res_query, 1, s->b_y, false, -1, {&m->out_norm}, RI_OUT);
-        if ((use_shortlist_fb || screen_samp) && m->lm_q2_buf) {
+        if ((use_shortlist_fb || screen_samp) && lm_short(m)) {
             if (m->stream_lm_head)
-                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+                E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared, s->lm_sp_x, !use_shortlist_fb && lm_sp_full(screen_window));
             else
                 E.lm_head_shortlist_batch(s->b_y, S4, L, s->b_logits, s->lm_part, s->b_z, s->argmax_tok);
         } else if (!m->stream_lm_head) {
@@ -10959,11 +11099,11 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
         }
         if (!flush_cb(UINT64_MAX)) return -1;
         if (m->stream_lm_head) {
-            if (use_shortlist_fb && m->lm_q2_buf) {
+            if (use_shortlist_fb && lm_short(m)) {
                 if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head forward_batch"); return -1; }
             } else {
                 const bool ok = all_greedy ? run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, 4u, &gpu_total, err, errlen)
-                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && m->lm_q2_buf, screen_window, &gpu_total, err, errlen);
+                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && lm_short(m), screen_window, &gpu_total, err, errlen);
                 if (!ok) return -1;
             }
         }
@@ -12244,7 +12384,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         }
         // A server passes screen_window here too, so the first token of a reply doesn't read the whole layer either.
         const bool pf_screened = !s->greedy_only && s->screen_window > 0.f && !getenv("INK_NO_LM_SHORTLIST");
-        const bool pf_stream_sl = m->stream_lm_head && !all_logits && need_last_logits && (s->greedy_only || pf_screened) && m->lm_q2_buf != nil;
+        const bool pf_stream_sl = m->stream_lm_head && !all_logits && need_last_logits && (s->greedy_only || pf_screened) && lm_short(m) != nil;
         if (all_logits) {
             if (!m->stream_lm_head) {
                 if (m->lm_head.t->type == GGUF_TYPE_Q6_K) {
@@ -12262,7 +12402,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
         } else if (need_last_logits) {
             if (pf_stream_sl) {
-                E.lm_head_shortlist_decode(s->p_y, (size_t)(L - 1) * S4, s->logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared);
+                E.lm_head_shortlist_decode(s->p_y, (size_t)(L - 1) * S4, s->logits, s->lm_part, s->lm_cand_buf, s->argmax_tok, s->lm_x_shared, s->lm_sp_x, !s->greedy_only && lm_sp_full(s->screen_window));
             } else if (!m->stream_lm_head) {
                 uint32_t nparts = E.lm_head_decode(s->p_y, (size_t)(L - 1) * S4, s->logits, s->lm_part, s->greedy_only ? 4u : 1u);
                 E.use(@"lm_argmax");
@@ -13508,7 +13648,7 @@ static int draft_impl(ink_session *s, int32_t anchor, int n, const ink_sample_cf
     static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
     const bool ok_lm_d = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_d_shortlist = !no_d_shortlist && !logits && !d->use_q8_w2 && ok_lm_d;
-    if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
+    if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m, true);
     n = std::max(1, std::min(n, (int)DBLOCK - 1));
     @autoreleasepool {
         const uint32_t pos = (uint32_t)s->pos;
@@ -13847,7 +13987,7 @@ int ink_draft_tree(ink_session *s, int32_t anchor, int max_depth, ink_tree_node 
     static const bool no_d_shortlist = getenv("INK_NO_DSPARK_SHORTLIST") != nullptr;
     const bool ok_lm_d = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_d_shortlist = !no_d_shortlist && ok_lm_d;
-    if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m);
+    if (use_d_shortlist && !m->lm_q2_buf) ensure_lm_q2(m, true);
     const int D = std::max(1, std::min(max_depth, (int)DBLOCK - 1));
     @autoreleasepool {
         const uint32_t pos = (uint32_t)s->pos;

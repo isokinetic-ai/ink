@@ -761,6 +761,169 @@ kernel void lm_q2_filter(device const float *scores [[buffer(0)]], device atomic
     }
 }
 
+// The same shortlist with the 2-bit weights split into two bit planes (code = 2 * high + low, weight = d * (2 * code - 3)).
+// Inputs are rounded to 8 bits, so 32 products are one AND and one popcount per input bit, and the sums are exact integers.
+// Greedy decoding scans only the high plane, half the bytes, against 5-bit inputs, and scores the best 2,048 rows with both.
+// W: high[rows][72], low[rows][72] (bit i of word w is column 32 w + i), half d[rows][72], half mean_d[rows].
+struct LMSP { uint rows; uint L; uint xts; uint nparts; };
+constexpr constant uint LMSP_WS = 576, LMSP_META = 648, LMSP_HIST = 656, LMSP_COARSE = 912, LMSP_CAND = 1280, LMSP_VAL = 3328, LMSP_STRIDE = 5376, LMSP_K = 2048;
+constexpr constant uint LMSP_SAMPLE = 4;        // one row in 4 is counted to place the cut
+constexpr constant float LMSP_BIN = 0.25f;
+
+// One threadgroup of 128 per token: input bit planes [8][72], the sum of each word, the coarse
+// total, the step, a cleared histogram, and coarse planes [5][72] of the input in steps 8 times as wide.
+kernel void lm_sp_prep(device const float *x0 [[buffer(0)]], device uint *o0 [[buffer(1)]], constant LMSP &p [[buffer(2)]],
+                       uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float mx[4]; threadgroup int st[4];
+    device const float *x = x0 + ulong(tg) * p.xts;
+    device uint *o = o0 + ulong(tg) * LMSP_STRIDE;
+    float m = 0.f; bool bad = false;
+    for (uint w = sg; w < 72u; w += 4u) { float v = x[w * 32u + lane]; bad = bad || !isfinite(v); m = max(m, abs(v)); }
+    mx[sg] = simd_any(bad) ? INFINITY : simd_max(m);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = max(max(mx[0], mx[1]), max(mx[2], mx[3]));
+    const float a = m > 0.f ? m / 127.f : 1.f;
+    int tot = 0;
+    for (uint w = sg; w < 72u; w += 4u) {
+        int q = clamp(int(rint(x[w * 32u + lane] / a)), -127, 127), ws = simd_sum(q);
+        int c = clamp((q + 4) >> 3, -16, 15);
+        tot += simd_sum(c);
+        for (uint b = 0; b < 8u; b++) { uint v = simd_or(((uint(q) >> b) & 1u) << lane); if (lane == 0) o[b * 72u + w] = v; }
+        for (uint b = 0; b < 5u; b++) { uint v = simd_or(((uint(c) >> b) & 1u) << lane); if (lane == 0) o[LMSP_COARSE + b * 72u + w] = v; }
+        if (lane == 0) o[LMSP_WS + w] = as_type<uint>(ws);
+    }
+    st[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane == 0) {
+        o[LMSP_META] = as_type<uint>(st[0] + st[1] + st[2] + st[3]);
+        o[LMSP_META + 1u] = as_type<uint>(m == INFINITY ? NAN : a);     // not a number: no row wins, and the caller reports it
+        o[LMSP_META + 2u] = 0u; o[LMSP_META + 3u] = 0u;
+    }
+    for (uint i = sg * 32u + lane; i < 256u; i += 128u) o[LMSP_HIST + i] = 0u;
+}
+
+template <uint TOP, typename P> inline int4 lmsp_dot(uint4 q, P xp, uint k) {
+    int4 s = -(int4(popcount(q & xp[TOP * 18u + k])) << TOP);
+    #pragma unroll
+    for (uint b = 0; b < TOP; b++) s += int4(popcount(q & xp[b * 18u + k])) << b;
+    return s;
+}
+
+// 256 rows per threadgroup, one per thread, for L tokens. FULL reads both planes.
+template <uint L, bool FULL>
+kernel void lm_sp_scan(device const uint4 *W [[buffer(0)]], device const uint4 *x0 [[buffer(1)]], device float *scores [[buffer(2)]],
+                       device float2 *part [[buffer(3)]], constant LMSP &p [[buffer(4)]],
+                       uint tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint NX = FULL ? 162u : 90u, X0 = FULL ? 0u : LMSP_COARSE / 4u;     // coarse inputs are too rough for sampling
+    threadgroup uint4 XP[L][NX];
+    for (uint i = t; i < L * NX; i += 256u) XP[i / NX][i % NX] = x0[(i / NX) * (LMSP_STRIDE / 4u) + X0 + i % NX];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = tg * 256u + t;
+    const bool ok = row < 200058u;
+    int4 si[L]; float4 sf[L];
+    uint4 c[5] = {0, 0, 0, 0, 0};      // one token: count each plane and weigh the counts once at the end
+    #pragma unroll
+    for (uint l = 0; l < L; l++) { si[l] = 0; sf[l] = 0.f; }
+    if (ok) {
+        device const uint4 *hi = W + ulong(row) * 18u, *lo = hi + ulong(p.rows) * 18u;
+        device const half4 *d = (device const half4 *)(W + ulong(p.rows) * 36u) + ulong(row) * 18u;
+        for (uint k = 0; k < 18u; k++) {
+            uint4 h = hi[k];
+            if (FULL) {
+                uint4 q = lo[k]; float4 dv = float4(d[k]);
+                #pragma unroll
+                for (uint l = 0; l < L; l++)
+                    sf[l] += dv * float4(4 * lmsp_dot<7>(h, XP[l], k) + 2 * lmsp_dot<7>(q, XP[l], k) - 3 * as_type<int4>(XP[l][144u + k]));
+            } else if (L == 1) {
+                #pragma unroll
+                for (uint b = 0; b < 5u; b++) c[b] += popcount(h & XP[0][b * 18u + k]);
+            } else {
+                #pragma unroll
+                for (uint l = 0; l < L; l++) si[l] += lmsp_dot<4>(h, XP[l], k);
+            }
+        }
+        if (L == 1 && !FULL) {
+            si[0] = -(int4(c[4]) << 4);
+            #pragma unroll
+            for (uint b = 0; b < 4u; b++) si[0] += int4(c[b]) << b;
+        }
+    }
+    const float md = ok ? float(((device const half *)(W + ulong(p.rows) * 45u))[row]) : 0.f;
+    #pragma unroll
+    for (uint l = 0; l < L; l++) {
+        device const uint *m = (device const uint *)x0 + l * LMSP_STRIDE + LMSP_META;
+        float v = FULL ? dot(sf[l], float4(1.f)) : float(2 * (si[l].x + si[l].y + si[l].z + si[l].w) - as_type<int>(m[0])) * md * 8.f;
+        v = ok ? v * as_type<float>(m[1]) : -INFINITY;
+        if (row < p.rows) scores[l * 201024u + row] = v;
+        float M = simd_max(v);
+        uint bi = simd_min(ok && v == M ? row : 0xFFFFFFFFu);
+        if (lane == 0) part[l * p.nparts + tg * 8u + t / 32u] = float2(bi == 0xFFFFFFFFu ? -INFINITY : M, as_type<float>(bi));
+    }
+}
+#define LMSP_INST(L) \
+    template [[host_name("lm_sp_scan_" #L)]] kernel void lm_sp_scan<L, false>(device const uint4 *, device const uint4 *, device float *, device float2 *, constant LMSP &, uint, uint, uint); \
+    template [[host_name("lm_sp_full_" #L)]] kernel void lm_sp_scan<L, true>(device const uint4 *, device const uint4 *, device float *, device float2 *, constant LMSP &, uint, uint, uint);
+LMSP_INST(1) LMSP_INST(2) LMSP_INST(4) LMSP_INST(8)
+
+kernel void lm_sp_hist(device const float *scores [[buffer(0)]], device const uint *meta [[buffer(1)]], device atomic_uint *hist [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]], uint gsz [[threads_per_grid]]) {
+    const float gmax = as_type<float>(meta[0]);
+    for (uint r = gid * LMSP_SAMPLE; r < 200058u; r += gsz * LMSP_SAMPLE) {
+        float g = (gmax - scores[r]) / LMSP_BIN;
+        if (g < 256.f) atomic_fetch_add_explicit(&hist[uint(g)], 1u, memory_order_relaxed);
+    }
+}
+
+// The lowest score to keep, so that a little under 2,048 rows pass.
+kernel void lm_sp_cut(device const uint *meta [[buffer(0)]], device uint *o [[buffer(1)]], uint t [[thread_position_in_threadgroup]]) {
+    if (t != 0) return;
+    uint n = o[LMSP_HIST], b = 1;
+    while (b < 256u && n + o[LMSP_HIST + b] <= LMSP_K / LMSP_SAMPLE * 7u / 8u) n += o[LMSP_HIST + b++];
+    o[LMSP_META + 2u] = as_type<uint>(as_type<float>(meta[0]) - float(b) * LMSP_BIN);
+}
+
+kernel void lm_sp_keep(device const float *scores [[buffer(0)]], device uint *o [[buffer(1)]],
+                       uint gid [[thread_position_in_grid]], uint gsz [[threads_per_grid]]) {
+    const float cut = as_type<float>(o[LMSP_META + 2u]);
+    device atomic_uint *n = (device atomic_uint *)(o + LMSP_META + 3u);
+    for (uint r = gid; r < 200058u; r += gsz) if (scores[r] >= cut) {
+        uint i = atomic_fetch_add_explicit(n, 1u, memory_order_relaxed);
+        if (i < LMSP_K) o[LMSP_CAND + i] = r;
+    }
+}
+
+// Both planes for the kept rows, one per thread: 8 threadgroups of 256.
+kernel void lm_sp_score(device const uint4 *W [[buffer(0)]], device uint *o [[buffer(1)]], device float2 *part [[buffer(2)]], constant LMSP &p [[buffer(3)]],
+                        uint slot [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const bool ok = slot < o[LMSP_META + 3u];
+    const uint row = ok ? o[LMSP_CAND + slot] : 0xFFFFFFFFu;
+    float v = -INFINITY;
+    if (ok) {
+        device const uint4 *hi = W + ulong(row) * 18u, *lo = hi + ulong(p.rows) * 18u;
+        device const half4 *d = (device const half4 *)(W + ulong(p.rows) * 36u) + ulong(row) * 18u;
+        device const uint4 *xp = (device const uint4 *)o;
+        float4 s = 0.f;
+        for (uint k = 0; k < 18u; k++)
+            s += float4(d[k]) * float4(4 * lmsp_dot<7>(hi[k], xp, k) + 2 * lmsp_dot<7>(lo[k], xp, k) - 3 * as_type<int4>(xp[144u + k]));
+        v = dot(s, float4(1.f)) * as_type<float>(o[LMSP_META + 1u]);
+    }
+    o[LMSP_VAL + slot] = as_type<uint>(v);
+    float M = simd_max(v);
+    uint bi = simd_min(ok && v == M ? row : 0xFFFFFFFFu);
+    if (lane == 0) part[slot / 32u] = float2(bi == 0xFFFFFFFFu ? -INFINITY : M, as_type<float>(bi));
+}
+
+// lm_q2_filter over the kept rows.
+kernel void lm_sp_filter(device const uint *o [[buffer(0)]], device atomic_uint *meta [[buffer(1)]], device uint *cand_ids [[buffer(2)]],
+                         constant float &margin [[buffer(3)]], uint slot [[thread_position_in_grid]]) {
+    if (slot >= o[LMSP_META + 3u]) return;
+    float g = as_type<float>(atomic_load_explicit(&meta[0], memory_order_relaxed)) - as_type<float>(o[LMSP_VAL + slot]);
+    if (!(g <= margin)) return;
+    uint b = g <= 4.f ? 0u : g <= 8.f ? 1u : 2u, i = atomic_fetch_add_explicit(&meta[b == 0u ? 2u : 5u + b], 1u, memory_order_relaxed);
+    if (i < (512u << b)) cand_ids[(b == 0u ? 0u : b == 1u ? 512u : 1536u) + i] = o[LMSP_CAND + slot];
+}
+
 kernel void lm_q2_plan(device uint *meta [[buffer(0)]], device uint *cand_ids [[buffer(1)]],
                        uint t [[thread_position_in_threadgroup]]) {
     if (t != 0) return;
@@ -1475,7 +1638,7 @@ kernel void attn_combine(device const float *scratch [[buffer(0)]], device const
     threadgroup float4 sacc[4][32];
     float m = -INFINITY, l = 0.f;
     float4 acc = 0.f;
-    for (uint c = sg; c < p.nchunks; c += 4) {
+    for (uint c = (sg - p.c0) & 3u; c < p.nchunks; c += 4) {    // grouped by absolute chunk, whatever chunk a batch starts at
         device const float *pc = scratch + (h * p.nchunks + c) * 132;
         float mc = pc[0], lc = pc[1];
         if (lc == 0.f) continue;
@@ -2638,6 +2801,126 @@ kernel void attn_split_b(device const float *q [[buffer(0)]], device const char 
 }
 KV_INST(attn_split_b, device const float *, device const char *, device const char *, device const float *, device float *, device const float *, device float *, constant ATTB &, uint3, uint, uint, uint)
 
+// Decode attention for the 4-bit KV cache. Grid (8 KV heads, chunks of 256 keys, ceil(L / NQ)), 256 threads.
+// Each thread scores one key for all three heads of its group, then each simdgroup sums the weighted values of 32 keys.
+// attn_split needs two barriers for every 8 keys and a simd_sum for every score, and takes 1.6 to 2.2 times as long.
+// Single tokens and draft checks (linear or tree) share this template, so they give the same bits.
+struct att_key { uint4 w[4]; float4 sc, mn; };
+inline att_key att_load_key(device const char *K, ulong idx) {
+    device const kv_q4_head *kh = (device const kv_q4_head *)K + idx;
+    att_key r;
+    #pragma unroll
+    for (uint g = 0; g < 4u; g++) r.w[g] = ((device const uint4 *)kh->q)[g];
+    r.sc = float4(*(device const half4 *)kh->s); r.mn = float4(*(device const half4 *)kh->mn);
+    return r;
+}
+template <uint NQ>
+kernel void attn_rows(device const float *q [[buffer(0)]], device const char *K [[buffer(1)]],
+                      device const char *V [[buffer(2)]], device const float *rel [[buffer(3)]],
+                      device float *scratch [[buffer(4)]], device const float *proj [[buffer(5)]],
+                      device float *o [[buffer(6)]], constant ATTB &p [[buffer(7)]],
+                      uint3 tgp [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    threadgroup float4 Q[NQ][3][32];
+    threadgroup float4 QS[NQ][3];           // sums of the scaled query over each block of 32, for the key's minimum
+    threadgroup float S[NQ][3][256];
+    threadgroup float4 A[8][3][32];
+    threadgroup float3 M[8], LS[8];
+    const uint hk = tgp.x, h0 = hk * 3u, tq0 = tgp.z * NQ, ck_lo = (p.c0 + tgp.y) * 256u;
+    const uint wrap = p.slot_mod ? ck_lo - ck_lo % p.slot_mod : 0u;         // the ring is a whole number of chunks
+    const float scale = rsqrt(128.f);
+    const uint nq = min(NQ, p.L - tq0);
+    for (uint i = sg; i < nq * 3u; i += 8u) {
+        const uint j = i / 3u, h = i % 3u;
+        float4 v = *(device const float4 *)(q + (tq0 + j) * 3072u + (h0 + h) * 128u + lane * 4u) * scale;
+        Q[j][h][lane] = v;
+        const float g = dot(v, float4(1.f));
+        float4 r;
+        for (uint b = 0; b < 4u; b++) r[b] = simd_sum((lane >> 3) == b ? g : 0.f);
+        if (lane == 0) QS[j][h] = r;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tk = ck_lo + t, max_kpos = p.pos + p.L - 1u;
+    const bool path = p.is_tree && tk >= p.pos;         // a tree row sees its own branch at the draft positions
+    att_key key;
+    if (!path && tk <= max_kpos) key = att_load_key(K, ulong(hk) * p.kv_stride + (tk - wrap));
+    for (uint j = 0; j < nq; j++) {
+        const uint tq = tq0 + j, qpos = p.pos + (p.is_tree ? p.depth[tq] : tq);
+        const uint lo = p.is_global || qpos < 1023u ? 0u : qpos - 1023u;
+        float3 s = -INFINITY;
+        if (tk >= lo && tk <= qpos) {
+            if (path) {
+                const uint kp = p.pos + tree_path_row(p.mask[tq], tk - p.pos);
+                key = att_load_key(K, ulong(hk) * p.kv_stride + (p.slot_mod ? kp % p.slot_mod : kp));
+            }
+            s = 0.f;
+            for (uint g = 0; g < 4u; g++) {
+                float3 a = 0.f;
+                #pragma unroll
+                for (uint i = 0; i < 8u; i++) {
+                    const uint u = key.w[g][i >> 1u] >> ((i & 1u) * 16u);
+                    const float4 kv = float4(float(u & 15u), float((u >> 4u) & 15u), float((u >> 8u) & 15u), float((u >> 12u) & 15u));
+                    a += float3(dot(Q[j][0][g * 8u + i], kv), dot(Q[j][1][g * 8u + i], kv), dot(Q[j][2][g * 8u + i], kv));
+                }
+                s += a * key.sc[g] + key.mn[g] * float3(QS[j][0][g], QS[j][1][g], QS[j][2][g]);
+            }
+            const uint d = qpos - tk;
+            device const float *r = rel + (tq * 24u + h0) * 1024u + d;
+            if (d < 1024u) s += float3(r[0], r[1024], r[2048]);
+        }
+        S[j][0][t] = s.x; S[j][1][t] = s.y; S[j][2][t] = s.z;
+    }
+    for (uint j = 0; j < nq; j++) {
+        const uint tq = tq0 + j, qpos = p.pos + (p.is_tree ? p.depth[tq] : tq);
+        const uint lo = p.is_global || qpos < 1023u ? 0u : qpos - 1023u;
+        float3 b = simd_max(float3(S[j][0][t], S[j][1][t], S[j][2][t]));
+        if (lane == 0) M[sg] = b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float3 m = M[0];
+        for (uint i = 1; i < 8u; i++) m = max(m, M[i]);
+        float4 a0 = 0.f, a1 = 0.f, a2 = 0.f; float3 l = 0.f;
+        for (uint i = 0; i < 32u; i++) {
+            const uint r = sg * 32u + i, kt = ck_lo + r;
+            if (kt < lo || kt > qpos) continue;
+            uint slot = kt - wrap;
+            if (p.is_tree && kt >= p.pos) {
+                const uint kp = p.pos + tree_path_row(p.mask[tq], kt - p.pos);
+                slot = p.slot_mod ? kp % p.slot_mod : kp;
+            }
+            const float3 w = exp2((float3(S[j][0][r], S[j][1][r], S[j][2][r]) - m) * LOG2E);
+            const float4 v = kv_load<KV_Q4>(V, p.kv_stride, hk, slot, lane);
+            l += w; a0 += w.x * v; a1 += w.y * v; a2 += w.z * v;
+        }
+        A[sg][0][lane] = a0; A[sg][1][lane] = a1; A[sg][2][lane] = a2;
+        if (lane == 0) LS[sg] = l;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 3u) {
+            float4 acc = 0.f; float ll = 0.f;
+            for (uint i = 0; i < 8u; i++) { acc += A[i][sg][lane]; ll += LS[i][sg]; }
+            const uint h = h0 + sg;
+            if (p.nchunks == 1u) {
+                device const float *pj = proj + tq * 8664u;
+                const float sm = pj[6528u + h];
+                float sl = 1.f; float4 outv = 0.f;
+                if (ll > 0.f) {
+                    const float mn = max(sm, m[sg]), a = exp2((sm - mn) * LOG2E), c = exp2((m[sg] - mn) * LOG2E);
+                    outv = acc * c; sl = sl * a + ll * c;
+                }
+                const float4 gate = *(device const float4 *)(pj + 3456u + h * 128u + lane * 4u);
+                *(device float4 *)(o + tq * 3072u + h * 128u + lane * 4u) = outv / sl / (1.f + exp(-gate));
+            } else {
+                device float *out = scratch + ((tq * 24u + h) * p.nchunks + tgp.y) * 132u;
+                if (lane == 0) { out[0] = m[sg]; out[1] = ll; }
+                *(device float4 *)(out + 4u + lane * 4u) = acc;
+            }
+        }
+        if (j + 1u < nq) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#define ATT_ROWS(N) template [[host_name("attn_rows_" #N)]] kernel void attn_rows<N>(device const float *, device const char *, device const char *, device const float *, device float *, device const float *, device float *, constant ATTB &, uint3, uint, uint, uint);
+ATT_ROWS(1) ATT_ROWS(2) ATT_ROWS(4)
+
 // Sparse batched GQA split-K attention: grid (8 KV heads, nch, L), 96 threads (1 SG per GQA head).
 // Matches attn_split_sparse bit for bit for every query token tq (linear and tree speculative verify).
 template <uint KV_FMT>
@@ -2757,7 +3040,7 @@ kernel void attn_combine_b(device const float *scratch [[buffer(0)]], device con
     uint h = tgp.x, tq = tgp.y;
     float m = -INFINITY, l = 0.f;
     float4 acc = 0.f;
-    for (uint c = sg; c < p.nchunks; c += 4) {
+    for (uint c = (sg - p.c0) & 3u; c < p.nchunks; c += 4) {    // grouped by absolute chunk, whatever chunk a batch starts at
         device const float *pc = scratch + ((tq * 24 + h) * p.nchunks + c) * 132;
         float mc = pc[0], lc = pc[1];
         if (lc == 0.f) continue;   // empty chunk for an early query
