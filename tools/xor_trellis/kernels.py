@@ -1,99 +1,65 @@
-# XOR-trellis expert kernels: one thread computes four rows. Info streams x0,x1,x2 hold 64 bits (two words) per 128 weights.
-def ctz(m): return [b for b in range(16) if m>>b&1]
-def decode(mem,masks):
-    fld=[]; sh=3
-    for i in range(3):
-        for d in range(mem[i]): fld.append((sh,i,d+1)); sh+=1
-    fld={b:(i,d) for b,i,d in fld}
-    used=set(); 
-    def term(b,w):
-        i,d=(b,0) if b<3 else fld[b]
-        idx=w-d; rot=0
-        while idx<0: idx+=2; rot+=1
-        used.add((i,idx,rot)); return f'q{i}{idx}r{rot}'
-    lines=[]
-    for o,m in zip(('s0','m0','s1','m1'),masks):
-        for w in range(2): lines.append(f'uint4 {o}{w} = '+' ^ '.join(term(b,w) for b in ctz(m))+';')
-    pre=[f'uint4 q{i}{w}r{r} = '+(f'u.b[sb][{i*2+w}]' if r==0 else f'rotate(uint4(u.b[sb][{i*2+w}]), uint4({r}u))')+';' for i,w,r in sorted(used)]
-    return '\n      '.join(pre+lines)
-def kernel(name,down,mem,masks,nb,mode='xt',thr=192):
-    SB=9 if down else 18; full=36 if down else 18; per=576//thr
-    dec=decode(mem,masks) if mode=='xt' else '\n      '.join(f'uint4 {o}{w} = u.b[sb][{k*2+w}];' for k,o in enumerate(('s0','m0','s1','m1') if mode=='two' else ('s0','s1')) for w in range(2))
-    W=8 if mode=='two' else 4 if mode=='sign' else 6
-    if mode=='touch': dec='uint4 s00=0; '+' '.join(f's00 ^= u.b[sb][{i}];' for i in range(6))
+"""Metal expert kernels for XOR codes, complete with input scaling, rotation and rounding, for tools/neo_kernel_probe (append all_kernels()).
+
+One thread computes four rows. A stored stream holds one bit per step; step t sits in word t % N, bit t / N, so a delay is another
+word or a rotation. Weight v of step t is matched by an input word with the same order.
+"""
+def decode(K,V,P,mem,masks,down):
+    nw=128//V//32; fld={b:(b,0) for b in range(K)}; sh=K; used=set(); L=[]
+    for i,m in enumerate(mem):
+        for d in range(m): fld[sh]=(i,d+1); sh+=1
+    for v in range(V):
+        for p in range(P):
+            for w in range(nw):
+                T=[]
+                for b in [b for b in range(32) if masks[v*P+p]>>b&1]:
+                    i,d=fld[b]; ix=w-d; r=0
+                    while ix<0: ix+=nw; r+=1
+                    used.add((i,ix,r)); T.append(f'q{i}_{ix}_{r}')
+                L.append(f'uint4 w{p}{v*nw+w} = '+' ^ '.join(T)+';')
+    return '\n      '.join([f'uint4 q{i}_{w}_{r} = '+(f'u.b[sb][{i*nw+w}]' if r==0 else f'rotate(uint4(u.b[sb][{i*nw+w}]), uint4({r}u))')+';' for i,w,r in sorted(used)]+L)
+def kernel(name,down,K,V,P,mem,masks,bits,levels,thr=192,touch=False):
+    SB=9 if down else 18; nb=bits[0]; SGS=thr//32; words=K*(128//V//32); C=SB*128
     acc=''
-    for w,(a,b) in enumerate((('s00','m00'),('s01','m01'),('s10','m10'),('s11','m11'))):
-        for bit in range(nb):
-            acc+=f'      {{ uint4 xb = xp[sb * {nb*4}u + {w*nb+bit}u]; c{bit+1} += popcount({a} & xb);'+('' if mode=='sign' else f' c{bit} += popcount({b} & xb);')+' }\n'
-    if mode=='touch': acc='      c0 += s00 & 1u;\n'
-    tot=' + '.join(f'(int4(c{i}) << {i})' if i<nb else f'- (int4(c{i}) << {i})' for i in range(nb+1)).replace('+ -','-')
-    out='z[slot * H + r4 * 4u + 0u] = acc.x; z[slot * H + r4 * 4u + 1u] = acc.y; z[slot * H + r4 * 4u + 2u] = acc.z; z[slot * H + r4 * 4u + 3u] = acc.w;' if down else '''uint j = r4 * 2u;
-    act[slot * p.ff + j] = softcap(acc.x, 4.f) * sigm(acc.x) * softcap(acc.z, 25.f); act[slot * p.ff + j + 1u] = softcap(acc.y, 4.f) * sigm(acc.y) * softcap(acc.w, 25.f);'''
-    return f'''//MOE {name} {int(down)} {per} {full} {thr}
-struct {name}_u {{ half4 d[{SB}]; uint4 b[{SB}][{W}]; }};
-kernel void {name}(device const char *W [[buffer(0)]], device const uint *xp [[buffer(1)]], device float *{'z' if down else 'act'} [[buffer(2)]], constant MOE &p [[buffer(3)]],
-  device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]], constant uint *slot_map [[buffer(6)]],
-  uint2 tgp [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {{
-  uint slot = tgp.x; uint ids[8]; float wts[8]; topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts); uint eid = simd_broadcast_first(simd_max(lane == slot ? ids[slot] : 0u));
-  device const char *We = W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride; uint r4 = tgp.y * {thr}u + t; if (r4 >= 576u) return;
-  device const {name}_u &u = *((device const {name}_u *)We + r4); float4 acc = 0.f;
-  for (uint sb = 0; sb < {SB}u; sb++) {{
-      {dec}
-      uint4 {', '.join(f'c{i} = 0u' for i in range(nb+1))};
-{acc}      acc += float4(u.d[sb]) * float4({tot});
+    for w in range(4):
+        for b in range(nb):
+            acc+=f'      {{ uint4 xb = xp[sb * {nb*4}u + {w*nb+b}u];'
+            for p in range(P):
+                if b>=nb-bits[p]: acc+=f' c{p} {"-" if b==nb-1 else "+"}= popcount(w{p}{w} & xb) << {b};'
+            acc+=' }\n'
+    tot=' + '.join(f'float4(as_type<int4>(c{p})) * {levels[p]}f' for p in range(P))
+    body=f'{decode(K,V,P,mem,masks,down)}\n      uint4 '+', '.join(f'c{p} = 0u' for p in range(P))+f';\n{acc}      acc += exp2(float4(u.d[sb]) * 0.0625f - 8.f) * bs[sb] * ({tot});'
+    if touch: body='uint4 s = 0u; '+' '.join(f's ^= u.b[sb][{i}];' for i in range(words))+' acc += float4(s & 1u) + float4(u.d[sb]);'
+    out='uint r = r4 * 4u; z[slot * H + r] = acc.x; z[slot * H + r + 1u] = acc.y; z[slot * H + r + 2u] = acc.z; z[slot * H + r + 3u] = acc.w;' if down else 'uint j = r4 * 2u; act[slot * p.ff + j] = softcap(acc.x, 4.f) * sigm(acc.x) * softcap(acc.z, 25.f); act[slot * p.ff + j + 1u] = softcap(acc.y, 4.f) * sigm(acc.y) * softcap(acc.w, 25.f);'
+    return f'''//MOE {name} {int(down)} {576//thr} {36 if down else 18} {thr}
+struct {name}_u {{ uchar4 d[{(SB+3)//4*4}]; uint4 b[{SB}][{words}]; }};
+kernel void {name}(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]], device float *{'z' if down else 'act'} [[buffer(2)]], constant MOE &p [[buffer(3)]],
+  device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]], constant uint *slot_map [[buffer(6)]], device const float4 *cs [[buffer(7)]],
+  uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {{
+  const uint slot = tgp.x; threadgroup uint tg_eid; threadgroup uint xp[{SB*4*nb}]; threadgroup float bs[{SB}];
+  if (sg == 0) {{ uint ids[8]; float wts[8]; topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts); if (lane == slot) tg_eid = ids[slot]; }}
+  device const float4 *xs = (device const float4 *)(x{' + slot * p.ff' if down else ''});
+  for (uint sb = sg; sb < {SB}u; sb += {SGS}u) {{   // scale, rotate, round to {nb} bits with one step a block, split into bit planes
+    float4 v = fwht128_sg(xs[sb * 32u + lane] * cs[sb * 32u + lane], lane); float4 a = abs(v); float M = max(simd_max(max(max(a.x, a.y), max(a.z, a.w))), 1e-20f), st = M / {(1<<(nb-1))-.5}f;
+    if (lane == 0) bs[sb] = st; uint4 q = as_type<uint4>(int4(floor(v / st)));
+    _Pragma("unroll") for (uint b = 0; b < {nb}u; b++) {{ uint4 w = simd_or(((q >> b) & 1u) << lane); if (lane < 4u) xp[(sb * 4u + lane) * {nb}u + b] = w[lane]; }}
   }}
-    {out}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint eid = tg_eid, r4 = tgp.y * {thr}u + sg * 32u + lane; if (r4 >= 576u) return;
+  device const {name}_u &u = *((device const {name}_u *)(W + ulong((p.use_map & 1u) ? slot_map[eid] : eid) * p.expert_stride) + r4); float4 acc = 0.f;
+  for (uint sb = 0; sb < {SB}u; sb++) {{
+      {body}
+  }}
+  {out}
 }}
 '''
-A=((2,2,2),(0x1bc,0x61,0x1aa,0x41)); C=((3,3,3),(0x8b7,0xc59,0x974,0xa05)); Y=((2,2,4),(1,0x404,2,0x57c))
-def allk():
+L3,L2,L1=(.80,.47,.235),(.86,.48),(.8,)
+C={'x15p3':(3,2,3,(3,3,2),(1062,1674,520,287,1730,536),L3),'x15p2':(3,2,2,(2,2,2),(398,74,253,106),L2),'x125p2':(5,4,2,(2,2,1,1,1),(1276,2157,1292,1534,1866,505,308,3561),L2),
+   'x10p3':(1,1,3,(8,),(481,134,42),L3),'x10p2':(1,1,2,(8,),(287,162),L2),'sign':(1,1,1,(8,),(1,),L1)}
+def all_kernels(names=C,bits={3:((5,5,4),(6,5,4)),2:((5,5),(5,4),(4,4)),1:((5,),)}):
     s=''
     for d in (0,1):
-        n='gd'[d]
-        for nb in (4,5): s+=kernel(f'{n}x_nu6_b{nb}',d,*A,nb)
-        s+=kernel(f'{n}x_nu9_b4',d,*C,4)+kernel(f'{n}x_sys_b4',d,*Y,4)+kernel(f'{n}x_nu6_b4_t64',d,*A,4,'xt',64)
-        s+=kernel(f'{n}x_two_b4',d,*A,4,'two')+kernel(f'{n}x_sign_b4',d,*A,4,'sign')+kernel(f'{n}x_touch',d,*A,4,'touch')
-    return s
-
-def kernel3(name,down,mem,masks,bits,ops=True):
-    # bits[p]: input bits used by plane p (highest plane first), taken from the top of the rounded input
-    nb=bits[0]; k=kernel(name,down,mem,masks,nb,'xt',64); a=k.index('      uint4 s00 ='.strip()) if 0 else None
-    SB=9 if down else 18
-    lines=decode6(mem,masks); i=k.index('uint4 q0'); j=k.index('  }}'.replace('}}','}'),i)
-    acc='';n=['s','m','l']
-    for h in range(2):
-        for w in range(2):
-            wi=h*2+w
-            for bit in range(nb):
-                acc+=f'      {{ uint4 xb = xp[sb * {nb*4}u + {wi*nb+bit}u];'
-                for p in range(3):
-                    if bit>=nb-bits[p]: acc+=f' c{p} += popcount({n[p]}{h}{w} & xb) << {bit};' if bit<nb-1 else f' c{p} -= popcount({n[p]}{h}{w} & xb) << {bit};'
-                acc+=' }\n'
-    body=lines+'\n      uint4 c0 = 0u, c1 = 0u, c2 = 0u;\n'+acc+'      acc += float4(u.d[sb]) * (float4(as_type<int4>(c0)) * 1.7f + float4(as_type<int4>(c1)) + float4(as_type<int4>(c2)) * 0.5f);\n'
-    return k[:i]+body+k[j:]
-def decode6(mem,masks):
-    a=decode(mem,masks[:4]); 
-    def d(mem,ms,names):
-        fld={};sh=3
-        for i in range(3):
-            for q in range(mem[i]): fld[sh]=(i,q+1); sh+=1
-        used=set();L=[]
-        for o,m in zip(names,ms):
-            for w in range(2):
-                T=[]
-                for b in ctz(m):
-                    i,q=(b,0) if b<3 else fld[b]; ix=w-q;r=0
-                    while ix<0: ix+=2;r+=1
-                    used.add((i,ix,r));T.append(f'q{i}{ix}r{r}')
-                L.append(f'uint4 {o}{w} = '+' ^ '.join(T)+';')
-        P=[f'uint4 q{i}{w}r{r} = '+(f'u.b[sb][{i*2+w}]' if r==0 else f'rotate(uint4(u.b[sb][{i*2+w}]), uint4({r}u))')+';' for i,w,r in sorted(used)]
-        return '\n      '.join(P+L)
-    return d(mem,masks,('s0','m0','l0','s1','m1','l1'))
-B6=((2,2,2),(0xf3,0x132,0x10,0x1d4,0x14a,0xd8)); B9=((3,3,3),(0xfe2,0x81e,8,0x863,0x888,0x122))
-def all3():
-    s=''
-    for d in (0,1):
-        n='gd'[d]
-        for t,b in (('554',(5,5,4)),('555',(5,5,5)),('654',(6,5,4))): s+=kernel3(f'{n}y_nu9_{t}',d,*B9,b)
-        s+=kernel3(f'{n}y_nu6_554',d,*B6,(5,5,4))+kernel(f'{n}y_touch',d,*A,4,'touch',64)
+        for n in names:
+            *c,l=C[n]
+            for b in bits[c[2]]: s+=kernel(f"{'gd'[d]}z_{n}_{''.join(map(str,b))}",d,*c,b,l)
+            if n in('x15p3','x125p2','x10p2'): s+=kernel(f"{'gd'[d]}z_{n}_touch",d,*c,bits[c[2]][0],l,touch=True)
     return s

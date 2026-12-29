@@ -633,8 +633,9 @@ instruction, and AND plus popcount multiplies them with inputs rounded to 4-6 bi
 - Codes whose top plane is stored as is would let signs stay in RAM and the rest (0.5 bits) come from the SSD. The ones found so
   far reach 6.9-7.5 dB on real weights against 7.8-8.0 on Gaussian samples. The circular encoder is the first suspect.
 
-`tools/xor_trellis`: `search_*.cpp STATES_LOG2 SECONDS SIGNS_PLAIN` finds codes, `dump_blocks.py` and `check_weights.cpp` test them on
-real weights, and `kernels.py` writes kernels for `tools/neo_kernel_probe` (append `all3()` or `allk()` to `extra` in `variants.py`).
+`tools/xor_trellis`: `search.py` finds codes on the GPU, `codec.py` compresses with any code or table (`FORMATS` in `formats.py`),
+`quality.py` scores a format in the full model, and `kernels.py` writes kernels for `tools/neo_kernel_probe`. With that encoder,
+codes with plain sign bits reach 8.0 dB, so the 6.9-7.5 above came from the first encoder.
 
 ### Training for plain 2-bit weights
 

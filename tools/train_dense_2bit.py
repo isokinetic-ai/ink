@@ -33,7 +33,7 @@ import eval_sub2bit as E
 ap=argparse.ArgumentParser(); ap.add_argument('mode',choices=['teacher','baseline','train','control','score','export','engine']); ap.add_argument('--name',default='pilot')
 ap.add_argument('--steps',type=int,default=400); ap.add_argument('--accum',type=int,default=4); ap.add_argument('--lr',type=float,default=0.01,help='in code units; codes are 2 apart')
 ap.add_argument('--scale-lr',type=float,default=5e-4); ap.add_argument('--max-len',type=int,default=768); ap.add_argument('--eval-every',type=int,default=100); ap.add_argument('--seed',type=int,default=1)
-ap.add_argument('--resume',type=pathlib.Path); ap.add_argument('--runs',default='pilot,control'); ap.add_argument('--tool',default='.build/release/ink-tool'); ap.add_argument('--models',default=''); ap.add_argument('--experts',type=pathlib.Path,help='use the TQ1_5 experts of this GGUF instead of the original ones'); ap.add_argument('--traces',type=int,default=0,help='train: also use this many verified_v3 traces and the harness runs not kept for scoring'); ap.add_argument('--decode',action='store_true',help='engine: one token at a time instead of prefill'); ap.add_argument('--every',type=int,default=1,help='engine: score every Nth text'); ap.add_argument('--recovery',type=pathlib.Path,help='train: recheck_tokens.py file; each window sees the whole conversation before it'); ap.add_argument('--share',type=float,default=.4,help='share of training windows from --recovery'); ap.add_argument('--recovery-test',type=pathlib.Path,help='recheck_tokens.py file to score'); A=ap.parse_args()
+ap.add_argument('--resume',type=pathlib.Path); ap.add_argument('--runs',default='pilot,control'); ap.add_argument('--tool',default='.build/release/ink-tool'); ap.add_argument('--models',default=''); ap.add_argument('--experts',type=pathlib.Path,help='use the TQ1_5 experts of this GGUF, or a folder saved by tools/xor_trellis/quality.py, instead of the original ones'); ap.add_argument('--traces',type=int,default=0,help='train: also use this many verified_v3 traces and the harness runs not kept for scoring'); ap.add_argument('--decode',action='store_true',help='engine: one token at a time instead of prefill'); ap.add_argument('--every',type=int,default=1,help='engine: score every Nth text'); ap.add_argument('--recovery',type=pathlib.Path,help='train: recheck_tokens.py file; each window sees the whole conversation before it'); ap.add_argument('--share',type=float,default=.4,help='share of training windows from --recovery'); ap.add_argument('--recovery-test',type=pathlib.Path,help='recheck_tokens.py file to score'); A=ap.parse_args()
 D=pathlib.Path('training_data/track_b'); C=pathlib.Path('training_data/neo_dflash2_v4_full_k4'); O=pathlib.Path('training_data/dense_2bit'); O.mkdir(exist_ok=True); E.nn=nn
 
 # Differentiable replacements for the model's custom kernels, used for every score too.
@@ -214,6 +214,13 @@ Z={}
 for k,W in src.items():
     r=mx.sqrt(taps[k]._s[0]/taps[k]._s[1]+1e-12); s=mx.sqrt(r/mx.sqrt((W*W).mean(0)+1e-12)); Z[k]=s/mx.exp(mx.log(s).mean())
 def load_experts(path):   # after the column scales above, which must not depend on the experts used
+    if path.is_dir():   # saved by tools/xor_trellis/quality.py --save
+        for i,l in enumerate(m.layers):
+            for n in('w13','w2'):
+                proj=getattr(l.mlp.experts,n); t=mx.load(str(path/f'{n}_{i}.safetensors'))
+                for k,v in t.items(): setattr(proj,k,v)
+                proj.mode,proj.bits,proj.group_size='affine',8,32; proj.pop('global_scale',None); mx.eval(proj.parameters())
+        print(f'experts from {path}',flush=True); return
     from export_neo_gguf import read_gguf_raw_kvs_and_tensors
     from tq15_codec import TrellisCodec
     lut=mx.array(TrellisCodec.load_lut(pathlib.Path('tools/luts/tq15_L9.npz')).full_lut_f32); _,doff,_,ts=read_gguf_raw_kvs_and_tensors(path); at={n:doff+o for n,_,_,o in ts}
