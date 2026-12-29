@@ -751,6 +751,30 @@ How it works:
 - On an A-series chip the `8gb` setup leaves suffix drafting off. With it the 1-bit model wrote 32.2 tokens/s instead of 31.2 (16 tasks each).
 - `TQ1_5` is no longer a setup. Its GGUF is still the base that 1 and 1.25-bit experts are packed on. Compare quality with the standard models.
 
+**Making prompts faster.** On the Neo, `INK_RAM_MB=2560`, 2-bit dense, before and after in alternating runs:
+
+| Prompt | Before | After |
+|---|---:|---:|
+| 2,048 tokens, 1-bit | 10.9, 11.1 s | 8.1, 7.2 s |
+| 2,048 tokens, 1.25-bit | 11.5, 12.0 s | 7.4, 7.4 s |
+| 700 tokens, 1-bit | 4.9, 5.2 s | 2.9, 3.0 s |
+| Server, 1,837 tokens, 1-bit | 10.8, 11.2, 11.0 s | 7.3, 7.3, 7.4 s |
+
+- **Unpacking for the Neural Engine took 640 µs an expert, now about 300.** Gate and up weights stay rotated and the inputs are rotated
+  instead, as `TQ1_5` does on the GPU (420 to 175 µs, of which about 110 is writing the 5.3 MB). Down does its rotation in half
+  precision (221 to 122 µs).
+- **Passes of 1,025 to 2,048 tokens unpack each expert once, not once per 1,024 tokens.** Both groups run attention first, then go through the
+  layer's experts together. `act` and `z` hold four slots a token instead of eight, so this costs about 10 MB. `INK_PF_JOINT=0` turns it off.
+- **The Neural Engine takes 92% of the expert work in those passes, up from 81%**, with up to 64 experts a visit instead of 36.
+- **GPU tiles.** Two tokens at once took twice as long as one after the other (53 and 23 µs), so they now run one by one. Down runs its
+  8-token tiles as two halves.
+- **Reply kernels stay as they are.** One token through four experts takes 79 + 43 µs. Just reading those weights takes 58 + 31. Wider loads, 16-bit
+  counters and sharing the input split between threadgroups gained nothing there, and carry-save adders ran out of registers (5 times slower on tiles).
+
+KL is unchanged (Neural Engine: 1-bit .0122/.0824, 1.25-bit .0136/.0715). With all experts sent one way, caches are byte-identical with and
+without joined groups. `check_neo_prefill.py --experts ane|gpu` compares with 512-token passes. Its `ane` mode needs lengths whose last pass isn't
+short, such as 2,048: short last passes use other kernels. `tools/neo_kernel_probe/xor_experts.mm` times the kernels.
+
 **Healing overnight.** `tools/xor_trellis/heal_night.sh` continues from the last night's weights with a new text order, trains for a given number of
 hours, scores, packs a new `.inkx` beside the current one, and runs the 50 tasks with three seeds through the engine. It replaces nothing in use.
 

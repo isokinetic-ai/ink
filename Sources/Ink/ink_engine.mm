@@ -224,7 +224,7 @@ struct MvsbParams { uint32_t nseg, cols, total_rows, ep; uint64_t row_bytes, ep_
 struct QkvbParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; uint32_t is_tree, pad, depth[16], anc[16]; };
 struct AttbParams { uint32_t pos, slot_mod, c0, chunk, nchunks, is_global, L, kv_stride, is_tree, pad, depth[16], mask[16]; };
 struct PsegParams { uint32_t ntok, cols; uint64_t row_bytes; uint32_t xts[3], yts, nseg, ep; Seg seg[8]; };
-struct PmoeParams { uint32_t ff, xts; uint64_t row_bytes, expert_stride; uint32_t cap, use_map; };
+struct PmoeParams { uint32_t ff, xts; uint64_t row_bytes, expert_stride; uint32_t cap, use_map, zs = 8, wrap = 0; };
 struct PconvParams { uint32_t L, C, xts, boundary; float scale; uint32_t pad; uint64_t conv_off; };
 struct QkvpParams { uint32_t pos, is_global, ring, L; float conv_scale; uint32_t kv_stride; uint64_t qclip_off, relclip_off, relbias_off, kconv_off, vconv_off; };
 struct AttpParams { uint32_t pos, L, slot_mod, is_global, kv_stride, pad; };
@@ -627,7 +627,7 @@ struct AneQuantWP {
 struct AneQuantXP { uint32_t L; uint32_t N; uint32_t K; uint32_t x_ts; uint32_t x_stride_h; uint32_t pad; };
 struct AneScatterP { uint32_t M; uint32_t L; uint32_t y_stride_h; uint32_t y_ts; uint32_t mode; uint32_t pad; };
 struct AneMoePackWP { uint32_t eid; uint32_t use_map; uint32_t w_stride_b; uint32_t s_stride_h; uint64_t expert_stride; };
-struct AneMoeXP { uint32_t eid; uint32_t s0; uint32_t cnt; uint32_t N; uint32_t B; uint32_t x_ts; uint32_t stride_h; uint32_t pad; };
+struct AneMoeXP { uint32_t eid; uint32_t s0; uint32_t cnt; uint32_t N; uint32_t B; uint32_t x_ts; uint32_t stride_h; uint32_t zs, wrap; };
 struct AneDenseCtx;
 struct AneMoeCtx;
 struct AneStaticDenseCtx;
@@ -3879,13 +3879,14 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_slots = pbuf(m, 8 * P * H);
     if (s->dr && P > (size_t)PB) s->p_dfeat = pbuf(m, P * 4 * H);
     s->p_lists = P > PB && neo_tq15_model(m) ? buf(m, 128 * P) : pbuf(m, 128 * P);   // the hybrid planner edits these on the CPU
+    const size_t all = P;
     P = prefill_group(m, (uint32_t)P);   // the rest is scratch for one group
     s->p_mixed = pbuf(m, P * 4 * H); s->p_msgs = pbuf(m, P * 4 * H); s->p_xin = pbuf(m, P * 4 * H);
     s->p_low = pbuf(m, P * 4 * 64); s->p_proj = pbuf(m, P * P_END);
     s->p_qn = pbuf(m, P_attn * 3072); s->p_rel = pbuf(m, P_attn * 24 * 1024);
-    s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
-    s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
-    s->p_tiles = buf(m, m->xor_code[0] ? 2 * (P * m->top_k / 8 + 128) : 2 * (P * 8 / 32 + 128) + 2 * PF_FEW_TILES); s->p_args = pbuf(m, 12);
+    s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, all * H); s->p_y = pbuf(m, P * 4 * H);
+    s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, all * 8); s->p_wts = pbuf(m, all * 8); s->p_counts = buf(m, 128);
+    s->p_tiles = buf(m, m->xor_code[0] ? 2 * (all * m->top_k / 8 + 128) : 2 * (P * 8 / 32 + 128) + 2 * PF_FEW_TILES); s->p_args = pbuf(m, 12);
     s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
     s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
     if (s->lora) {
@@ -4565,7 +4566,7 @@ struct AneMoeCtx {
         return &primary;
     }
 
-    bool enqueue_slot(AneMoeGraph &graph, uint32_t si, uint64_t pack_wait_v, uint64_t ane_wait_v, uint64_t sig_v) {
+    bool enqueue_slot(AneMoeGraph &graph, uint32_t si, uint32_t wi, uint64_t pack_wait_v, uint64_t ane_wait_v, uint64_t sig_v) {
         if (!graph.ready || si >= SLOTS || failed.load(std::memory_order_acquire)) return false;
         const AneApi &a = get_ane_api();
         {
@@ -4580,7 +4581,13 @@ struct AneMoeCtx {
                 if (ane_wait_v > 0)  [waits addObject:[a.cWait waitEventWithValue:ane_wait_v  sharedEvent:ev      eventType:0]];
                 id se = [a.cSig signalEventWithValue:sig_v symbolIndex:0 eventType:0 sharedEvent:ev];
                 id evs = [a.cEvs sharedEventsWithSignalEvents:@[se] waitEvents:waits];
-                id req = [a.cReq requestWithInputs:graph.slots[si].in_objs inputIndices:graph.in_idx outputs:graph.slots[si].out_objs outputIndices:graph.out_idx
+                NSArray *ins = graph.slots[si].in_objs;
+                if (wi != si) {   // another slot's weights
+                    NSMutableArray *mix = [graph.slots[wi].in_objs mutableCopy];
+                    mix[[mix indexOfObjectIdenticalTo:graph.slots[wi].x.surf_obj]] = graph.slots[si].x.surf_obj;
+                    ins = mix;
+                }
+                id req = [a.cReq requestWithInputs:ins inputIndices:graph.in_idx outputs:graph.slots[si].out_objs outputIndices:graph.out_idx
                                      weightsBuffer:nil perfStats:nil procedureIndex:graph.proc sharedEvents:evs transactionHandle:nil];
                 if (!req) {
                     std::lock_guard<std::mutex> lk(mu);
@@ -11312,8 +11319,15 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         auto group_len = [&](uint32_t at) { return std::min(G, C - at); };
         auto state_off = [&](id<MTLBuffer> b) -> size_t {   // hidden states hold the whole pass, scratch only one group
             for (int k = 0; k < 4; k++) if (b == s->p_hb[k]) return (size_t)g0 * H;
-            return 0;
+            return b == s->p_resid ? (size_t)g0 * H : 0;
         };
+        // XOR experts: act and z hold only the slots in use, which leaves room for two groups. Both then go through a layer's
+        // experts together, so the ANE gets each expert's weights once and in larger batches.
+        const bool has_lora = s->lora && s->lora_scale != 0.f;
+        const uint32_t zs = m->xor_code[0] && m->top_k <= 4 && !has_lora ? 4u : 8u;
+        static const bool no_joint = getenv("INK_PF_JOINT") && !strcmp(getenv("INK_PF_JOINT"), "0");
+        const bool joint = C > G && C <= 2 * G && zs == 4 && !no_joint;
+        const uint32_t wrap = joint ? G : 0u;
         memcpy(s->p_tokens.contents, tokens, n * sizeof(int32_t));
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         id<MTLCommandBuffer> cb = new_cb(m);
@@ -11551,7 +11565,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         const bool ane_wide_only = m->streaming && !ane_env && !ane_static_env && !s->ane_moe && neo_tq15_model(m);
         const int ane_min_l = getenv("INK_ANE_MIN_L") ? std::max(1, atoi(getenv("INK_ANE_MIN_L"))) : ane_wide_only ? (m->streaming ? streamed_ane_min() : (int)ANE_WIDE) : 256;
         const int ane_moe_k_env = getenv("INK_ANE_MOE") ? atoi(getenv("INK_ANE_MOE"))
-                                : (((ane_env && strcmp(ane_env, "all") == 0) || auto_ane_all) ? 36 : 0);
+                                : (((ane_env && strcmp(ane_env, "all") == 0) || auto_ane_all) ? (joint ? 64 : 36) : 0);
         const uint32_t ane_moe_min = getenv("INK_ANE_MOE_MIN") ? (uint32_t)std::max(1, atoi(getenv("INK_ANE_MOE_MIN"))) : 16u;
         const uint32_t ane_moe_n_env = getenv("INK_ANE_MOE_N") ? (uint32_t)atoi(getenv("INK_ANE_MOE_N")) : 0u;
         const uint32_t smoe_n_env = getenv("INK_ANE_SMOE_N") ? (uint32_t)atoi(getenv("INK_ANE_SMOE_N")) : 0u;
@@ -11924,24 +11938,34 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.use(@"pf_router");
                 E.w(l.router, 0); E.b(s->p_y, 1, ffn_off); E.b(s->p_router, 2); E.bytes(rp, sizeof rp, 3);
                 grid2(2, ttiles, 128);
-                E.use(@"pf_clear"); E.b(s->p_counts, 0); E.grid1(128, 128);
+                if (first_group || !joint) { E.use(@"pf_clear"); E.b(s->p_counts, 0); E.grid1(128, 128); }
+                const uint32_t at = joint ? g0 : 0u;   // where this group's routes go
                 uint32_t cap = B;
                 uint32_t cap_pk = B | (m->top_k << 16);
                 E.use(@"pf_route");
-                E.b(s->p_router, 0); E.w(l.router_bias, 1); E.b(s->p_ids, 2); E.b(s->p_wts, 3); E.b(s->p_counts, 4);
-                E.b(s->p_lists, 5); E.p(cap_pk, 6);
+                E.b(s->p_router, 0); E.w(l.router_bias, 1); E.b(s->p_ids, 2, (size_t)at * 8); E.b(s->p_wts, 3, (size_t)at * 8); E.b(s->p_counts, 4);
+                E.b(s->p_lists, 5); E.p(cap_pk, 6); E.p(at, 7);
                 E.tgs(L, 32);
+                if (joint) {
+                    const uint32_t kp[2] = {(uint32_t)ffn_off, (first_group ? 2u : 3u) * (uint32_t)H};
+                    E.use(@"pf_keep_x"); E.b(s->p_y, 0); E.bytes(kp, sizeof kp, 1);
+                    grid2((H + 255) / 256, L, 256);
+                    if (!last_group) continue;
+                    ffn_off = 2 * H;
+                    L = C;   // the experts take every group's tokens
+                    ane_group = true;
+                }
                 const bool xc = m->xor_code[0] != 0;   // all tiles are the small kind
                 const bool few = (xc || prefill_few(m)) && m->has_repack_moe && l.gate_up.t->type == GGUF_TYPE_TQ1_5 && l.down.t->type == GGUF_TYPE_TQ1_5;
                 const uint32_t few_at = xc ? 0u : (uint32_t)(s->p_tiles.length / 8) - PF_FEW_TILES;
                 const uint32_t few_plan[2] = {xc ? UINT32_MAX : few ? prefill_few(m) : 0u, few_at};
-                const uint32_t few_rows[2] = {xc ? 3u : 18u, xc ? 3u : 36u};   // threadgroups an expert
+                const uint32_t few_rows[2] = {xc ? 3u : 18u, xc ? 6u : 36u};   // threadgroups an expert
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.bytes(few_plan, sizeof few_plan, 3); E.p(few_rows, 4); E.tgs(1, 32);
                 const bool streamed = !l.pinned;
                 struct TileSet { uint32_t big_at, nbig, few_at, nfew; } split_tiles[2] = {};   // cached experts, then the rest
                 uint64_t split_wait = 0;
                 if (m->keep_hot) { E.use(@"pf_heat"); E.b(s->p_counts, 0); E.buf(m->heat_buf, (NSUInteger)i * 128 * sizeof(uint32_t), 1); E.tgs(1, 128); }
-                if (streamed && !first_group) {
+                if (streamed && !first_group && !joint) {
                     // The first group loaded this visit's experts, and they stay pinned.
                 } else if (streamed && async_pf) {
                     PfSlot &cur_ps = pf_q[pf_q_head++];
@@ -12088,7 +12112,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         for (size_t k = 0; k < jn; k++) {
                             const AneStaticJob &aj = ane_jobs[j0 + k];
                             auto &sl = am_s->slots[bank_idx * AneStaticMoeCtx::WAVE + k];
-                            AneMoeXP xp{aj.eid, aj.s0, aj.cnt, am_s->N, B, S4, sl.x.stride_b / 2u, 0u};
+                            AneMoeXP xp{aj.eid, aj.s0, aj.cnt, am_s->N, B, S4, sl.x.stride_b / 2u, 8u, 0u};
                             E.use(@"ane_pack_moe_x_fp16");
                             E.b(s->p_y, 0, ffn_off); E.b(s->p_lists, 1); E.buf(sl.x.buf, 0, 2); E.p(xp, 3);
                             E.disp(MTLSizeMake((am_s->N + 31u) / 32u, (H + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
@@ -12098,7 +12122,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         for (size_t k = 0; k < jn; k++) {
                             const AneStaticJob &aj = ane_jobs[j0 + k];
                             auto &sl = am_s->slots[bank_idx * AneStaticMoeCtx::WAVE + k];
-                            AneMoeXP sp{aj.eid, aj.s0, aj.cnt, am_s->N, B, S4, sl.y.stride_b / 2u, 0u};
+                            AneMoeXP sp{aj.eid, aj.s0, aj.cnt, am_s->N, B, S4, sl.y.stride_b / 2u, 8u, 0u};
                             E.use(@"ane_scatter_moe_z");
                             E.buf(sl.y.buf, 0, 0); E.b(s->p_lists, 1); E.b(s->p_z, 2); E.p(sp, 3);
                             E.disp(MTLSizeMake((H + 31u) / 32u, (aj.cnt + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
@@ -12194,7 +12218,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     const int k_cap = (getenv("INK_ANE_MOE") != nullptr || !m->is_pruned)
                         ? ane_moe_k_env
                         : std::min<int>(ane_moe_k_env, (int)(m->n_experts[i] * 7u / 8u));
-                    const bool split = wide_ane && L > PB;
+                    const bool split = wide_ane && L > PB && zs == 8;
                     auto heavy = split
                         ? plan_wide_experts((uint32_t *)s->p_lists.contents, B, cnts, ane_moe_min, k_cap)
                         : select_ane_experts(cnts, ane_moe_min, k_cap);
@@ -12248,8 +12272,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         E.b(s->p_y, 0, ffn_off); E.p(st_y, 1);
                         E.tgs2(18, L, 32);
                     }
-                    PmoeParams gp{FF, S4, l.gate_up.row_bytes(), gu_stride, B, streamed ? 1u : 0u};
-                    PmoeParams dp{FF, FF, l.down.row_bytes(), dn_stride, B, streamed ? 1u : 0u};
+                    PmoeParams gp{FF, S4, l.gate_up.row_bytes(), gu_stride, B, streamed ? 1u : 0u, zs, wrap};
+                    PmoeParams dp{FF, FF, l.down.row_bytes(), dn_stride, B, streamed ? 1u : 0u, zs, wrap};
                     auto encode_gpu_slice = [&](uint32_t g0, uint32_t g1) {
                         if (g1 <= g0) return;
                         const uint32_t gn = g1 - g0;
@@ -12271,13 +12295,19 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5);
                         E.buf(s->p_tiles, (NSUInteger)g0 * 8u, 6);
                         if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-                        E.tgs2(gn, tile_y, tile_t);
+                        E.tgs2(gn, xc ? 6u : tile_y, tile_t);
+                    };
+                    // An expert with several jobs in a wave is unpacked once.
+                    auto weights_of = [&](size_t j) {
+                        while (j % AneMoeCtx::WAVE && ane_jobs[j - 1].eid == ane_jobs[j].eid) j--;
+                        return j;
                     };
                     auto pack_wave = [&](uint32_t bank, size_t j0, size_t jn) {
                         for (size_t k = 0; k < jn; k++) {
                             const AneJob &aj = ane_jobs[j0 + k];
                             auto &sl = aj.graph->slots[bank * AneMoeCtx::WAVE + k];
                             auto &wt = am->weights[bank * AneMoeCtx::WAVE + k];
+                            if (weights_of(j0 + k) == j0 + k) {
                             AneMoePackWP gup{aj.eid, streamed ? 1u : 0u, wt.wgu.stride_b, wt.sgu.stride_b / 2u, gu_stride};
                             E.use(gu_pack_kn);
                             E.buf(gu_buf, gu_off, 0);
@@ -12290,17 +12320,19 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             if (streamed) E.bytes(slot_map, sizeof slot_map, 1); else E.p(dummy_slot, 1);
                             E.buf(wt.wdn.buf, 0, 2); E.buf(wt.sdn.buf, 0, 3); E.p(dnp, 4);
                             E.tgs(xc ? 576u : H, xc ? 96 : 128, false);
-                            AneMoeXP xp{aj.eid, aj.s0, aj.cnt, aj.graph->N, B, S4, sl.x.stride_b / 2u, 0u};
-                            E.use(@"ane_pack_moe_x_fp16");
+                            }
+                            AneMoeXP xp{aj.eid, aj.s0, aj.cnt, aj.graph->N, B, S4, sl.x.stride_b / 2u, zs, wrap};
+                            E.use(xc ? @"ane_pack_moe_x_xor" : @"ane_pack_moe_x_fp16");
                             E.b(s->p_y, 0, ffn_off); E.b(s->p_lists, 1); E.buf(sl.x.buf, 0, 2); E.p(xp, 3);
-                            E.disp(MTLSizeMake((aj.graph->N + 31u) / 32u, (H + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
+                            if (xc) E.buf(gu_buf, gu_off + (streamed ? slot_map[aj.eid] : aj.eid) * gu_stride, 4);
+                            E.disp(MTLSizeMake((aj.graph->N + 31u) / 32u, xc ? 18u : (H + 31u) / 32u, 1), xc ? MTLSizeMake(256, 1, 1) : MTLSizeMake(32, 8, 1), false);
                         }
                     };
                     auto scatter_wave = [&](uint32_t bank, size_t j0, size_t jn) {
                         for (size_t k = 0; k < jn; k++) {
                             const AneJob &aj = ane_jobs[j0 + k];
                             auto &sl = aj.graph->slots[bank * AneMoeCtx::WAVE + k];
-                            AneMoeXP sp{aj.eid, aj.s0, aj.cnt, aj.graph->N, B, S4, sl.y.stride_b / 2u, 0u};
+                            AneMoeXP sp{aj.eid, aj.s0, aj.cnt, aj.graph->N, B, S4, sl.y.stride_b / 2u, zs, wrap};
                             E.use(@"ane_scatter_moe_z");
                             E.buf(sl.y.buf, 0, 0); E.b(s->p_lists, 1); E.b(s->p_z, 2); E.p(sp, 3);
                             E.disp(MTLSizeMake((H + 31u) / 32u, (aj.cnt + 31u) / 32u, 1), MTLSizeMake(32, 8, 1), false);
@@ -12319,7 +12351,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                                 uint64_t aw = (k == 0) ? prev_ane_v : cur_v;
                                 // Match the exact graph and ping-pong slot packed by Metal.
                                 const size_t j = wave * AneMoeCtx::WAVE + k;
-                                if (!am->enqueue_slot(*ane_jobs[j].graph, (uint32_t)(j % AneMoeCtx::SLOTS), pw, aw, sv)) return 0;
+                                if (!am->enqueue_slot(*ane_jobs[j].graph, (uint32_t)(j % AneMoeCtx::SLOTS), (uint32_t)(weights_of(j) % AneMoeCtx::SLOTS), pw, aw, sv)) return 0;
                                 cur_v = sv;
                             }
                             return cur_v;
@@ -12394,10 +12426,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 }
                 PmoeParams gp{FF, S4, l.gate_up.row_bytes(),
                               streamed ? m->cache_stride_for(i) : (rp_gu_pf ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
-                              B, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
+                              B, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u), zs, wrap};
                 PmoeParams dp{FF, FF, l.down.row_bytes(),
                               streamed ? m->cache_stride_for(i) : (rp_dn_pf ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
-                              B, streamed ? 1u : 0u};
+                              B, streamed ? 1u : 0u, zs, wrap};
                 // Runs one tile set, or every tile pf_plan listed (null).
                 auto run_experts = [&](const TileSet *ts) {
                     auto tiles = [&](bool f, bool down) {
@@ -12474,19 +12506,23 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     if (!E.prof) E.e = [cb computeCommandEncoder];
                     visits_in_cb = 0;
                     kicked_run = false;
-                    if (first_group) {   // the next layer loads while the other groups run
+                    if (first_group || joint) {   // the next layer loads while the other groups run
                         if (m->ssd_pool && ssd_wait_after > 0) m->ssd_pool->wait_val(ssd_wait_after);
                         enqueue_pf(cur_pin_gen);
                     }
                 }
-                E.use(@"pf_moe_sum");
-                E.b(s->p_z, 0); E.b(s->p_wts, 1); E.b(s->p_m, 2); E.p(L, 3);
-                grid2((H + 255) / 256, L, 256);
             }
-            conv_post(s->p_m, cs, s_f, l.ffn_post_conv, s->p_resid, s->p_hb[nh], false);
-            conv_save(s->p_m, 0, H, H, cs, s_f);
-            id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((s->dr && C > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
-            if ((s->dr || s->tap_out) && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[nh], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L, (size_t)g0 * H, dfeat, g0);
+            for (uint32_t at = joint ? 0u : g0;; at += L) {   // back to one group at a time
+                if (joint) { g0 = at; L = group_len(at); }
+                E.use(@"pf_moe_sum");
+                E.b(s->p_z, 0, joint ? (size_t)at * zs * H : 0); E.b(s->p_wts, 1, joint ? (size_t)at * 8 : 0); E.b(s->p_m, 2); E.p(L, 3); E.p(zs, 4);
+                grid2((H + 255) / 256, L, 256);
+                conv_post(s->p_m, cs, s_f, l.ffn_post_conv, s->p_resid, s->p_hb[nh], false);
+                conv_save(s->p_m, 0, H, H, cs, s_f);
+                id<MTLBuffer> dfeat = s->tap_out ? s->tap_out : ((s->dr && C > (uint32_t)PB) ? s->p_dfeat : s->d_feat);
+                if ((s->dr || s->tap_out) && (vi == DTAP0 || vi == DTAP1 || vi == DTAP2)) dspark_tap(E, s, s->p_hb[nh], H, vi == DTAP0 ? 0 : vi == DTAP1 ? 1 : 2, L, (size_t)g0 * H, dfeat, g0);
+                if (!joint || at + L >= C) break;
+            }
             }
             cur = nh;
             visits_in_cb++;
