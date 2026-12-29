@@ -1,6 +1,7 @@
 """Reply quality of expert formats in the full model: Neo S2 dense weights, top-4 routing, KL to the unquantized top-8 model.
 
   quality.py calibrate      input statistics of every expert (once)
+  quality.py score hot300:q10+c,q125+c   the 300 most damaging experts of a saved format in another saved one
   quality.py score NAMES [--save] [--dense=FILE.s2w]
                             --save keeps the experts for train_dense_2bit.py --experts DIR.   e.g. tq15 tq15+c x15p3+c  ("+c" uses the statistics while compressing); formats are in FORMATS
 Run from the repository root with the MLX Python. Needs the training_data that train_dense_2bit.py uses.
@@ -122,6 +123,23 @@ def install(name):
             p=getattr(l.mlp.experts,which); p.weight,p.scales,p.biases=(mx.concatenate([x[t] for x in out]) for t in range(3)); p.mode,p.bits,p.group_size='affine',8,32; p.pop('global_scale',None); mx.eval(p.parameters()); mx.clear_cache()
             if SAVE: (O/f'experts_{name}').mkdir(exist_ok=True); mx.save_safetensors(str(O/f'experts_{name}'/f'{which}_{i}.safetensors'),dict(weight=p.weight,scales=p.scales,biases=p.biases))
     size=(cg.bits*2+cd.bits)/3+(16*I/(3*I*H) if cal else 0); say(f'{name}: {size:.3f} bits, weights {10*np.log10(den/num):.2f} dB, gate/up outputs {-10*np.log10(O2[0]/O2[1]):.2f} dB'); return size
+def blend(name):   # hot300:q10+c,q125+c -> the 300 experts that cause most error use the second, saved, format; rand300 is the control
+    how,_,fs=name.partition(':'); lo,hi=fs.split(','); N=int(how.lstrip('hotrand')); T=[]; score=np.zeros((24,128))
+    get=lambda f,w,i:mx.load(str(O/f'experts_{f}'/f'{w}_{i}.safetensors')); dq=lambda t,a,b:mx.dequantize(t['weight'][a:b],t['scales'][a:b],t['biases'][a:b],group_size=32,bits=8).astype(mx.float32)
+    for i in range(24):
+        T.append({w:get(lo,w,i) for w in('w13','w2')}); a_=STATS[i]['a']/mx.trace(STATS[i]['a'])
+        for j in range(0,128,8):
+            W=orig(SRC_[i]['w2'],j,j+8); b_=STATS[i]['b'][j:j+8]; d=W-dq(T[i]['w2'],j,j+8); e=((W@b_)*W).sum((1,2)); r=((d@b_)*d).sum((1,2)); V=orig(SRC_[i]['w13'],j,j+8); d=V-dq(T[i]['w13'],j,j+8); g=((d@a_)*d).sum((1,2))/((V@a_)*V).sum((1,2)); x=r+e*g; mx.eval(x); score[i,j:j+8]=np.array(x)
+    R_=np.sort(-score.ravel()).cumsum(); say(f'{N} experts cause {100*R_[N-1]/R_[-1]:.0f}% of the measured error')
+    pick=np.argsort(-score.ravel())[:N] if how[0]=='h' else np.random.default_rng(0).permutation(3072)[:N]; m_=np.zeros(3072,bool); m_[pick]=1; m_=m_.reshape(24,128); (O/'hot_experts.json').write_text(json.dumps([[int(x//128),int(x%128)] for x in np.argsort(-score.ravel())])); 
+    for i,l in enumerate(m.layers):
+        k=mx.array(m_[i])[:,None,None]
+        for w in('w13','w2'):
+            h=get(hi,w,i); p=getattr(l.mlp.experts,w)
+            for n in('weight','scales','biases'): setattr(p,n,mx.where(k,h[n],T[i][w][n]))
+            p.mode,p.bits,p.group_size='affine',8,32; p.pop('global_scale',None); mx.eval(p.parameters())
+        T[i]=None
+    z=json.loads(R.read_text()); bits=[next(v['bits'] for q,v in z.items() if q.split('@')[0]==f) for f in(lo,hi)]; say('hot experts per layer',m_.sum(1).tolist()); return bits[0]+(bits[1]-bits[0])*N/3072
 class Src:
     def __init__(s,p): s.d={k:p[k] for k in('weight','scales','biases','global_scale') if p.get(k) is not None}; s.mode,s.bits,s.group_size=p.mode,p.bits,p.group_size
     def __getattr__(s,k): return s.__dict__['d'][k]
@@ -166,4 +184,4 @@ def ev(name,size):
 R=O/'scores.json'; s2_dense(); top_k(4); SRC_=[{w:Src(getattr(l.mlp.experts,w)) for w in('w13','w2')} for l in m.layers]; STATS=[mx.load(str(O/f'stats{i}.safetensors')) for i in range(24)] if (O/'stats23.safetensors').exists() else None
 for n in sys.argv[2:]:
     if n=='original': ev(n,4)
-    else: size=install(n); ev(n+('' if 'recheck' in DENSE else '@'+pathlib.Path(DENSE).stem),size)
+    else: size=blend(n) if ':' in n else install(n); ev(n+('' if 'recheck' in DENSE else '@'+pathlib.Path(DENSE).stem),size)

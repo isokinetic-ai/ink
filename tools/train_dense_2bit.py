@@ -21,7 +21,7 @@ predictions with top-4 routing. The model runs ordinary un-rotated matrices, so 
 Scores printed by train and baseline include test texts that overlap the training data; use score for the real result.
 Needs training_data/track_b and training_data/neo_dflash2_v4_full_k4, and for score verified_v3 and iq2_teacher. Run from the repository root with the MLX Python.
 """
-import argparse,json,math,pathlib,random,sys,time,collections
+import shutil,argparse,json,math,pathlib,random,sys,time,collections
 import numpy as np
 sys.path.insert(0,'tools')
 import mlx.core as mx, mlx.nn as nn, mlx_lm
@@ -342,4 +342,4 @@ for step in range(1,A.steps+1):
     refresh(); mx.clear_cache()
     if step%10==0 or step==1: print(f'step {step} loss {np.mean(run or [0]):.4f} recovery {np.mean(rrun or [0]):.4f} grad {gn**.5:.2e} lr {A.lr*f:.1e} peak {mx.get_peak_memory()/1e9:.0f} GB {toks/(time.time()-t0):.0f} tok/s {time.time()-t0:.0f}s',flush=True); run=[]; rrun=[]
     if step%A.eval_every==0 or step==A.steps:
-        save(O/f'{A.name}.safetensors'); r=ev(f'step {step}',step==A.steps); hist.append({'step':step,**r}); (O/f'{A.name}.json').write_text(json.dumps({'args':{k:str(v) for k,v in vars(A).items()},'history':hist}))
+        save(O/f'{A.name}.safetensors'); shutil.copyfile(O/f'{A.name}.safetensors',O/f'{A.name}_{step}.safetensors'); r=ev(f'step {step}',step==A.steps); hist.append({'step':step,**r}); (O/f'{A.name}.json').write_text(json.dumps({'args':{k:str(v) for k,v in vars(A).items()},'history':hist}))
