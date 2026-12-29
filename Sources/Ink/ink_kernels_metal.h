@@ -11686,9 +11686,8 @@ kernel void samp_hist_cut(device const uint *hist_cnt [[buffer(0)]], device cons
             float target_m = p.top_p * tot_m;
             for (uint b = 0; b < 256; b++) { if (pref_m[b] >= target_m) { bp = b; break; } }
         }
-        uint bc = min(bk, bp);
-        // If both top_k and top_p are set, top_k truncates first so top_p applies to top_k mass <= tot_m,
-        // meaning the true cutoff is always in bins <= bk (and <= bp if Case B).
+        // With both set, top_p applies to the mass of the top k, so gather all of those if they fit.
+        uint bc = p.top_k > 0u && pref_c[bk] <= 2048u ? bk : min(bk, bp);
         uint tot_in_bc = pref_c[bc];
         SampLaw lw = laws[p.law_off + row];
         if (tot_in_bc <= 2048u) {
@@ -11805,7 +11804,8 @@ kernel void samp_gather_cut(device SampLaw *laws [[buffer(0)]], device const uin
                 float y = w - comp; float t = tot + y; comp = (t - tot) - y; tot = t;
             }
             if (p.top_p < 1.f && lim > 1u) {
-                float target = p.top_p * tot;
+                // Top-p is a share of everything top-k leaves. Without top-k that includes the bins not gathered here.
+                float target = p.top_p * (p.top_k > 0u ? tot : exp(lw.logZ));
                 float acc = 0.f, acomp = 0.f;
                 keep = lim;
                 for (uint i = 0; i < lim; i++) {

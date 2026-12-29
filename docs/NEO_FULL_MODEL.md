@@ -992,6 +992,30 @@ Two coding tasks, `--python --native-files`, temperature 0.6, `INK_RAM_MB=3584`,
   reply after it no longer has to reload its own experts: 26.9 tok/s over 26 turns against 23.2 without. The state it leaves is identical.
   `INK_SYNC_PREFILL=0` goes back.
 
+### Sampling without min-p
+
+A request that set no `min_p`, which is the API's default, got half the speed: any token within 11 nats of the best could be sampled, so the
+server read thousands of exact output rows from the SSD, or all of them, for every token. Our own tasks set `min_p` to 0.02 and never showed it.
+Replies of 80 tokens on the Neo, 1-bit, two runs each:
+
+| Sampling | Before | After |
+|---|---:|---:|
+| Temperature 1 (the API's default) | 18.2, 18.2 tok/s | 28.9, 23.4 tok/s |
+| The same after a 2,800-token prompt | 19.2, 18.8 | 25.2, 24.7 |
+| Temperature 0.6, top-p 0.95, min-p 0.02 (the harness) | 32.8, 33.0 | 32.8, 33.1 |
+
+- **Only rows that can still win are read** (`race_streamed_lm`). The sampler gives each token a random bonus and takes the highest total. The bonus is
+  known beforehand, so most tokens are ruled out from their 2-bit score: about 20 rows are read instead of thousands. Top-k, top-p and min-p are
+  checked for the winner. `INK_LM_RACE=0` goes back.
+- **The margin for the 2-bit score now fits each row.** The flat margin of 8 missed 1% of the tokens ranked 2nd to 5th, mostly the full stop, the space
+  and the comma. A row's error is its own rounding error times the length of the hidden state (measured spread 1.02 times that), so the margin
+  is 5 times this. The 256 worst rows stay exact in memory (0.5 MB).
+- **Top-p was applied twice by the GPU sampler**, on every Mac: 0.95 acted like 0.90, and 0.5 like 0.25. Fixed, so replies with top-p are now slightly
+  more varied, as asked. Earlier task results with `--top-p 0.95` really used about 0.90.
+- **Check:** over 4,300 draws with 11 settings, every token matched the whole output layer with the GPU sampler. `INK_LM_CHECK=1` repeats this. Fewer than 1%
+  needed the whole layer.
+- Requests with a grammar, a bias, a penalty or a changing temperature still use the CPU sampler and read more, and so does a reply's first token.
+
 ### Faster short passes
 
 A tool result of about 100 tokens took 2.1 s to read. It spreads over about 75 experts per layer visit, some four tokens each, and

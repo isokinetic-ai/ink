@@ -554,6 +554,9 @@ struct ink_model {
     id<MTLBuffer> repack_buf = nil;
     id<MTLBuffer> dense_repack_buf = nil;
     id<MTLBuffer> pinned_moe_buf = nil;  // pinned MoE experts in streaming mode (separate from weights to stay <= maxBufferLength)
+    std::vector<float> lm_q2_err;       // per row, |w - scale w2| / sqrt(columns): times |x|, the standard deviation of its screen error
+    std::vector<uint32_t> lm_sure_ids;  // the rows with the largest errors (punctuation, common words), always scored exactly
+    std::vector<uint8_t> lm_sure_rows;
     std::vector<float> lm_q2_scale;     // per row, |w|^2 / |w2|^2: rounding to 2 bits shrinks a row by about 1.2, a few by 1.7
     id<MTLBuffer> lm_q2_buf = nil;      // optional 2-bit/blk32 lm_head shortlist screen (138 MiB, lazy-built for greedy)
     id<MTLBuffer> lm_sp_buf = nil;      // the same 2-bit rows as two bit planes, used instead when the lm_head is streamed (see lm_sp_scan)
@@ -741,6 +744,11 @@ struct ink_session {
     id<MTLBuffer> lm_sp_x = nil;               // input bit planes and kept rows of the bit-plane shortlist
     id<MTLBuffer> lm_cand_buf = nil, lm_x_shared = nil; // Shared shortlist candidates + hidden rows for streamed lm_head
     std::vector<uint8_t> lm_row_scratch;       // host scratch for streamed lm_head candidate rows
+    dispatch_group_t bonus_job = nullptr;      // see start_bonus
+    std::vector<float> bonus;
+    uint32_t bonus_pos = 0;
+    uint64_t bonus_seed = 0;
+    bool bonus_ready = false;
     float screen_window = 0.f;                 // > 0: ink_logits need only be exact this close to the best token
     int lm_screened_pos = -1;                  // position whose logits a prefill screened, and the hidden row they came from
     std::vector<float> lm_hidden;
@@ -1249,6 +1257,9 @@ static id<MTLBuffer> lm_short(const ink_model *m) { return m->lm_sp_buf ?: m->lm
 constexpr uint32_t LMSP_STRIDE = 5376, LMSP_K = 2048, LMSP_COUNT = 651, LMSP_CAND = 1280, LMSP_VAL = 3328;    // as in the kernels
 // Sampling that only reaches a few logits below the best token (min-p) can start from the sign-plane shortlist too.
 // Rows within 4 of the best ranked 654th or better in 1,036 states sampled at temperature 1.2. Otherwise score every row.
+static bool lm_sp_full(float window);
+// Whether the shader keeps a list of the best rows instead of scoring every row for sampling.
+static bool lm_listed(const ink_model *m, float window) { return m->lm_sp_buf && !lm_sp_full(window); }
 static bool lm_sp_full(float window) {
     static const bool all = getenv("INK_LM_ALL_ROWS") != nullptr;
     return all || !(window > 0.f && window <= 4.f);
@@ -6528,6 +6539,7 @@ static bool stage_embd(ink_session *s, const int32_t *toks, uint32_t n) {
 
 void ink_session_free(ink_session *s) {
     if (!s) return;
+    if (s->bonus_job) dispatch_group_wait(s->bonus_job, DISPATCH_TIME_FOREVER);
     if (s->b_active && get_tail_skip_cfg().adaptive && getenv("INK_GATE_LOG")) {
         const uint32_t *g = (const uint32_t *)s->b_active.contents + 129;
         fprintf(stderr, "ink: adaptive visits=%u cold8=%u skipped=%u debt=%d\n", g[1], g[2], g[3], (int32_t)g[0]);
@@ -7416,7 +7428,7 @@ struct Q6KBlockHost { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; __fp16
 static_assert(sizeof(Q6KBlockHost) == 210, "Q6KBlockHost size");
 
 static void quantize_lm_q2_rows(Q2LmStep4Host *dst, const uint8_t *wbase, size_t row0, size_t nrows,
-                                size_t cols, size_t rb, bool is_q6, float *scale = nullptr) {
+                                size_t cols, size_t rb, bool is_q6, float *scale = nullptr, float *miss = nullptr) {
     const size_t ng4 = nrows / 4, nsb = cols / 256;
     dispatch_apply(ng4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t g4) {
         Q2LmStep4Host *out = dst + g4 * nsb;
@@ -7486,6 +7498,8 @@ static void quantize_lm_q2_rows(Q2LmStep4Host *dst, const uint8_t *wbase, size_t
                 }
             }
         }
+        if (miss) for (int r = 0; r < 4; r++)
+            miss[row0 + g4 * 4 + (size_t)r] = kept[r] > 0 ? (float)sqrt(std::max(full[r] * (full[r] / kept[r] - 1.0), 0.0) / (double)cols) : 0.f;
         if (scale) for (int r = 0; r < 4; r++) scale[row0 + g4 * 4 + (size_t)r] = kept[r] > 0 ? (float)(full[r] / kept[r]) : 1.f;
     });
 }
@@ -7533,14 +7547,25 @@ static void build_lm_q2_from_fd(ink_model *m, int fd, uint64_t file_off, bool ti
     const size_t rb = m->lm_head.row_bytes();
     constexpr size_t CHUNK_ROWS = 16384; // multiple of 4 (~30 MiB transient heap, zero page-cache bloat via F_NOCACHE)
     std::vector<uint8_t> tmp(CHUNK_ROWS * rb);
-    std::vector<float> scale(rows, 1.f);
+    std::vector<float> scale(rows, 1.f), miss(rows, 0.f);
     std::vector<Q2LmStep4Host> tt(planes ? CHUNK_ROWS / 4 * nsb : 0);
     for (size_t r0 = 0; r0 < rows; r0 += CHUNK_ROWS) {
         const size_t nr = std::min(CHUNK_ROWS, rows - r0);
         if (!pread_all(fd, tmp.data(), nr * rb, file_off + (uint64_t)r0 * rb)) return;
-        quantize_lm_q2_rows(planes ? tt.data() : dst + (r0 / 4) * nsb, tmp.data(), r0, nr, cols, rb, is_q6, scale.data());
+        quantize_lm_q2_rows(planes ? tt.data() : dst + (r0 / 4) * nsb, tmp.data(), r0, nr, cols, rb, is_q6, scale.data(), miss.data());
         if (planes) lm_q2_to_planes((uint8_t *)b.contents, tt.data(), rows, r0, nr, nsb);
     }
+    constexpr size_t SURE = 256;
+    std::vector<uint32_t> worst(VOCAB_REAL);
+    for (uint32_t i = 0; i < (uint32_t)VOCAB_REAL; i++) worst[i] = i;
+    std::partial_sort(worst.begin(), worst.begin() + SURE, worst.end(), [&](uint32_t a, uint32_t b) { return miss[a] > miss[b]; });
+    worst.resize(SURE);
+    std::sort(worst.begin(), worst.end());
+    std::vector<uint8_t> sure(SURE * rb);
+    for (size_t i = 0; i < SURE; i++) if (!pread_all(fd, sure.data() + i * rb, rb, file_off + (uint64_t)worst[i] * rb)) return;
+    m->lm_sure_ids = std::move(worst);
+    m->lm_sure_rows = std::move(sure);
+    m->lm_q2_err = std::move(miss);
     m->lm_q2_scale = std::move(scale);
     (planes ? m->lm_sp_buf : m->lm_q2_buf) = b;
     if (@available(macOS 26.0, *)) {
@@ -8004,6 +8029,47 @@ static bool run_streamed_lm_head_full_prefill(ink_session *s, id<MTLBuffer> x, u
     return true;
 }
 
+// How far a row's raw logit can be above its corrected 2-bit screen score, in standard deviations (lm_q2_err times the length of the
+// hidden state). The largest of 2.4 million measured errors was 5.3 and 1 in 10,000 exceeded 4.2. A typical row's margin is 9.
+constexpr float LM_MARGIN = 5.f;
+constexpr size_t LM_MAX_ROWS = 2048;
+
+// Exact raw logits for `ids`, read in parallel because an uncached row costs a trip to the SSD.
+static bool lm_rows_exact(ink_model *m, const float *x, const std::vector<uint32_t> &ids, std::vector<float> &out) {
+    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
+    const size_t cols = (size_t)m->lm_head.cols(), rb = (size_t)m->lm_head_row_bytes, n = ids.size();
+    std::atomic<bool> ok{true};
+    std::atomic<bool> *okp = &ok;
+    out.resize(n);
+    const uint32_t *ip = ids.data();
+    float *op = out.data();
+    auto range = ^(size_t k) {
+        uint8_t row[8192];
+        for (size_t i = k * 8; i < std::min(n, (k + 1) * 8); i++) {
+            if (!pread_all(m->embd_fd, row, rb, m->lm_head_file_off + (uint64_t)ip[i] * rb)) { okp->store(false); return; }
+            op[i] = dot_lm_row_cpu(row, x, cols, is_q6);
+        }
+    };
+    const size_t parts = (n + 7) / 8;
+    if (parts == 1) range(0);
+    else if (parts) dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), range);
+    return ok;
+}
+
+static float lm_margin(const float *x) {
+    float n2 = 0.f;
+    vDSP_svesq(x, 1, &n2, H);
+    return LM_MARGIN * sqrtf(n2);
+}
+
+// Raw logits of the rows kept in memory (lm_sure_ids).
+static void lm_rows_sure(const ink_model *m, const float *x, std::vector<float> &out) {
+    const size_t rb = (size_t)m->lm_head_row_bytes;
+    out.resize(m->lm_sure_ids.size());
+    for (size_t i = 0; i < out.size(); i++)
+        out[i] = dot_lm_row_cpu(m->lm_sure_rows.data() + i * rb, x, (size_t)m->lm_head.cols(), m->lm_head.t->type == GGUF_TYPE_Q6_K);
+}
+
 // Finishes a streamed lm_head whose scores came from the 2-bit screen, for sampling. Every token within `window` logits
 // of the best one gets its exact logit. The rest keep corrected screen scores. Returns 1 on success, 0 if too many
 // tokens are in reach (the caller must then read the whole lm_head), -1 on a read error, or -2 if the scores aren't numbers.
@@ -8011,39 +8077,19 @@ static bool run_streamed_lm_head_full_prefill(ink_session *s, id<MTLBuffer> x, u
 // The window is measured after the softcap, which flattens the top: two tokens 1.5 apart there can be 20 apart before.
 static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window) {
     ink_model *m = s->m;
-    const bool is_q6 = m->lm_head.t->type == GGUF_TYPE_Q6_K;
-    const size_t cols = (size_t)m->lm_head.cols(), rb = (size_t)m->lm_head_row_bytes;
-    // The corrected screen misses a token's raw logit by about 2 (standard deviation). 8 left no misses in tests.
-    constexpr float SLACK = 8.f;
-    constexpr size_t MAX_ROWS = 2048;
     std::atomic<int> rc{1};
     std::atomic<int> *rcp = &rc;
     float *all = (float *)s->b_logits.contents;
     const float *x_all = (const float *)s->lm_x_shared.contents;
     const uint8_t *cand = (const uint8_t *)s->lm_cand_buf.contents;
-    const float *scale = m->lm_q2_scale.data();
-    const bool listed = m->lm_sp_buf && !lm_sp_full(window);    // the shader kept a list instead of scoring every row
+    const float *scale = m->lm_q2_scale.data(), *miss = m->lm_q2_err.data();
+    const bool listed = lm_listed(m, window);
     int32_t *out_tok = (int32_t *)s->argmax_tok.contents;
     auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     auto one = ^(size_t t) {
         float *q = all + t * INK_VOCAB;
         const float *x = x_all + t * H;
-        // Exact logits for `ids`, read in parallel because an uncached row costs a trip to the SSD.
-        auto exact = [&](const std::vector<uint32_t> &ids, std::vector<float> &out) {
-            out.resize(ids.size());
-            const uint32_t *ip = ids.data();
-            float *op = out.data();
-            auto range = ^(size_t k) {
-                uint8_t row[8192];
-                for (size_t i = k * 8; i < std::min(ids.size(), (k + 1) * 8); i++) {
-                    if (!pread_all(m->embd_fd, row, rb, m->lm_head_file_off + (uint64_t)ip[i] * rb)) { rcp->store(-1); return; }
-                    op[i] = dot_lm_row_cpu(row, x, cols, is_q6);
-                }
-            };
-            const size_t parts = (ids.size() + 7) / 8;
-            if (parts <= 1) range(0);
-            else dispatch_apply(parts, queue, range);
-        };
+        auto exact = [&](const std::vector<uint32_t> &ids, std::vector<float> &out) { if (!lm_rows_exact(m, x, ids, out)) rcp->store(-1); };
         uint32_t top;
         memcpy(&top, cand + t * 32768u + 4u, sizeof top);   // the screen's favourite
         if (top >= (uint32_t)INK_VOCAB) { rcp->store(-2); return; }
@@ -8051,24 +8097,34 @@ static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window)
         std::vector<float> val;
         exact(ids, val);
         if (rcp->load() < 0) return;
-        const float reach = softcap_cpu(val[0]) - window;
-        const float cut = (reach > -29.99f ? atanhf(reach / 30.f) * 30.f : -INFINITY) - SLACK;
+        std::vector<float> sure;
+        lm_rows_sure(m, x, sure);
+        const float margin = lm_margin(x);
+        float peak = val[0];
+        for (float v : sure) peak = std::max(peak, v);
+        const float reach = softcap_cpu(peak) - window;
+        const float cut = reach > -29.99f ? atanhf(reach / 30.f) * 30.f : -INFINITY;
         ids.clear();
-        size_t max_rows = MAX_ROWS;
+        size_t max_rows = LM_MAX_ROWS;
         if (listed) {
             const uint32_t *sp = (const uint32_t *)s->lm_sp_x.contents + t * LMSP_STRIDE;
             const uint32_t n = std::min(sp[LMSP_COUNT], LMSP_K);
             const float *v = (const float *)(sp + LMSP_VAL);
-            for (uint32_t i = 0; i < n; i++) if (v[i] * scale[sp[LMSP_CAND + i]] >= cut) ids.push_back(sp[LMSP_CAND + i]);
+            for (uint32_t i = 0; i < n; i++) {
+                const uint32_t id = sp[LMSP_CAND + i];
+                if (v[i] * scale[id] + margin * miss[id] >= cut) ids.push_back(id);
+            }
             max_rows = LMSP_K * 3 / 4;  // with more close rows than this, some could be missing from the list
         } else for (uint32_t i = 0; i < (uint32_t)VOCAB_REAL; i++) {
             q[i] *= scale[i];
-            if (q[i] >= cut && ids.size() <= MAX_ROWS) ids.push_back(i);
+            if (q[i] + margin * miss[i] >= cut && ids.size() <= LM_MAX_ROWS) ids.push_back(i);
         }
         if (ids.size() > max_rows) { int one_ = 1; rcp->compare_exchange_strong(one_, 0); return; }
         if (std::find(ids.begin(), ids.end(), top) == ids.end()) ids.push_back(top);
         exact(ids, val);
         if (rcp->load() < 0) return;
+        for (size_t i = 0; i < sure.size(); i++)
+            if (std::find(ids.begin(), ids.end(), m->lm_sure_ids[i]) == ids.end()) { ids.push_back(m->lm_sure_ids[i]); val.push_back(sure[i]); }
         uint32_t best = 0;
         if (listed) std::fill(q, q + INK_VOCAB, -INFINITY);
         for (uint32_t i = 0; i < ids.size(); i++) {
@@ -8083,12 +8139,251 @@ static int finish_streamed_lm_screened(ink_session *s, uint32_t L, float window)
         for (int i = 0; i < n; i++) q[i] *= 30.f;
         for (int i = n; i < INK_VOCAB; i++) q[i] = -INFINITY;
     };
-    if (rb > 8192 || m->lm_q2_scale.empty()) return 0;
+    if (m->lm_head_row_bytes > 8192 || m->lm_q2_scale.empty()) return 0;
     if (L == 1) one(0);
     else dispatch_apply(L, queue, one);
     return rc.load();
 }
 
+
+// The random bonus the GPU sampler gives each token at one position: the first word of philox4x32_10(position, purpose, token, 0),
+// turned into Gumbel noise. The token with the highest logit / temperature + bonus is a sample from the softmax.
+// For the tokens in `ids`, or for all of them.
+static void sampling_bonus(uint32_t pos, uint32_t purpose, uint64_t seed, std::vector<float> &g, const std::vector<uint32_t> *ids = nullptr) {
+    const int n = ids ? (int)ids->size() : VOCAB_REAL;
+    g.resize(n);
+    if (!n) return;
+    const uint32_t *of = ids ? ids->data() : nullptr;
+    std::vector<uint32_t> word(n);
+    uint32_t *w = word.data();
+    for (int i = 0; i < n; i++) {
+        uint32_t x = pos, y = purpose, z = of ? of[i] : (uint32_t)i, v = 0, k0 = (uint32_t)seed, k1 = (uint32_t)(seed >> 32);
+        for (int r = 0; r < 10; r++) {
+            const uint64_t a = (uint64_t)0xD2511F53u * x, b = (uint64_t)0xCD9E8D57u * z;
+            x = (uint32_t)(b >> 32) ^ y ^ k0; y = (uint32_t)b;
+            z = (uint32_t)(a >> 32) ^ v ^ k1; v = (uint32_t)a;
+            k0 += 0x9E3779B9u; k1 += 0xBB67AE85u;
+        }
+        w[i] = x;
+    }
+    float *o = g.data();
+    constexpr float U = 1.f / 4294967296.f;
+    for (int i = 0; i < n; i++) o[i] = w[i] < 0x80000000u ? ((float)w[i] + 0.5f) * U - 1.f : -((float)~w[i] + 0.5f) * U;
+    vvlog1pf(o, o, &n);
+    for (int i = 0; i < n; i++) o[i] = -o[i];
+    for (int i = 0; i < n; i++) if (w[i] < (1u << 22)) o[i] = -logf(((float)w[i] + 0.5f) * U);   // u - 1 rounds too much here
+    vvlogf(o, o, &n);
+    for (int i = 0; i < n; i++) o[i] = -o[i];
+}
+
+// Works out the bonuses of the next position on a CPU core while the GPU runs the layers.
+static void start_bonus(ink_session *s, uint32_t pos, uint64_t seed) {
+    if (!s->bonus_job) s->bonus_job = dispatch_group_create();
+    dispatch_group_wait(s->bonus_job, DISPATCH_TIME_FOREVER);
+    s->bonus_pos = pos;
+    s->bonus_seed = seed;
+    s->bonus_ready = true;
+    std::vector<float> *to = &s->bonus;
+    dispatch_group_async(s->bonus_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ sampling_bonus(pos, 10u, seed, *to); });
+}
+static void take_bonus(ink_session *s, uint32_t pos, uint64_t seed, std::vector<float> &g) {
+    if (!s->bonus_ready || s->bonus_pos != pos || s->bonus_seed != seed) return sampling_bonus(pos, 10u, seed, g);
+    dispatch_group_wait(s->bonus_job, DISPATCH_TIME_FOREVER);
+    g = s->bonus;
+}
+
+// Draws the tokens of L rows from the 2-bit screen of a streamed lm_head, reading exact rows only for tokens that could still win.
+// Same distribution, and with the same seed the same token, as scoring the whole layer and running the GPU sampler (purpose 10).
+//
+// Without min-p almost any token can be sampled, but the random bonus is known beforehand, so a token whose screen score plus slack
+// plus bonus stays below an exact contender can't win. Top-k, top-p and min-p keep the tokens above some logit. The winner is
+// inside if the exact tokens above it hold too little mass to reach the limit; if it is outside, the next winner is above it.
+// Returns like finish_streamed_lm_screened.
+static int race_streamed_lm(ink_session *s, uint32_t L, const ink_sample_cfg *cfg, uint32_t pos_base, int32_t *out) {
+    ink_model *m = s->m;
+    if (m->lm_head_row_bytes > 8192 || m->lm_q2_scale.empty()) return 0;
+    constexpr size_t MOST = 6144;   // reading more rows than this is no quicker than the whole layer
+    struct Known { uint32_t id; float l, score; };
+    std::atomic<int> rc{1};
+    std::atomic<int> *rcp = &rc;
+    float *all = (float *)s->b_logits.contents;
+    const float *x_all = (const float *)s->lm_x_shared.contents, *scale = m->lm_q2_scale.data(), *miss = m->lm_q2_err.data();
+    const uint8_t *cand = (const uint8_t *)s->lm_cand_buf.contents;
+    const float temp = std::max(cfg->temperature, 1e-6f), inv_t = 1.f / temp;
+    const float top_p = cfg->top_p > 0.f && cfg->top_p < 1.f ? cfg->top_p : 1.f;
+    const float min_cut = cfg->min_p > 0.f && cfg->min_p < 1.f ? -logf(cfg->min_p) : INFINITY;
+    const size_t top_k = cfg->top_k > 0 ? (size_t)cfg->top_k : 0;
+    const uint64_t seed = cfg->seed;
+    const float window = sampling_window(cfg);
+    const bool listed = lm_listed(m, window);
+    auto one = ^(size_t t) {
+        // Rows are numbered as in `row`, or by token if every row was scored. The rows kept in memory aren't in the list.
+        const float *x = x_all + t * H;
+        const float margin = lm_margin(x);
+        const std::vector<uint32_t> &sure = m->lm_sure_ids;
+        std::vector<uint32_t> row;
+        std::vector<float> list_q, list_miss;
+        float *q = all + t * INK_VOCAB;       // corrected screen scores; -INFINITY once a row is read
+        const float *off = miss;
+        int n = VOCAB_REAL;
+        if (listed) {
+            const uint32_t *sp = (const uint32_t *)s->lm_sp_x.contents + t * LMSP_STRIDE, *id = sp + LMSP_CAND;
+            const float *v = (const float *)(sp + LMSP_VAL);
+            for (uint32_t i = 0; i < std::min(sp[LMSP_COUNT], LMSP_K); i++) {
+                if (std::binary_search(sure.begin(), sure.end(), id[i])) continue;
+                row.push_back(id[i]); list_q.push_back(v[i] * scale[id[i]]); list_miss.push_back(miss[id[i]]);
+            }
+            n = (int)row.size(); q = list_q.data(); off = list_miss.data();
+        } else for (int i = 0; i < n; i++) q[i] *= scale[i];
+        uint32_t top;
+        memcpy(&top, cand + t * 32768u + 4u, sizeof top);
+        if (top >= (uint32_t)INK_VOCAB) { rcp->store(-2); return; }
+        auto stop = [&](int why) { int one_ = 1; rcp->compare_exchange_strong(one_, why); };
+        std::vector<float> g, ub(n), val;
+        std::vector<uint32_t> ids, tokens;
+        std::vector<Known> known;
+        if (listed) sampling_bonus(pos_base + (uint32_t)t, 10u, seed, g, &row);
+        else take_bonus(s, pos_base + (uint32_t)t, seed, g);
+        for (int i = 0; i < n; i++) ub[i] = (q[i] + margin * off[i]) * (1.f / 30.f);
+        vvtanhf(ub.data(), ub.data(), &n);
+        for (int i = 0; i < n; i++) ub[i] = ub[i] * (30.f * inv_t) + g[i];   // the best score each token could reach
+        auto read = [&] {
+            if (known.size() + ids.size() > MOST) { stop(0); return false; }
+            tokens.resize(ids.size());
+            for (size_t i = 0; i < ids.size(); i++) tokens[i] = listed ? row[ids[i]] : ids[i];
+            if (!lm_rows_exact(m, x, tokens, val)) { stop(-1); return false; }
+            for (size_t i = 0; i < ids.size(); i++) {
+                const float l = softcap_cpu(val[i]);
+                known.push_back({tokens[i], l, l * inv_t + g[ids[i]]});
+                q[ids[i]] = ub[ids[i]] = -INFINITY;
+            }
+            return true;
+        };
+        std::vector<float> sure_g;
+        if (listed) sampling_bonus(pos_base + (uint32_t)t, 10u, seed, sure_g, &sure);
+        lm_rows_sure(m, x, val);
+        for (size_t i = 0; i < sure.size(); i++) {
+            const float l = softcap_cpu(val[i]);
+            known.push_back({sure[i], l, l * inv_t + (listed ? sure_g[i] : g[sure[i]])});
+            if (!listed) q[sure[i]] = ub[sure[i]] = -INFINITY;
+        }
+        // Reads every row that could be at least `level`.
+        auto read_down_to = [&](float level) {
+            const float cut = level > -29.99f ? atanhf(std::min(level, 29.99f) / 30.f) * 30.f : -INFINITY;
+            ids.clear();
+            for (int i = 0; i < n; i++) if (q[i] > -INFINITY && q[i] + margin * off[i] >= cut && ids.size() <= MOST) ids.push_back((uint32_t)i);
+            return read();
+        };
+        auto before = [](const Known &a, const Known &b) { return a.l > b.l || (a.l == b.l && a.id < b.id); };
+
+        // The likeliest winners first, then everything that could still beat them.
+        constexpr int FIRST = 16;
+        std::vector<std::pair<float, uint32_t>> heap;
+        for (int i = 0; i < n; i++) {
+            if ((int)heap.size() == FIRST && ub[i] <= heap.front().first) continue;
+            if ((int)heap.size() == FIRST) { std::pop_heap(heap.begin(), heap.end(), std::greater<>()); heap.pop_back(); }
+            heap.push_back({ub[i], (uint32_t)i});
+            std::push_heap(heap.begin(), heap.end(), std::greater<>());
+        }
+        ids.clear();
+        for (auto &h : heap) ids.push_back(h.second);
+        if (!read()) return;
+        bool failed = false;
+        float level = INFINITY;
+        // The best of the tokens before `below`: reads all that could still beat the best one read so far.
+        auto race = [&](const Known *below) {
+            auto best = [&] {
+                const Known *w = nullptr;
+                for (const Known &k : known) if ((!below || before(k, *below)) && (!w || k.score > w->score || (k.score == w->score && k.id < w->id))) w = &k;
+                return *w;
+            };
+            const float beat = best().score;
+            ids.clear();
+            for (int i = 0; i < n; i++) if (ub[i] >= beat && ids.size() <= MOST) ids.push_back((uint32_t)i);
+            failed = !read();
+            return best();
+        };
+        Known w = race(nullptr);
+        if (failed) return;
+        if (top_p < 1.f || top_k || min_cut < INFINITY) {
+            float mx = -INFINITY;
+            for (const Known &k : known) mx = std::max(mx, k.l);
+            if (!read_down_to(mx)) return;
+            for (const Known &k : known) mx = std::max(mx, k.l);
+            if (listed) {   // with more close rows than this, some could be missing from the list
+                const float reach = mx - window, cut = (reach > -29.99f ? atanhf(reach / 30.f) * 30.f : -INFINITY) - 8.f;
+                size_t close = 0;
+                for (int i = 0; i < n; i++) close += list_q[i] >= cut;
+                if (close > LMSP_K * 3 / 4) return stop(0);
+            }
+            if (top_k && top_p < 1.f) {   // top-p counts only the top k, so find exactly those
+                const size_t k = std::min({top_k, MOST, (size_t)n});
+                std::vector<uint32_t> order(n);
+                for (int i = 0; i < n; i++) order[i] = (uint32_t)i;
+                std::nth_element(order.begin(), order.begin() + (k - 1), order.end(), [&](uint32_t a, uint32_t b) { return q[a] > q[b]; });
+                ids.clear();
+                for (size_t i = 0; i < k; i++) if (q[order[i]] > -INFINITY) ids.push_back(order[i]);
+                if (!read()) return;
+                std::nth_element(known.begin(), known.begin() + (k - 1), known.end(), before);
+                if (!read_down_to(known[k - 1].l)) return;
+                std::nth_element(known.begin(), known.begin() + (k - 1), known.end(), before);
+                known.resize(k);
+                std::fill(ub.begin(), ub.end(), -INFINITY);
+                w = race(nullptr);
+            }
+            for (;;) {
+                for (const Known &k : known) mx = std::max(mx, k.l);
+                double mass = 0, above = 0;
+                size_t n_above = 0;
+                for (const Known &k : known) {
+                    const float d = (mx - k.l) * inv_t;
+                    if (d > min_cut) continue;
+                    const double e = exp(-(double)d);
+                    mass += e;
+                    if (before(k, w)) { above += e; n_above++; }
+                }
+                bool inside = (mx - w.l) * inv_t <= min_cut && (!top_k || n_above < top_k);
+                const bool rank_open = inside && top_k && top_p == 1.f;    // unread rows may be above it too
+                if (rank_open) {
+                    const size_t had = known.size();
+                    if (!read_down_to(w.l)) return;
+                    if (known.size() != had) continue;
+                }
+                if (inside && top_p < 1.f) {
+                    double rest = 0;    // unread mass, from the screen scores. Three times it, as their errors inflate it by about 1.8
+                    if (!top_k) {
+                        std::vector<float> d(n);
+                        for (int i = 0; i < n; i++) d[i] = q[i] * (1.f / 30.f);
+                        vvtanhf(d.data(), d.data(), &n);
+                        for (int i = 0; i < n; i++) {
+                            d[i] = (d[i] * 30.f - mx) * inv_t;
+                            if (q[i] == -INFINITY || -d[i] > min_cut + 8.f * inv_t) d[i] = -INFINITY;
+                        }
+                        vvexpf(d.data(), d.data(), &n);
+                        for (int i = 0; i < n; i++) rest += d[i];
+                        rest *= 3;
+                    }
+                    if (above + rest >= top_p * mass) {
+                        if (above < top_p * (mass + rest)) {    // can't tell yet
+                            level = std::min(level, mx) - 1.5f * temp;
+                            if (!read_down_to(level)) return;
+                            continue;
+                        }
+                        inside = false;
+                    }
+                }
+                if (inside) break;
+                const Known out_of_reach = w;
+                w = race(&out_of_reach);
+                if (failed) return;
+            }
+        }
+        out[t] = (int32_t)w.id;
+    };
+    if (L == 1) one(0);
+    else dispatch_apply(L, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), one);
+    return rc.load();
+}
 
 // INK_LM_CHECK=1: compare a screened row with the whole lm_head. Prints the total variation distance between the two
 // sampling distributions, for the common settings whose tokens all lie inside `window`.
@@ -8160,6 +8455,40 @@ static bool streamed_lm_sampling_logits(ink_session *s, id<MTLBuffer> x, uint32_
         memcpy(s->b_logits.contents, kept.data(), kept.size() * sizeof(float));
     }
     return ok;
+}
+
+static bool race_lm(const ink_sample_cfg *cfg, bool screened) {
+    static const bool off = getenv("INK_LM_RACE") && !strcmp(getenv("INK_LM_RACE"), "0");
+    return cfg && screened && !off && cfg->temperature > 0.f;
+}
+
+static void encode_samp_laws(Enc &E, ink_session *s, id<MTLBuffer> logits, size_t logits_off_floats,
+                             uint32_t row_stride, uint32_t L, id<MTLBuffer> dst_law, uint32_t law_off,
+                             const ink_sample_cfg *cfg, uint32_t pos_base, uint32_t purpose,
+                             id<MTLBuffer> out_tok, uint32_t out_off, bool do_sample);
+// Draws L rows into `out`. Returns 1 on success, 0 if the whole lm_head is needed (the screen scores are gone by then), -1 on failure.
+static int draw_streamed_lm(ink_session *s, id<MTLBuffer> x, uint32_t xts, uint32_t L, const ink_sample_cfg *cfg, uint32_t pos_base,
+                            int32_t *out, double *gpu_acc, char *err, size_t errlen) {
+    const int rc = race_streamed_lm(s, L, cfg, pos_base, out);
+    if (rc < 0) { snprintf(err, errlen, rc == -2 ? "the model's scores are not numbers" : "pread failed in streamed lm_head"); return -1; }
+    static const bool check = getenv("INK_LM_CHECK") != nullptr;
+    if (!check) return rc;
+    static uint64_t rows = 0, full = 0, wrong = 0;
+    rows += L;
+    if (!rc) full += L;
+    else {
+        const bool ok = L == 1 ? run_streamed_lm_head_full_decode(s, x, 0, s->logits, 1u, gpu_acc, err, errlen)
+                               : run_streamed_lm_head_full_batch(s, x, 0, xts, L, s->b_logits, 1u, gpu_acc, err, errlen);
+        if (!ok) return -1;
+        id<MTLCommandBuffer> cb = new_cb(s->m);
+        Enc E{s->m, [cb computeCommandEncoder], cb, nullptr};
+        encode_samp_laws(E, s, s->b_logits, 0, INK_VOCAB, L, s->samp_law, 0, cfg, pos_base, 10u, s->samp_out, 0, true);
+        [E.e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        for (uint32_t t = 0; t < L; t++) wrong += out[t] != ((const int32_t *)s->samp_out.contents)[t];
+    }
+    if (rows % 100 < L) fprintf(stderr, "[lm check] %llu rows drawn, %llu differ from the whole lm_head, %llu needed it\n",
+                                (unsigned long long)rows, (unsigned long long)wrong, (unsigned long long)full);
+    return rc;
 }
 
 int ink_session_exact_logits(ink_session *s, char *err, size_t errlen) {
@@ -8352,6 +8681,10 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
     // Sampling from a streamed lm_head: reading all of it takes longer than the rest of the model.
     const bool screen_samp = !use_shortlist && m->stream_lm_head && ok_lm && (samp_cfg || s->screen_window > 0.f) && !getenv("INK_NO_LM_SHORTLIST");
     if ((use_shortlist || screen_samp) && !lm_short(m)) ensure_lm_q2(m);
+    if (race_lm(samp_cfg, screen_samp && lm_short(m))) {
+        if (lm_listed(m, sampling_window(samp_cfg))) s->bonus_ready = false;    // the shortlist needs few
+        else start_bonus(s, (uint32_t)s->pos + 1u, samp_cfg->seed);
+    }
     @autoreleasepool {
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
         static const bool no_spec_stream = getenv("INK_NO_SPEC_STREAM") != nullptr;
@@ -9014,11 +9347,16 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
             if (use_shortlist && lm_short(m)) {
                 if (!finish_streamed_lm_argmax(s, 1u)) { snprintf(err, errlen, "pread failed in streamed lm_head decode"); return -1; }
             } else {
-                const bool ok = !samp_cfg && s->greedy_only
+                const bool race = race_lm(samp_cfg, screen_samp && lm_short(m));
+                int32_t drawn = 0;
+                const int raced = race ? draw_streamed_lm(s, s->y, H, 1u, samp_cfg, pos + 1u, &drawn, &gpu_total, err, errlen) : 0;
+                if (raced < 0) return -1;
+                if (raced) *(int32_t *)s->samp_out.contents = drawn;
+                const bool ok = raced ? true : !samp_cfg && s->greedy_only
                     ? run_streamed_lm_head_full_decode(s, s->y, 0, s->logits, 4u, &gpu_total, err, errlen)
-                    : streamed_lm_sampling_logits(s, s->y, H, 1u, screen_samp && lm_short(m), samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
+                    : streamed_lm_sampling_logits(s, s->y, H, 1u, screen_samp && lm_short(m) && !race, samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
                 if (!ok) return -1;
-                if (samp_cfg) {
+                if (samp_cfg && !raced) {
                     id<MTLCommandBuffer> scb = new_cb(m);
                     Enc SE{m, [scb computeCommandEncoder], scb, nullptr};
                     encode_samp_laws(SE, s, s->logits, 0, INK_VOCAB, 1, s->samp_law, 0, samp_cfg, pos + 1u, 10u, s->samp_out, 0, true);
@@ -9144,6 +9482,10 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     const bool use_shortlist_b = !samp_cfg && n <= MAXB && (s->greedy_only || force_shortlist_b) && ok_lm_b && !getenv("INK_NO_LM_SHORTLIST");
     const bool screen_samp = !use_shortlist_b && m->stream_lm_head && ok_lm_b && (samp_cfg || s->screen_window > 0.f) && !getenv("INK_NO_LM_SHORTLIST");
     if ((use_shortlist_b || screen_samp) && !lm_short(m)) ensure_lm_q2(m);
+    if (!ratio_mode && race_lm(samp_cfg, screen_samp && lm_short(m))) {
+        if (lm_listed(m, sampling_window(samp_cfg))) s->bonus_ready = false;    // the shortlist needs few
+        else start_bonus(s, (uint32_t)s->pos + 1u, samp_cfg->seed);
+    }
     @autoreleasepool {
         const uint32_t L = (uint32_t)n, pos = (uint32_t)s->pos, B = MAXB;
         memcpy(s->b_tokens.contents, tokens, n * sizeof(int32_t));
@@ -9870,11 +10212,25 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             if (use_shortlist_b && lm_short(m)) {
                 if (!finish_streamed_lm_argmax(s, L)) { snprintf(err, errlen, "pread failed in streamed lm_head forward"); return -1; }
             } else {
-                const bool ok = !samp_cfg && s->greedy_only
+                // Drafts of single tokens are accepted by drawing every row and comparing, which accepts with the same probability.
+                int32_t drawn[MAXB];
+                const bool race = !ratio_mode && race_lm(samp_cfg, screen_samp && lm_short(m));
+                const int raced = race ? draw_streamed_lm(s, s->b_y, S4, L, samp_cfg, pos + 1u, drawn, &gpu_total, err, errlen) : 0;
+                if (raced < 0) return -1;
+                if (raced) {
+                    int32_t *res = (int32_t *)s->samp_out.contents;
+                    if (is_tree) memcpy(res, drawn, L * sizeof *res);
+                    else {
+                        int k = 0;
+                        while (k + 1 < n && drawn[k] == tokens[k + 1]) k++;
+                        res[0] = k; res[1] = drawn[k];
+                    }
+                }
+                const bool ok = raced ? true : !samp_cfg && s->greedy_only
                     ? run_streamed_lm_head_full_batch(s, s->b_y, 0, S4, L, s->b_logits, 4u, &gpu_total, err, errlen)
-                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && lm_short(m), samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
+                    : streamed_lm_sampling_logits(s, s->b_y, S4, L, screen_samp && lm_short(m) && !race, samp_cfg ? sampling_window(samp_cfg) : s->screen_window, &gpu_total, err, errlen);
                 if (!ok) return -1;
-                if (samp_cfg) {
+                if (samp_cfg && !raced) {
                     id<MTLCommandBuffer> scb = new_cb(m);
                     Enc SE{m, [scb computeCommandEncoder], scb, nullptr};
                     if (is_tree) {
