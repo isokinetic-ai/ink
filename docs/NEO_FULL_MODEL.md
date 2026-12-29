@@ -736,11 +736,20 @@ How it works:
   8-bit rounding of the saved ones) and the kernels with a plain product (22 dB, from the 5-bit inputs).
 - Saved contexts are tied to the exact weights, so one size refuses another's.
 
-**The default model** of `ink-server` is `$INK_MODEL`, or `TQ1_5` without it. The new sizes get the same Neo defaults: one slot, 8,192 tokens of
-context, S2, and no suffix drafting. With `--suffix` the 1-bit model wrote 32.2 tokens/s instead of 31.2 (2,560 MB, 16 tasks each).
-The Neo is set to 1 bit at 2,560 MB in `~/.zshenv`. To run today's `TQ1_5` there instead:
+**What a bare `ink-server` runs** depends on the Mac. It stops with instructions if that model isn't in `models/` (or `$INK_MODELS_DIR`), or if the
+`.inkx` with the 1-bit experts is missing.
 
-    INK_RAM_MB=3584 .build/release/ink-server models/Inkling-2-Mini-Full-TQ15-k4.gguf
+| Memory | Setup | Model | Settings |
+|---|---|---|---|
+| under 16 GB | `8gb` | `Full-X100-k4`, 1-bit experts | 2,560 MB, one slot, 16,384 tokens, S2 |
+| 16 to 31 GB | `16gb` | `AD-IQ2_M` | four slots, 32,768 tokens, `--suffix` |
+| 32 GB and up | `32gb` | `AD-Q4_K` | the same |
+
+- `--setup` picks another row. **`ink-server --setup 8gb` on the M5 is the way to try Neo changes there:** same model, memory limit and settings, and prompts
+  of 320 tokens and up use the Neural Engine, which that chip doesn't do by itself. Speed still has to be measured on the Neo.
+- Flags, `INK_RAM_MB` and a model path override the row. The 16 GB row follows the model's size and has not been run on such a Mac.
+- On an A-series chip the `8gb` setup leaves suffix drafting off. With it the 1-bit model wrote 32.2 tokens/s instead of 31.2 (16 tasks each).
+- `TQ1_5` is no longer a setup. Its GGUF is still the base that 1 and 1.25-bit experts are packed on. Compare quality with the standard models.
 
 **Healing overnight.** `tools/xor_trellis/heal_night.sh` continues from the last night's weights with a new text order, trains for a given number of
 hours, scores, packs a new `.inkx` beside the current one, and runs the 50 tasks with three seeds through the engine. It replaces nothing in use.

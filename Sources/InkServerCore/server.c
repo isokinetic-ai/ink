@@ -3114,35 +3114,84 @@ void ink_server_stop(ink_server *srv) {
 // ------------------------------------------------------------------ CLI main
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink-server [MODEL.gguf, or $INK_MODEL] [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
+    fprintf(stderr, "usage: ink-server [MODEL.gguf] [--setup 8gb|16gb|32gb] [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
                     "                  [--dspark|--dflash DRAFTER.gguf] [--suffix] [--seed-dir DIR] [--suffix-file FILE] [--spec K]\n"
                     "                  [--dense q8|q6|q4|q3|t3|s2|off] [--auto-pack] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
-                    "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n");
+                    "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n"
+                    "Without MODEL.gguf, the model and its settings fit this Mac's chip and memory. --setup tries another size.\n");
     return 2;
+}
+
+// What a bare ink-server runs, by memory. Tested on an 8 GB MacBook Neo, a 32 GB Mac mini and an M5 Max.
+typedef struct { const char *name, *model, *target; int min_gb, ram_mb, ctx, slots; } setup;
+static const setup k_setups[] = {
+    {"8gb", "Inkling-2-Mini-Full-X100-k4.gguf", NULL, 0, 2560, 16384, 1},   // 1-bit experts, streamed from the SSD
+    {"16gb", "Inkling-2-Mini-AD-IQ2_M.gguf", "iq2_m", 16, 0, 32768, 4},
+    {"32gb", "Inkling-2-Mini-AD-Q4_K.gguf", "q4_k", 32, 0, 32768, 4},
+};
+static const setup *setup_for_memory(uint64_t bytes) {
+    const setup *s = k_setups;
+    for (size_t i = 0; i < sizeof k_setups / sizeof *k_setups; i++) if (bytes >> 30 >= (uint64_t)k_setups[i].min_gb) s = &k_setups[i];
+    return s;
+}
+static const setup *setup_named(const char *name) {
+    for (size_t i = 0; i < sizeof k_setups / sizeof *k_setups; i++) if (!strcmp(k_setups[i].name, name)) return &k_setups[i];
+    return NULL;
+}
+// 1 and 1.25-bit experts live in the .inkx beside the GGUF. Without it the GGUF would run as another model.
+static int is_small_model(const char *path) { return strstr(path, "-Full-X100-") || strstr(path, "-Full-X125-"); }
+static int setup_installed(const char *path, const setup *s) {
+    char side[4200];
+    snprintf(side, sizeof side, "%s.inkx", path);
+    const char *other = getenv("INK_SIDECAR");
+    const char *missing = access(path, R_OK) ? path : is_small_model(path) && access(other && *other ? other : side, R_OK) ? side : NULL;
+    if (!missing) return 1;
+    fprintf(stderr, "ink-server: %s is not installed.\n", missing);
+    if (is_small_model(path))
+        fprintf(stderr, "  It can't be downloaded. Copy the .gguf and its .inkx from the Mac that built them, or build them\n"
+                        "  on a Mac with 128 GB: docs/NEO_FULL_MODEL.md, \"1 and 1.25-bit experts in the engine\".\n");
+    else fprintf(stderr, "  Install it with: tools/download-models.sh %s\n", s->target);
+    fprintf(stderr, "  Or name another model: ink-server MODEL.gguf, or set INK_MODELS_DIR if it is elsewhere.\n");
+    return 0;
 }
 
 int ink_server_cli_main(int argc, char **argv) {
     ink_server_config cfg;
     ink_server_config_default(&cfg);
     const int implicit = argc < 2 || argv[1][0] == '-';
-    const char *chosen = getenv("INK_MODEL");
-    cfg.model_path = !implicit ? argv[1] : chosen && *chosen ? chosen : "models/Inkling-2-Mini-Full-TQ15-k4.gguf";
-    const char *base = strrchr(cfg.model_path, '/');
-    base = base ? base + 1 : cfg.model_path;
-    // The full model with 1.6, 1 or 1.25-bit experts.
-    if (!strcmp(base, "Inkling-2-Mini-Full-TQ15-k4.gguf") || !strcmp(base, "Inkling-2-Mini-Full-X100-k4.gguf") ||
-        !strcmp(base, "Inkling-2-Mini-Full-X125-k4.gguf")) {
-        cfg.slots = 1;
-        cfg.ctx = 8192;
-        // Draft verification at this small cache size can cost more than
-        // it saves on the A18. Keep --suffix available for explicit trials.
-        char chip[128] = {0};
-        size_t chip_len = sizeof chip;
-        cfg.suffix = sysctlbyname("machdep.cpu.brand_string", chip, &chip_len, NULL, 0) != 0 ||
-                     strcmp(chip, "Apple A18 Pro") != 0;
-        if (!getenv("INK_DENSE")) cfg.dense_bits = INK_DENSE_S2;
-        if (!getenv("INK_CACHE_MB")) setenv("INK_RAM_MB", "1408", 0);
+    char chip[128] = "", path[4096];
+    uint64_t memory = 0;
+    size_t len = sizeof chip - 1, mem_len = sizeof memory;
+    sysctlbyname("machdep.cpu.brand_string", chip, &len, NULL, 0);
+    sysctlbyname("hw.memsize", &memory, &mem_len, NULL, 0);
+    const setup *own = setup_for_memory(memory), *use = own;
+    for (int i = implicit ? 1 : 2; i < argc; i++)
+        if (!strcmp(argv[i], "--setup")) {
+            use = i + 1 < argc ? setup_named(argv[i + 1]) : NULL;
+            if (!use) return usage();
+        }
+    if (implicit) {
+        const char *dir = getenv("INK_MODELS_DIR");
+        snprintf(path, sizeof path, "%s/%s", dir && *dir ? dir : "models", use->model);
+        cfg.model_path = path;
+        fprintf(stderr, "ink-server: %s, %.0f GB: %s setup, %s\n", chip, (double)memory / (1ull << 30), use->name, path);
+    } else cfg.model_path = argv[1];
+    if (implicit || is_small_model(cfg.model_path)) {
+        if (!setup_installed(cfg.model_path, use)) return 1;
+        if (is_small_model(cfg.model_path) && !getenv("INK_DENSE")) cfg.dense_bits = INK_DENSE_S2;
+    }
+    if (implicit || (use->ram_mb && is_small_model(cfg.model_path))) {
+        // Drafting from earlier text gains nothing on the A18, and the 8 GB setup is for trying what the Neo does.
+        cfg.ctx = use->ctx; cfg.slots = use->slots; cfg.suffix = !use->ram_mb || (own == use && strncmp(chip, "Apple A", 7) != 0);
+        if (use->ram_mb && !getenv("INK_CACHE_MB")) {
+            char mb[16];
+            snprintf(mb, sizeof mb, "%d", use->ram_mb);
+            setenv("INK_RAM_MB", mb, 0);
+        }
+        if (use->ram_mb && own != use) {   // prompts on the Neural Engine, which only the A18 Pro uses by itself
+            setenv("INK_ANE_STATIC", "dense", 0); setenv("INK_ANE_MOE", "36", 0); setenv("INK_ANE_MIN_L", "320", 0);
+        }
     }
     const char *lora_args[16]; int n_lora_args = 0;
     const char *seed_dirs[16]; int n_seed_dirs = 0;
@@ -3164,6 +3213,7 @@ int ink_server_cli_main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--spec") && i + 1 < argc) cfg.spec = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--suffix")) cfg.suffix = 1;
+        else if (!strcmp(argv[i], "--setup") && i + 1 < argc) i++;   // read above
         else if (!strcmp(argv[i], "--dense") && i + 1 < argc) {
             const char *v = argv[++i];
             if (!strcmp(v, "q8") || !strcmp(v, "8")) cfg.dense_bits = 8;

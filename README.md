@@ -168,6 +168,7 @@ Environment variables:
 ## Server
 
 ```bash
+ink-server                      # picks the model and settings for this Mac's chip and memory (--setup 8gb|16gb|32gb to try another)
 ink-server MODEL.gguf --port 8080 --ctx 32768 --slots 8 --suffix --seed-dir . \
            --lora harness=ADAPTER.gguf
 ```
