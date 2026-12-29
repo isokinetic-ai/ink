@@ -410,6 +410,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < n; i++) prompt[i] = toks[i];
         const int32_t stop[] = {200006};
         ink_gen_stats st = {0};
+        int uncached = n - ink_session_pos(s);
         double w0 = now();
         int got = 0;
         if (gen_n == 0) {
@@ -430,6 +431,12 @@ int main(int argc, char **argv) {
         }
         for (int i = 0; i < got; i++) printf("%s%d", i ? "," : "", out[i]);
         printf("\n");
+        if (got > 0) {
+            const double pf = st.prefill_wall_seconds, decode = w - pf;
+            fprintf(stderr, "wall phases: prefill %.6f s (%.2f tok/s), decode %.6f s (%.2f tok/s)\n",
+                    pf, uncached > 0 && pf > 0 ? uncached / pf : 0,
+                    decode, decode > 0 ? (got - 1) / decode : 0);
+        }
         double dec = st.gpu_seconds - st.prefill_gpu_seconds;
         if (st.prefill_gpu_seconds > 0)
             fprintf(stderr, "prompt %d tokens: prefill %.1f ms GPU (%.0f tok/s)\n", n, st.prefill_gpu_seconds * 1000, n / st.prefill_gpu_seconds);

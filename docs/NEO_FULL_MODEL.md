@@ -6,16 +6,22 @@ passes. This build keeps every expert in the same 1.625 bpw `TQ1_5` format and s
 All Neo numbers are from an 8 GB A18 Pro in December 2026, mostly single short runs with other apps open. Expect
 roughly 5–10% noise.
 
+## Current compact default
+
+Run `.build/release/ink-server` from the repository root. With no model argument or with the full TQ15 k4 model it selects trained S2, one 8,192-token slot, a 1,408 MiB engine budget and exact top-four routing. [Native comparison and reproduction](NEO_FRONTIER.md). Explicit model paths for other models keep their previous settings. Older measurements below use different builds and budgets.
+
 ## Build
 
 ```sh
 python tools/build_neo_full.py --top-k 4    # MLX Python, see export_neo_gguf.py
 ```
 
-This writes `models/Inkling-2-Mini-Full-TQ15-k4.gguf` (5.9 GiB) and its `.inkx` sidecar (5.0 GiB). Rebuilding
-reproduces both byte for byte. Run it with `INK_RAM_MB=4096`, or 3584 for [long prompts](#wider-passes). The setting
-caps the expert cache, not the whole process: one 4K-context slot peaks near 5 GB, and four 16K slots reached 7.4 GiB on an
-M5 Max.
+This writes `models/Inkling-2-Mini-Full-TQ15-k4.gguf` and its trained S2 `.inkx` sidecar.
+The builder requires `training_data/dense_2bit/recheck.s2w` or the Neo copy described below.
+If you already have the GGUF, use the pack command below. Keep a backup of the old sidecar.
+The 3,584 MiB configuration remains a larger-cache reference. The engine budget does not cap process footprint.
+
+### Historical sidecars
 
 Sidecars packed before December 23, 2026 still work but decode more slowly. Running
 `ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense q3` takes 16 s on the Neo and writes the faster expert

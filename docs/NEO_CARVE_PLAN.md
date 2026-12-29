@@ -1,6 +1,6 @@
 # How small can the Neo working set get?
 
-Research plan, December 28. No new performance results. Find the smallest **measured process footprint** that preserves task success and sustained responsiveness. Start with the everyday 3,584 MB configuration as the service target. Also compare each candidate with the best untrained policy at its own memory limit. A win on the second comparison alone is useful under memory pressure, but does not establish an everyday replacement. Treat 2 GB as a waypoint.
+Research plan, December 28. See the [native baseline and new defaults](NEO_FRONTIER.md) for subsequent results. Find the smallest **measured process footprint** that preserves task success and sustained responsiveness. Start with the everyday 3,584 MB configuration as the service target. Also compare each candidate with the best untrained policy at its own memory limit. A win on the second comparison alone is useful under memory pressure, but does not establish an everyday replacement. Target a 2 GB working set and compare quality against the 16 GB Q4 model. Q4 is evaluation-only.
 
 ## What we can use from the two investigations
 
@@ -11,7 +11,7 @@ Research plan, December 28. No new performance results. Find the smallest **meas
 
 ## 1. Freeze the actual target before spending training compute
 
-On December 28 local and Neo Git HEAD were `41455adebfb5baa8f39035de49bcaf5b1cdbb44e`. Local source has additional edits. The two files named `models/Inkling-2-Mini-Full-TQ15-k4.gguf.inkx` differ. Local is **INKX0003**. The Neo file is **INKX0006**, SHA-256 `4601798e61cfc8b6333f6d74914ecb3c1ae521267695682f1f472f6912202d49`. This identifies the file on disk. Verify the actual loaded path at startup.
+On December 28 local and Neo Git HEAD were `41455adebfb5baa8f39035de49bcaf5b1cdbb44e`. Local source has additional edits. The two files named `models/Inkling-2-Mini-Full-TQ15-k4.gguf.inkx` differ. Local was **INKX0003** before the verified S2 repack. The Neo file is **INKX0006**, SHA-256 `4601798e61cfc8b6333f6d74914ecb3c1ae521267695682f1f472f6912202d49`. This identifies the file on disk. Verify the actual loaded path at startup.
 
 1. Use a clean pinned build on each machine. Copy the Neo bundle into an isolated local experiment directory. Preserve both existing packs. Hash the GGUF, INKX, predictor and other loaded sidecars, tokenizer/template, build inputs and executable per host. Record OS, flags, effective defaults, context, slots, cache allocation and kernel selection. Verify full top-four routing, 128 experts per layer, plain S2 dense projections and TQ1_5 experts. Check the documented recheck export against the packed tensors. Stop on any unexplained mismatch.
 2. Build a training loader from that bundle with an inventory of every tensor, including embeddings, head, norms, routers and shared paths. Fail on missing tensors or fallback to a parent checkpoint. For frozen blocks decode actual codes and scales losslessly into compute precision. No extra affine conversion. For updated blocks use the production quantizer, rounding and scale storage in **every student forward**. Floating master weights and straight-through gradients are fine. No 4-bit student, even for warm-up. Use the same packed exact top-four teacher first. Label top-eight or larger Inkling supervision separately.
