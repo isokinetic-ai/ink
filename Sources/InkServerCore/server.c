@@ -3114,7 +3114,7 @@ void ink_server_stop(ink_server *srv) {
 // ------------------------------------------------------------------ CLI main
 
 static int usage(void) {
-    fprintf(stderr, "usage: ink-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
+    fprintf(stderr, "usage: ink-server [MODEL.gguf] [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
                     "                  [--dspark|--dflash DRAFTER.gguf] [--suffix] [--seed-dir DIR] [--suffix-file FILE] [--spec K]\n"
                     "                  [--dense q8|q6|q4|q3|t3|s2|off] [--auto-pack] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
@@ -3123,13 +3123,27 @@ static int usage(void) {
 }
 
 int ink_server_cli_main(int argc, char **argv) {
-    if (argc < 2) return usage();
     ink_server_config cfg;
     ink_server_config_default(&cfg);
-    cfg.model_path = argv[1];
+    const int implicit = argc < 2 || argv[1][0] == '-';
+    const char *neo = "Inkling-2-Mini-Full-TQ15-k4.gguf";
+    cfg.model_path = implicit ? "models/Inkling-2-Mini-Full-TQ15-k4.gguf" : argv[1];
+    const char *base = strrchr(cfg.model_path, '/');
+    if (!strcmp(base ? base + 1 : cfg.model_path, neo)) {
+        cfg.slots = 1;
+        cfg.ctx = 8192;
+        // Draft verification at this small cache size can cost more than
+        // it saves on the A18. Keep --suffix available for explicit trials.
+        char chip[128] = {0};
+        size_t chip_len = sizeof chip;
+        cfg.suffix = sysctlbyname("machdep.cpu.brand_string", chip, &chip_len, NULL, 0) != 0 ||
+                     strcmp(chip, "Apple A18 Pro") != 0;
+        if (!getenv("INK_DENSE")) cfg.dense_bits = INK_DENSE_S2;
+        if (!getenv("INK_CACHE_MB")) setenv("INK_RAM_MB", "1408", 0);
+    }
     const char *lora_args[16]; int n_lora_args = 0;
     const char *seed_dirs[16]; int n_seed_dirs = 0;
-    for (int i = 2; i < argc; i++) {
+    for (int i = implicit ? 1 : 2; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) cfg.host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) cfg.port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) cfg.ctx = atoi(argv[++i]);

@@ -3659,6 +3659,7 @@ struct TailSkipP {
     uint max_miss;    // 0 = no cap, else keep at most max_miss cold experts in this visit
     float thr8;       // thr * 8.0f
     float hit_bias;   // optional routing logit bonus for resident experts
+    uint adaptive;
 };
 
 kernel void route_group_b_ts(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
@@ -3700,7 +3701,7 @@ kernel void route_group_b_ts(device const float *logits [[buffer(0)]], device co
         if (lane < 8u) {
             uint e = li[lane];
             float w = lw[lane];
-            if (lane < K && lane >= p.min_rank && w <= p.thr8 && (!p.cold_only || sm[e] < 0)) {
+            if (!p.adaptive && lane < K && lane >= p.min_rank && w <= p.thr8 && (!p.cold_only || sm[e] < 0)) {
                 e = 0xFFFFFFFFu;
                 w = 0.f;
             }
@@ -3709,6 +3710,33 @@ kernel void route_group_b_ts(device const float *logits [[buffer(0)]], device co
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // One writer updates the session controller in row order. All rows in
+    // a verification batch see the same pre-dispatch resident set.
+    if (p.adaptive && K == 8u && t == 0u) {
+        int debt = as_type<int>(active[129]);
+        uint cold8 = 0, skipped = 0;
+        for (uint row = 0; row < L; ++row) {
+            uint offset = row * 8u;
+            int target = sm[tids[offset + 7u]] < 0 ? 1 : 0;
+            float cutoff = 0.64f + 0.06f * float(debt);
+            int drops = 0;
+            for (uint j = 6u; j < 8u; ++j) {
+                uint i = offset + j;
+                if (sm[tids[i]] < 0 && twts[i] + (j == 6u ? 0.12f : 0.f) < cutoff) {
+                    tids[i] = 0xFFFFFFFFu;
+                    twts[i] = 0.f;
+                    ++drops;
+                }
+            }
+            debt = clamp(debt + target - drops, -10, 10);
+            cold8 += uint(target);
+            skipped += uint(drops);
+        }
+        active[129] = as_type<uint>(debt);
+        active[130] += L;
+        active[131] += cold8;
+        active[132] += skipped;
+    }
     if (p.max_miss > 0u && t == 0u) {
         float cscore[128];
         bool is_cold[128];

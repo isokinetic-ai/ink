@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the full 128-expert TQ1_5 (1.625 bpw) Inkling-2-Mini GGUF and its Q3-dense .inkx sidecar.
+"""Build the full 128-expert TQ1_5 (1.625 bpw) Inkling-2-Mini GGUF and its trained S2 recheck .inkx sidecar.
 
 Keeps every expert, unlike the pruned Neo-2GB builds, so it is meant to be streamed with INK_RAM_MB.
 No recovery deltas are applied: the existing ones were trained for the pruned layout.
@@ -24,6 +24,11 @@ def main():
     ap.add_argument("--tool", type=Path, default=ROOT / ".build/release/ink-tool")
     args = ap.parse_args()
     out = args.out or ROOT / f"models/Inkling-2-Mini-Full-TQ15-k{args.top_k}.gguf"
+    weights = ROOT / "training_data/dense_2bit/recheck.s2w"
+    if not weights.is_file():
+        weights = ROOT / "models/Inkling-2-Mini-Full-TQ15-k4.recheck.s2w"
+    if not weights.is_file():
+        raise SystemExit("Missing recheck.s2w. See docs/NEO_FULL_MODEL.md before exporting.")
     if out.exists():
         raise SystemExit(f"{out} already exists")
     plan = {"name": f"full_128E_k{args.top_k}", "total_experts": 24 * 128, "top_k": args.top_k,
@@ -33,7 +38,7 @@ def main():
         plan_path.write_text(json.dumps(plan))
         subprocess.run([sys.executable, ROOT / "tools/export_neo_gguf.py", "--plan", plan_path,
                         "--lut", ROOT / "tools/luts/tq15_L9.npz", "--out", out], check=True)
-    subprocess.run([args.tool, "pack", out, "--dense", "q3"], check=True)
+    subprocess.run([args.tool, "pack", out, "--dense", "s2", "--dense-weights", weights], check=True)
 
 
 if __name__ == "__main__":

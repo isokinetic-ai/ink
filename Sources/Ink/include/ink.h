@@ -144,6 +144,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
 typedef struct {
     int generated, passes, drafted, accepted;
     double prefill_gpu_seconds, gpu_seconds, draft_gpu_seconds;   // gpu_seconds includes the others
+    double prefill_wall_seconds;  // generation entry to first predicted token, including setup
 } ink_gen_stats;
 // Greedy generation from the current session position: prefills any uncached suffix of `prompt`
 // (if the session already holds a matching prefix, prefill skips it automatically), then decodes

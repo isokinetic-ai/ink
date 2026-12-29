@@ -32,6 +32,8 @@ extern "C" void vvtanhf(float *, const float *, const int *);   // Accelerate; i
 #include "gguf.h"
 #include "ink.h"
 #include "ink_early_reads.h"
+#include "ink_blend.h"
+#include <memory>
 
 #if !__has_feature(objc_arc)
 #error "ink_engine.mm must be compiled with ARC (-fobjc-arc)"
@@ -565,6 +567,7 @@ struct ink_model {
     id<MTLComputePipelineState> spin_pso = nil; // 1-thread GPU keep-awake spin kernel (prevents DVFS clock drops on SSD wait)
     id<MTLBuffer> spin_buf = nil;       // Shared 256B release counter + diagnostics for spin_pso
     ArcPool arc[2];
+    std::unique_ptr<InkBlend> blend;  // optional decode victim selector over ARC lists
     int cache_policy = 2;               // 0 = lru, 1 = lfu, 2 = arc (default)
     id<MTLBuffer> cache_buf = nil;
     // The single-pool cache lives in our own mapping, so it can shrink to a prefix and give the rest back to the system.
@@ -634,9 +637,11 @@ struct TailSkipPHost {
     uint32_t max_miss;
     float thr8;
     float hit_bias;
+    uint32_t adaptive;
 };
 
 struct TailSkipCfg {
+    bool adaptive = false;
     bool enabled = false;
     uint32_t min_rank = 5;   // 0-based (rank=6 -> 5)
     uint32_t cold_only = 1;
@@ -653,7 +658,10 @@ static const TailSkipCfg &get_tail_skip_cfg() {
         const char *env = getenv("INK_TAIL_SKIP");
         if (!env || !*env || !strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "none")) return c;
         c.enabled = true;
-        if (!strcmp(env, "cold")) {
+        if (!strcmp(env, "adaptive")) {
+            c.adaptive = true;
+            c.min_rank = 6;
+        } else if (!strcmp(env, "cold")) {
             c.cold_only = 1; c.thr = 0.08f; c.min_rank = 5; c.renorm = 1; c.v_lo = 0; c.v_hi = N_VISITS - 1;
         } else if (!strcmp(env, "cold-agg") || !strcmp(env, "cold2")) {
             c.cold_only = 1; c.thr = 0.12f; c.min_rank = 4; c.renorm = 1; c.v_lo = 0; c.v_hi = N_VISITS - 1;
@@ -1282,6 +1290,11 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         }
     }
 
+    if (dense_bits == INK_DENSE_S2 && (!has_inkx2 || hdr2.dense_fmt != DENSE_S2 ||
+                                      memcmp(hdr2.magic, "INKX0006", 8))) {
+        snprintf(err, errlen, "S2 requires an INKX0006 sidecar packed with trained weights: %s", sc_path.c_str());
+        return false;
+    }
     // Decide whether repacked dense attention replaces raw Q8_0 dense tensors in m->weights.
     bool use_repack_dense = false;
     bool dense_from_inkx2 = false;
@@ -1727,6 +1740,11 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     if (cpol && !strcmp(cpol, "lru")) m->cache_policy = 0;
     else if (cpol && !strcmp(cpol, "lfu")) m->cache_policy = 1;
     else m->cache_policy = 2; // default: scan-resistant ARC (best multi-turn/multi-domain hit rate + Belady prefill)
+    if (cpol && !strcmp(cpol, "blend32") && m->cache_slots) {
+        m->blend.reset(new InkBlend);
+        fprintf(stderr, "ink: blend32 decode eviction, %u slots, %zu bytes of history\n",
+                m->cache_slots, sizeof(InkBlend));
+    }
     m->arc[0].init(m->pool_slots[0]);
     if (m->dual_cache) m->arc[1].init(m->pool_slots[1]);
 
@@ -1886,10 +1904,12 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
     uint32_t misses[128];
     int nmiss = 0;
     bool seen[128] = {false};
+    if (m->blend && !early) ++m->blend->visit;
     for (int k = 0; k < count; k++) {
         uint32_t e = eids[k];
         if (e >= 128 || seen[e]) continue;
         seen[e] = true;
+        if (m->blend && !early) m->blend->record(layer * 128 + e);
         if (m->predictor && !is_scan && !early) m->predictor->used[(size_t)layer * 128u + e] = 1;
         if (!is_scan && !early) {
             if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
@@ -1977,9 +1997,15 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
                 ap.insert_slot(ls, key, /*to_t2=*/false, /*is_scan=*/true);
             } else {
                 int32_t ls = -1;
-                bool pick_t1 = (ap.t1.count > 0) && (ap.t1.count > ap.target_t1 || (from_b2 && ap.t1.count == ap.target_t1));
-                if (pick_t1) { ls = oldest_unpinned(ap.t1); if (ls < 0) ls = oldest_unpinned(ap.t2); }
-                else         { ls = oldest_unpinned(ap.t2); if (ls < 0) ls = oldest_unpinned(ap.t1); }
+                if (m->blend) {
+                    ls = m->blend->victim(pbase, pend - pbase, m->cache_slots, ap.s_key.data(),
+                                          [&](uint32_t cs) { return !is_pinned_cs(cs); });
+                }
+                if (ls < 0) {
+                    bool pick_t1 = (ap.t1.count > 0) && (ap.t1.count > ap.target_t1 || (from_b2 && ap.t1.count == ap.target_t1));
+                    if (pick_t1) { ls = oldest_unpinned(ap.t1); if (ls < 0) ls = oldest_unpinned(ap.t2); }
+                    else         { ls = oldest_unpinned(ap.t2); if (ls < 0) ls = oldest_unpinned(ap.t1); }
+                }
                 if (ls < 0) ls = 0;
                 victim = pbase + (uint32_t)ls;
                 ap.remove_slot((uint32_t)ls, /*record_ghost=*/true);
@@ -6294,7 +6320,10 @@ ink_session *ink_session_new(ink_model *m, int max_ctx, char *err, size_t errlen
     s->b_qn = pbuf(m, B * 3072); s->b_rel = pbuf(m, B * 24 * 1024); s->b_o = pbuf(m, B * 3072);
     s->b_resid = pbuf(m, B * H); s->b_y = pbuf(m, B * 4 * H); s->b_router = buf(m, B * 128);
     s->b_ids = buf(m, B * 8); s->b_wts = pbuf(m, B * 8); s->b_counts = pbuf(m, 128); s->b_lists = pbuf(m, 128 * 128);
-    s->b_active = buf(m, 129); s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
+    // Four persistent controller words after the 128 active IDs and count.
+    s->b_active = buf(m, 133);
+    if (s->b_active) memset((uint32_t *)s->b_active.contents + 129, 0, 16);
+    s->b_act = pbuf(m, B * 8 * FF); s->b_z = pbuf(m, B * 8 * H);
     s->b_logits = buf(m, B * INK_VOCAB); s->b_rinv = pbuf(m, B * 16);
     s->b_xh = pbuf(m, (3u * B * 3072u) / 2u);   // 3 x 16 x 3072 halfs (288 KiB)
     s->b_xs = pbuf(m, 3u * 96u * B);            // 3 x 96 x 16 floats (18 KiB)
@@ -6391,6 +6420,10 @@ static bool stage_embd(ink_session *s, const int32_t *toks, uint32_t n) {
 
 void ink_session_free(ink_session *s) {
     if (!s) return;
+    if (s->b_active && get_tail_skip_cfg().adaptive && getenv("INK_GATE_LOG")) {
+        const uint32_t *g = (const uint32_t *)s->b_active.contents + 129;
+        fprintf(stderr, "ink: adaptive visits=%u cold8=%u skipped=%u debt=%d\n", g[1], g[2], g[3], (int32_t)g[0]);
+    }
     release_ane_dense(s);
     if (@available(macOS 26.0, *)) {
         if (s->s_res4) [(id<MTLResidencySet>)s->s_res4 endResidency];
@@ -6401,6 +6434,7 @@ void ink_session_free(ink_session *s) {
 }
 
 void ink_session_reset(ink_session *s) {
+    if (s->b_active) memset((uint32_t *)s->b_active.contents + 129, 0, 16);
     s->pos = 0;
     s->last_L = 0;
     s->last_is_tree = false;
@@ -8139,6 +8173,7 @@ static void apply_spec_hits(ink_model *m, size_t v0, size_t v1, const uint32_t *
     const bool use_arc = (m->cache_policy == 2);
     for (size_t vi = v0; vi < v1; vi++) {
         const uint32_t *hm = hit_mask + vi * 4u;
+        if (m->blend) ++m->blend->visit;
         if ((hm[0] | hm[1] | hm[2] | hm[3]) == 0u) continue;
         if (!use_arc && (++m->freq_ops & 4095u) == 0u) {
             for (int i = 0; i < N_LAYERS; i++) for (int j = 0; j < 128; j++) m->exp_freq[i][j] >>= 1;
@@ -8152,6 +8187,7 @@ static void apply_spec_hits(ink_model *m, size_t v0, size_t v1, const uint32_t *
                 uint32_t b = (uint32_t)__builtin_ctz(bits);
                 bits &= bits - 1u;
                 uint32_t e = w * 32u + b;
+                if (m->blend) m->blend->record(layer * 128 + e);
                 if (m->exp_freq[layer][e] < 65535u) m->exp_freq[layer][e]++;
                 m->exp_total[layer][e]++;
                 m->profile_decode_ops++;
@@ -8293,7 +8329,8 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
 
         static const bool timing = getenv("INK_STREAM_TIMING") != nullptr;
         static const bool no_hit_overlap = getenv("INK_NO_HIT_OVERLAP") != nullptr;
-        const TailSkipCfg &ts = get_tail_skip_cfg();
+        TailSkipCfg ts = get_tail_skip_cfg();
+        if (ts.adaptive && m->top_k != 8) ts.enabled = false;
         static double st_enc = 0, st_wait = 0, st_ens = 0, st_lm = 0, st_gpu = 0;
         static uint64_t st_toks = 0, st_restarts = 0, st_misses = 0, st_early = 0;
         const uint64_t miss0 = m->stat_misses, early0 = m->stat_early;
@@ -8545,7 +8582,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     const uint32_t tk_bits = m->top_k << 16;
                     const bool ts_here = ts.enabled && streamed && m->gpu_slot_of != nil && vi >= ts.v_lo && vi <= ts.v_hi;
                     if (ts_here) {
-                        TailSkipPHost tsp{1u | tk_bits, (uint32_t)i, ts.min_rank, ts.cold_only, ts.renorm, ts.max_miss, ts.thr * 8.f, ts.hit_bias};
+                        TailSkipPHost tsp{1u | tk_bits, (uint32_t)i, ts.min_rank, ts.cold_only, ts.renorm, ts.max_miss, ts.thr * 8.f, ts.hit_bias, ts.adaptive ? 1u : 0u};
                         E.use(@"route_group_b_ts");
                         E.b(s->router, 0); E.w(l.router_bias, 1); E.buf(m->gpu_slot_of, 0, 2);
                         E.b(s->b_ids, 3); E.b(s->b_wts, 4); E.b(s->b_counts, 5);
@@ -9487,10 +9524,11 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
                     E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
                     E.tgs(32, 128);
-                    const TailSkipCfg &ts_b = get_tail_skip_cfg();
+                    TailSkipCfg ts_b = get_tail_skip_cfg();
+                    if (ts_b.adaptive && m->top_k != 8) ts_b.enabled = false;
                     const uint32_t L_pk = L | (m->top_k << 16);
                     if (ts_b.enabled && streamed && m->gpu_slot_of != nil && vi >= ts_b.v_lo && vi <= ts_b.v_hi) {
-                        TailSkipPHost tsp{L_pk, (uint32_t)i, ts_b.min_rank, ts_b.cold_only, ts_b.renorm, ts_b.max_miss, ts_b.thr * 8.f, ts_b.hit_bias};
+                        TailSkipPHost tsp{L_pk, (uint32_t)i, ts_b.min_rank, ts_b.cold_only, ts_b.renorm, ts_b.max_miss, ts_b.thr * 8.f, ts_b.hit_bias, ts_b.adaptive ? 1u : 0u};
                         E.use(@"route_group_b_ts");
                         E.b(s->b_router, 0); E.w(l.router_bias, 1); E.buf(m->gpu_slot_of, 0, 2);
                         E.b(s->b_ids, 3); E.b(s->b_wts, 4); E.b(s->b_counts, 5);
@@ -12578,6 +12616,30 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
             }
         }
     }
+    // Trade cache space for wider streamed passes. With S2 on the M5 a
+    // second 512-token slice costs ~220 MiB of scratch but saves a full
+    // scan of the active experts. Preserve the A18 ANE planner's grouping.
+    ink_model *model = s->m;
+    const uint64_t original = model->cache_bytes_total;
+    bool borrowed = false;
+    if (!all_logits && !env_pf_chunk && n > PB &&
+        model->cache_map && model->cache_policy == 2 && model->tq15_interleaved &&
+        model->repack_dense_fmt == DENSE_S2 && model->top_k == 4 &&
+        original <= (1024ull << 20) && model->cache_slots > 256 && !s->dr && !s->lora) {
+        const uint64_t spare = original - 256ull * model->slot_stride;
+        if (model->neo_tq15) {
+            // Keep the ANE pass width. Its transient buffers coexist with
+            // the cache, adding ~0.7 GB over decode on a 1.2k prompt.
+            const uint64_t reserve = std::min<uint64_t>(spare, n > 2048 ? 320ull << 20 : 224ull << 20);
+            borrowed = ink_model_resize_cache(model, original - reserve) > 0;
+        } else if (pf_chunk == PB) {
+            const int extra = std::min<int>(std::min(n - (int)PB, 768), spare / (448ull << 10));
+            if (extra >= 128) {
+                borrowed = ink_model_resize_cache(model, original - (uint64_t)extra * (448ull << 10)) > 0;
+                if (borrowed) pf_chunk += extra;
+            }
+        }
+    }
     const int chunk = all_logits ? vchunk : pf_chunk;
     ensure_prefill_scratch(s, (size_t)std::min(n, chunk));
     if (all_logits && !s->p_logits) s->p_logits = buf(s->m, (size_t)vchunk * INK_VOCAB);
@@ -12610,12 +12672,14 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
         s->ane_skip = false;
         if (rc) {
             release_prefill_scratch(s);
+            if (borrowed) ink_model_resize_cache(model, original);
             return -1;
         }
         gpu += s->gpu_seconds;
         i += len;
     }
     release_prefill_scratch(s);
+    if (borrowed) ink_model_resize_cache(model, original);
     s->gpu_seconds = gpu;
     return 0;
 }
@@ -14957,6 +15021,7 @@ static int lookup_draft(const std::vector<int32_t> &hist, int k, int32_t *draft,
 
 int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *out, int max_new, int spec_k,
                  const int32_t *stop, int n_stop, ink_gen_stats *st, char *err, size_t errlen) {
+    const uint64_t gen_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     ink_gen_stats z{};
     if (!st) st = &z;
     *st = ink_gen_stats{};
@@ -14986,6 +15051,7 @@ int ink_generate(ink_session *s, const int32_t *prompt, int n_prompt, int32_t *o
         gpu += s->gpu_seconds;
     }
     int next = gpu_toks[0];
+    st->prefill_wall_seconds = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gen_start) * 1e-9;
     st->prefill_gpu_seconds = gpu;
     int produced = 0;
     auto is_stop = [&](int t) { for (int k = 0; k < n_stop; k++) if (stop[k] == t) return true; return false; };

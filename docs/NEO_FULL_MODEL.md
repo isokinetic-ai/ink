@@ -6,16 +6,22 @@ passes. This build keeps every expert in the same 1.625 bpw `TQ1_5` format and s
 All Neo numbers are from an 8 GB A18 Pro in December 2026, mostly single short runs with other apps open. Expect
 roughly 5–10% noise.
 
+## Current compact default
+
+Run `.build/release/ink-server` from the repository root. With no model argument or with the full TQ15 k4 model it selects trained S2, one 8,192-token slot, a 1,408 MiB engine budget and exact top-four routing. [Native comparison and reproduction](NEO_FRONTIER.md). Explicit model paths for other models keep their previous settings. Older measurements below use different builds and budgets.
+
 ## Build
 
 ```sh
 python tools/build_neo_full.py --top-k 4    # MLX Python, see export_neo_gguf.py
 ```
 
-This writes `models/Inkling-2-Mini-Full-TQ15-k4.gguf` (5.9 GiB) and its `.inkx` sidecar (5.0 GiB). Rebuilding
-reproduces both byte for byte. Run it with `INK_RAM_MB=4096`, or 3584 for [long prompts](#wider-passes). The setting
-caps the expert cache, not the whole process: one 4K-context slot peaks near 5 GB, and four 16K slots reached 7.4 GiB on an
-M5 Max.
+This writes `models/Inkling-2-Mini-Full-TQ15-k4.gguf` and its trained S2 `.inkx` sidecar.
+The builder requires `training_data/dense_2bit/recheck.s2w` or the Neo copy described below.
+If you already have the GGUF, use the pack command below. Keep a backup of the old sidecar.
+The 3,584 MiB configuration remains a larger-cache reference. The engine budget does not cap process footprint.
+
+### Historical sidecars
 
 Sidecars packed before December 23, 2026 still work but decode more slowly. Running
 `ink-tool pack models/Inkling-2-Mini-Full-TQ15-k4.gguf --dense q3` takes 16 s on the Neo and writes the faster expert
@@ -553,6 +559,58 @@ kernels have overstated savings before:
 
 Only plain 2-bit everywhere comes near 33 ms on a warm Neo (about 35), and it is unusable without
 training, which the next section tries.
+
+### Output head and attention, December 28
+
+GPU work a token fell 11% in real coding tasks on the Neo: 41.9 to 37.4 ms of wall time (medians of 300 tokens each, old and
+new kernels alternating within one run, four tasks, temperature 0.6 and min-p 0.02, 3,584 MB).
+
+| Alternating old and new, every expert treated as loaded | Old | New |
+|---|---|---|
+| 2,000 tokens of history, attention only | 36.5 ms | 34.4 ms |
+| 2,000 tokens, output head only | 37.7 ms | 35.4 ms |
+| 2,000 tokens, both | 39.0 ms | 35.1 ms |
+| 6,000 tokens, both | 41.8 ms | 37.4 ms |
+
+**Output head.** The screen read all 145 MB of 2-bit rows to find a handful of candidates. The same bits are now stored as two
+planes, and `lm_sp_scan` reads only the sign plane (58 MB). Inputs are rounded to integers and split into bit planes, so 32
+products take one AND and one popcount per input bit. The best 2,048 rows are then scored with both planes, and the exact rows
+still come from the SSD. In 1,365 states, a quarter of them greedy and the rest sampled at temperature 1.2, the 2-bit screen's
+favourite never ranked below 28th of 200,058 by sign alone.
+
+| Head scan, median | Old | New |
+|---|---|---|
+| 1 token | 3.05 ms | 1.29 ms |
+| 4-token draft check | 6.86 ms | 1.45 ms |
+| 8-token draft check | 7.34 ms | 2.66 ms |
+| 1 token, every row scored | 3.05 ms | 3.7 ms |
+
+Greedy decoding uses the short list, and so does sampling that reaches at most 4 logits below the best token, such as our
+min-p 0.02 at temperature 0.6. Wider sampling still scores every row, which is a little slower than before. Coarse 5-bit
+inputs are enough for the sign scan but not for scoring: with them every sampled token fell back to reading the whole layer.
+`INK_LM_ALL_ROWS=1` turns the sampled short list off and `INK_NO_LM_PLANES=1` restores the old layout.
+
+**Attention.** `attn_split` waits at a barrier twice for every 8 keys and runs a `simd_sum` for every score. `attn_rows` gives
+each thread one key, scores it for three heads, and sums values once per 256 keys: 75 to 51 us for a sliding-window visit, 151
+to 80 us for a global one over 2,040 tokens, 411 to 337 us over 8,100. One template serves single tokens and draft checks. Its
+sums round differently from `attn_split`, so replies can differ from older builds. `tools/check_tree_exact.cc` finds no
+differing row on the Neo with prompts of 60, 1,000, 1,300 and 2,200 tokens. It needs the 4-bit cache. `INK_NO_ATT_ROWS=1` turns it off.
+
+What didn't help, so nobody has to try it again:
+
+- **Tables of products for the experts.** Multiply each input group by every code once, then let rows look results up. Best
+  layout 135 us against 125. It does as many lookups as the wide table, and lookups are what costs.
+- **Larger expert threadgroups**, to build the lookup table fewer times: 136 against 127 us for gate/up, 66 to 72 against 68 for down.
+- **Direct instead of indirect dispatches, or a concurrent encoder with explicit barriers:** no difference with every expert loaded.
+- **Attention without staging** (each simdgroup reads its own keys): 40 against 35 ms a token. **Skipping values with tiny
+  weights:** 36 to 38 against 32 to 33 ms.
+
+What is left, in time a token on a short history (about 26 ms): dense layers 7.5 ms, which is what reading their 345 MB takes.
+Experts about 12.5 ms against 7 ms to read them; the rest is decoding the trellis codes, so only a different weight format
+would get it back. About 5 ms is spread over some 800 small steps that wait for each other.
+
+To compare kernels, alternate them token by token: `tools/neo_kernel_probe/ab_patch.py` adds that to a scratch copy of the
+engine. Whole runs vary by more than 5 ms with heat and SSD reads.
 
 ### Training for plain 2-bit weights
 
