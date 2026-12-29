@@ -7406,6 +7406,233 @@ kernel void pf_down_tq15_few(device const char *W [[buffer(0)]], device const ha
 PF_INST(pf_gate_up_tq15_rp, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, device const float *, uint2, uint, uint)
 PF_INST(pf_down_tq15_rp, device const char *, device const float *, device float *, constant PMOE &, device const uint *, device const uint *, device const uint2 *, constant uint *, uint2, uint, uint)
 
+// ================================================================ Expert weights stored as XOR codes (tools/xor_trellis)
+// A weight is +-0.86 +-0.48 times its row's block scale. Both signs of every weight are parities of the few stored bits around
+// it, so 128 weights unpack with XORs and rotations of whole words. Inputs are rounded to 5 bits (4 for the smaller sign) with one
+// step per block and split into bit planes, and a dot product is then XOR and popcount. Lane i of a simdgroup computes
+// four rows. A round of up to 8 tokens shares the unpacked weights. Every path runs xor_rows, so they agree bit for bit.
+#ifdef INK_XOR_GU
+template <uint CODE> struct xor_code;
+template <> struct xor_code<100> {   // one stored bit a weight
+    enum : uint { WORDS = 4 };
+    static void unpack(device const uint4 *b, thread uint4 *w) {   // w[0..3] the larger sign, w[4..7] the smaller
+      uint4 q0_0_0 = b[0];
+      uint4 q0_0_1 = rotate(uint4(b[0]), uint4(1u));
+      uint4 q0_0_2 = rotate(uint4(b[0]), uint4(2u));
+      uint4 q0_1_0 = b[1];
+      uint4 q0_1_1 = rotate(uint4(b[1]), uint4(1u));
+      uint4 q0_1_2 = rotate(uint4(b[1]), uint4(2u));
+      uint4 q0_2_0 = b[2];
+      uint4 q0_2_1 = rotate(uint4(b[2]), uint4(1u));
+      uint4 q0_2_2 = rotate(uint4(b[2]), uint4(2u));
+      uint4 q0_3_0 = b[3];
+      uint4 q0_3_1 = rotate(uint4(b[3]), uint4(1u));
+      uint4 q0_3_2 = rotate(uint4(b[3]), uint4(2u));
+      uint4 q0_3_3 = rotate(uint4(b[3]), uint4(3u));
+      w[0] = q0_0_0 ^ q0_3_1 ^ q0_2_1 ^ q0_3_2 ^ q0_0_2 ^ q0_3_3;
+      w[1] = q0_1_0 ^ q0_0_0 ^ q0_3_1 ^ q0_0_1 ^ q0_1_2 ^ q0_0_2;
+      w[2] = q0_2_0 ^ q0_1_0 ^ q0_0_0 ^ q0_1_1 ^ q0_2_2 ^ q0_1_2;
+      w[3] = q0_3_0 ^ q0_2_0 ^ q0_1_0 ^ q0_2_1 ^ q0_3_2 ^ q0_2_2;
+      w[4] = q0_3_1 ^ q0_0_1 ^ q0_3_3;
+      w[5] = q0_0_0 ^ q0_1_1 ^ q0_0_2;
+      w[6] = q0_1_0 ^ q0_2_1 ^ q0_1_2;
+      w[7] = q0_2_0 ^ q0_3_1 ^ q0_2_2;
+    }
+};
+template <> struct xor_code<125> {   // five stored bits per four weights
+    enum : uint { WORDS = 5 };
+    static void unpack(device const uint4 *b, thread uint4 *w) {   // w[0..3] the larger sign, w[4..7] the smaller
+      uint4 q0_0_0 = b[0];
+      uint4 q0_0_1 = rotate(uint4(b[0]), uint4(1u));
+      uint4 q1_0_0 = b[1];
+      uint4 q1_0_1 = rotate(uint4(b[1]), uint4(1u));
+      uint4 q2_0_0 = b[2];
+      uint4 q2_0_1 = rotate(uint4(b[2]), uint4(1u));
+      uint4 q3_0_0 = b[3];
+      uint4 q3_0_1 = rotate(uint4(b[3]), uint4(1u));
+      uint4 q4_0_0 = b[4];
+      uint4 q4_0_1 = rotate(uint4(b[4]), uint4(1u));
+      w[0] = q1_0_0 ^ q3_0_0 ^ q4_0_0 ^ q0_0_1;
+      w[4] = q3_0_0 ^ q0_0_1 ^ q2_0_1 ^ q3_0_1 ^ q4_0_1;
+      w[1] = q2_0_0 ^ q4_0_1;
+      w[5] = q1_0_0 ^ q2_0_0 ^ q1_0_1 ^ q2_0_1 ^ q4_0_1;
+      w[2] = q1_0_0 ^ q3_0_0 ^ q3_0_1 ^ q4_0_1;
+      w[6] = q1_0_0 ^ q2_0_0 ^ q3_0_0 ^ q4_0_0 ^ q0_0_1 ^ q2_0_1 ^ q3_0_1 ^ q4_0_1;
+      w[3] = q0_0_0 ^ q2_0_0 ^ q3_0_0 ^ q0_0_1 ^ q1_0_1 ^ q2_0_1 ^ q3_0_1;
+      w[7] = q3_0_0 ^ q4_0_0 ^ q2_0_1 ^ q4_0_1;
+    }
+};
+constant constexpr uint XB = 5u, XTOK = 8u;   // input bit planes, tokens a round
+template <uint CODE, uint SB> struct xor_unit { uchar4 d[(SB + 3u) / 4u * 4u]; uint4 b[SB][xor_code<CODE>::WORDS]; };
+// An expert's rows are followed by the inverse scale of every column, in 1/63.75 octaves.
+template <uint CODE, uint SB> inline device const uchar4 *xor_cols(device const char *We) {
+    return (device const uchar4 *)(We + 576u * sizeof(xor_unit<CODE, SB>));
+}
+// Scale, rotate and round one block of one token. Bit b of the offset-binary value of column 4 * i + k is bit i of plane[4 * k ...].
+inline void xor_split(float4 x, uchar4 col, threadgroup uint *plane, threadgroup float &step, uint lane) {
+    float4 v = fwht128_sg(x * exp2(float4(col) * (1.f / 63.75f) - 2.f), lane), a = abs(v);
+    float st = max(simd_max(max(max(a.x, a.y), max(a.z, a.w))), 1e-20f) * (1.f / 15.5f);
+    uint4 q = uint4(clamp(int4(floor(v / st)) + 16, 0, 31));
+    if (lane == 0u) step = st;
+    #pragma unroll
+    for (uint b = 0; b < XB; b++) {
+        uint4 w = simd_or(((q >> b) & 1u) << lane);
+        if (lane < 4u) plane[lane * XB + b] = w[lane];
+    }
+}
+// Signs agree in 128 - popcount(w ^ x) of a plane's columns, and the input is half the signed sum of 2^b over its planes.
+template <uint CODE, uint SB, uint M>
+inline void xor_rows(thread float4 *acc, device const xor_unit<CODE, SB> &u, threadgroup const uint *xp, threadgroup const float *step) {
+    #pragma unroll
+    for (uint t = 0; t < M; t++) acc[t] = 0.f;
+    for (uint sb = 0; sb < SB; sb++) {
+        uint4 w[8];
+        xor_code<CODE>::unpack(u.b[sb], w);
+        float4 d = exp2(float4(u.d[sb]) * 0.0625f - 12.f);
+        #pragma unroll
+        for (uint t = 0; t < M; t++) {
+            threadgroup const uint *x = xp + (t * SB + sb) * 4u * XB;
+            uint4 c0 = 0u, c1 = 0u;
+            #pragma unroll
+            for (uint k = 0; k < 4u; k++) {
+                c0 += popcount(w[k] ^ x[k * XB]);
+                #pragma unroll
+                for (uint b = 1; b < XB; b++) {
+                    uint xb = x[k * XB + b];
+                    c0 += popcount(w[k] ^ xb) << b;
+                    c1 += popcount(w[4u + k] ^ xb) << b;
+                }
+            }
+            acc[t] += d * step[t * SB + sb] * (float4(1984 - int4(c0)) * 0.86f + float4(1920 - int4(c1)) * 0.48f);
+        }
+    }
+}
+#define XOR_N(n, F) switch (n) { case 1: F(1) break; case 2: F(2) break; case 3: F(3) break; case 4: F(4) break; \
+    case 5: F(5) break; case 6: F(6) break; case 7: F(7) break; default: F(8) break; }
+template <uint M, typename P>
+inline void xor_gate_up(device const char *We, constant P &p, device float *act, device const float *lora_gu, threadgroup const uint *xp,
+                        threadgroup const float *step, thread const uint *asgn, uint r4) {
+    float4 acc[M];
+    xor_rows<INK_XOR_GU, 18u, M>(acc, ((device const xor_unit<INK_XOR_GU, 18u> *)We)[r4], xp, step);
+    #pragma unroll
+    for (uint t = 0; t < M; t++) {
+        uint a = asgn[t], j = r4 * 2u;
+        float2 gt = acc[t].xy, up = acc[t].zw;
+        if (p.use_map & 2u) {
+            gt += float2(lora_gu[(a * 2u) * p.ff + j], lora_gu[(a * 2u) * p.ff + j + 1u]);
+            up += float2(lora_gu[(a * 2u + 1u) * p.ff + j], lora_gu[(a * 2u + 1u) * p.ff + j + 1u]);
+        }
+        act[a * p.ff + j] = softcap(gt.x, 4.f) * sigm(gt.x) * softcap(up.x, 25.f);
+        act[a * p.ff + j + 1u] = softcap(gt.y, 4.f) * sigm(gt.y) * softcap(up.y, 25.f);
+    }
+}
+template <uint M>
+inline void xor_down(device const char *We, device float *z, threadgroup const uint *xp, threadgroup const float *step, thread const uint *asgn, uint r4) {
+    float4 acc[M];
+    xor_rows<INK_XOR_DN, 9u, M>(acc, ((device const xor_unit<INK_XOR_DN, 9u> *)We)[r4], xp, step);
+    #pragma unroll
+    for (uint t = 0; t < M; t++) {
+        device float *o = z + asgn[t] * H + r4 * 4u;
+        o[0] = acc[t].x; o[1] = acc[t].y; o[2] = acc[t].z; o[3] = acc[t].w;
+    }
+}
+// Threadgroups of six simdgroups, three an expert. x_of(t) is the input row of the round's token t.
+#define XOR_GROUP uint2 tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+#define XOR_SPLIT(CODE, SB, n, x_of) { device const uchar4 *cols = xor_cols<CODE, SB>(We); \
+    for (uint t = 0; t < (n); t++) { device const float4 *xt = (device const float4 *)(x_of); \
+        for (uint sb = sg; sb < SB; sb += 6u) xor_split(xt[sb * 32u + lane], cols[sb * 32u + lane], xp + (t * SB + sb) * 4u * XB, step[t * SB + sb], lane); } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); }
+
+kernel void moe_gate_up_xor(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]], device float *act [[buffer(2)]],
+                            constant MOE &p [[buffer(3)]], device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]],
+                            constant uint *slot_map [[buffer(6)]], device const float *lora_gu [[buffer(7)]], XOR_GROUP) {
+    uint slot = tgp.x, mask = (p.use_map >> 8) & 0xFFu, r4 = tgp.y * 192u + sg * 32u + lane;
+    if (mask && !((mask >> slot) & 1u)) return;
+    threadgroup uint xp[18u * 4u * XB]; threadgroup float step[18];
+    uint ids[8]; float wts[8];
+    topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
+    device const char *We = W + ulong((p.use_map & 1u) ? slot_map[ids[slot]] : ids[slot]) * p.expert_stride;
+    XOR_SPLIT(INK_XOR_GU, 18u, 1u, x)
+    xor_gate_up<1>(We, p, act, lora_gu, xp, step, &slot, r4);
+}
+kernel void moe_down_xor_z(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]], device float *z [[buffer(2)]],
+                           constant MOE &p [[buffer(3)]], device const float *logits [[buffer(4)]], device const float *bias [[buffer(5)]],
+                           constant uint *slot_map [[buffer(6)]], XOR_GROUP) {
+    uint slot = tgp.x, mask = (p.use_map >> 8) & 0xFFu, r4 = tgp.y * 192u + sg * 32u + lane;
+    if (mask && !((mask >> slot) & 1u)) return;
+    threadgroup uint xp[9u * 4u * XB]; threadgroup float step[9];
+    uint ids[8]; float wts[8];
+    topK(logits, bias, lane, moe_top_k(p.use_map), ids, wts);
+    device const char *We = W + ulong((p.use_map & 1u) ? slot_map[ids[slot]] : ids[slot]) * p.expert_stride;
+    XOR_SPLIT(INK_XOR_DN, 9u, 1u, act + slot * p.ff)
+    xor_down<1>(We, z, xp, step, &slot, r4);
+}
+// Several tokens: all of an expert's assignments, in rounds.
+kernel void moe_gate_up_xor_b(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]], device float *act [[buffer(2)]],
+                              constant MOE &p [[buffer(3)]], device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
+                              device const uint *active [[buffer(6)]], constant uint &xts [[buffer(7)]], constant uint *slot_map [[buffer(8)]],
+                              device const float *lora_gu [[buffer(9)]], XOR_GROUP) {
+    if (tgp.x >= active[128]) return;
+    uint e = active[tgp.x], count = counts[e], r4 = tgp.y * 192u + sg * 32u + lane;
+    device const char *We = W + ulong((p.use_map & 1u) ? slot_map[e] : e) * p.expert_stride;
+    threadgroup uint xp[XTOK * 18u * 4u * XB]; threadgroup float step[XTOK * 18u];
+    for (uint base = 0; base < count; base += XTOK) {
+        uint n = min(XTOK, count - base), asgn[XTOK];
+        for (uint t = 0; t < n; t++) asgn[t] = lists[e * 128u + base + t];
+        if (base) threadgroup_barrier(mem_flags::mem_threadgroup);
+        XOR_SPLIT(INK_XOR_GU, 18u, n, x + (asgn[t] >> 3) * xts)
+        #define F(M) xor_gate_up<M>(We, p, act, lora_gu, xp, step, asgn, r4);
+        XOR_N(n, F)
+        #undef F
+    }
+}
+kernel void moe_down_xor_b(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]], device float *z [[buffer(2)]],
+                           constant MOE &p [[buffer(3)]], device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
+                           device const uint *active [[buffer(6)]], constant uint *slot_map [[buffer(7)]], XOR_GROUP) {
+    if (tgp.x >= active[128]) return;
+    uint e = active[tgp.x], count = counts[e], r4 = tgp.y * 192u + sg * 32u + lane;
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
+    threadgroup uint xp[XTOK * 9u * 4u * XB]; threadgroup float step[XTOK * 9u];
+    for (uint base = 0; base < count; base += XTOK) {
+        uint n = min(XTOK, count - base), asgn[XTOK];
+        for (uint t = 0; t < n; t++) asgn[t] = lists[e * 128u + base + t];
+        if (base) threadgroup_barrier(mem_flags::mem_threadgroup);
+        XOR_SPLIT(INK_XOR_DN, 9u, n, act + asgn[t] * p.ff)
+        #define F(M) xor_down<M>(We, z, xp, step, asgn, r4);
+        XOR_N(n, F)
+        #undef F
+    }
+}
+// Prefill: a tile is one round.
+kernel void pf_gate_up_xor(device const char *W [[buffer(0)]], device const float *x [[buffer(1)]], device float *act [[buffer(2)]],
+                           constant PMOE &p [[buffer(3)]], device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
+                           device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]], device const float *lora_gu [[buffer(8)]], XOR_GROUP) {
+    uint e = tiles[tgp.x].x, start = tiles[tgp.x].y, n = min(XTOK, counts[e] - start), r4 = tgp.y * 192u + sg * 32u + lane, asgn[XTOK];
+    for (uint t = 0; t < n; t++) asgn[t] = lists[e * p.cap + start + t];
+    device const char *We = W + ulong((p.use_map & 1u) ? slot_map[e] : e) * p.expert_stride;
+    threadgroup uint xp[XTOK * 18u * 4u * XB]; threadgroup float step[XTOK * 18u];
+    XOR_SPLIT(INK_XOR_GU, 18u, n, x + (asgn[t] >> 3) * p.xts)
+    #define F(M) xor_gate_up<M>(We, p, act, lora_gu, xp, step, asgn, r4);
+    XOR_N(n, F)
+    #undef F
+}
+kernel void pf_down_xor(device const char *W [[buffer(0)]], device const float *act [[buffer(1)]], device float *z [[buffer(2)]],
+                        constant PMOE &p [[buffer(3)]], device const uint *counts [[buffer(4)]], device const uint *lists [[buffer(5)]],
+                        device const uint2 *tiles [[buffer(6)]], constant uint *slot_map [[buffer(7)]], XOR_GROUP) {
+    uint e = tiles[tgp.x].x, start = tiles[tgp.x].y, n = min(XTOK, counts[e] - start), r4 = tgp.y * 192u + sg * 32u + lane, asgn[XTOK];
+    for (uint t = 0; t < n; t++) asgn[t] = lists[e * p.cap + start + t];
+    device const char *We = W + ulong(p.use_map ? slot_map[e] : e) * p.expert_stride;
+    threadgroup uint xp[XTOK * 9u * 4u * XB]; threadgroup float step[XTOK * 9u];
+    XOR_SPLIT(INK_XOR_DN, 9u, n, act + asgn[t] * p.xts)
+    #define F(M) xor_down<M>(We, z, xp, step, asgn, r4);
+    XOR_N(n, F)
+    #undef F
+}
+#undef XOR_N
+#undef XOR_SPLIT
+#undef XOR_GROUP
+#endif
+
 // Routing for prefill: grid (L) x 32. counts must be zeroed first (pf_clear).
 kernel void pf_clear(device uint *counts [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < 128) counts[i] = 0; }
 kernel void pf_route(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
@@ -7430,7 +7657,8 @@ kernel void pf_route(device const float *logits [[buffer(0)]], device const floa
 // go in tiles of 8 at few.y instead, for the pf_*_few kernels. Both round differently and the order of a list varies, so
 // an expert never uses both: repeated passes stay bit-identical.
 kernel void pf_plan(device const uint *counts [[buffer(0)]], device uint2 *tiles [[buffer(1)]],
-                    device uint *args [[buffer(2)]], constant uint2 &few [[buffer(3)]], uint t [[thread_position_in_grid]]) {
+                    device uint *args [[buffer(2)]], constant uint2 &few [[buffer(3)]], constant uint2 &few_rows [[buffer(4)]],
+                    uint t [[thread_position_in_grid]]) {
     if (t != 0) return;
     uint n = 0, m = 0;
     for (uint e = 0; e < 128; e++) {
@@ -7440,8 +7668,8 @@ kernel void pf_plan(device const uint *counts [[buffer(0)]], device uint2 *tiles
     }
     args[0] = n; args[1] = 36; args[2] = 1;
     args[3] = n; args[4] = 36; args[5] = 1;
-    args[6] = m; args[7] = 18; args[8] = 1;
-    args[9] = m; args[10] = 36; args[11] = 1;
+    args[6] = m; args[7] = few_rows.x; args[8] = 1;
+    args[9] = m; args[10] = few_rows.y; args[11] = 1;
 }
 // Add one group's routed tokens per expert to the running totals that decide which experts a reply keeps.
 kernel void pf_heat(device const uint *counts [[buffer(0)]], device uint *heat [[buffer(1)]],
@@ -13321,6 +13549,57 @@ kernel void ane_pack_moe_dn_tq15_rp(device const char *W [[buffer(0)]],
         wo4[c4] = char4(int(q.x), int(q.y), int(q.z), int(q.w));
     }
 }
+
+// The same for XOR codes: plain weights for plain inputs, column scales included. A threadgroup writes one unit, four rows.
+#ifdef INK_XOR_GU
+template <uint CODE, uint SB, uint SGS>
+inline void xor_ane_pack(device const char *We, uint r4, uint4 rows, device char *w_out, device half *s_out, constant AneMoePackWP &p,
+                         threadgroup half4 *buf, threadgroup float4 *sg_max, uint sg, uint lane) {
+    device const xor_unit<CODE, SB> &u = ((device const xor_unit<CODE, SB> *)We)[r4];
+    device const uchar4 *cols = xor_cols<CODE, SB>(We);
+    float4 top = 0.f;
+    for (uint sb = sg; sb < SB; sb += SGS) {
+        uint4 w[8];
+        xor_code<CODE>::unpack(u.b[sb], w);
+        float4 d = exp2(float4(u.d[sb]) * 0.0625f - 12.f), c = exp2(float4(cols[sb * 32u + lane]) * (1.f / 63.75f) - 2.f) * 64.f;
+        #pragma unroll
+        for (uint r = 0; r < 4u; r++) {
+            float4 big = float4((uint4(w[0][r], w[1][r], w[2][r], w[3][r]) >> lane) & 1u);
+            float4 small = float4((uint4(w[4][r], w[5][r], w[6][r], w[7][r]) >> lane) & 1u);
+            float4 v = fwht128_sg(((big * 2.f - 1.f) * 0.86f + (small * 2.f - 1.f) * 0.48f) * d[r], lane) * c, a = abs(v);
+            buf[(r * SB + sb) * 32u + lane] = half4(v);   // times 64, to stay clear of small halves
+            top[r] = max(top[r], max(max(a.x, a.y), max(a.z, a.w)));
+        }
+    }
+    top = simd_max(top);
+    if (lane == 0u) sg_max[sg] = top;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    top = 0.f;
+    for (uint i = 0; i < SGS; i++) top = max(top, sg_max[i]);
+    float4 step = max(top, 1e-12f) * (1.f / 127.f);
+    #pragma unroll
+    for (uint r = 0; r < 4u; r++) {
+        if (sg == 0u && lane == 0u) s_out[ulong(rows[r]) * p.s_stride_h] = half(step[r]);
+        device char4 *o = (device char4 *)(w_out + ulong(rows[r]) * p.w_stride_b);
+        for (uint i = sg * 32u + lane; i < SB * 32u; i += SGS * 32u) o[i] = char4(clamp(rint(float4(buf[r * SB * 32u + i]) / step[r]), -127.f, 127.f));
+    }
+}
+#define XOR_PACK_ARGS device const char *W [[buffer(0)]], constant uint *slot_map [[buffer(1)]], device char *w_out [[buffer(2)]], \
+    device half *s_out [[buffer(3)]], constant AneMoePackWP &p [[buffer(4)]], uint r4 [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+kernel void ane_pack_moe_gu_xor(XOR_PACK_ARGS) {   // 576 threadgroups of 192
+    threadgroup half4 buf[4u * 18u * 32u]; threadgroup float4 sg_max[6];
+    device const char *We = W + ulong(p.use_map ? slot_map[p.eid] : p.eid) * p.expert_stride;
+    uint j = r4 * 2u;
+    xor_ane_pack<INK_XOR_GU, 18u, 6u>(We, r4, uint4(j, j + 1u, 1152u + j, 1153u + j), w_out, s_out, p, buf, sg_max, sg, lane);
+}
+kernel void ane_pack_moe_dn_xor(XOR_PACK_ARGS) {   // 576 threadgroups of 96
+    threadgroup half4 buf[4u * 9u * 32u]; threadgroup float4 sg_max[3];
+    device const char *We = W + ulong(p.use_map ? slot_map[p.eid] : p.eid) * p.expert_stride;
+    xor_ane_pack<INK_XOR_DN, 9u, 3u>(We, r4, r4 * 4u + uint4(0u, 1u, 2u, 3u), w_out, s_out, p, buf, sg_max, sg, lane);
+}
+#undef XOR_PACK_ARGS
+#endif
 
 struct AneMoeXP { uint eid; uint s0; uint cnt; uint N; uint B; uint x_ts; uint stride_h; uint pad; };
 

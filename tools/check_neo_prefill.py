@@ -45,7 +45,8 @@ def main():
                 result.check_returncode()
                 for graph, size in [("dense", width), ("fused MoE", width // 4)]:
                     if not re.search(rf"ANE (static W8 )?{graph} prefill ready \((W8A16, )?N={size},", result.stderr):
-                        raise SystemExit(f"missing {graph} ANE graph for {width} tokens")
+                        raise SystemExit(f"missing {graph} ANE graph for {width} tokens. "
+                                         "The engine only uses the ANE by itself on an A18 Pro, so run this on the Neo.")
                 if path == actual:
                     batches = re.findall(r"batches 64/128/256: (\d+)/(\d+)/(\d+)", result.stderr)
                     # Short prompts rarely route 256 tokens to one expert.

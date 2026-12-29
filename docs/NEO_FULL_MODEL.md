@@ -641,7 +641,7 @@ codes with plain sign bits reach 8.0 dB, so the 6.9-7.5 above came from the firs
 
 Compressing all experts takes 0.5 to 4 minutes on the M5 Max, so sizes were compared in the full model instead of by weight error.
 Two bit planes, one-byte scales, Neo S2 dense weights, top 4. Tasks are 50 automation and coding tasks with seeds 42 to 44, run on the M5
-with the experts unpacked into a 4-bit GGUF, so they test the weights and not the new kernels. **Not in the engine yet.**
+with the experts unpacked into a 4-bit GGUF, so they test the weights and not the new kernels. The engine runs both sizes since [December 29](#1-and-125-bit-experts-in-the-engine).
 
 | Experts | Bits | All 3,072 | Neo, one visit | Misses a token, 3.1 / 1.6 GB | KL, code / harness | Tasks |
 |---|---:|---:|---:|---:|---:|---:|
@@ -678,6 +678,68 @@ and 700 at 1.25 (2.6 hours). Tasks are the same 50 with seeds 42 to 47, 300 trie
 - One failure was partly the harness's: an edit sent to `eval_python` ran as code, did nothing and reported success. Fixed. It happened in
   3 of 5,359 calls, so it does not explain the difference.
 - The weights are `training_data/dense_2bit/night_q10.s2w` and `night_q125.s2w`, on the M5 only.
+
+### 1 and 1.25-bit experts in the engine
+
+Both healed sizes run in every path: single tokens, draft checks, GPU prompt passes, and the Neural Engine's share of prompts. The packed
+file replaces only the `.inkx`. The GGUF stays the `TQ1_5` one, whose expert shapes still describe the model.
+
+    quality.py score q10+c --pack --dense=dense_2bit/night_q10.s2w      # experts_q10+c.inkq, the stored bits, 2 to 5 minutes
+    ink-tool pack MODEL.gguf --dense s2 --dense-weights night_q10.s2w --experts experts_q10+c.inkq    # 4.25 GB at 1.25 bits, 3.5 GB at 1
+
+**On the Neo, real agent work.** 8 runtime tasks with seeds 42 and 43, server on the Neo, other apps open, runs interleaved:
+
+| Memory limit | Experts | Reply tokens/s | A pass | New prompt tokens/s | Tokens written | Time, 16 tasks | Passed |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 3,584 MB | `TQ1_5` | 27.0 | 60.2 ms | 80 | 4,994 | 310 s | 16 |
+| | 1.25 | 35.0 | 44.0 ms | 90 | 6,015 | 298 s | 15 |
+| | 1.0 | 38.3 | 43.8 ms | 98 | 7,826 | 338 s | 16 |
+| 2,560 MB | `TQ1_5` | 21.3 | 70.7 ms | 83 | 5,662 | 372 s | 15 |
+| | 1.25 | 26.9 | 57.1 ms | 104 | 6,251 | 348 s | 16 |
+| | 1.0 | **34.6** | 45.0 ms | 120 | 6,623 | 296 s | 15 |
+| 2,048 MB | `TQ1_5` | 17.2 | 87.2 ms | 73 | 6,399 | 501 s | 15 |
+| | 1.25 | 22.5 | 67.8 ms | 92 | 5,972 | 386 s | 16 |
+| | 1.0 | 24.7 | 60.7 ms | 104 | 6,948 | 391 s | 16 |
+
+- **Writing is 30 to 60% faster**, much more than the 6 to 9% of GPU time the kernels save. The rest is fewer experts read from the SSD.
+- **With 3.5 GB the tasks take as long as before**, since both write more. From 2.5 GB down they finish sooner. Two seeds of 8 tasks are too
+  few to rank sizes by total time: how much a try writes varies more than the speed. The speeds repeat within a few percent.
+- `TQ1_5` also has a trained early-read predictor (`.inkr`) and the other two don't.
+- **On the M5, all 50 tasks with seeds 42 to 44:** 148 of 150 at 1 bit and 145 at 1.25, no failed requests. The 4-bit stand-ins above got
+  291 and 298 of 300, so 1.25's lead there didn't repeat. The difference between the sizes is within noise.
+
+**Long prompts, 2,048 tokens, cold.** 12.7 to 13.4 s for both new sizes at 3,584 MB. `TQ1_5` took 15.4 to 20.5 s there, but 11.3 s with a
+2,048 MB limit: filling 3.1 GB of cache first pushes other apps out. For the same reason the engine no longer keeps every 1-bit expert resident
+on an 8 GB Mac, although they fit under the limit. That took 19 to 26 s, with about 4 GB swapped.
+
+**The Neural Engine does its part.** It takes about 80% of the expert work in a 2,048-token prompt, as with `TQ1_5`. The GPU unpacks experts to
+8-bit rows for it, undoing the rotation and column scales. Leaving experts on the GPU took 14.2 s instead of 12.0 s at 1.25 bits.
+
+| KL to the unquantized model, code / harness | One token at a time | GPU prompt passes | With the Neural Engine |
+|---|---:|---:|---:|
+| `TQ1_5` | 0.0219 / 0.0818 | 0.0215 / 0.0830 | 0.0209 / 0.0792 |
+| 1.25 | 0.0143 / 0.0738 | 0.0144 / 0.0712 | 0.0140 / 0.0726 |
+| 1.0 | 0.0127 / 0.0799 | 0.0128 / 0.0799 | 0.0120 / 0.0830 |
+
+Measured on the M5 and its Neural Engine, on the beginnings of texts (`tools/xor_trellis/engine_kl.py`). Compare within the table only.
+
+**`check_neo_prefill.py` on another Mac** stops with a missing ANE graph. That is not a fault: the engine turns the Neural Engine on by itself
+only on an A18 Pro. On the M5, prompts run on the GPU unless `engine_kl.py --by ane` or the `INK_ANE_*` settings ask for it, so **task runs on
+the M5 don't cover the Neo's prompt path**. On the Neo the check passes for all three sizes.
+
+How it works:
+
+- A unit is four rows: a scale byte per row and block of 128, then the stored bits. The two signs of each weight are XORs of rotated words of them.
+  An expert ends with one inverse scale per column. The kernels round inputs to 5 bits, and take popcounts of XORed bit planes.
+- Up to 8 tokens share the unpacked weights. All GPU paths run the same row code, so draft checks match single tokens bit for bit
+  (`check_tree_exact.cc`, M5 and Neo, with cache misses). `tools/xor_trellis/check.py` compares packed bits with the trained weights (44.8 dB, the
+  8-bit rounding of the saved ones) and the kernels with a plain product (22 dB, from the 5-bit inputs).
+- Saved contexts are tied to the exact weights, so one size refuses another's.
+
+**Healing overnight.** `tools/xor_trellis/heal_night.sh` continues from the last night's weights with a new text order, trains for a given number of
+hours, scores, packs a new `.inkx` beside the current one, and runs the 50 tasks with three seeds through the engine. It replaces nothing in use.
+
+    nohup zsh tools/xor_trellis/heal_night.sh q10 4.5 q125 4.5 > /dev/null &     # needs 75 GB of memory; results in eval_runs/xor_trellis/heal.log
 
 ### Training for plain 2-bit weights
 

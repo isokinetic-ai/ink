@@ -151,7 +151,10 @@ struct Inkx3Header {
     Inkx2Header v2;                    // magic = "INKX0003", "INKX0004" for expert_fmt 2 "INKX0005" for T3 dense or "INKX0006" for S2 dense, so older builds refuse them
     uint16_t n_experts[N_LAYERS];      // per-layer surviving expert count (<= 128)
     uint32_t top_k;                    // active experts per token (4, 6, or 8)
-    uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved
+    uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved, 3 = XOR codes
+    uint32_t xor_code[2];              // expert_fmt 3: codes of gate/up and of down, named by stored bits per weight x 100 (100 or 125)
+    uint32_t pad[2];
+    uint64_t tag;                      // expert_fmt 3: hash of the weights, so saved contexts of other weights are refused
 };
 // Drafter kernel-order repacked sidecar (.inkx): contiguous [r32][st][8] backbone matrices (q8/q6/q4_step4).
 // Selector codebooks and norms stay in the source GGUF so packing --dense q4 preserves Q8_0/Q6_K selector accuracy.
@@ -519,6 +522,8 @@ struct ink_model {
     bool has_neural_accel = false;     // Apple10+ (M5+): dedicated in-GPU Neural Accelerators for matmul2d
     bool router_bf16 = false;          // routers were halved in place by halve_routers
     bool tq15_interleaved = false;     // sidecar expert_fmt 2: compile the TQ1_5 kernels for interleaved rows
+    uint32_t xor_code[2] = {0, 0};     // sidecar expert_fmt 3: experts are XOR codes, whatever type the GGUF says
+    uint64_t kv_hash = 0;              // model_hash with the sidecar's weights: saved contexts belong to exact weights
     bool neo_tq15 = false;             // Apple A18 Pro with >= 30 KiB TG mem (INK_NEO_TQ15 compiled in)
     id q4 = nil, alloc4[2] = {nil, nil}, cb4[2] = {nil, nil}, at4 = nil, m_res4 = nil;
     dispatch_semaphore_t sem4 = nil;
@@ -1000,28 +1005,33 @@ static NSString *k_embed(uint32_t type, bool batched) {
     if (type == GGUF_TYPE_Q4_K) return batched ? @"embed_norm_q4_K_b" : @"embed_norm_q4_K";
     return batched ? @"embed_norm_b" : @"embed_norm";
 }
-static NSString *k_gate_up(uint32_t type, bool rp = false) {
+static NSString *k_gate_up(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (m->xor_code[0]) return @"moe_gate_up_xor";
         if (type == GGUF_TYPE_TQ1_5) return @"moe_gate_up_tq15_rp";
         return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_rp" : @"moe_gate_up_q4_K_rp";
     }
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs" : @"moe_gate_up_q4_K";
 }
-static NSString *k_gate_up_b(uint32_t type, bool rp = false) {
+static NSString *k_gate_up_b(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (m->xor_code[0]) return @"moe_gate_up_xor_b";
         if (type == GGUF_TYPE_TQ1_5) return @"moe_gate_up_tq15_b_rp";
         return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b_rp" : @"moe_gate_up_q4_K_b_rp";
     }
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
-static uint32_t k_gate_up_b_y(uint32_t type, bool rp, uint32_t ff) {
+static uint32_t k_gate_up_b_y(const ink_model *m, uint32_t type, bool rp, uint32_t ff) {
+    if (rp && m->xor_code[0]) return ff / 384;
     return (rp && (type == GGUF_TYPE_IQ2_XXS || type == GGUF_TYPE_TQ1_5)) ? (ff / 64) : (ff / 8);
 }
-static uint32_t k_gate_up_b_t(uint32_t type, bool rp) {
+static uint32_t k_gate_up_b_t(const ink_model *m, uint32_t type, bool rp) {
+    if (rp && m->xor_code[0]) return 192u;
     return (rp && (type == GGUF_TYPE_IQ2_XXS || type == GGUF_TYPE_TQ1_5)) ? 256u : 128u;
 }
 static NSString *k_gate_up_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (m->xor_code[0]) return @"pf_gate_up_xor";
         if (type == GGUF_TYPE_TQ1_5) return pf_gemm(m, @"pf_gate_up_tq15_rp");
         if (type == GGUF_TYPE_IQ2_XXS) {
             int mode = pf_mode(m);
@@ -1033,8 +1043,9 @@ static NSString *k_gate_up_pf(const ink_model *m, uint32_t type, bool rp = false
     }
     return pf_gemm(m, type == GGUF_TYPE_IQ2_XXS ? @"pf_gate_up_iq2_xxs" : @"pf_gate_up");
 }
-static NSString *k_down(uint32_t type, bool rp = false) {
+static NSString *k_down(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (m->xor_code[0]) return @"moe_down_xor_z";
         if (type == GGUF_TYPE_TQ1_5) return @"moe_down_tq15_rp";
         if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_rp";
         if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_rp";
@@ -1044,8 +1055,9 @@ static NSString *k_down(uint32_t type, bool rp = false) {
     if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl";
     return @"moe_down_q5_0";
 }
-static NSString *k_down_b(uint32_t type, bool rp = false) {
+static NSString *k_down_b(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (m->xor_code[0]) return @"moe_down_xor_b";
         if (type == GGUF_TYPE_TQ1_5) return @"moe_down_tq15_b_rp";
         if (type == GGUF_TYPE_Q2_0) return @"moe_down_q2_0_b_rp";
         if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b_rp";
@@ -1055,15 +1067,17 @@ static NSString *k_down_b(uint32_t type, bool rp = false) {
     if (type == GGUF_TYPE_IQ4_NL) return @"moe_down_iq4_nl_b";
     return @"moe_down_b";
 }
-static uint32_t k_down_b_y(uint32_t type, bool rp, uint32_t h) {
+static uint32_t k_down_b_y(const ink_model *m, uint32_t type, bool rp, uint32_t h) {
+    if (rp && m->xor_code[0]) return h / 768;
     return (rp && (type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_IQ4_NL || type == GGUF_TYPE_TQ1_5)) ? (h / 64) : (h / 8);
 }
 static uint32_t k_down_b_thr(const ink_model *m, uint32_t type, bool rp) {
-    (void)m; (void)type; (void)rp;
-    return 128u;
+    (void)type;
+    return rp && m->xor_code[0] ? 192u : 128u;
 }
 static NSString *k_down_pf(const ink_model *m, uint32_t type, bool rp = false) {
     if (rp) {
+        if (m->xor_code[0]) return @"pf_down_xor";
         if (type == GGUF_TYPE_TQ1_5) return pf_gemm(m, @"pf_down_tq15_rp");
         if (type == GGUF_TYPE_Q2_0) return pf_gemm(m, @"pf_down_q2_0_rp");
         if (type == GGUF_TYPE_IQ4_NL) return pf_gemm(m, @"pf_down_iq4_nl_rp");
@@ -1106,6 +1120,7 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
         m->neo_tq15 = true;
     }
     if (m->tq15_interleaved) macros[@"INK_TQ15_INTERLEAVED"] = @1;
+    if (m->xor_code[0]) { macros[@"INK_XOR_GU"] = @(m->xor_code[0]); macros[@"INK_XOR_DN"] = @(m->xor_code[1]); }
     if (m->router_bf16) macros[@"INK_ROUTER_BF16"] = @1;
     opts.preprocessorMacros = macros;
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
@@ -1244,6 +1259,21 @@ static float sampling_window(const ink_sample_cfg *cfg) {
     return nats * std::max(cfg->temperature, 0.f);
 }
 
+// The expert format of a sidecar. False if this build can't run it.
+static bool read_expert_fmt(ink_model *m, const Inkx3Header &h) {
+    if (h.expert_fmt > 3u) return false;
+    m->tq15_interleaved = h.expert_fmt == 2u;
+    m->xor_code[0] = m->xor_code[1] = 0;
+    m->kv_hash = m->model_hash;
+    if (h.expert_fmt != 3u) return true;
+    for (int k = 0; k < 2; k++) {
+        if (h.xor_code[k] != 100u && h.xor_code[k] != 125u) return false;
+        m->xor_code[k] = h.xor_code[k];
+    }
+    m->kv_hash = (m->model_hash ^ h.tag) * 1099511628211ull;
+    return true;
+}
+
 static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, int dense_bits,
                             const char *sc_opt, bool no_sidecar, bool auto_pack, char *err, size_t errlen) {
     // Probe optional sidecar (.inkx): supports INKX0002 (repacked dense + 16 KB-aligned repacked MoE)
@@ -1261,18 +1291,16 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             (memcmp(hdr2.magic, "INKX0002", 8) == 0 || is_inkx3(hdr2.magic)) &&
             hdr2.gguf_size == m->f.size) {
             bool tk_ok = true;
-            uint32_t fmt = 0;
             if (is_inkx3(hdr2.magic)) {
                 Inkx3Header hdr3{};
                 if (!pread_all(sfd, &hdr3, sizeof hdr3, 0)) tk_ok = false;
-                else if (hdr3.expert_fmt > 2u) tk_ok = false;
+                else if (!read_expert_fmt(m, hdr3)) tk_ok = false;
                 else if (hdr3.top_k >= 1u && hdr3.top_k <= (uint32_t)TOP_K) {
                     if (hdr3.top_k != m->top_k) tk_ok = false;
                     else m->top_k = hdr3.top_k;
                 }
-                fmt = hdr3.expert_fmt;
             }
-            if (tk_ok) { has_inkx2 = true; m->tq15_interleaved = fmt == 2u; }
+            if (tk_ok) has_inkx2 = true;
         } else if (pread_all(sfd, &hdr1, sizeof hdr1, 0) &&
                    memcmp(hdr1.magic, "INKX0001", 8) == 0 && hdr1.gguf_size == m->f.size) {
             has_inkx1 = true;
@@ -1374,7 +1402,10 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         // Compact pruned models (e.g. Neo 2GB: ~1.52 GiB MoE + ~0.36 GiB dense + ~0.14 GiB lm_q2)
         // need zero cache/SsdPool staging when pinned 24/24, so pin all 24 layers whenever they fit!
         const bool compact_all_fit = m->is_pruned && (total_exp + dense_bytes + sl_reserve <= budget + (64ull << 20));
-        if ((avail >= total_exp || compact_all_fit) && total_exp <= max_pinned_moe_buf) {
+        // An 8 GB Mac swaps when 3.7 GB is resident for good: the 1-bit model's prompts took twice as long as with a cache.
+        const bool small_mac = (uint64_t)m->dev.recommendedMaxWorkingSetSize <= (6144ull << 20);
+        const bool too_big = small_mac && total_exp + dense_bytes > (3ull << 30);
+        if ((avail >= total_exp || compact_all_fit) && total_exp <= max_pinned_moe_buf && !too_big) {
             for (int i = 0; i < N_LAYERS; i++) m->L[i].pinned = true;
             // If raw GGUF would exceed the RAM budget (e.g. Neo 2GB with streamed lm_head/embd + q3 dense),
             // stay in compact resident mode (24/24 layers pinned, 0 cache slots, 0 SSD streaming!).
@@ -2307,12 +2338,11 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
         hdr.gguf_size == m->f.size) {
         if (is_inkx3(hdr.magic)) {
             Inkx3Header hdr3{};
-            if (!pread_all(sfd, &hdr3, sizeof hdr3, 0) || hdr3.expert_fmt > 2u ||
+            if (!pread_all(sfd, &hdr3, sizeof hdr3, 0) || !read_expert_fmt(m, hdr3) ||
                 (hdr3.top_k >= 1u && hdr3.top_k <= (uint32_t)TOP_K && hdr3.top_k != m->top_k)) {
                 close(sfd);
                 return false;
             }
-            m->tq15_interleaved = hdr3.expert_fmt == 2u;
         }
         uint32_t hfmt = hdr.dense_fmt <= DENSE_S2 ? hdr.dense_fmt : 0;
         uint32_t wfmt = dense_fmt_of(want_dense_bits);
@@ -2371,7 +2401,7 @@ ink_model *ink_model_open_ex(const char *path, const ink_model_opts *opts, char 
         ink_model *m = new ink_model();
         if (gguf_open(&m->f, path, err, errlen) != 0) { delete m; return nullptr; }
         if (!load_layout(m, err, errlen)) { ink_model_close(m); return nullptr; }
-        m->model_hash = compute_model_hash(&m->f);
+        m->model_hash = m->kv_hash = compute_model_hash(&m->f);
         m->dev = MTLCreateSystemDefaultDevice();
         if (!m->dev) { snprintf(err, errlen, "no Metal device"); ink_model_close(m); return nullptr; }
         m->has_neural_accel = [m->dev supportsFamily:(MTLGPUFamily)1010]; // MTLGPUFamilyApple10 (M5+)
@@ -3486,6 +3516,15 @@ static bool validate_dflash2_taps(const gguf_file *f, char *err, size_t errlen) 
     return true;
 }
 
+// Rows and column scales of an XOR-coded expert, laid out as xor_unit in the kernels. 0 for an unknown code.
+static uint64_t xor_expert_bytes(uint32_t code, bool down) {
+    const uint64_t words = code == 100 ? 4 : code == 125 ? 5 : 0, blocks = down ? 9 : 18;
+    return words ? 576 * ((blocks + 3) / 4 * 16 + blocks * words * 16) + blocks * 128 : 0;
+}
+static void hash_words(uint64_t &h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 1099511628211ull; h ^= h >> 29; }
+}
+
 static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char *out_path,
                                 uint32_t dense_fmt, char *err, size_t errlen) {
     const gguf_kv *bc = gguf_find_kv(f, "dflash.block_count");
@@ -3589,10 +3628,11 @@ static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char 
 }
 
 int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen) {
-    return ink_pack_sidecar_rms(gguf_path, out_path, dense_bits, nullptr, err, errlen);
+    return ink_pack_sidecar_rms(gguf_path, out_path, dense_bits, nullptr, nullptr, err, errlen);
 }
 
-int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *side_path, char *err, size_t errlen) {
+int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *side_path, const char *experts_path,
+                         char *err, size_t errlen) {
     uint32_t dense_fmt = 0;
     if (dense_bits == 8) dense_fmt = 0;
     else if (dense_bits == 6) dense_fmt = 1;
@@ -3617,10 +3657,31 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
         snprintf(err, errlen, "dense %s needs a mixture-of-experts model with Q8_0 attention weights", dense_fmt_name(dense_fmt));
         gguf_close(&m->f); delete m; return -1;
     }
+    // Experts written by tools/xor_trellis/quality.py --pack replace the GGUF's, whose shapes still describe the model.
+    struct XorFile { char magic[8]; uint32_t code[2], bytes[2], layers, experts; uint8_t pad[32]; } xh{};
+    static_assert(sizeof(XorFile) == 64, "expert file header");
+    int xfd = -1;
+    if (experts_path) {
+        struct stat xst{};
+        xfd = open(experts_path, O_RDONLY);
+        if (xfd < 0 || !pread_all(xfd, &xh, sizeof xh, 0) || memcmp(xh.magic, "INKXOR01", 8) || xh.layers != N_LAYERS || xh.experts != 128 ||
+            fstat(xfd, &xst) != 0 || (uint64_t)xst.st_size != sizeof xh + (uint64_t)N_LAYERS * 128 * ((uint64_t)xh.bytes[0] + xh.bytes[1]) ||
+            xh.bytes[0] != xor_expert_bytes(xh.code[0], false) || xh.bytes[1] != xor_expert_bytes(xh.code[1], true)) {
+            snprintf(err, errlen, "%s is not a complete file of XOR-coded experts", experts_path);
+            if (xfd >= 0) close(xfd);
+            gguf_close(&m->f); delete m; return -1;
+        }
+        bool whole = true;
+        for (int i = 0; i < N_LAYERS; i++) whole &= m->n_experts[i] == 128;
+        if (m->L[0].gate_up.t->type != GGUF_TYPE_TQ1_5 || !whole) {
+            snprintf(err, errlen, "XOR-coded experts need the full TQ1_5 model's GGUF"); close(xfd); gguf_close(&m->f); delete m; return -1;
+        }
+        fcntl(xfd, F_NOCACHE, 1);
+    }
     std::string dst_path = out_path ? std::string(out_path) : (std::string(gguf_path) + ".inkx");
     std::string tmp_path = dst_path + ".tmp." + std::to_string((long long)getpid());
     int ofd = open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (ofd < 0) { snprintf(err, errlen, "cannot create %s", tmp_path.c_str()); gguf_close(&m->f); delete m; return -1; }
+    if (ofd < 0) { snprintf(err, errlen, "cannot create %s", tmp_path.c_str()); if (xfd >= 0) close(xfd); gguf_close(&m->f); delete m; return -1; }
     fcntl(ofd, F_NOCACHE, 1);
     uint64_t gu_max = 0;
     for (int i = 0; i < N_LAYERS; i++) gu_max = std::max(gu_max, repacked_expert_bytes(m->L[i].gate_up.t->type, false));
@@ -3628,12 +3689,14 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     Inkx2Header &hdr = hdr3.v2;
     const bool tq15 = m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5, v3 = m->is_pruned || tq15 || dense_rotated(dense_fmt);  // v3 records the expert format
     memcpy(hdr.magic, dense_fmt == DENSE_S2 ? "INKX0006" : dense_fmt == DENSE_T3 ? "INKX0005" : tq15 ? "INKX0004" : v3 ? "INKX0003" : "INKX0002", 8);
+    if (xfd >= 0) gu_max = xh.bytes[0];
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
     hdr.dense_fmt = dense_fmt;
     for (int i = 0; i < N_LAYERS; i++) hdr3.n_experts[i] = (uint16_t)m->n_experts[i];
     hdr3.top_k = m->top_k;
-    hdr3.expert_fmt = tq15 ? 2u : 0u;
+    hdr3.expert_fmt = xfd >= 0 ? 3u : tq15 ? 2u : 0u;
+    hdr3.xor_code[0] = xh.code[0]; hdr3.xor_code[1] = xh.code[1];
     uint64_t cur = INKX_ALIGN;
     // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4 / q3_step4 / t3_unit / s2_unit).
     for (int i = 0; i < N_LAYERS; i++) {
@@ -3652,8 +3715,8 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     cur = align_up(cur, INKX_ALIGN);
     // Section 2: 16 KB-aligned repacked (gate_up + down) expert blobs.
     for (int i = 0; i < N_LAYERS; i++) {
-        hdr.gu_bytes[i] = repacked_expert_bytes(m->L[i].gate_up.t->type, false);
-        hdr.dn_bytes[i] = repacked_expert_bytes(m->L[i].down.t->type, true);
+        hdr.gu_bytes[i] = xfd >= 0 ? xh.bytes[0] : repacked_expert_bytes(m->L[i].gate_up.t->type, false);
+        hdr.dn_bytes[i] = xfd >= 0 ? xh.bytes[1] : repacked_expert_bytes(m->L[i].down.t->type, true);
         hdr.blob_bytes[i] = hdr.dn_off + hdr.dn_bytes[i];
         hdr.expert_stride[i] = align_up(hdr.blob_bytes[i], INKX_ALIGN);
         hdr.layer_off[i] = cur;
@@ -3661,7 +3724,7 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     }
     auto fail = [&](const char *msg) {
         snprintf(err, errlen, "%s", msg);
-        close(ofd); unlink(tmp_path.c_str()); gguf_close(&m->f); delete m;
+        close(ofd); unlink(tmp_path.c_str()); if (xfd >= 0) close(xfd); gguf_close(&m->f); delete m;
         return -1;
     };
     std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
@@ -3692,6 +3755,7 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
                 else repack_q8_0(src, dst, dptrs[d]->rows(), dptrs[d]->cols());
             }
         });
+        if (xfd >= 0) hash_words(hdr3.tag, dense_buf.data(), dense_buf.size());
         if (!pwrite_all(ofd, dense_buf.data(), dense_buf.size(), INKX_ALIGN)) return fail("dense write failed");
     }
 
@@ -3710,12 +3774,27 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
         const uint8_t *dn_base = fbase + l.down.file_off();
         layer_buf.assign((size_t)(ne_i * stride), 0);
         uint8_t *lbase = layer_buf.data();
+        if (xfd >= 0) {
+            const uint64_t one = (uint64_t)xh.bytes[0] + xh.bytes[1];
+            std::vector<uint8_t> in((size_t)(ne_i * one));
+            if (!pread_all(xfd, in.data(), in.size(), sizeof xh + (uint64_t)i * 128 * one)) return fail("expert read failed");
+            hash_words(hdr3.tag, in.data(), in.size());
+            for (uint64_t e = 0; e < ne_i; e++) {
+                memcpy(lbase + e * stride, in.data() + e * one, xh.bytes[0]);
+                memcpy(lbase + e * stride + dn_off, in.data() + e * one + xh.bytes[0], xh.bytes[1]);
+            }
+        } else
         dispatch_apply((size_t)ne_i, q, ^(size_t e) {
             uint8_t *eb = lbase + (uint64_t)e * stride;
             repack_gate_up_expert(gu_type, gu_base + (uint64_t)e * gu_b, eb);
             repack_down_expert(dn_type, dn_base + (uint64_t)e * dn_b, eb + dn_off);
         });
         if (!pwrite_all(ofd, layer_buf.data(), layer_buf.size(), hdr.layer_off[i])) return fail("expert write failed");
+    }
+    if (xfd >= 0) {   // the tag is known now
+        memcpy(hbuf.data(), &hdr3, sizeof hdr3);
+        if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) return fail("header write failed");
+        close(xfd);
     }
     close(ofd);
     if (rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
@@ -3806,7 +3885,7 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_qn = pbuf(m, P_attn * 3072); s->p_rel = pbuf(m, P_attn * 24 * 1024);
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, P * H); s->p_y = pbuf(m, P * 4 * H);
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, P * 8); s->p_wts = pbuf(m, P * 8); s->p_counts = buf(m, 128);
-    s->p_tiles = buf(m, 2 * (P * 8 / 32 + 128) + 2 * PF_FEW_TILES); s->p_args = pbuf(m, 12);
+    s->p_tiles = buf(m, m->xor_code[0] ? 2 * (P * m->top_k / 8 + 128) : 2 * (P * 8 / 32 + 128) + 2 * PF_FEW_TILES); s->p_args = pbuf(m, 12);
     s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
     s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for 64x64 pf_attn2_fast (<= 3 MB)
     if (s->lora) {
@@ -5771,7 +5850,7 @@ struct AneStaticMoeCtx {
     bool init(ink_model *m, uint32_t n_bucket) {
         if (ready && N == n_bucket && !failed.load(std::memory_order_acquire)) return true;
         release();
-        if (!m || !m->has_repack_moe || m->streaming || !m->repack_buf) return false;
+        if (!m || !m->has_repack_moe || m->streaming || !m->repack_buf || m->xor_code[0]) return false;
         if (m->L[0].gate_up.t->type != GGUF_TYPE_TQ1_5 || m->L[0].down.t->type != GGUF_TYPE_TQ1_5) return false;
         const AneApi &a = get_ane_api();
         if (!a.ok) return false;
@@ -8636,20 +8715,20 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                         id<MTLCommandBuffer> hit_cb = new_cb(m);
                         Enc HE{m, [hit_cb computeCommandEncoder], hit_cb, nullptr};
                         MoeParams hgp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i), 0, 0, 1u};
-                        HE.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                        HE.use(k_gate_up_b(m, l.gate_up.t->type, rp_moe));
                         HE.buf(m->cache_buf_for(i), 0, 0);
                         HE.b(ffn_in, 1, ffn_off); HE.b(s->b_act, 2); HE.p(hgp, 3); HE.b(s->b_counts, 4);
                         HE.b(s->b_lists, 5); HE.b(s->spec_hit_active, 6); HE.p(xts1, 7);
                         HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
                         HE.b(s->b_act, 9);
-                        HE.tgs2(pending_nhit, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
+                        HE.tgs2(pending_nhit, k_gate_up_b_y(m, l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(m, l.gate_up.t->type, rp_moe));
                         MoeParams hdp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
-                        HE.use(k_down_b(l.down.t->type, rp_moe));
+                        HE.use(k_down_b(m, l.down.t->type, rp_moe));
                         HE.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                         HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                         HE.b(s->spec_hit_active, 6);
                         HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                        HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
+                        HE.tgs2(pending_nhit, k_down_b_y(m, l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
                         [HE.e endEncoding];
                         [hit_cb commit];
                         inflight_cbs.push_back(hit_cb);
@@ -8669,21 +8748,21 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     id<MTLBuffer> act_list_buf = overlap_here ? s->spec_miss_active : s->b_active;
                     const uint32_t dispatch_act = overlap_here ? pending_nmiss : m->top_k;
                     MoeParams gp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i), 0, 0, 1u | (m->top_k << 16)};
-                    E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                    E.use(k_gate_up_b(m, l.gate_up.t->type, rp_moe));
                     E.buf(m->cache_buf_for(i), 0, 0);
                     E.b(ffn_in, 1, ffn_off); E.b(s->b_act, 2); E.p(gp, 3); E.b(s->b_counts, 4);
                     E.b(s->b_lists, 5); E.b(act_list_buf, 6); E.p(xts1, 7);
                     if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
                     else E.bytes(slot_map, sizeof slot_map, 8);
                     E.b(s->b_act, 9);
-                    E.tgs2(dispatch_act, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
+                    E.tgs2(dispatch_act, k_gate_up_b_y(m, l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(m, l.gate_up.t->type, rp_moe));
                     MoeParams dp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
-                    E.use(k_down_b(l.down.t->type, rp_moe));
+                    E.use(k_down_b(m, l.down.t->type, rp_moe));
                     E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                     E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(act_list_buf, 6);
                     if (spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                     else E.bytes(slot_map, sizeof slot_map, 7);
-                    E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
+                    E.tgs2(dispatch_act, k_down_b_y(m, l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
                     E.use(@"moe_combine_1");
                     E.b(s->b_z, 0); E.b(s->b_wts, 1); E.b(s->hb[nh], 2); E.p(dp, 3); E.b(cs, 4, s_f); E.b(s->resid, 5);
                     E.buf(m->weights, 0, 6);
@@ -8693,6 +8772,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 const bool dn_ov_here = overlap_here && rp_moe && !has_dn_lora &&
                                         pending_hit_mask != 0u && pending_miss_mask != 0u &&
                                         (l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL);
+                const uint32_t gu_y = m->xor_code[0] ? 3u : FF / 64, gu_t = m->xor_code[0] ? 192u : 256u;
                 const bool gu_wide = rp_moe && (l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5);
                 if (overlap_here) {
                     // Run resident HIT experts immediately in parallel with SsdPool pread of missed experts,
@@ -8701,12 +8781,12 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     Enc HE{m, [hit_cb computeCommandEncoder], hit_cb, nullptr};
                     MoeParams hgp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i),
                                   0, 0, 1u | (pending_hit_mask << 8) | (m->top_k << 16)};
-                    HE.use(k_gate_up(l.gate_up.t->type, rp_moe));
+                    HE.use(k_gate_up(m, l.gate_up.t->type, rp_moe));
                     HE.buf(m->cache_buf_for(i), 0, 0);
                     HE.b(ffn_in, 1, ffn_off); HE.b(s->act, 2); HE.p(hgp, 3); HE.b(s->router, 4); HE.w(l.router_bias, 5);
                     HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 6);
                     HE.b(s->act, 7);
-                    if (gu_wide) HE.tgs2(m->top_k, FF / 64, 256);
+                    if (gu_wide) HE.tgs2(m->top_k, gu_y, gu_t);
                     else HE.tgs(m->top_k * FF / 8, 128);
                     if (dn_ov_here) {
                         MoeParams hdp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i),
@@ -8738,7 +8818,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 MoeParams gp{FF, H, l.gate_up.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                              0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u) | (overlap_here ? (pending_miss_mask << 8) : 0u) | (m->top_k << 16)};
-                E.use(k_gate_up(l.gate_up.t->type, rp_moe));
+                E.use(k_gate_up(m, l.gate_up.t->type, rp_moe));
                 if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
                 else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
                 else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
@@ -8748,7 +8828,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 6);
                 else E.p(dummy_slot, 6);
                 E.b(has_gu_lora ? s->lora_gu : s->act, 7);
-                if (gu_wide) E.tgs2(m->top_k, FF / 64, 256);
+                if (gu_wide) E.tgs2(m->top_k, gu_y, gu_t);
                 else E.tgs(m->top_k * FF / 8, 128);
                 if (dn_ov_here) {
                     MoeParams dp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i),
@@ -8769,14 +8849,14 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     MoeParams dp{FF, FF, l.down.row_bytes(),
                                  streamed ? m->cache_stride_for(i) : l.rp_exp_stride,
                                  l.ffn_post_conv.off(), sconv, (streamed ? 1u : 0u) | (m->top_k << 16)};
-                    E.use(@"moe_down_tq15_rp_z");
+                    E.use(m->xor_code[0] ? @"moe_down_xor_z" : @"moe_down_tq15_rp_z");
                     if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                     else E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
                     E.b(s->act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->router, 4); E.w(l.router_bias, 5);
                     if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 6);
                     else if (streamed) E.bytes(slot_map, sizeof slot_map, 6);
                     else E.p(dummy_slot, 6);
-                    E.tgs2(m->top_k, H / 64, 256);
+                    E.tgs2(m->top_k, m->xor_code[0] ? 3 : H / 64, m->xor_code[0] ? 192 : 256);
                     E.use(@"moe_combine_1_r");
                     E.b(s->b_z, 0); E.b(s->router, 1); E.w(l.router_bias, 2); E.b(s->hb[nh], 3);
                     E.p(dp, 4); E.b(cs, 5, s_f); E.b(s->resid, 6); E.buf(m->weights, 0, 7);
@@ -8787,7 +8867,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 MoeParams dp{FF, FF, l.down.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                              l.ffn_post_conv.off(), sconv, (streamed ? 1u : 0u) | (m->top_k << 16)};
-                E.use(k_down(l.down.t->type, rp_moe));
+                E.use(k_down(m, l.down.t->type, rp_moe));
                 if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                 else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
                 else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
@@ -9566,20 +9646,20 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     id<MTLCommandBuffer> hit_cb = new_cb(m);
                     Enc HE{m, [hit_cb computeCommandEncoder], hit_cb, nullptr};
                     MoeParams hgp{FF, H, l.gate_up.row_bytes(), m->cache_stride_for(i), 0, 0, 1u};
-                    HE.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+                    HE.use(k_gate_up_b(m, l.gate_up.t->type, rp_moe));
                     HE.buf(m->cache_buf_for(i), 0, 0);
                     HE.b(s->b_y, 1, ffn_off); HE.b(s->b_act, 2); HE.p(hgp, 3); HE.b(s->b_counts, 4);
                     HE.b(s->b_lists, 5); HE.b(s->spec_hit_active, 6); HE.p(S4, 7);
                     HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 8);
                     HE.b(s->b_act, 9);
-                    HE.tgs2(pending_nhit, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
+                    HE.tgs2(pending_nhit, k_gate_up_b_y(m, l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(m, l.gate_up.t->type, rp_moe));
                     MoeParams hdp{FF, FF, l.down.row_bytes(), m->cache_stride_for(i), l.ffn_post_conv.off(), sconv, 1u};
-                    HE.use(k_down_b(l.down.t->type, rp_moe));
+                    HE.use(k_down_b(m, l.down.t->type, rp_moe));
                     HE.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                     HE.b(s->b_act, 1); HE.b(s->b_z, 2); HE.p(hdp, 3); HE.b(s->b_counts, 4); HE.b(s->b_lists, 5);
                     HE.b(s->spec_hit_active, 6);
                     HE.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
-                    HE.tgs2(pending_nhit, k_down_b_y(l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
+                    HE.tgs2(pending_nhit, k_down_b_y(m, l.down.t->type, rp_moe, H), k_down_b_thr(m, l.down.t->type, rp_moe));
                     [HE.e endEncoding];
                     [hit_cb commit];
                     inflight_cbs.push_back(hit_cb);
@@ -9601,7 +9681,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 id<MTLBuffer> act_list_buf = overlap_here ? s->spec_miss_active : s->b_active;
                 const uint32_t dispatch_act = overlap_here ? pending_nmiss : maxact;
                 static const bool no_pre_fwht = getenv("INK_NO_PRE_FWHT") != nullptr;
-                const bool use_pre_fwht = !no_pre_fwht && m->neo_tq15 && rp_moe &&
+                const bool use_pre_fwht = !no_pre_fwht && m->neo_tq15 && !m->xor_code[0] && rp_moe &&
                                           l.gate_up.t->type == GGUF_TYPE_TQ1_5 && L <= 15u && s->b_xh != nil;
                 if (use_pre_fwht) {
                     uint32_t fp[2] = {S4, (uint32_t)(H / 4)};
@@ -9612,7 +9692,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 MoeParams gp{FF, H, l.gate_up.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                              0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-                E.use(use_pre_fwht ? @"moe_gate_up_tq15_b_rp_h" : k_gate_up_b(l.gate_up.t->type, rp_moe));
+                E.use(use_pre_fwht ? @"moe_gate_up_tq15_b_rp_h" : k_gate_up_b(m, l.gate_up.t->type, rp_moe));
                 if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
                 else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
                 else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
@@ -9624,7 +9704,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 8);
                 else E.p(dummy_slot, 8);
                 E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
-                E.tgs2(dispatch_act, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(l.gate_up.t->type, rp_moe));
+                E.tgs2(dispatch_act, k_gate_up_b_y(m, l.gate_up.t->type, rp_moe, FF), k_gate_up_b_t(m, l.gate_up.t->type, rp_moe));
                 if (use_pre_fwht) {
                     uint32_t fp[2] = {(uint32_t)FF, (uint32_t)(FF / 4)};
                     E.use(@"fwht128_to_half");
@@ -9634,7 +9714,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 MoeParams dp{FF, FF, l.down.row_bytes(),
                              streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                              l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-                E.use(use_pre_fwht ? @"moe_down_tq15_b_rp_h" : k_down_b(l.down.t->type, rp_moe));
+                E.use(use_pre_fwht ? @"moe_down_tq15_b_rp_h" : k_down_b(m, l.down.t->type, rp_moe));
                 if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
                 else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
                 else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
@@ -9644,7 +9724,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 7);
                 else if (streamed) E.bytes(slot_map, sizeof slot_map, 7);
                 else E.p(dummy_slot, 7);
-                E.tgs2(dispatch_act, k_down_b_y(l.down.t->type, rp_moe, H), use_pre_fwht ? 256u : k_down_b_thr(m, l.down.t->type, rp_moe));
+                E.tgs2(dispatch_act, k_down_b_y(m, l.down.t->type, rp_moe, H), use_pre_fwht ? 256u : k_down_b_thr(m, l.down.t->type, rp_moe));
                 if (s->lora && s->lora_scale != 0.f && s->lora->L[i].down.rank)
                     E.lora_moe_dn_b(s->lora, s->lora_scale, i, s->b_act, 0, s->lora_mid, s->b_z, 0, s->b_ids, 0, l.router_bias, L);
                 const int nh = next_h();
@@ -10406,7 +10486,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             MoeParams gp{FF, H, l.gate_up.row_bytes(),
                          streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                          0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-            E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+            E.use(k_gate_up_b(m, l.gate_up.t->type, rp_moe));
             if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
             else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
             else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
@@ -10415,18 +10495,18 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
             E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
-            E.tgs3(maxact, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), 1, k_gate_up_b_t(l.gate_up.t->type, rp_moe));
+            E.tgs3(maxact, k_gate_up_b_y(m, l.gate_up.t->type, rp_moe, FF), 1, k_gate_up_b_t(m, l.gate_up.t->type, rp_moe));
             MoeParams dp{FF, FF, l.down.row_bytes(),
                          streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                          l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-            E.use(k_down_b(l.down.t->type, rp_moe));
+            E.use(k_down_b(m, l.down.t->type, rp_moe));
             if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
             else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
             else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(m, l.down.t->type, rp_moe));
+            E.tgs3(maxact, k_down_b_y(m, l.down.t->type, rp_moe, H), 1, k_down_b_thr(m, l.down.t->type, rp_moe));
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
@@ -11036,7 +11116,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             MoeParams gp{FF, H, l.gate_up.row_bytes(),
                          streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.gate_up.row_bytes() * l.gate_up.rows()),
                          0, 0, (streamed ? 1u : 0u) | (has_gu_lora ? 2u : 0u)};
-            E.use(k_gate_up_b(l.gate_up.t->type, rp_moe));
+            E.use(k_gate_up_b(m, l.gate_up.t->type, rp_moe));
             if (streamed) E.buf(m->cache_buf_for(i), 0, 0);
             else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.gate_up.rp_off, 0);
             else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.gate_up.res_off, 0);
@@ -11045,18 +11125,18 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             E.b(s->b_lists, 5); E.b(s->b_active, 6); E.p(S4, 7);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 8); else E.p(dummy_slot, 8);
             E.b(has_gu_lora ? s->lora_gu : s->b_act, 9);
-            E.tgs3(maxact, k_gate_up_b_y(l.gate_up.t->type, rp_moe, FF), 1, k_gate_up_b_t(l.gate_up.t->type, rp_moe));
+            E.tgs3(maxact, k_gate_up_b_y(m, l.gate_up.t->type, rp_moe, FF), 1, k_gate_up_b_t(m, l.gate_up.t->type, rp_moe));
             MoeParams dp{FF, FF, l.down.row_bytes(),
                          streamed ? m->cache_stride_for(i) : (rp_moe ? l.rp_exp_stride : l.down.row_bytes() * l.down.rows()),
                          l.ffn_post_conv.off(), sconv, streamed ? 1u : 0u};
-            E.use(k_down_b(l.down.t->type, rp_moe));
+            E.use(k_down_b(m, l.down.t->type, rp_moe));
             if (streamed) E.buf(m->cache_buf_for(i), (NSUInteger)m->dn_off, 0);
             else if (rp_moe) E.buf(m->streaming ? m->pinned_moe_buf : m->repack_buf, (NSUInteger)l.down.rp_off, 0);
             else if (m->streaming) E.buf(m->pinned_moe_buf, (NSUInteger)l.down.res_off, 0);
             else E.w(l.down, 0);
             E.b(s->b_act, 1); E.b(s->b_z, 2); E.p(dp, 3); E.b(s->b_counts, 4); E.b(s->b_lists, 5); E.b(s->b_active, 6);
             if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-            E.tgs3(maxact, k_down_b_y(l.down.t->type, rp_moe, H), 1, k_down_b_thr(m, l.down.t->type, rp_moe));
+            E.tgs3(maxact, k_down_b_y(m, l.down.t->type, rp_moe, H), 1, k_down_b_thr(m, l.down.t->type, rp_moe));
             if (any_lora) {
                 for (int t0 = 0; t0 < n; ) {
                     const ink_lora *lo = sessions[t0]->lora; float sc = sessions[t0]->lora_scale;
@@ -11493,7 +11573,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                               L >= (uint32_t)ane_min_l && L <= ane_limit &&
                               (!all_logits || getenv("INK_ANE_MIN_L") != nullptr);
         const bool use_ane = ane_want && ensure_ane_dense(s, L, ane_use_w8a16);
-        const bool ane_smoe_want = !s->ane_skip && ane_smoe_env && !E.prof && m->has_repack_moe && !m->streaming &&
+        const bool ane_smoe_want = !s->ane_skip && !m->xor_code[0] && ane_smoe_env && !E.prof && m->has_repack_moe && !m->streaming &&
                                    L >= (uint32_t)ane_min_l && L <= ANE_WIDE &&
                                    (!all_logits || getenv("INK_ANE_MIN_L") != nullptr || getenv("INK_ANE_SMOE_MIN") != nullptr);
         const bool use_ane_smoe = ane_smoe_want && ensure_ane_static_moe(s, ane_smoe_n);
@@ -11851,10 +11931,12 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 E.b(s->p_router, 0); E.w(l.router_bias, 1); E.b(s->p_ids, 2); E.b(s->p_wts, 3); E.b(s->p_counts, 4);
                 E.b(s->p_lists, 5); E.p(cap_pk, 6);
                 E.tgs(L, 32);
-                const bool few = prefill_few(m) && m->has_repack_moe && l.gate_up.t->type == GGUF_TYPE_TQ1_5 && l.down.t->type == GGUF_TYPE_TQ1_5;
-                const uint32_t few_at = (uint32_t)(s->p_tiles.length / 8) - PF_FEW_TILES;
-                const uint32_t few_plan[2] = {few ? prefill_few(m) : 0u, few_at};
-                E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.bytes(few_plan, sizeof few_plan, 3); E.tgs(1, 32);
+                const bool xc = m->xor_code[0] != 0;   // all tiles are the small kind
+                const bool few = (xc || prefill_few(m)) && m->has_repack_moe && l.gate_up.t->type == GGUF_TYPE_TQ1_5 && l.down.t->type == GGUF_TYPE_TQ1_5;
+                const uint32_t few_at = xc ? 0u : (uint32_t)(s->p_tiles.length / 8) - PF_FEW_TILES;
+                const uint32_t few_plan[2] = {xc ? UINT32_MAX : few ? prefill_few(m) : 0u, few_at};
+                const uint32_t few_rows[2] = {xc ? 3u : 18u, xc ? 3u : 36u};   // threadgroups an expert
+                E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.bytes(few_plan, sizeof few_plan, 3); E.p(few_rows, 4); E.tgs(1, 32);
                 const bool streamed = !l.pinned;
                 struct TileSet { uint32_t big_at, nbig, few_at, nfew; } split_tiles[2] = {};   // cached experts, then the rest
                 uint64_t split_wait = 0;
@@ -12129,11 +12211,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             return a.graph->N > b.graph->N;
                         });
                     }
+                    const bool xc = m->xor_code[0] != 0;
+                    const uint32_t tile_n = xc ? 8u : 32u, tile_y = xc ? 3u : 36u, tile_t = xc ? 192u : 128u;
                     uint32_t *tiles_u32 = (uint32_t *)s->p_tiles.contents;
                     uint32_t g_total = 0;
                     for (uint32_t e = 0; e < 128; e++) {
                         if (cnts[e] == 0) continue;
-                        for (uint32_t s0 = 0; s0 < cnts[e]; s0 += 32u) {
+                        for (uint32_t s0 = 0; s0 < cnts[e]; s0 += tile_n) {
                             tiles_u32[g_total * 2u] = e;
                             tiles_u32[g_total * 2u + 1u] = s0;
                             g_total++;
@@ -12153,11 +12237,11 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     NSUInteger gu_off = streamed ? 0 : (NSUInteger)l.gate_up.rp_off;
                     id<MTLBuffer> dn_buf = streamed ? m->cache_buf_for(i) : (m->streaming ? m->pinned_moe_buf : m->repack_buf);
                     NSUInteger dn_off = streamed ? (NSUInteger)m->dn_off : (NSUInteger)l.down.rp_off;
-                    NSString *gu_pack_kn = (l.gate_up.t->type == GGUF_TYPE_TQ1_5) ? @"ane_pack_moe_gu_tq15_rp" : @"ane_pack_moe_gu_iq2_rp";
-                    NSString *dn_pack_kn = (l.down.t->type == GGUF_TYPE_TQ1_5) ? @"ane_pack_moe_dn_tq15_rp"
+                    NSString *gu_pack_kn = xc ? @"ane_pack_moe_gu_xor" : (l.gate_up.t->type == GGUF_TYPE_TQ1_5) ? @"ane_pack_moe_gu_tq15_rp" : @"ane_pack_moe_gu_iq2_rp";
+                    NSString *dn_pack_kn = xc ? @"ane_pack_moe_dn_xor" : (l.down.t->type == GGUF_TYPE_TQ1_5) ? @"ane_pack_moe_dn_tq15_rp"
                                          : (l.down.t->type == GGUF_TYPE_Q2_0) ? @"ane_pack_moe_dn_q2_rp" : @"ane_pack_moe_dn_iq4_rp";
-                    const bool is_tq15_gu = (l.gate_up.t->type == GGUF_TYPE_TQ1_5);
-                    const bool is_tq15_dn = (l.down.t->type == GGUF_TYPE_TQ1_5);
+                    const bool is_tq15_gu = !xc && (l.gate_up.t->type == GGUF_TYPE_TQ1_5);
+                    const bool is_tq15_dn = !xc && (l.down.t->type == GGUF_TYPE_TQ1_5);
                     if (is_tq15_gu) {
                         uint32_t st_y = S4;
                         E.use(@"fwht128_rows");
@@ -12175,7 +12259,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         E.buf(s->p_tiles, (NSUInteger)g0 * 8u, 6);
                         if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                         E.b(s->p_act, 8);
-                        E.tgs2(gn, 36, 128);
+                        E.tgs2(gn, tile_y, tile_t);
                         if (is_tq15_dn) {
                             E.use(@"fwht128_act_tiles");
                             E.b(s->p_act, 0); E.b(s->p_counts, 1); E.b(s->p_lists, 2);
@@ -12187,7 +12271,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5);
                         E.buf(s->p_tiles, (NSUInteger)g0 * 8u, 6);
                         if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-                        E.tgs2(gn, 36, 128);
+                        E.tgs2(gn, tile_y, tile_t);
                     };
                     auto pack_wave = [&](uint32_t bank, size_t j0, size_t jn) {
                         for (size_t k = 0; k < jn; k++) {
@@ -12199,13 +12283,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             E.buf(gu_buf, gu_off, 0);
                             if (streamed) E.bytes(slot_map, sizeof slot_map, 1); else E.p(dummy_slot, 1);
                             E.buf(wt.wgu.buf, 0, 2); E.buf(wt.sgu.buf, 0, 3); E.p(gup, 4);
-                            E.tgs(2u * FF, 128, false);
+                            E.tgs(xc ? 576u : 2u * FF, xc ? 192 : 128, false);
                             AneMoePackWP dnp{aj.eid, streamed ? 1u : 0u, wt.wdn.stride_b, wt.sdn.stride_b / 2u, dn_stride};
                             E.use(dn_pack_kn);
                             E.buf(dn_buf, dn_off, 0);
                             if (streamed) E.bytes(slot_map, sizeof slot_map, 1); else E.p(dummy_slot, 1);
                             E.buf(wt.wdn.buf, 0, 2); E.buf(wt.sdn.buf, 0, 3); E.p(dnp, 4);
-                            E.tgs(H, 128, false);
+                            E.tgs(xc ? 576u : H, xc ? 96 : 128, false);
                             AneMoeXP xp{aj.eid, aj.s0, aj.cnt, aj.graph->N, B, S4, sl.x.stride_b / 2u, 0u};
                             E.use(@"ane_pack_moe_x_fp16");
                             E.b(s->p_y, 0, ffn_off); E.b(s->p_lists, 1); E.buf(sl.x.buf, 0, 2); E.p(xp, 3);
@@ -12296,13 +12380,13 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 if (has_gu_lora)
                     E.lora_moe_gu(s->lora, s->lora_scale, i, s->p_y, ffn_off, S4, s->p_lora_mid, s->p_lora_gu, 0, nil, l.router_bias, s->p_ids, 0, true, L);
                 const size_t act_half = (size_t)L * H / 2;   // p_rel holds the rotated half inputs of gate/up, then of down
-                if (few) {   // attention's scratch is free by now
+                if (few && !xc) {   // attention's scratch is free by now
                     const uint32_t fp[2] = {S4, (uint32_t)(H / 4)};
                     E.use(@"fwht128_to_half");
                     E.b(s->p_y, 0, ffn_off); E.b(s->p_rel, 1); E.bytes(fp, sizeof fp, 2);
                     E.tgs2(18, L, 32);
                 }
-                if (l.gate_up.t->type == GGUF_TYPE_TQ1_5) {
+                if (!xc && l.gate_up.t->type == GGUF_TYPE_TQ1_5) {
                     uint32_t st_y = S4;
                     E.use(@"fwht128_rows");
                     E.b(s->p_y, 0, ffn_off); E.p(st_y, 1);
@@ -12318,7 +12402,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 auto run_experts = [&](const TileSet *ts) {
                     auto tiles = [&](bool f, bool down) {
                         const uint32_t at = ts ? (f ? ts->few_at : ts->big_at) : f ? few_at : 0u;
-                        const uint32_t gy = f && !down ? 18 : 36, thr = f ? 256 : 128;
+                        const uint32_t gy = f ? few_rows[down] : 36, thr = xc ? 192 : f ? 256 : 128;
                         E.buf(s->p_tiles, (size_t)at * 8, 6);
                         if (!ts) E.tgs_indirect(s->p_args, (f ? 24 : 0) + (down ? 12 : 0), thr);
                         else if (f ? ts->nfew : ts->nbig) E.tgs2(f ? ts->nfew : ts->nbig, gy, thr);
@@ -12331,8 +12415,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     E.b(s->p_y, 1, ffn_off); E.b(s->p_act, 2); E.p(gp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5);
                     if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
                     E.b(has_gu_lora ? s->p_lora_gu : s->p_act, 8);
-                    tiles(false, false);
-                    if (few) {
+                    tiles(xc, false);
+                    if (few && !xc) {
                         E.use(@"pf_gate_up_tq15_few");
                         E.b(s->p_rel, 1);
                         tiles(true, false);
@@ -12341,7 +12425,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         E.b(s->p_act, 0); E.b(s->p_rel, 1, act_half); E.bytes(fp, sizeof fp, 2);
                         E.tgs2(9, 8u * L, 32);
                     }
-                    if (l.down.t->type == GGUF_TYPE_TQ1_5) {
+                    if (!xc && l.down.t->type == GGUF_TYPE_TQ1_5) {
                         uint32_t st_a = FF;
                         E.use(@"fwht128_rows");
                         E.b(s->p_act, 0); E.p(st_a, 1);
@@ -12354,8 +12438,8 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     else E.w(l.down, 0);
                     E.b(s->p_act, 1); E.b(s->p_z, 2); E.p(dp, 3); E.b(s->p_counts, 4); E.b(s->p_lists, 5);
                     if (streamed) E.bytes(slot_map, sizeof slot_map, 7); else E.p(dummy_slot, 7);
-                    tiles(false, true);
-                    if (few) {
+                    tiles(xc, true);
+                    if (few && !xc) {
                         E.use(@"pf_down_tq15_few");
                         E.b(s->p_rel, 1, act_half);
                         tiles(true, true);
@@ -12623,7 +12707,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     const uint64_t original = model->cache_bytes_total;
     bool borrowed = false;
     if (!all_logits && !env_pf_chunk && n > PB &&
-        model->cache_map && model->cache_policy == 2 && model->tq15_interleaved &&
+        model->cache_map && model->cache_policy == 2 && (model->tq15_interleaved || model->xor_code[0]) &&
         model->repack_dense_fmt == DENSE_S2 && model->top_k == 4 &&
         original <= (1024ull << 20) && model->cache_slots > 256 && !s->dr && !s->lora) {
         const uint64_t spare = original - 256ull * model->slot_stride;
@@ -14644,7 +14728,7 @@ int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, in
         InkkvHeader hdr{};
         memcpy(hdr.magic, "INKV0001", 8);
         hdr.gguf_size = m->f.size;
-        hdr.model_hash = m->model_hash;
+        hdr.model_hash = m->kv_hash;
         hdr.kv_fmt = (uint32_t)s->kv_fmt;
         hdr.pos = (uint32_t)s->pos;
         hdr.n_tokens = n_tok;
@@ -14812,7 +14896,7 @@ int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out,
     if (memcmp(hdr.magic, "INKV0001", 8) != 0) {
         close(fd); snprintf(err, errlen, "%s: not an ink KV cache file", path); return -1;
     }
-    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->model_hash) {
+    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->kv_hash) {
         close(fd); snprintf(err, errlen, "%s: cache belongs to a different model GGUF", path); return -1;
     }
     if ((uint64_t)st.st_size != hdr.total_bytes) {
@@ -14843,7 +14927,7 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
     if (memcmp(hdr.magic, "INKV0001", 8) != 0) {
         close(fd); snprintf(err, errlen, "%s: not an ink KV cache file", path); return -1;
     }
-    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->model_hash) {
+    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->kv_hash) {
         close(fd); snprintf(err, errlen, "%s: cache belongs to a different model GGUF", path); return -1;
     }
     if ((int)hdr.kv_fmt != s->kv_fmt) {
@@ -15377,7 +15461,7 @@ size_t ink_microbench(ink_model *m, char *out, size_t outlen) {
             const Layer &L0 = m->L[layers[0]];
             double bytes = 8.0 * (down ? L0.down.row_bytes() * L0.down.rows() : L0.gate_up.row_bytes() * L0.gate_up.rows());
             const bool rp_moe = m->has_repack_moe;
-            NSString *kname = down ? k_down(qtype, rp_moe) : k_gate_up(qtype, rp_moe);
+            NSString *kname = down ? k_down(m, qtype, rp_moe) : k_gate_up(m, qtype, rp_moe);
             char lbl[96]; snprintf(lbl, sizeof lbl, "%s (cold)", kname.UTF8String);
             int rep = 0;
             const uint32_t dummy_slot = 0;

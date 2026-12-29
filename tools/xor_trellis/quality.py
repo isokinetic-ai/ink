@@ -3,6 +3,7 @@
   quality.py calibrate      input statistics of every expert (once)
   quality.py score hot300:q10+c,q125+c   the 300 most damaging experts of a saved format in another saved one
   quality.py score NAMES [--save] [--dense=FILE.s2w]
+  quality.py score NAMES --pack   also writes experts_NAME.inkq, the stored bits for ink-tool pack --experts
                             --save keeps the experts for train_dense_2bit.py --experts DIR.   e.g. tq15 tq15+c x15p3+c  ("+c" uses the statistics while compressing); formats are in FORMATS
 Run from the repository root with the MLX Python. Needs the training_data that train_dense_2bit.py uses.
 """
@@ -17,7 +18,7 @@ from tq15_codec import fwht128_mx
 import eval_sub2bit as E
 from codec import *
 from formats import FORMATS
-SAVE='--save' in sys.argv; DENSE=next((a[8:] for a in sys.argv if a.startswith('--dense=')),'dense_2bit/recheck.s2w'); sys.argv=[a for a in sys.argv if a[:2]!='--']
+SAVE='--save' in sys.argv; PACK='--pack' in sys.argv; DENSE=next((a[8:] for a in sys.argv if a.startswith('--dense=')),'dense_2bit/recheck.s2w'); sys.argv=[a for a in sys.argv if a[:2]!='--']
 O=pathlib.Path('eval_runs/xor_trellis'); O.mkdir(parents=True,exist_ok=True); TD=pathlib.Path('training_data'); t0=time.time(); say=lambda *a:print(f'[{time.time()-t0:5.0f}s]',*a,flush=True)
 def mix(b,p,query,scale): s=mx.stack([*b,p],axis=-2); return mx.softmax((s@query.T)*scale,axis=-2,precise=True).swapaxes(-1,-2)@s
 seen=None
@@ -106,22 +107,40 @@ def setup(i,which,W,ex,damp=.01,prior=300.):   # column scales and factors for e
     hz=h/s[:,:,None]/s[:,None,:]; return s,factor(np.array(rot2(hz)),damp)
 # calibration recipes: on, gate/up only, damping, pseudo-uses that pull a rarely used expert's statistics towards plain variances
 CAL={'':(0,0,0,0),'c':(1,0,.01,300),'g':(1,1,.01,0),'h':(1,0,.1,3000),'i':(1,1,.1,0),'j':(1,0,.3,10000)}
+def pack_blocks(kept,code,Z,rows,C,down):   # [n experts] of what the engine reads: units of four rows, then the inverse column scales
+    n=len(Z); SB=C//128; K,V=code.K,code.V; nw=128//V//32; T=128//V; sh=mx.arange(32,dtype=mx.uint32); D,B=[None]*SB,[None]*SB
+    for sb,(c,g) in zip(reversed(range(SB)),kept):   # squeeze goes from the last column block to the first
+        d=mx.round((mx.log2(g)+SCALE0)*16); lo,hi=d.min().item(),d.max().item(); assert lo>=0 and hi<=255,('row scale out of range',lo,hi); D[sb]=d.astype(mx.uint8).reshape(n,2304)
+        c=c.astype(mx.uint32).reshape(n,2304,32,nw); B[sb]=mx.stack([(((c[...,w]>>i)&1)<<sh).sum(-1) for i in range(K) for w in range(nw)],axis=-1).astype(mx.uint32)
+    D,B=mx.stack(D,2),mx.stack(B,2); u=mx.arange(0,2304,4)[:,None]; r=mx.concatenate([u,u+2,u+1,u+3],1) if not down else u+mx.arange(4)[None]   # gate j, gate j+1, up j, up j+1
+    D=mx.pad(D[:,r].transpose(0,1,3,2),((0,0),(0,0),(0,-SB%4),(0,0))); B=B[:,r].transpose(0,1,3,4,2); z=mx.clip(mx.round((2-mx.log2(Z))*63.75),0,255).astype(mx.uint8); mx.eval(D,B,z); D,B,z=map(np.array,(D,B,z))
+    return [np.concatenate([D[e].reshape(576,-1),B[e].astype('<u4').reshape(576,-1).view(np.uint8)],1).tobytes()+z[min(e,len(z)-1)].tobytes() for e in range(n)]
+SCALE0=12   # a stored row scale d stands for 2^(d/16-SCALE0)
 def install(name):
-    f,_,o=name.partition('+'); cal,only,damp,prior=CAL[o]; cg,cd=FORMATS[f](); num=den=0; O2=[0,0]
+    f,_,o=name.partition('+'); cal,only,damp,prior=CAL[o]; cg,cd=FORMATS[f](); num=den=0; O2=[0,0]; PK=None
+    if PACK: import struct; PK=open(O/f'experts_{name}.inkq','wb'); PK.write(b'\0'*64)
     for i,l in enumerate(m.layers):
         for which,code in(('w13',cg),('w2',cd)):
-            src=SRC_[i][which]; out=[]; n=16; Wall=None
+            src=SRC_[i][which]; out=[]; n=16; Wall=None; parts=[] if which=='w13' else parts; mine=[]
             if cal and which=='w13': s,L=setup(i,which,mx.concatenate([orig(src,j,j+4) for j in range(0,128,16)]),(0,128),damp,prior)
             use=cal and not(only and which=='w2')
             for j in range(0,128,n):
                 W=orig(src,j,j+n); 
                 if use and which=='w2': s,L=setup(i,which,W,(j,j+n),damp,prior)
+                if PK: assert use; code.keep=[]
                 Q=squeeze(W,code,L if use else None,s if use else None); q=mx.quantize(Q,group_size=32,bits=8); e=W-Q; h=STATS[i]['a'] if which=='w13' else None
                 a_=(e*e).sum(); b_=(W*W).sum()
                 if h is not None: e1=e.reshape(-1,H)[::7]; w1=W.reshape(-1,H)[::7]; c_=((e1@h)*e1).sum()/((w1@h)*w1).sum(); mx.eval(c_); O2[0]+=c_.item(); O2[1]+=1
                 mx.eval(q,a_,b_); num+=a_.item(); den+=b_.item(); out.append(q)
+                if PK: mine+=pack_blocks(code.keep,code,mx.broadcast_to(s,(n,s.shape[1])),2304,W.shape[2],which=='w2'); code.keep=None
+            if PK:
+                if which=='w13': parts=mine
+                else:
+                    for a_,b_ in zip(parts,mine): PK.write(a_); PK.write(b_)
             p=getattr(l.mlp.experts,which); p.weight,p.scales,p.biases=(mx.concatenate([x[t] for x in out]) for t in range(3)); p.mode,p.bits,p.group_size='affine',8,32; p.pop('global_scale',None); mx.eval(p.parameters()); mx.clear_cache()
             if SAVE: (O/f'experts_{name}').mkdir(exist_ok=True); mx.save_safetensors(str(O/f'experts_{name}'/f'{which}_{i}.safetensors'),dict(weight=p.weight,scales=p.scales,biases=p.biases))
+    if PK:   # header: magic, code of gate and up, code of down (stored bits per weight x 100), bytes of each part, layers, experts
+        PK.seek(0); PK.write(b'INKXOR01'+struct.pack('<6I',round(100*cg.K/cg.V),round(100*cd.K/cd.V),len(parts[0]),len(mine[0]),24,128)); PK.close()
     size=(cg.bits*2+cd.bits)/3+(16*I/(3*I*H) if cal else 0); say(f'{name}: {size:.3f} bits, weights {10*np.log10(den/num):.2f} dB, gate/up outputs {-10*np.log10(O2[0]/O2[1]):.2f} dB'); return size
 def blend(name):   # hot300:q10+c,q125+c -> the 300 experts that cause most error use the second, saved, format; rand300 is the control
     how,_,fs=name.partition(':'); lo,hi=fs.split(','); N=int(how.lstrip('hotrand')); T=[]; score=np.zeros((24,128))

@@ -35,19 +35,22 @@ SRC='''
   if(!pass){if(s==0u){uint cur=0;for(uint k=1;k<S;k++)if(ca[k]<ca[cur])cur=k;for(int n=int(N)-1;n>=int(T/4u);n--){uint d=(back[cur*W+uint(n)/STEPS]>>((uint(n)%STEPS)*K))&(D-1u);cur=preds[cur*D+d]>>K;}seam=cur;}
    threadgroup_barrier(mem_flags::mem_threadgroup);}}
  if(s==0u){uint cur=seam;float z[128];for(int n=int(T)-1;n>=0;n--){uint d=(back[cur*W+uint(n)/STEPS]>>((uint(n)%STEPS)*K))&(D-1u);uint k=preds[cur*D+d];for(uint j=0;j<V;j++)z[uint(n)*V+j]=val[k*V+j];code[blk*T+uint(n)]=uchar(k&(D-1u));cur=k>>K;}
-  float a=0,b=0;for(uint i=0;i<128u;i++){a+=xb[i]*z[i];b+=z[i]*z[i];}float g=max(a/(b+1e-20f),1e-12f); if(QS)g=exp2(round(log2(g)*QS)/QS); else g=float(half(g)); for(uint i=0;i<128u;i++)q[blk*128u+i]=z[i]*g;}
+  float a=0,b=0;for(uint i=0;i<128u;i++){a+=xb[i]*z[i];b+=z[i]*z[i];}float g=max(a/(b+1e-20f),1e-12f); if(QS)g=exp2(round(log2(g)*QS)/QS); else g=float(half(g)); gain[blk]=g; for(uint i=0;i<128u;i++)q[blk*128u+i]=z[i]*g;}
 '''
 _k={}
 def encode(x,K,V,preds,vals,per=0,qs=0):
-    """x [B,128] -> (reconstruction, stored bits per step). vals [C,S*D,V]; block b uses code b//per. qs: scale steps per octave, 0 for FP16."""
+    """x [B,128] -> (reconstruction, stored bits per step, scales). vals [C,S*D,V]; block b uses code b//per. qs: scale steps per octave, 0 for FP16."""
     S,D=preds.shape; T=128//V; st=32//K; W=(T+st-1)//st; key=(S,D,K,V)
     if key not in _k:
         h=f'#define S {S}u\n#define D {D}u\n#define K {K}u\n#define V {V}u\n#define T {T}u\n#define STEPS {st}u\n#define W {W}u\n'
-        _k[key]=mx.fast.metal_kernel(name=f'xt_{S}_{D}_{K}_{V}',input_names=['x_in','preds','vals','PER','QS'],output_names=['q','code'],source=SRC,header=h)
-    B=x.shape[0]; return _k[key](inputs=[mx.contiguous(x.astype(mx.float32)),mx.array(preds),mx.array(vals.reshape(-1)),mx.array(per or B,dtype=mx.uint32),mx.array(float(qs))],grid=(B*S,1,1),threadgroup=(S,1,1),output_shapes=[(B,128),(B,T)],output_dtypes=[mx.float32,mx.uint8])
+        _k[key]=mx.fast.metal_kernel(name=f'xt_{S}_{D}_{K}_{V}',input_names=['x_in','preds','vals','PER','QS'],output_names=['q','code','gain'],source=SRC,header=h)
+    B=x.shape[0]; return _k[key](inputs=[mx.contiguous(x.astype(mx.float32)),mx.array(preds),mx.array(vals.reshape(-1)),mx.array(per or B,dtype=mx.uint32),mx.array(float(qs))],grid=(B*S,1,1),threadgroup=(S,1,1),output_shapes=[(B,128),(B,T),(B,)],output_dtypes=[mx.float32,mx.uint8,mx.float32])
 class Code:
-    def __init__(s,K,V,preds,vals,name='',qs=0): s.K,s.V,s.preds,s.vals,s.name,s.qs=K,V,preds,mx.array(vals.astype(np.float32)),name,qs; s.bits=K/V+(8 if qs else 16)/128
-    def __call__(s,x): return encode(x,s.K,s.V,s.preds,s.vals,qs=s.qs)[0]
+    def __init__(s,K,V,preds,vals,name='',qs=0): s.K,s.V,s.preds,s.vals,s.name,s.qs=K,V,preds,mx.array(vals.astype(np.float32)),name,qs; s.bits=K/V+(8 if qs else 16)/128; s.keep=None
+    def __call__(s,x):   # with keep a list, the stored codes and scales go there
+        q,c,g=encode(x,s.K,s.V,s.preds,s.vals,qs=s.qs)
+        if s.keep is not None: s.keep.append((c,g))
+        return q
 def xor(K,V,P,mem,masks,levels=None,qs=0,name=''): return Code(K,V,structure(K,mem),outputs(K,V,P,sum(mem),masks,levels),name or f'xor{K}/{V}p{P}n{sum(mem)}',qs)
 def table(path,qs=0):   # tq15_codec look-up tables
     z=np.load(path); L,K,V=(int(z[k][0]) for k in('L','K_bits','V_weights')); b=z['base_lut'].astype(np.float32); i=np.arange(1<<L); ns=i&((1<<(L-K))-1)

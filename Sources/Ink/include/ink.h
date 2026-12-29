@@ -259,7 +259,8 @@ int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_b
 // INK_DENSE_S2 (plain 2-bit codes, 2.125 bpw) needs trained weights there instead (tools/train_dense_2bit.py export).
 #define INK_DENSE_T3 31
 #define INK_DENSE_S2 21
-int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *side_path, char *err, size_t errlen);
+// experts_path (or NULL): experts as XOR codes from tools/xor_trellis/quality.py --pack, in place of the GGUF's.
+int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *side_path, const char *experts_path, char *err, size_t errlen);
 // Reports physical memory footprint and (when streaming is active) expert cache hit rate and SSD I/O bytes.
 size_t ink_memory_report(const ink_model *model, char *out, size_t outlen);
 

@@ -32,7 +32,8 @@ from tq15_codec import fwht128_mx
 import eval_sub2bit as E
 ap=argparse.ArgumentParser(); ap.add_argument('mode',choices=['teacher','baseline','train','control','score','export','engine']); ap.add_argument('--name',default='pilot')
 ap.add_argument('--steps',type=int,default=400); ap.add_argument('--accum',type=int,default=4); ap.add_argument('--lr',type=float,default=0.01,help='in code units; codes are 2 apart')
-ap.add_argument('--scale-lr',type=float,default=5e-4); ap.add_argument('--max-len',type=int,default=768); ap.add_argument('--eval-every',type=int,default=100); ap.add_argument('--seed',type=int,default=1)
+ap.add_argument('--scale-lr',type=float,default=5e-4); ap.add_argument('--max-len',type=int,default=768); ap.add_argument('--eval-every',type=int,default=100); ap.add_argument('--seed',type=int,default=1); ap.add_argument('--order-seed',type=int,help='order of the texts, if not --seed; change it when resuming')
+ap.add_argument('--hours',type=float,help='train for this long instead of --steps')
 ap.add_argument('--resume',type=pathlib.Path); ap.add_argument('--runs',default='pilot,control'); ap.add_argument('--tool',default='.build/release/ink-tool'); ap.add_argument('--models',default=''); ap.add_argument('--experts',type=pathlib.Path,help='use the TQ1_5 experts of this GGUF, or a folder saved by tools/xor_trellis/quality.py, instead of the original ones'); ap.add_argument('--traces',type=int,default=0,help='train: also use this many verified_v3 traces and the harness runs not kept for scoring'); ap.add_argument('--decode',action='store_true',help='engine: one token at a time instead of prefill'); ap.add_argument('--every',type=int,default=1,help='engine: score every Nth text'); ap.add_argument('--recovery',type=pathlib.Path,help='train: recheck_tokens.py file; each window sees the whole conversation before it'); ap.add_argument('--share',type=float,default=.4,help='share of training windows from --recovery'); ap.add_argument('--recovery-test',type=pathlib.Path,help='recheck_tokens.py file to score'); A=ap.parse_args()
 D=pathlib.Path('training_data/track_b'); C=pathlib.Path('training_data/neo_dflash2_v4_full_k4'); O=pathlib.Path('training_data/dense_2bit'); O.mkdir(exist_ok=True); E.nn=nn
 
@@ -301,7 +302,7 @@ refresh(); del src
 M={k:[mx.zeros(P[k][j].shape) for j in(0,0,1,1)] for k in keys}
 for k in keys: lin[k].unfreeze()
 items=[(*x,None) for x in training()]+extra
-rng=random.Random(A.seed); order=[]
+rng=random.Random(A.seed if A.order_seed is None else A.order_seed); order=[]
 def windows():   # one random run, one window of it starting at an assistant turn or at the first check
     s,a,ti,tl,w=rec[rng.randrange(len(rec))]; n=len(w); at=[0]+[i for i in range(1,n) if w[i]>w[i-1]]; at=[i for i in at if w[i:i+A.max_len].sum()>=8] or [0]
     i=min(rng.choice(at),max(0,n-A.max_len)); e=min(n,i+A.max_len); p=a+i   # position p predicts token p+1
@@ -319,9 +320,11 @@ vg=nn.value_and_grad(m,loss); warm=min(20,A.steps//10+1); hist=[]; best=None; ru
 print(f'{len(items)} training texts, {sum(len(i[0])-1 for i in items)} tokens',flush=True)
 def save(f): mx.save_safetensors(str(f),{f'{k[0]}.{k[1]}.{n}':(v.astype(mx.float16) if n=='u' else v) for k in keys for n,v in zip('usd',P[k])})
 if rec_test: hist.append({'step':0,**ev('start')})
-t0=time.time()
+if A.hours: A.steps=10**6; warm=20
+t0=time.time(); spent=0   # hours of training, without the evaluations
 for step in range(1,A.steps+1):
-    f=step/warm if step<=warm else 0.05+0.95*0.5*(1+math.cos(math.pi*(step-warm)/max(1,A.steps-warm))); G=None
+    t1=time.time(); done=min(1,spent/A.hours) if A.hours else (step-warm)/max(1,A.steps-warm)
+    f=step/warm if step<=warm else 0.05+0.95*0.5*(1+math.cos(math.pi*done)); G=None
     for _ in range(A.accum):
         c=None
         if rec and rng.random()<A.share: s,ti,tl,wt,before=windows(); c=context(before)
@@ -339,7 +342,8 @@ for step in range(1,A.steps+1):
         u=u-A.lr*f*(a/c1)/(mx.sqrt(b/c2)+1e-12); u=mx.clip(u,-6,6) if quant else u
         P[k]=[u,s-A.scale_lr*f*(c/c1)/(mx.sqrt(e/c2)+1e-12),d]; n=(gu*gu).sum(); mx.eval(P[k],M[k],n); gn+=n.item()
     assert math.isfinite(gn),f'step {step}: gradient {gn}'
-    refresh(); mx.clear_cache()
+    refresh(); mx.clear_cache(); spent+=(time.time()-t1)/3600; last=spent>=A.hours if A.hours else step==A.steps
     if step%10==0 or step==1: print(f'step {step} loss {np.mean(run or [0]):.4f} recovery {np.mean(rrun or [0]):.4f} grad {gn**.5:.2e} lr {A.lr*f:.1e} peak {mx.get_peak_memory()/1e9:.0f} GB {toks/(time.time()-t0):.0f} tok/s {time.time()-t0:.0f}s',flush=True); run=[]; rrun=[]
-    if step%A.eval_every==0 or step==A.steps:
-        save(O/f'{A.name}.safetensors'); shutil.copyfile(O/f'{A.name}.safetensors',O/f'{A.name}_{step}.safetensors'); r=ev(f'step {step}',step==A.steps); hist.append({'step':step,**r}); (O/f'{A.name}.json').write_text(json.dumps({'args':{k:str(v) for k,v in vars(A).items()},'history':hist}))
+    if step%A.eval_every==0 or last:
+        save(O/f'{A.name}.safetensors'); shutil.copyfile(O/f'{A.name}.safetensors',O/f'{A.name}_{step}.safetensors'); r=ev(f'step {step}',last); hist.append({'step':step,**r}); (O/f'{A.name}.json').write_text(json.dumps({'args':{k:str(v) for k,v in vars(A).items()},'history':hist}))
+    if last: break
