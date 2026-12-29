@@ -612,6 +612,30 @@ would get it back. About 5 ms is spread over some 800 small steps that wait for 
 To compare kernels, alternate them token by token: `tools/neo_kernel_probe/ab_patch.py` adds that to a scratch copy of the
 engine. Whole runs vary by more than 5 ms with heat and SSD reads.
 
+### An expert format made of XORs, December 28
+
+Not in the engine. `TQ1_5` turns every 12-bit window into four weights through a table, one lookup per 4 weights. The same kind of
+trellis can be built from XORs only: 192 stored bits per 128 weights expand into two or three bit planes, 32 weights per
+instruction, and AND plus popcount multiplies them with inputs rounded to 4-6 bits, as in the output head. The size stays 1.625 bits.
+
+| Neo, four experts, median (10th percentile) | Gate and up | Down | Weight error, real weights |
+|---|---:|---:|---:|
+| `TQ1_5` today | 126 (124) us | 72 (66) us | 8.38 dB |
+| XOR, 3 planes, 512 states, 6/5/4-bit inputs | 109 (105) | 56 (56) | 8.04 |
+| XOR, 2 planes, 64 states, 4-bit inputs | 100 (96) | 57 (51) | 7.56 |
+| Sign plane only | 75 (67) | 36 (34) | 3.3-4.0 |
+| Reading the bytes only | 98 (92) | 51 (46) | |
+
+- **It saves about 1.5 ms a token with three planes, 2 ms with two** (48 visits), not the 5 ms that the gap to raw memory speed
+  suggested. Reading experts at 1.625 bits takes about 7 ms in these kernels, so further gains need fewer bytes.
+- Rounding inputs to 5 bits costs 0.05-0.1 dB, 4 bits about 0.25 dB. `TQ1_25` is 6.94 dB. KL for the new codes wasn't measured.
+- These timings use random weights and leave out the pass that rounds the inputs. There is no packer or engine path yet.
+- Codes whose top plane is stored as is would let signs stay in RAM and the rest (0.5 bits) come from the SSD. The ones found so
+  far reach 6.9-7.5 dB on real weights against 7.8-8.0 on Gaussian samples. The circular encoder is the first suspect.
+
+`tools/xor_trellis`: `search_*.cpp STATES_LOG2 SECONDS SIGNS_PLAIN` finds codes, `dump_blocks.py` and `check_weights.cpp` test them on
+real weights, and `kernels.py` writes kernels for `tools/neo_kernel_probe` (append `all3()` or `allk()` to `extra` in `variants.py`).
+
 ### Training for plain 2-bit weights
 
 `tools/train_dense_2bit.py` trains the dense weights as plain 2-bit codes, with experts and routers frozen, to match the
