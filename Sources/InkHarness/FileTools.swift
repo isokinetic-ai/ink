@@ -21,6 +21,9 @@ enum FileTool: String, CaseIterable {
         return ["type": "function", "function": function]
     }
 
+    /// The tool whose fields these are, for a call sent to the wrong tool. Reading and listing take the same field, so neither is guessed.
+    static func meant(by keys: Set<String>) -> FileTool? { [edit, write].first { Set($0.spec.keys) == keys } }
+
     func invoke(_ arguments: String, sandbox: JSSandbox) -> JSEvalResult {
         guard let args = try? JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)),
               Set(args.keys) == Set(spec.keys), let path = args["path"],

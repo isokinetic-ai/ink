@@ -403,7 +403,13 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             var broken: [String: String] = [:]   // what to say instead of running the call
             let safeToolCalls: [ChatToolCall] = resp.toolCalls.map { tc in
                 if let data = tc.arguments.data(using: .utf8),
-                   (try? JSONSerialization.jsonObject(with: data)) != nil {
+                   let value = try? JSONSerialization.jsonObject(with: data) {
+                    guard !bash, tc.name == codeTool, let args = value as? [String: Any], !(args["code"] is String) else { return tc }
+                    // Run as code, `{"path": ...}` is a harmless expression, and the model was told its edit had worked.
+                    if configuration.nativeFileTools, let file = FileTool.meant(by: Set(args.keys)) {
+                        return ChatToolCall(id: tc.id, name: file.rawValue, arguments: tc.arguments)
+                    }
+                    broken[tc.id] = "\(codeTool) expects one string field named code, so nothing ran."
                     return tc
                 }
                 let cut = resp.finishReason == "length"

@@ -43,3 +43,7 @@ class BashTests(unittest.TestCase):
             bad = data["turns"][1]["tool_results"][0]
             self.assertIn("expects one string", bad["error"])
             self.assertEqual(bad["stdout"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

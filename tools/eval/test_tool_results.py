@@ -1,5 +1,6 @@
 """What the model reads from requests and file tools. No language model required."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 
 from scripted_server import MockOpenAIServer
 
-INK = Path(__file__).resolve().parents[2] / ".build/release/ink"
+INK = Path(os.environ.get("INK_BIN") or Path(__file__).resolve().parents[2] / ".build/release/ink")
 
 
 @unittest.skipUnless(INK.exists(), "run swift build -c release first")
@@ -89,6 +90,16 @@ class ToolResultTests(unittest.TestCase):
         for r in results[1:3]:
             self.assertRegex(r, r"cut off after \d+ tokens, so nothing ran. Write a long file in parts: .* with eval_js, one call for each.")
         self.assertIn("not valid JSON", results[3]); self.assertIn("42", results[4])
+
+    def test_calls_with_another_tools_fields(self):
+        """Their JSON used to run as code and report success. An edit now happens; anything unclear says that nothing ran."""
+        edit = {"path": "a", "old_text": "1", "new_text": "2"}
+        for flags in ((), ("--python",)):
+            name = "eval_python" if flags else "eval_js"
+            _, results, files = self.run_calls({"a": "V = 1\n"}, [[(name, edit), (name, {"path": "a"}), (name, {}), (name, {"code": 5})],
+                                               [(name, {"path": "b", "content": "hi"})]], "--native-files", *flags)
+            self.assertEqual(results, ["edited a"] + [f"ERROR: {name} expects one string field named code, so nothing ran."] * 3 + ["wrote b"])
+            self.assertEqual(files["a"], "V = 2\n")
 
     def test_large_and_empty_folders(self):
         user, _, _ = self.run_calls({f"pkg/f{i}.py": "" for i in range(60)} | {"README.md": "", "node_modules/x/y.js": ""}, [])

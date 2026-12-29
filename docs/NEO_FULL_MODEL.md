@@ -660,6 +660,25 @@ with the experts unpacked into a 4-bit GGUF, so they test the weights and not th
 - **More bits for a few experts** helps, but choosing them by measured error didn't: 300 chosen and 300 random experts at 1.25 bits gave
   the same KL (0.0666 and 0.0662 on code).
 
+**Healed for a night (December 29).** Dense weights retrained for each size, starting from the 160-step ones: 1,000 steps at 1 bit (4.5 hours)
+and 700 at 1.25 (2.6 hours). Tasks are the same 50 with seeds 42 to 47, 300 tries each.
+
+| Experts | KL, code / harness / chat / mixed | Tasks | Tokens | Median a try | Misses a token, 3.1 / 1.6 GB |
+|---|---|---:|---:|---:|---:|
+| `TQ1_5` | 0.053 / 0.115 / 0.271 / 0.362 | 298 of 300 | 91,737 | 279 | 4.0 / 21 |
+| 1.25, 1.315 bits | 0.045 / 0.121 / 0.306 / 0.411 | 298 | 107,886 | 315 | 1.4 / 15 |
+| 1.0, 1.065 bits | 0.044 / 0.133 / 0.357 / 0.480 | 291 | 108,093 | 284 | 0.03 / 9 |
+
+- Healing was still improving the scores when it stopped. The lower code KL than `TQ1_5` is not a win for the format: `TQ1_5`'s dense
+  weights were trained for fewer steps.
+- **Both write about 18% more tokens**, which cancels their 6 to 9% saving in GPU time a token on an average task. At 1 bit it
+  is a few tasks with very long thoughts (a typical try is as long as today's). At 1.25 bits most tasks are somewhat longer.
+  By task, the ratio to `TQ1_5` is 1.21 (95% interval 1.02 to 1.43) and 1.17 (1.05 to 1.27), on the 234 tries with saved traces.
+- 4 of the 9 failures at 1 bit are `code_defaults`, where it rereads two files instead of editing them. `TQ1_5` failed it once too.
+- One failure was partly the harness's: an edit sent to `eval_python` ran as code, did nothing and reported success. Fixed. It happened in
+  3 of 5,359 calls, so it does not explain the difference.
+- The weights are `training_data/dense_2bit/night_q10.s2w` and `night_q125.s2w`, on the M5 only.
+
 ### Training for plain 2-bit weights
 
 `tools/train_dense_2bit.py` trains the dense weights as plain 2-bit codes, with experts and routers frozen, to match the

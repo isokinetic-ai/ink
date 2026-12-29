@@ -196,3 +196,7 @@ print('ok')
         self.assertEqual(len(outputs), 3)
         self.assertIn("stdout:\n37", outputs[1])
         self.assertIn("stdout:\nFalse", outputs[2])
+
+
+if __name__ == "__main__":
+    unittest.main()
