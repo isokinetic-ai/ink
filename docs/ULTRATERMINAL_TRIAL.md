@@ -120,3 +120,23 @@ Since December 28 Python can run Bash commands (`--commands`), in the task's con
   tasks with pictures, sound or video are left out, besides those marked not for training and the cyber splits.
 - `ultraterminal_screen.json` lists 500 tasks to screen, and substitutes. It leaves out the trial tasks and the 12 that the `core` project holds out.
 - In five containers looked at, the compilers that the task needs were already there.
+
+### Baseline with commands: 47 tasks, four tries each
+
+December 28, 2026, commit `134e436`, same model, machine and limits as the 39-task baseline. It took 10.8 hours: 150 of 188 passed.
+
+|  | Passed with Python and commands | Passed with Bash | Always | Sometimes | Never |
+|---|---|---|---|---|---|
+| Automation and knowledge work (25) | 85 of 100 | 68 of 100 | 19 | 4 | 2 |
+| Coding (22) | 65 of 88 | 66 of 88 | 10 | 11 | 1 |
+| All (47) | 150 of 188 | 134 of 188 | 29 | 15 | 3 |
+
+- The Bash numbers are the corrected ones from the first trial. Machine, time limit and harness version differ, as before.
+- **Commands helped where a compiler was needed, and nowhere else measurably.** On the 39 tasks of the earlier baseline, passes went from
+  113 to 119. The Rust and C++ tasks went from 0 to 7 of 8, and the other 37 from 113 to 112 of 148.
+- The 8 tasks that fit only with commands passed 31 of 32.
+- The three certification tasks passed 1 of 12 (3 before, 8 with Bash). They are the clearest weakness left.
+- No call wrote to the action log: 20 of 1,856 calls mention it, all of them reads.
+- One try ended with an error and has no trace. Six used all 40 turns, and two of those passed.
+
+Screening of the 500 tasks started right after, on the same machine.
