@@ -22,7 +22,8 @@ class StuckTests(unittest.TestCase):
         """Runs ink against `reply(turns in the history, asked for the helper, messages)`. Returns the requests and the trace."""
         def handler(req):
             messages = req["messages"]
-            return reply(sum(m["role"] == "assistant" for m in messages), bool(req.get("helper")), messages)
+            args = sum(m["role"] == "assistant" for m in messages), bool(req.get("helper")), messages
+            return reply(*args, req) if reply.__code__.co_argcount == 4 else reply(*args)
 
         with tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(handler, has_helper=helper == "server") as srv:
             work = Path(tmp) / "work"
@@ -147,6 +148,30 @@ class StuckTests(unittest.TestCase):
         self.assertEqual(trace["summary"]["helper_calls"], 1)
         requests, trace = self.session(reply)       # only when asked to
         self.assertEqual(self.helped(requests), [])
+
+    def test_the_helper_only_thinks(self):
+        asked = []
+        def handler(n, helper, messages, req):
+            asked.append((helper, req.get("stop_after_thought"), req.get("continue_thought")))
+            if n >= 2 and not req.get("continue_thought"):
+                return {"content": "done"}
+            if helper:
+                return {"reasoning": "Better plan.", "content": "", "finish_reason": "thought"}
+            if req.get("continue_thought"):
+                self.assertEqual({k: v for k, v in messages[-1].items() if k != "role"}, {"reasoning_content": "Better plan."})
+                return call("read_file", path="f1.txt")
+            return {"reasoning": "Bad plan.", "content": "", "finish_reason": "thought", "usage": {"unsure_tokens": 20}} if n == 1 else call("read_file", path="f0.txt")
+        requests, trace = self.session(handler, options=["--helper-unsure", "15", "--helper-thinks"])
+        self.assertEqual(asked, [(False, 15, None), (False, 15, None), (True, True, None), (False, None, True), (False, 15, None)])
+        self.assertEqual(requests[2]["messages"], requests[1]["messages"])
+        last = [m for m in requests[4]["messages"] if m["role"] == "assistant"][-1]
+        self.assertEqual(last["reasoning_content"], "Better plan.")
+        self.assertEqual(last["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertNotIn("Bad plan", json.dumps(requests[4]["messages"]))
+        self.assertEqual([(t["turn"], t.get("dropped"), t.get("helped")) for t in trace["turns"]],
+                         [(1, None, None), (2, "unsure", None), (2, None, True), (2, None, None), (3, None, None)])
+        self.assertEqual(trace["summary"]["helper_calls"], 1)
+        self.assertEqual(trace["summary"]["exit_reason"], "completed")
 
     def test_random_drops_for_comparison(self):
         reply = lambda n, helper, m: {"content": "done"} if n == 6 else call("read_file", path=f"f{n}.txt")

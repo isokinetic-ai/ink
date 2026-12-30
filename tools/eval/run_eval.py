@@ -146,6 +146,8 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.extend(["--helper-server", cfg.helper_server, "--helper-turns", str(cfg.helper_turns)])
         if cfg.helper_unsure:
             cmd.extend(["--helper-unsure", str(cfg.helper_unsure)])
+        if cfg.helper_thinks:
+            cmd.append("--helper-thinks")
         if cfg.helper_random:
             cmd.extend(["--helper-random", str(cfg.helper_random)])
         if cfg.lora:
@@ -255,6 +257,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--helper-server", help="Server with a larger version of the model, which takes over for a few turns when the agent is stuck")
     p.add_argument("--helper-turns", type=int, default=3)
     p.add_argument("--helper-unsure", type=int, help="The helper rewrites turns with this many unsure tokens")
+    p.add_argument("--helper-thinks", action="store_true", help="With --helper-unsure: it writes only the thought, the usual model the rest")
     p.add_argument("--helper-random", type=float, help="For comparison: the helper rewrites this many turns per 1,000 tokens, at random")
     p.add_argument("--extra-system", default=None, help="Optional extra system prompt instructions")
     p.add_argument(
@@ -359,7 +362,7 @@ def make_config(args: argparse.Namespace) -> HarnessRunConfig:
         redirect_reads=args.redirect_reads,
         bash_image=args.bash_image, python_bridge=args.python_bridge,
         python_wasi=args.python_wasi, commands=args.commands,
-        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats, helper_server=args.helper_server, helper_turns=args.helper_turns, helper_unsure=args.helper_unsure, helper_random=args.helper_random,
+        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats, helper_server=args.helper_server, helper_turns=args.helper_turns, helper_unsure=args.helper_unsure, helper_random=args.helper_random, helper_thinks=args.helper_thinks,
     )
 
 
@@ -464,7 +467,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "redirect_reads": args.redirect_reads,
         "bash_image": args.bash_image, "python_bridge": args.python_bridge,
         "python_wasi": args.python_wasi, "commands": args.commands,
-        "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats, "helper_server": args.helper_server, "helper_turns": args.helper_turns, "helper_unsure": args.helper_unsure, "helper_random": args.helper_random,
+        "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats, "helper_server": args.helper_server, "helper_turns": args.helper_turns, "helper_unsure": args.helper_unsure, "helper_random": args.helper_random, "helper_thinks": args.helper_thinks,
         "ctx": args.ctx,
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

@@ -40,6 +40,7 @@ class HarnessRunConfig:
     helper_turns: int = 3
     helper_unsure: Optional[int] = None
     helper_random: Optional[float] = None
+    helper_thinks: bool = False
     redirect_reads: bool = False
     top_k: int | None = None
     top_p: float | None = None

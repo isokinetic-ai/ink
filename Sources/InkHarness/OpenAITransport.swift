@@ -74,16 +74,34 @@ public struct CompletionMetrics: Sendable {
 
 public struct CompletionResponse: Sendable {
     public let content: String
-    public let reasoning: String
+    public var reasoning: String
     public let toolCalls: [ChatToolCall]
     public let finishReason: String
     public let metrics: CompletionMetrics
+}
+
+/// Which part of a turn to write.
+public enum TurnPart: Sendable {
+    case whole
+    /// Only the thought. The finish reason is then "thought".
+    case thought
+    /// The whole turn, unless a thought had this many unsure tokens. The finish reason is then "thought".
+    case untilUnsure(Int)
+    /// What follows this thought.
+    case after(String)
 }
 
 public protocol InkHarnessTransport: Sendable {
     var contextLimit: Int { get }
     var transportMetadata: HarnessTransportMetadata { get }
     func complete(
+        messages: [ChatMessage],
+        tools: [[String: Any]],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> CompletionResponse
+    func complete(
+        _ part: TurnPart,
         messages: [ChatMessage],
         tools: [[String: Any]],
         onTextDelta: (@Sendable (String) -> Void)?,
@@ -103,6 +121,16 @@ public struct HistoryNotes: Sendable {
 }
 
 public extension InkHarnessTransport {
+    /// Only ink-server can write parts of a turn.
+    func complete(
+        _ part: TurnPart,
+        messages: [ChatMessage],
+        tools: [[String: Any]],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> CompletionResponse {
+        try await complete(messages: messages, tools: tools, onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
+    }
     var transportMetadata: HarnessTransportMetadata {
         HarnessTransportMetadata(model: "unknown", contextLimit: contextLimit)
     }
@@ -211,6 +239,25 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         onReasoningDelta: (@Sendable (String) -> Void)?
     ) async throws -> CompletionResponse {
         try await send(messages: messages, tools: tools, changes: [:], onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
+    }
+
+    public func complete(
+        _ part: TurnPart,
+        messages: [ChatMessage],
+        tools: [[String: Any]],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> CompletionResponse {
+        var messages = messages, changes: [String: Any] = [:]
+        switch part {
+        case .whole: break
+        case .thought: changes["stop_after_thought"] = true
+        case .untilUnsure(let tokens): changes["stop_after_thought"] = tokens
+        case .after(let thought):
+            messages.append(ChatMessage(role: "assistant", content: nil, reasoning: thought))
+            changes["continue_thought"] = true
+        }
+        return try await send(messages: messages, tools: tools, changes: changes, onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
     }
 
     public func helper() async -> InkHarnessTransport? {

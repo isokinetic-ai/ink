@@ -380,6 +380,7 @@ static int render_chat(const jval *req, prompt_t *p, char *err, size_t errlen) {
     char efftxt[48];
     if (effort_text(eff, g_effort, efftxt, sizeof efftxt, err, errlen)) return -1;
     p->allow_think = strcmp(efftxt, "0") != 0;
+    const int goes_on = json_bool(json_get(req, "continue_thought"), 0);     // from the thought in the last message, maybe another model's
     // With a response format, "response_only" allows no thinking and no tool calls. The prompt stays the same, so its
     // cache still matches, which a different effort or tool list would prevent.
     if (json_bool(json_get(req, "response_only"), 0)) p->allow_think = 0;
@@ -418,6 +419,10 @@ static int render_chat(const jval *req, prompt_t *p, char *err, size_t errlen) {
     }
 
     int effort_emitted = 0;
+    if (goes_on && !(msgs->n && !strcmp(json_str(json_get(msgs->items[msgs->n - 1], "role"), ""), "assistant"))) {
+        snprintf(err, errlen, "continue_thought needs a last message with only a thought");
+        return -1;
+    }
     for (size_t i = 0; i < msgs->n; i++) {
         const jval *m = msgs->items[i];
         const char *role = json_str(json_get(m, "role"), "");
@@ -540,7 +545,10 @@ static int render_chat(const jval *req, prompt_t *p, char *err, size_t errlen) {
             json_free(parsed);
             pt_special(p, T_END);
         }
-        if (is_asst) pt_special(p, T_EOS);
+        if (is_asst && goes_on && i + 1 == msgs->n) {
+            if (!nonempty_str(rc) || tcs || nonempty_str(content)) { snprintf(err, errlen, "continue_thought needs a last message with only a thought"); return -1; }
+            pt_special(p, T_MODEL);
+        } else if (is_asst) pt_special(p, T_EOS);
 #undef HEADER
     }
     if (!effort_emitted) {
@@ -566,7 +574,10 @@ typedef struct {
     uint64_t rng;
     const jval *logit_bias;
     int helper;        // answer with the larger compression of the model
-    int unsure;        // tokens so far at which the model had no clear choice
+    int unsure;        // tokens of its thoughts so far at which the model had no clear choice
+    int thinking;      // the token drawn next belongs to a thought
+    int stop_thought;  // end the reply after a thought with this many unsure tokens in it and before it. -1: after any thought
+    int halt;          // set once that has happened
 } samp_t;
 
 typedef struct { int32_t id; float p; } cand;
@@ -584,10 +595,11 @@ static double rand01(uint64_t *rng) {
 // speculative rejection sampling against the point-mass draft distribution q = delta_{draft_tok}:
 // accepts draft_tok with probability p(draft_tok), otherwise samples from p(v) / (1 - p(draft_tok))
 // over v != draft_tok. The resulting token distribution is mathematically identical to plain sample().
-// Many of these within one turn mark the turns that sink a task (docs/NEO_FULL_MODEL.md, "Borrowing a larger model").
+// Many of these within one turn mark the turns that sink a task (docs/NEO_FULL_MODEL.md, "Borrowing a larger model"). Only thoughts
+// count: calls are written with confidence even when the plan behind them is wrong.
 static const float k_unsure = 1.8f;
 static void note_drawn(samp_t *sp, const ink_session *s, int rows) {
-    for (int i = 0; i < rows; i++) sp->unsure += ink_drawn_doubt(s, i) > k_unsure;
+    for (int i = 0; sp->thinking && i < rows; i++) sp->unsure += ink_drawn_doubt(s, i) > k_unsure;
 }
 static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen, int n_gen,
                             int32_t draft_tok, int *accepted, int32_t gpu_argmax, const ink_grammar *gr) {
@@ -605,7 +617,7 @@ static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen,
         if (accepted && draft_tok >= 0 && gpu_argmax == draft_tok) *accepted = 1;
         return gpu_argmax;
     }
-    sp->unsure += ink_logits_doubt(logits) > k_unsure;
+    if (sp->thinking) sp->unsure += ink_logits_doubt(logits) > k_unsure;
     const float *w = logits;
     if (has_bias || has_pen) {
         float *mw = g_work;
@@ -1004,6 +1016,11 @@ static int is_stop_tok(int chat, int32_t t) {
 }
 
 static void job_push_tok(req_job *j, int32_t tok) {
+    if (tok == T_THINK) j->sp.thinking = 1;
+    else if (tok == T_END && j->sp.thinking) {
+        j->sp.thinking = 0;
+        if (j->sp.stop_thought < 0 || (j->sp.stop_thought && j->sp.unsure >= j->sp.stop_thought)) j->sp.halt = 1;
+    }
     pthread_mutex_lock(&j->mu);
     if (j->out_head == j->out_tail) j->out_head = j->out_tail = 0;
     if (j->out_tail == j->out_cap) {
@@ -1165,7 +1182,12 @@ static int slot_emit(active_slot *a, int32_t tok) {
     if (a->job->gram) ink_grammar_advance(a->job->gram, tok);
     slot_track_channel(a, tok);
     job_push_tok(a->job, tok);
-    if (is_stop_tok(a->job->chat, tok) || a->n_gen >= a->job->max_new || ink_session_pos(a->s) + 1 > g_ctx) {
+    if (a->job->sp.blocked_first) {     // it is past the only draw that needed every logit
+        a->job->sp.blocked_first = 0;
+        ink_session_set_greedy(a->s, is_fast_greedy(a->job));
+        ink_session_set_screened(a->s, screen_window(a->job));
+    }
+    if (a->job->sp.halt || is_stop_tok(a->job->chat, tok) || a->n_gen >= a->job->max_new || ink_session_pos(a->s) + 1 > g_ctx) {
         slot_retire(a, 0, NULL);
         return 1;
     }
@@ -1600,7 +1622,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             if (a->local_sc) ink_suffix_add(a->local_sc, &tok, 1, 0);
             slot_track_channel(a, tok);
             job_push_tok(j, tok);
-            if (is_stop_tok(j->chat, tok) || a->n_gen >= j->max_new) { stopped = 1; break; }
+            if (j->sp.halt || is_stop_tok(j->chat, tok) || a->n_gen >= j->max_new) { stopped = 1; break; }
         }
         if (ink_rollback(a->s, 1 + acc, err, sizeof err)) { slot_retire(a, -1, err); return; }
         if (stopped) { slot_retire(a, 0, NULL); return; }
@@ -1676,7 +1698,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             job_push_tok(j, pred);
             path[n_keep++] = matched;
             cur_node = matched;
-            if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
+            if (j->sp.halt || is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
             pred = use_gpu_tree ? tree_samp[cur_node] : sample_or_accept(bl + (size_t)cur_node * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[cur_node], NULL);
         }
         record_acceptance(j, from_lookup, nd, acc);
@@ -1704,7 +1726,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         if (j->gram) ink_grammar_advance(j->gram, pred);
         slot_track_channel(a, pred);
         job_push_tok(j, pred);
-        if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
+        if (j->sp.halt || is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
     }
     if (!stopped && acc == nd) {
         pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen, -1, NULL, ba[nd], j->gram);
@@ -2184,7 +2206,7 @@ static void *sched_thread(void *arg) {
                             if (j->gram) ink_grammar_advance(j->gram, pred);
                             if (sampling_dynamic(&j->sp.policy)) slot_track_channel(a, pred);
                             job_push_tok(j, pred);
-                            if (is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
+                            if (j->sp.halt || is_stop_tok(j->chat, pred) || a->n_gen >= j->max_new) { stopped = 1; break; }
                         }
                         if (!stopped && acc == nd) {
                             pred = sample_or_accept(bl + (size_t)nd * INK_VOCAB, &j->sp, a->gen, a->n_gen,
@@ -2321,6 +2343,8 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
     st->unsure = job.sp.unsure;
     st->completion = emitted;
     int rc = job.rc;
+    if (closed && sp->stop_thought && (sp->stop_thought < 0 || job.sp.unsure >= sp->stop_thought)) { job.sp.halt = 1; closed = 0; }
+    if (job.sp.halt) g->finish = "thought";
     if (rc && err && errlen) snprintf(err, errlen, "%s", job.err[0] ? job.err : "generation error");
     free(job.out);
     pthread_cond_destroy(&job.cv);
@@ -2344,12 +2368,13 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
             retry.think_budget = 128;
         }
         retry.rng = job.sp.rng;
-        retry.unsure = 0;
+        retry.thinking = !closed;
+        retry.unsure = job.sp.unsure;   // goes on counting
         gen_stats tail = {0};
         rc = generate(g, history, n_prompt + cut, split, max_new - (closed ? cut : emitted), &retry,
                       NULL, lora, lora_scale, lora_tag, &tail, err, errlen);
         st->completion += tail.completion;
-        st->unsure += tail.unsure;
+        st->unsure = tail.unsure;
         st->decode_s += tail.decode_s;
         st->prefill_s += tail.prefill_s;
         st->passes += tail.passes;
@@ -2399,6 +2424,12 @@ static int parse_sampling(const jval *req, samp_t *sp, char *err, size_t errlen)
     }
     sp->policy.rewind_enabled = json_bool(rewind_opt, 0);
     sp->helper = json_bool(json_get(req, "helper"), 0) && g_paths[1][0];
+    const jval *stop = json_get(req, "stop_after_thought");     // true, or only after this many unsure tokens
+    sp->stop_thought = stop && stop->t == J_NUM ? (int)stop->num : json_bool(stop, 0) ? -1 : 0;
+    if (stop && stop->t == J_NUM && !(stop->num >= 1 && stop->num <= 1e6)) {
+        snprintf(err, errlen, "stop_after_thought must be true or a number of unsure tokens");
+        return -1;
+    }
     const jval *think = json_get(req, "reasoning_budget");
     sp->think_budget = (int)json_num(think, 0);
     if (think && think->t != J_NULL && !(think->t == J_NUM && think->num >= 1 && think->num <= 1e6)) {
@@ -2484,7 +2515,7 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
     if (!chat && (sp.policy.rewind_enabled || sampling_dynamic(&sp.policy))) {
         for (int i = p.n - 1; i >= 0; --i) {
             int32_t t = p.toks[i];
-            if (t == T_THINK) { sp.policy.channel = AS_REASONING; break; }
+            if (t == T_THINK) { sp.policy.channel = AS_REASONING; sp.thinking = 1; break; }
             if (t == T_TOOLJSON) { sp.policy.channel = AS_TOOL; sp.temperature = sp.policy.tool >= 0 ? sp.policy.tool : sp.policy.base; break; }
             if (t == T_MODEL || t == T_USER || t == T_SYSTEM || t == T_TOOL ||
                 t == T_TEXT || t == T_END || t == T_EOS || t == T_EOT) break;
@@ -2568,6 +2599,11 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
         if (chat) sse_chunk(&g, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
     }
 
+    if (chat && json_bool(json_get(req, "continue_thought"), 0)) {     // what comes next is a call or text
+        on_token(&g, T_MODEL);
+        sp.blocked_first = T_THINK + 1;
+        sp.think_budget = 128;
+    }
     gen_stats st = {0};
     int rc = g.client_gone ? 0 : generate(&g, p.toks, p.n, chat ? p.last_msg : -1, max_new, &sp, gram,
                                           req_lora, req_lora_scale, req_lora_tag, &st, err, sizeof err);

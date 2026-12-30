@@ -45,6 +45,9 @@ public struct InkHarnessConfiguration: Sendable {
     public var helperTurns = 3
     /// A turn with this many unsure tokens is dropped before its calls run, and the helper writes it instead.
     public var helperUnsure: Int?
+    /// Then the helper writes only the thought, and the usual model goes on from it. Writing the call needs no better model,
+    /// and calls are most of what it writes.
+    public var helperThinks = false
     /// For comparison: drops turns at random, this many for each 1,000 tokens written.
     public var helperRandom: Double?
 
@@ -314,6 +317,22 @@ public final class InkHarness: @unchecked Sendable {
             helps = min(helps + 1, 8)
             onEvent?(.helperCalled(turn: turn, turns: helping, removed: cut))
         }
+        /// Keeps a thought that isn't a turn of its own: an unsure one, or the helper's instead of it.
+        func traceThought(_ turn: Int, _ reply: CompletionResponse, dropped: String?) {
+            let m = reply.metrics
+            turnTraces.append(HarnessTurnTrace(
+                turn: turn, promptTokens: m.promptTokens, cachedTokens: m.cachedTokens,
+                reasoningBoosts: m.reasoningBoosts, reasoningPenalties: m.reasoningPenalties, reasoningRewinds: m.reasoningRewinds,
+                rewoundTokens: m.rewoundTokens, boostedTokens: m.boostedTokens, toolTemperatureTokens: m.toolTemperatureTokens,
+                completionTokens: m.completionTokens, elapsedSeconds: m.elapsedSeconds, tokensPerSecond: m.tokensPerSecond,
+                finishReason: reply.finishReason, reasoning: reply.reasoning, content: reply.content.isEmpty ? nil : reply.content,
+                toolResults: [], helped: dropped == nil ? true : nil, unsureTokens: m.unsureTokens, dropped: dropped
+            ))
+            totalPromptTokens += m.promptTokens
+            totalCachedTokens += m.cachedTokens
+            totalCompletionTokens += m.completionTokens
+            totalGenSeconds += m.elapsedSeconds
+        }
         var lengthNudges = 0
         let maxLengthNudges = 2
         var exitReason = "max_turns"
@@ -339,21 +358,43 @@ public final class InkHarness: @unchecked Sendable {
             let resp: CompletionResponse
             let helped = helping > 0
             if helped { helping -= 1 }
-            let model = helped ? helper ?? transport : transport
+            var model = helped ? helper ?? transport : transport
+            var part = TurnPart.whole
+            if !helped, configuration.helperThinks, let limit = configuration.helperUnsure {
+                if helper == nil { helper = await transport.helper() }
+                if helper != nil { part = .untilUnsure(limit) }
+            }
             do {
                 func ask() async throws -> CompletionResponse {
                     try await model.complete(
+                        part,
                         messages: msgLock.withLock { messages },
                         tools: tools,
                         onTextDelta: { delta in onEvent?(.textDelta(delta)) },
                         onReasoningDelta: { delta in onEvent?(.reasoningDelta(delta)) }
                     )
                 }
-                do { resp = try await ask() } catch let error as HarnessTransportError
+                var reply: CompletionResponse
+                do { reply = try await ask() } catch let error as HarnessTransportError
                     where configuration.compactsHistory && error.message.contains("context_length_exceeded") {
                     trim(turn: turn)
-                    resp = try await ask()
+                    reply = try await ask()
                 }
+                if reply.finishReason == "thought", let helper {
+                    traceThought(turn, reply, dropped: "unsure")
+                    drops += 1
+                    onEvent?(.turnDropped(turn: turn, unsureTokens: reply.metrics.unsureTokens ?? 0))
+                    (model, part) = (helper, .thought)
+                    reply = try await ask()
+                    if reply.finishReason == "thought" {    // or it wrote a whole turn without a thought
+                        traceThought(turn, reply, dropped: nil)
+                        let thought = reply.reasoning
+                        (model, part) = (transport, .after(thought))
+                        reply = try await ask()
+                        reply.reasoning = thought + (reply.reasoning.isEmpty ? "" : "\n" + reply.reasoning)
+                    }
+                }
+                resp = reply
             } catch {
                 exitReason = "error"
                 capturedError = error
@@ -407,7 +448,7 @@ public final class InkHarness: @unchecked Sendable {
             }
 
             let unsure = resp.metrics.unsureTokens ?? 0
-            let drop = helped ? nil : configuration.helperUnsure.map { unsure >= $0 } == true ? "unsure"
+            let drop = helped || configuration.helperThinks ? nil : configuration.helperUnsure.map { unsure >= $0 } == true ? "unsure"
                 : configuration.helperRandom.map { Double.random(in: 0..<1) < $0 * Double(resp.metrics.completionTokens) / 1_000 } == true ? "random" : nil
             if let drop {
                 if helper == nil { helper = await transport.helper() }
