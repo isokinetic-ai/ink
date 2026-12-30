@@ -109,6 +109,12 @@ class StuckTests(unittest.TestCase):
         self.assertEqual(self.helped(requests), [3])
         self.assertEqual(trace["summary"]["exit_reason"], "completed")
 
+    def test_a_reply_cut_off_at_the_limit(self):
+        for part in ({"reasoning": "Wait, " * 50, "content": ""}, call("write_file", path="new.txt", content="x")):
+            requests, trace = self.session(lambda n, helper, m: {"content": "done"} if helper else {**part, "finish_reason": "length"})
+            self.assertEqual(self.helped(requests), [1])
+            self.assertEqual(trace["summary"]["exit_reason"], "completed")
+
     def test_without_a_helper_nothing_changes(self):
         requests, trace = self.session(lambda n, h, m: call("read_file", path="f1.txt"), turns=8, helper=False)
         self.assertEqual(len(requests), 8)

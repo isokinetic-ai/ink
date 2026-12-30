@@ -291,6 +291,20 @@ public final class InkHarness: @unchecked Sendable {
         var stuck = StuckWatch()
         var helper = configuration.helper
         var helping = 0, helps = 0      // turns the helper still has, and how often it was called
+        /// Gives the next turns to the larger model, if there is one, without the repeats at the end of the history.
+        func callHelper(turn: Int) async {
+            if helper == nil { helper = await transport.helper() }
+            guard helper != nil else { return }
+            let cut = msgLock.withLock {
+                let cut = StuckWatch.cut(messages)
+                messages = cut.messages
+                return cut.turns
+            }
+            liveTurns.removeLast(min(cut, liveTurns.count))
+            helping = min(24, configuration.helperTurns << helps)
+            helps = min(helps + 1, 8)
+            onEvent?(.helperCalled(turn: turn, turns: helping, removed: cut))
+        }
         var lengthNudges = 0
         let maxLengthNudges = 2
         var exitReason = "max_turns"
@@ -375,6 +389,7 @@ public final class InkHarness: @unchecked Sendable {
                         messages.append(nudge)
                         fullMessages.append(nudge)
                     }
+                    await callHelper(turn: turn)
                     continue
                 }
                 exitReason = "length_truncated"
@@ -451,6 +466,7 @@ public final class InkHarness: @unchecked Sendable {
 
             var toolTraces: [HarnessToolTrace] = []
             var isStuck = false
+            let cutOff = resp.finishReason == "length"     // often a loop within the reply
             for tc in safeToolCalls {
                 toolCallsCount += 1
                 let code = tc.name == codeTool ? extractCode(from: tc) : tc.arguments
@@ -554,18 +570,7 @@ public final class InkHarness: @unchecked Sendable {
                 toolResults: toolTraces,
                 helped: helped ? true : nil
             ))
-            if isStuck, helper == nil { helper = await transport.helper() }
-            if isStuck, helper != nil {
-                let cut = msgLock.withLock {
-                    let cut = StuckWatch.cut(messages)
-                    messages = cut.messages
-                    return cut.turns
-                }
-                liveTurns.removeLast(min(cut, liveTurns.count))
-                helping = min(24, configuration.helperTurns << helps)
-                helps = min(helps + 1, 8)
-                onEvent?(.helperCalled(turn: turn, turns: helping, removed: cut))
-            }
+            if isStuck || cutOff { await callHelper(turn: turn) }
             if blockedBash >= 2 {
                 exitReason = "repeated_bash_action"
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))

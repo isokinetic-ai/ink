@@ -1250,7 +1250,7 @@ A strongly compressed model sometimes repeats itself for hours: one try called t
 LARGER.gguf` lets another compression of the same model take a few turns.
 
 - **Noticing it:** `StuckWatch` in the harness fires when the same call gives the same result three times within eight calls, or four calls give the same
-  error. In 27 finished tries it fired in the looping one and briefly in two others. Those two kept sending a command that failed the same way.
+  error. A reply cut off at the token limit counts too: from one stuck point the model wrote 3,000 tokens of the same lines. In 27 finished tries it fired in the looping one and briefly in two others. Those two kept sending a command that failed the same way.
 - **Before the switch**, the harness removes the turns at the end that only repeat earlier ones. What is left is the start of the old history, so it is
   still in the server's cache.
 - **The helper** then gets three turns, and twice as many each further time in the same request, up to 24. Requests ask for it with `"helper": true`, and
