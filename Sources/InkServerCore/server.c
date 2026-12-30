@@ -585,7 +585,7 @@ static double rand01(uint64_t *rng) {
 // accepts draft_tok with probability p(draft_tok), otherwise samples from p(v) / (1 - p(draft_tok))
 // over v != draft_tok. The resulting token distribution is mathematically identical to plain sample().
 // Many of these within one turn mark the turns that sink a task (docs/NEO_FULL_MODEL.md, "Borrowing a larger model").
-static const float k_unsure = 1.4f;
+static const float k_unsure = 1.8f;
 static void note_drawn(samp_t *sp, const ink_session *s, int rows) {
     for (int i = 0; i < rows; i++) sp->unsure += ink_drawn_doubt(s, i) > k_unsure;
 }
