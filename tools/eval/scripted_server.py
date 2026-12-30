@@ -22,8 +22,9 @@ def _make_sse_chunk(delta: dict[str, Any], finish_reason: str | None = None, usa
 class MockOpenAIServer:
     """Tiny local OpenAI SSE server scripted per request for real `.build/release/ink` tests."""
 
-    def __init__(self, handler_fn):
+    def __init__(self, handler_fn, has_helper=False):
         self.handler_fn = handler_fn
+        self.has_helper = has_helper     # what `ink-server --helper` reports
         self.requests: list[dict[str, Any]] = []
         outer = self
 
@@ -33,7 +34,7 @@ class MockOpenAIServer:
 
             def do_GET(self):
                 if self.path == "/health":
-                    body = json.dumps({"status": "ok"}).encode()
+                    body = json.dumps({"status": "ok", "helper": outer.has_helper}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()

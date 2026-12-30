@@ -15357,6 +15357,18 @@ int ink_session_save(ink_session *s, const char *path, const int32_t *tokens, in
     }
 }
 
+// Models whose saved contexts are interchangeable, as (file size, weights).
+static std::vector<std::pair<uint64_t, uint64_t>> g_family;
+void ink_context_share(const ink_model *m) {
+    const std::pair<uint64_t, uint64_t> id{m->f.size, m->kv_hash};
+    if (std::find(g_family.begin(), g_family.end(), id) == g_family.end()) g_family.push_back(id);
+}
+static bool kv_from_family(const ink_model *m, const InkkvHeader &hdr) {
+    if (hdr.gguf_size == m->f.size && hdr.model_hash == m->kv_hash) return true;
+    auto known = [](uint64_t size, uint64_t hash) { return std::find(g_family.begin(), g_family.end(), std::make_pair(size, hash)) != g_family.end(); };
+    return known(m->f.size, m->kv_hash) && known(hdr.gguf_size, hdr.model_hash);
+}
+
 int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out, int max_tokens,
                       int *out_n_tokens, int *out_has_drafter, char *err, size_t errlen) {
     if (!m || !path || !path[0]) { snprintf(err, errlen, "invalid arguments to ink_cache_inspect"); return -1; }
@@ -15370,7 +15382,7 @@ int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out,
     if (memcmp(hdr.magic, "INKV0001", 8) != 0) {
         close(fd); snprintf(err, errlen, "%s: not an ink KV cache file", path); return -1;
     }
-    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->kv_hash) {
+    if (!kv_from_family(m, hdr)) {
         close(fd); snprintf(err, errlen, "%s: cache belongs to a different model GGUF", path); return -1;
     }
     if ((uint64_t)st.st_size != hdr.total_bytes) {
@@ -15401,7 +15413,7 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
     if (memcmp(hdr.magic, "INKV0001", 8) != 0) {
         close(fd); snprintf(err, errlen, "%s: not an ink KV cache file", path); return -1;
     }
-    if (hdr.gguf_size != m->f.size || hdr.model_hash != m->kv_hash) {
+    if (!kv_from_family(m, hdr)) {
         close(fd); snprintf(err, errlen, "%s: cache belongs to a different model GGUF", path); return -1;
     }
     if ((int)hdr.kv_fmt != s->kv_fmt) {

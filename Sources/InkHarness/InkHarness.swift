@@ -8,6 +8,7 @@ public enum HarnessEvent: Sendable {
     case toolResult(turn: Int, result: ToolResult, meter: String)
     case turnComplete(turn: Int, metrics: CompletionMetrics)
     case historyTrimmed(turn: Int, facts: Int, tokensBefore: Int, tokensAfter: Int)
+    case helperCalled(turn: Int, turns: Int, removed: Int)
     case finished(answer: String, totalTurns: Int, elapsedSeconds: Double)
 }
 
@@ -36,6 +37,11 @@ public struct InkHarnessConfiguration: Sendable {
     public var compactsHistory = true
     public var systemPromptOverride: String?
     public var extraSystemPrompt: String?
+    /// A larger version of the model. It takes a few turns when the usual one is stuck, then hands back.
+    /// If nil, the usual server's own helper does (`ink-server --helper`).
+    public var helper: InkHarnessTransport?
+    /// Turns the helper takes the first time. Each later time in the same request it takes twice as many.
+    public var helperTurns = 3
 
     public static func canNamePythonRoot(_ path: String) -> Bool { PythonTool.canName(path) }
 
@@ -282,6 +288,9 @@ public final class InkHarness: @unchecked Sendable {
         var totalGenSeconds = 0.0
         var toolCallsCount = 0
         var toolErrorsCount = 0
+        var stuck = StuckWatch()
+        var helper = configuration.helper
+        var helping = 0, helps = 0      // turns the helper still has, and how often it was called
         var lengthNudges = 0
         let maxLengthNudges = 2
         var exitReason = "max_turns"
@@ -305,9 +314,12 @@ public final class InkHarness: @unchecked Sendable {
                 trim(turn: turn, facts: facts)
             }
             let resp: CompletionResponse
+            let helped = helping > 0
+            if helped { helping -= 1 }
+            let model = helped ? helper ?? transport : transport
             do {
                 func ask() async throws -> CompletionResponse {
-                    try await transport.complete(
+                    try await model.complete(
                         messages: msgLock.withLock { messages },
                         tools: tools,
                         onTextDelta: { delta in onEvent?(.textDelta(delta)) },
@@ -438,6 +450,7 @@ public final class InkHarness: @unchecked Sendable {
             }
 
             var toolTraces: [HarnessToolTrace] = []
+            var isStuck = false
             for tc in safeToolCalls {
                 toolCallsCount += 1
                 let code = tc.name == codeTool ? extractCode(from: tc) : tc.arguments
@@ -508,6 +521,7 @@ public final class InkHarness: @unchecked Sendable {
                     payload = formatToolResult(res, file: file, arguments: tc.arguments) + (hint.map { "\n" + $0 } ?? "")
                 }
                 keeper.record(turn: turn, tool: tc.name, code: code, result: res)
+                if stuck.observe(name: tc.name, arguments: tc.arguments, result: payload, failed: res.error != nil) { isStuck = true }
                 let toolMsg = ChatMessage(
                     role: "tool",
                     content: payload,
@@ -537,8 +551,21 @@ public final class InkHarness: @unchecked Sendable {
                 finishReason: resp.finishReason,
                 reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
                 content: resp.content.isEmpty ? nil : resp.content,
-                toolResults: toolTraces
+                toolResults: toolTraces,
+                helped: helped ? true : nil
             ))
+            if isStuck, helper == nil { helper = await transport.helper() }
+            if isStuck, helper != nil {
+                let cut = msgLock.withLock {
+                    let cut = StuckWatch.cut(messages)
+                    messages = cut.messages
+                    return cut.turns
+                }
+                liveTurns.removeLast(min(cut, liveTurns.count))
+                helping = min(24, configuration.helperTurns << helps)
+                helps = min(helps + 1, 8)
+                onEvent?(.helperCalled(turn: turn, turns: helping, removed: cut))
+            }
             if blockedBash >= 2 {
                 exitReason = "repeated_bash_action"
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
@@ -569,7 +596,8 @@ public final class InkHarness: @unchecked Sendable {
             shellCallsCount: bash ? toolCallsCount : 0,
             elapsedSeconds: elapsed,
             exitReason: exitReason,
-            historyTrims: trims == 0 ? nil : trims
+            historyTrims: trims == 0 ? nil : trims,
+            helperCalls: helps == 0 ? nil : helps
         )
         let schema = python || bash || configuration.nativeFileTools
             ? try JSONSerialization.data(withJSONObject: tools, options: .sortedKeys) : nil

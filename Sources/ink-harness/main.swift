@@ -4,7 +4,7 @@ import InkServer
 
 private func printUsage() {
     let msg = """
-    usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf]
+    usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf [--helper-model LARGER.gguf]]
                [--dir WORKSPACE] [--lora NAME] [--lora-scale 1.0] [--model-name inkling-2-mini]
                [--reasoning-effort low] [--reasoning-budget 1500] [--temperature 0.0] [--top-k K] [--top-p P] [--min-p P]
                [--reasoning-rewind] [--reasoning-repeat-margin M] [--tool-temperature T] [--reasoning-loop-temperature T]
@@ -13,7 +13,7 @@ private func printUsage() {
                [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
                [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]...
-               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
+               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--helper-server URL [--helper-turns N]] [--redirect-reads] [--keep-history]
                [--system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
@@ -68,6 +68,9 @@ struct InkHarnessCLI {
         var swiftBuild = false
         var redirectReads = false
         var detectRepeats = false
+        var helperURL: URL?
+        var helperModel: String?
+        var helperTurns = 3
         var keepHistory = false
         var extraSystem: String? = nil
         var pythonRoot: String?
@@ -201,6 +204,15 @@ struct InkHarnessCLI {
                 nativeFiles = true; i += 1
             case "--redirect-reads":
                 redirectReads = true; i += 1
+            case "--helper-server":
+                guard i + 1 < args.count, let url = URL(string: args[i + 1]), url.scheme != nil else { printUsage(); exit(2) }
+                helperURL = url; i += 2
+            case "--helper-model":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                helperModel = args[i + 1]; i += 2
+            case "--helper-turns":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperTurns = n; i += 2
             case "--detect-repeats":
                 detectRepeats = true; i += 1
             case "--keep-history":
@@ -332,6 +344,14 @@ struct InkHarnessCLI {
         cfg.guardBash = ProcessInfo.processInfo.environment["INK_GUARD_BASH"] == "1"
         cfg.bootstrapBash = ProcessInfo.processInfo.environment["INK_BOOTSTRAP_BASH"] == "1"
 
+        if let helperURL {
+            let helper = OpenAIHTTPTransport(baseURL: helperURL, model: modelName, temperature: temperature, sampling: sampling, seed: seed,
+                                             maxTokens: maxTokens, reasoningEffort: effort, contextLimit: contextLimit)
+            helper.asksHelper = true
+            cfg.helper = helper
+        }
+        cfg.helperTurns = helperTurns
+
         var embedded: InkServer? = nil
         let harness: InkHarness
         if let mpath = embeddedModelPath {
@@ -346,7 +366,8 @@ struct InkHarnessCLI {
                     cacheDir: ProcessInfo.processInfo.environment["INK_KV_DIR"] ?? promptCacheDir(),
                     cacheMaxBytes: 1 << 30,
                     suffixFile: "",   // don't carry one project's text into another
-                    seedDirs: [workspaceURL.path]
+                    seedDirs: [workspaceURL.path],
+                    helperPath: helperModel
                 )
                 let srv = try InkServer(configuration: scfg)
                 embedded = srv
@@ -411,6 +432,8 @@ struct InkHarnessCLI {
                 break
             case .historyTrimmed(_, let facts, let before, let after):
                 if !isQuiet { stderrPrint("[history trimmed: about \(before) -> \(after) tokens, \(facts) facts noted]") }
+            case .helperCalled(_, let turns, let removed):
+                if !isQuiet { stderrPrint("[stuck: \(removed) repeated turns removed, the larger model takes up to \(turns)]") }
             case .finished(_, let turns, let dt):
                 if !isQuiet {
                     FileHandle.standardOutput.write(Data("\n".utf8))

@@ -36,6 +36,8 @@ class HarnessRunConfig:
     native_files: bool = False
     swift_build: bool = False
     detect_repeats: bool = False
+    helper_server: Optional[str] = None
+    helper_turns: int = 3
     redirect_reads: bool = False
     top_k: int | None = None
     top_p: float | None = None

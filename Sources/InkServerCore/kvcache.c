@@ -459,6 +459,27 @@ void kvcache_release(kvcache *c, int slot, int reset) {
     sl->used = ++c->clock;
 }
 
+void kvcache_hand_over(kvcache *c, const int32_t *P, int n) {
+    if (!c->o.dir) return;
+    char err[256];
+    double save_s = 0;
+    for (int k = 0; k < c->n_slots; k++) {
+        kv_slot *sl = &c->slots[k];
+        if (!sl->s || sl->busy || sl->lora_tag) continue;
+        // The live session comes first: restoring a checkpoint overwrites it.
+        const int pos = slot_tokens(sl);
+        if (pos >= c->o.min_save_tokens && pos == ink_session_pos(sl->s)) disk_save(c, sl, pos, &save_s);
+        int which = -1;
+        for (int i = 0; i < sl->n_ck; i++)
+            if (sl->ck[i].pos >= c->o.min_save_tokens && sl->ck[i].pos <= n && !memcmp(sl->ck[i].toks, P, (size_t)sl->ck[i].pos * sizeof *P) &&
+                (which < 0 || sl->ck[i].pos > sl->ck[which].pos)) which = i;
+        if (which >= 0 && !ink_session_restore(sl->s, sl->ck[which].cp, err, sizeof err)) {
+            slot_tokens(sl);
+            disk_save(c, sl, sl->ck[which].pos, &save_s);
+        }
+    }
+}
+
 size_t kvcache_describe(const kvcache *c, char *out, size_t n) {
     int nck = 0, ckmax = 0, alloc = 0, busy = 0;
     for (int k = 0; k < c->n_slots; k++) {

@@ -89,6 +89,8 @@ public protocol InkHarnessTransport: Sendable {
     ) async throws -> CompletionResponse
     /// Asks for the facts a task still needs. The last message is the question.
     func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes?
+    /// The larger version of the model on the same server, if it has one.
+    func helper() async -> InkHarnessTransport?
 }
 
 public struct HistoryNotes: Sendable {
@@ -103,6 +105,7 @@ public extension InkHarnessTransport {
         HarnessTransportMetadata(model: "unknown", contextLimit: contextLimit)
     }
     func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes? { nil }
+    func helper() async -> InkHarnessTransport? { nil }
 }
 
 public struct HarnessTransportError: Error, LocalizedError, Sendable {
@@ -122,6 +125,8 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
     public let maxTokens: Int
     public let reasoningEffort: String?
     public let contextLimit: Int
+    /// Asks a server started with --helper for its larger model.
+    public var asksHelper = false
     private let session: URLSession
     private let embeddedServer: InkServer?
 
@@ -206,6 +211,18 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         try await send(messages: messages, tools: tools, changes: [:], onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
     }
 
+    public func helper() async -> InkHarnessTransport? {
+        struct Health: Decodable { let helper: Bool? }
+        var request = URLRequest(url: baseURL.appendingPathComponent("health"))
+        request.timeoutInterval = 5
+        guard lora == nil, let (data, _) = try? await session.data(for: request),
+              (try? JSONDecoder().decode(Health.self, from: data))?.helper == true else { return nil }
+        let larger = OpenAIHTTPTransport(baseURL: baseURL, model: model, temperature: temperature, sampling: sampling, seed: seed, maxTokens: maxTokens,
+                                         reasoningEffort: reasoningEffort, contextLimit: contextLimit, embeddedServer: embeddedServer)
+        larger.asksHelper = true
+        return larger
+    }
+
     /// The reply is restricted to a list of facts. Free-form notes hold the same facts in over three times the tokens.
     public func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes? {
         let schema: [String: Any] = [
@@ -254,6 +271,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             body["frequency_penalty"] = sampling.frequencyPenalty
         }
         if let seed { body["seed"] = seed }
+        if asksHelper { body["helper"] = true }
         if !tools.isEmpty { body["tools"] = tools }
         if let lora, !lora.isEmpty {
             body["lora"] = lora

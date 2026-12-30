@@ -178,6 +178,10 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
 int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out, int max_tokens,
                       int *out_n_tokens, int *out_has_drafter, char *err, size_t errlen);
 
+// Saved contexts belong to exact weights. Compressions of one model can continue from each other's: call this for each
+// after opening it, and this process accepts the contexts of all of them. Unrelated models stay apart.
+void ink_context_share(const ink_model *m);
+
 // Returns the number of committed tokens currently tracked in the session and optionally copies up
 // to max_tokens of them into tokens_out (for prefix matching in servers).
 int ink_session_tokens(const ink_session *s, int32_t *tokens_out, int max_tokens);

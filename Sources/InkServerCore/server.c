@@ -6,6 +6,7 @@
 // One model, N session slots (--slots, default 4): concurrent requests are batched on the GPU.
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -35,6 +36,11 @@
 // ------------------------------------------------------------------ globals
 
 static ink_model *g_model;
+// With a helper, one of two compressions of the same model is in memory: 0 = the usual one, 1 = the larger one.
+static char g_paths[2][2048];
+static int g_rep;
+static ink_model_opts g_mopts;
+static char g_context_dir[1024];   // for the contexts they hand over, if the caller gave no cache directory; removed at the end
 static ink_drafter *g_drafter;
 typedef struct { char name[64]; char desc[160]; ink_lora *lora; uint64_t id; } lora_entry;
 static lora_entry g_loras[16];
@@ -559,6 +565,7 @@ typedef struct {
     int blocked_first; // token ID plus one, only for the replacement draw
     uint64_t rng;
     const jval *logit_bias;
+    int helper;        // answer with the larger compression of the model
 } samp_t;
 
 typedef struct { int32_t id; float p; } cand;
@@ -1773,6 +1780,37 @@ void ink_keep_awake_end(void) {
     pthread_mutex_unlock(&g_awake_mu);
 }
 
+static kvcache_opts g_kvo;
+
+static int open_representation(int rep, char *err, size_t errlen) {
+    g_model = ink_model_open_ex(g_paths[rep], &g_mopts, err, errlen);
+    if (!g_model) return -1;
+    spec_cal_init(g_model);
+    ink_model_prepare_server(g_model, 0);
+    ink_context_share(g_model);
+    g_kv = kvcache_new(g_model, &g_kvo, err, errlen);
+    if (!g_kv) { ink_model_close(g_model); g_model = NULL; return -1; }
+    g_rep = rep;
+    return 0;
+}
+
+// Replaces the model in memory with its other compression, which goes on from the same contexts. Nothing may be running.
+static int switch_representation(const req_job *j, char *err, size_t errlen) {
+    const int from = g_rep, to = j->sp.helper;
+    const double t0 = now_s();
+    kvcache_hand_over(g_kv, j->prompt, j->n_prompt);
+    const double t1 = now_s();
+    kvcache_free(g_kv); g_kv = NULL;
+    ink_model_close(g_model); g_model = NULL;
+    if (!open_representation(to, err, errlen)) {
+        fprintf(stderr, "ink-server: switched to %s: contexts saved in %.2fs, opened in %.2fs\n", g_paths[to], t1 - t0, now_s() - t1);
+        return 0;
+    }
+    char again[512] = "";
+    if (open_representation(from, again, sizeof again)) { fprintf(stderr, "ink-server: neither model opens any more: %s\n", again); abort(); }
+    return -1;
+}
+
 static void *sched_thread(void *arg) {
     (void)arg;
     int awake = 0;
@@ -1834,6 +1872,7 @@ static void *sched_thread(void *arg) {
         }
         while (g_q_head && n_active < g_slots) {
             req_job *j = g_q_head;
+            if (j->sp.helper != g_rep && n_active > 0) break;   // first let the running replies finish
             g_q_head = j->next;
             if (!g_q_head) g_q_tail = NULL;
             g_q_len--;
@@ -1852,7 +1891,8 @@ static void *sched_thread(void *arg) {
             active_slot *a = &slots[idx];
             char err[512] = "";
             int at = 0;
-            int kv_sl = kvcache_acquire_ex(g_kv, j->prompt, j->n_prompt, j->lora, j->lora_scale, j->lora_tag,
+            const int ready = j->sp.helper == g_rep || !switch_representation(j, err, sizeof err);
+            int kv_sl = !ready ? -1 : kvcache_acquire_ex(g_kv, j->prompt, j->n_prompt, j->lora, j->lora_scale, j->lora_tag,
                                            &at, &j->st.kv, err, sizeof err);
             if (kv_sl < 0) {
                 pthread_mutex_lock(&j->mu);
@@ -2338,6 +2378,7 @@ static int parse_sampling(const jval *req, samp_t *sp, char *err, size_t errlen)
         return -1;
     }
     sp->policy.rewind_enabled = json_bool(rewind_opt, 0);
+    sp->helper = json_bool(json_get(req, "helper"), 0) && g_paths[1][0];
     const jval *think = json_get(req, "reasoning_budget");
     sp->think_budget = (int)json_num(think, 0);
     if (think && think->t != J_NULL && !(think->t == J_NUM && think->num >= 1 && think->num <= 1e6)) {
@@ -2527,6 +2568,7 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
                  st.d2_accepted, st.d2_drafted, st.d2_hits, st.d2_passes,
                  st.accepted - st.d2_accepted, st.drafted - st.d2_drafted);
     }
+    if (sp.helper) { size_t len = strlen(extra); snprintf(extra + len, sizeof extra - len, ", helper"); }
     if (st.root_alternates || st.root_missed) {
         size_t len = strlen(extra);
         snprintf(extra + len, sizeof extra - len, ", root alternatives %d/%d hit, %d omitted matches",
@@ -2716,8 +2758,8 @@ static int route(int fd, http_req *r) {
         snprintf(kv, sizeof kv, "%s", g_health_kv);
         qlen = g_q_len;
         pthread_mutex_unlock(&g_sched_mu);
-        sb_printf(&b, "{\"status\":\"ok\",\"queued\":%d,\"speculative\":{\"dspark\":%s,\"suffix\":%s,\"spec\":%d},\"loras\":[",
-                  qlen, g_drafter ? "true" : "false", (g_suffix && g_spec > 0) ? "true" : "false", g_spec);
+        sb_printf(&b, "{\"status\":\"ok\",\"helper\":%s,\"queued\":%d,\"speculative\":{\"dspark\":%s,\"suffix\":%s,\"spec\":%d},\"loras\":[",
+                  g_paths[1][0] ? "true" : "false", qlen, g_drafter ? "true" : "false", (g_suffix && g_spec > 0) ? "true" : "false", g_spec);
         for (int i = 0; i < g_n_loras; i++) {
             if (i) sb_puts(&b, ",");
             sb_puts(&b, "{\"name\":"); sb_json_str(&b, g_loras[i].name, strlen(g_loras[i].name));
@@ -2840,6 +2882,36 @@ static void *accept_thread(void *arg) {
     return NULL;
 }
 
+static void remove_contexts(const char *dir) {
+    DIR *d = opendir(dir);
+    char file[2048];
+    for (struct dirent *e; d && (e = readdir(d));)
+        if (strstr(e->d_name, ".ink")) {   // contexts and the suffix index
+            snprintf(file, sizeof file, "%s/%s", dir, e->d_name); unlink(file); }
+    if (d) closedir(d);
+    rmdir(dir);
+}
+
+// Makes the folder for contexts handed over between two compressions. Its name has the process ID, so that those of killed
+// servers can go.
+static int make_context_dir(char *out, size_t n) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    DIR *d = opendir(tmp);
+    char old[2048];
+    for (struct dirent *e; d && (e = readdir(d));) {
+        int pid = 0;
+        if (sscanf(e->d_name, "ink-contexts-%d-", &pid) != 1 || pid <= 0 || !kill(pid, 0) || errno != ESRCH) continue;
+        snprintf(old, sizeof old, "%s/%s", tmp, e->d_name);
+        remove_contexts(old);
+    }
+    if (d) closedir(d);
+    snprintf(out, n, "%s/ink-contexts-%d-XXXXXX", tmp, (int)getpid());
+    if (mkdtemp(out)) return 0;
+    out[0] = 0;
+    return -1;
+}
+
 static void cleanup_globals(void) {
     if (g_suffix) { ink_suffix_free(g_suffix); g_suffix = NULL; }
     g_suffix_path[0] = '\0';
@@ -2848,6 +2920,9 @@ static void cleanup_globals(void) {
     g_n_loras = 0; g_default_lora = -1;
     if (g_drafter) { ink_drafter_close(g_drafter); g_drafter = NULL; }
     if (g_model) { ink_model_close(g_model); g_model = NULL; }
+    if (g_context_dir[0]) { remove_contexts(g_context_dir); g_context_dir[0] = 0; }
+    g_paths[0][0] = g_paths[1][0] = 0;
+    g_rep = 0;
     if (g_vidx) { ink_vocab_idx_free(g_vidx); g_vidx = NULL; }
     if (g_tok) { ink_tokenizer_free(g_tok); g_tok = NULL; }
     free(g_work); g_work = NULL;
@@ -2908,6 +2983,17 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     size_t el = (err && errlen) ? errlen : sizeof lerr;
 
     if (g_effort && effort_text(NULL, g_effort, efftxt, sizeof efftxt, eb, el)) goto fail;
+    if (cfg->helper_path) {
+        if (cfg->dspark_path || cfg->n_lora_specs > 0) { snprintf(eb, el, "a helper model can't be combined with a drafter or LoRA"); goto fail; }
+        if (access(cfg->helper_path, R_OK)) { snprintf(eb, el, "cannot read %s", cfg->helper_path); goto fail; }
+        snprintf(g_paths[0], sizeof g_paths[0], "%s", path);
+        snprintf(g_paths[1], sizeof g_paths[1], "%s", cfg->helper_path);
+        if (!kvo.dir) {
+            if (make_context_dir(g_context_dir, sizeof g_context_dir)) { snprintf(eb, el, "cannot make a temporary folder"); goto fail; }
+            kvo.dir = g_context_dir;
+            kvo.max_disk_bytes = 4ull << 30;
+        }
+    }
     signal(SIGPIPE, SIG_IGN);
 
     double t0 = now_s();
@@ -2939,6 +3025,7 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     if (!g_model) goto fail;
     spec_cal_init(g_model);
     ink_model_prepare_server(g_model, cfg->dspark_path != NULL);
+    if (cfg->helper_path) ink_context_share(g_model);
     if (cfg->dspark_path) {
         g_drafter = ink_drafter_open(g_model, cfg->dspark_path, eb, el);
         if (!g_drafter) goto fail;
@@ -2975,6 +3062,11 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
         fprintf(stderr, "ink-server: loaded lora '%s' (%s)%s\n", ent->name, ent->desc,
                 g_n_loras == g_default_lora ? " [default]" : "");
         g_n_loras++;
+    }
+    if (cfg->helper_path) {
+        static char dir[2048];   // the options outlive the caller's strings
+        snprintf(dir, sizeof dir, "%s", kvo.dir);
+        g_kvo = kvo; g_kvo.dir = dir; g_mopts = mopts;
     }
     g_kv = kvcache_new(g_model, &kvo, eb, el);
     if (!g_kv) goto fail;
@@ -3116,7 +3208,7 @@ void ink_server_stop(ink_server *srv) {
 static int usage(void) {
     fprintf(stderr, "usage: ink-server [MODEL.gguf] [--setup 8gb|16gb|32gb] [--host 127.0.0.1] [--port 8080] [--ctx 32768] [--slots 4] [--name NAME]\n"
                     "                  [--dspark|--dflash DRAFTER.gguf] [--suffix] [--seed-dir DIR] [--suffix-file FILE] [--spec K]\n"
-                    "                  [--dense q8|q6|q4|q3|t3|s2|off] [--auto-pack] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
+                    "                  [--dense q8|q6|q4|q3|t3|s2|off] [--auto-pack] [--helper LARGER.gguf] [--lora [NAME=]LORA.gguf ...] [--kv-sparse K]\n"
                     "                  [--reasoning-effort none|minimal|low|medium|high|xhigh|0.0-0.99]\n"
                     "                  [--checkpoints 4] [--cache-dir DIR] [--cache-max-gb 20] [--cache-min-tokens 512] [-v]\n"
                     "Without MODEL.gguf, the model and its settings fit this Mac's chip and memory. --setup tries another size.\n");
@@ -3201,6 +3293,7 @@ int ink_server_cli_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) cfg.ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--slots") && i + 1 < argc) cfg.slots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) cfg.name = argv[++i];
+        else if (!strcmp(argv[i], "--helper") && i + 1 < argc) cfg.helper_path = argv[++i];
         else if ((!strcmp(argv[i], "--dspark") || !strcmp(argv[i], "--dflash") || !strcmp(argv[i], "--drafter")) && i + 1 < argc) cfg.dspark_path = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc && n_lora_args < 16) lora_args[n_lora_args++] = argv[++i];
         else if (!strcmp(argv[i], "--seed-dir") && i + 1 < argc && n_seed_dirs < 16) {

@@ -734,7 +734,7 @@ How it works:
 - Up to 8 tokens share the unpacked weights. All GPU paths run the same row code, so draft checks match single tokens bit for bit
   (`check_tree_exact.cc`, M5 and Neo, with cache misses). `tools/xor_trellis/check.py` compares packed bits with the trained weights (44.8 dB, the
   8-bit rounding of the saved ones) and the kernels with a plain product (22 dB, from the 5-bit inputs).
-- Saved contexts are tied to the exact weights, so one size refuses another's.
+- Saved contexts are tied to the exact weights, so one size refuses another's, except between a model and its `--helper`.
 
 **What a bare `ink-server` runs** depends on the Mac. It stops with instructions if that model isn't in `models/` (or `$INK_MODELS_DIR`), or if the
 `.inkx` with the 1-bit experts is missing.
@@ -1243,6 +1243,30 @@ One other task used all 12 turns searching for a module that doesn't exist, and 
   Neo, but one task can have several.
 - **A stronger message for repeated calls**, with the request in it, solved as many replays as without. The old hint
   (`--detect-repeats`) was there in most of these loops.
+
+### Borrowing a larger model
+
+A strongly compressed model sometimes repeats itself for hours: one try called the same two scripts from call 29 to call 82. `ink-server SMALL.gguf --helper
+LARGER.gguf` lets another compression of the same model take a few turns.
+
+- **Noticing it:** `StuckWatch` in the harness fires when the same call gives the same result three times within eight calls, or four calls give the same
+  error. In 27 finished tries it fired in the looping one and briefly in two others. Those two kept sending a command that failed the same way.
+- **Before the switch**, the harness removes the turns at the end that only repeat earlier ones. What is left is the start of the old history, so it is
+  still in the server's cache.
+- **The helper** then gets three turns, and twice as many each further time in the same request, up to 24. Requests ask for it with `"helper": true`, and
+  the harness does that by itself when `/health` says that there is one.
+- **Only one model is in memory.** The server lets running replies finish, saves its contexts, closes one file, opens the other and loads the contexts. On
+  the M5 a switch took 0.8 s with a 7,000-token history; reading it again would have taken 16 s. Not yet timed on the Neo.
+- **Contexts carry over without any conversion**, because it is the same network. Measured as KL from the 4-bit model reading everything itself
+  (`ink-tool handoff`):
+
+| History | 1-bit mix alone | 4-bit on the mix's context | and rereading the last 1,024 tokens |
+|---|---|---|---|
+| 2,048 tokens | .226 | .161 | .110 |
+| 6,144 | .110 | .058 | .075 |
+| 14,336 | .201 | .071 | .043 |
+
+- A helper can't be combined with a drafter or LoRA. A killed server leaves its contexts in the temporary folder, and the next one with a helper removes them.
 
 ### Staying awake
 
