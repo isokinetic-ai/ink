@@ -57,6 +57,7 @@ public final class InkServer: @unchecked Sendable {
         public var seedDirs: [String]
         public var loraSpecs: [String]
         public var verbose: Bool
+        public var suppressRequestLog = false
 
         public init(
             modelPath: String,
@@ -127,6 +128,7 @@ public final class InkServer: @unchecked Sendable {
         c.cache_max_bytes = configuration.cacheMaxBytes
         c.cache_min_tokens = Int32(configuration.cacheMinTokens)
         c.verbose = configuration.verbose ? 1 : 0
+        c.suppress_request_log = configuration.suppressRequestLog ? 1 : 0
 
         let cModel = strdup(configuration.modelPath)
         let cHost = strdup(configuration.host)

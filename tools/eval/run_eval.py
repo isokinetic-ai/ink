@@ -100,7 +100,14 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
     ) -> tuple[int, str, str, Optional[dict[str, Any]]]:
         prompt_file = trace_json_path.parent / f"prompt_{task.task_id}.txt"
         prompt_file.parent.mkdir(parents=True, exist_ok=True)
-        prompt_file.write_text(task.prompt, encoding="utf-8")
+        conversation = task.metadata.get("conversation")
+        if conversation is not None:
+            if not isinstance(conversation, list) or not conversation or not all(isinstance(p, str) and p for p in conversation):
+                raise ValueError("conversation must be a nonempty list of prompts")
+            prompt_file = prompt_file.with_suffix(".json")
+            prompt_file.write_text(json.dumps(conversation, ensure_ascii=False), encoding="utf-8")
+        else:
+            prompt_file.write_text(task.prompt, encoding="utf-8")
 
         cmd = [
             str(cfg.ink_bin),
@@ -126,10 +133,14 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             task.task_id,
             "--suite",
             task.suite,
-            "--prompt-file",
+            "--conversation-file" if conversation is not None else "--prompt-file",
             str(prompt_file),
             "--quiet",
         ]
+        if conversation is not None:
+            turns_path = trace_json_path.with_suffix(".requests.jsonl")
+            turns_path.write_text("", encoding="utf-8")
+            cmd.extend(["--trace-jsonl", str(turns_path)])
         if cfg.python_wasi:
             cmd.append("--python-ink" if cfg.python_bridge else "--python")
         if cfg.swift_build:
@@ -402,6 +413,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         for idx, t in enumerate(tasks, start=1):
             print(f"  {idx:3d}. [{t.suite}] {t.task_id} ({t.category})")
         return 0
+
+    if any(t.metadata.get("hidden_tests") and (args.allow_exec or t.metadata.get("allow_exec"))
+           for t in tasks) and not args.bash_image:
+        print("Hidden tests require workspace isolation. Remove --allow-exec or use --bash-image.", file=sys.stderr)
+        return 2
 
     if not args.ink_bin.exists():
         print(f"Error: ink binary not found at {args.ink_bin}. Run `make ink` first.", file=sys.stderr)

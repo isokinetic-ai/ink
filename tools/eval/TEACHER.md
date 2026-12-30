@@ -87,7 +87,7 @@ Use the audit directory in a separate run. Never pass it to the training exporte
 
 ## Iterative feature requests
 
-Run one interactive Ink process per project. Each session starts with an empty directory. Three follow-ups arrive individually, after the previous request finishes and its source is snapshotted. The CLI retains the conversation, Python interpreter and files across all four requests. Keep a run's entire folder for regrading.
+Run one interactive Ink process per project. Each session starts with an empty directory. Three or four follow-ups arrive individually, after the previous request finishes and its source is snapshotted. The CLI retains the conversation, Python interpreter and files across the entire project. Keep a run's entire folder for regrading.
 
 ```sh
 .build/release/ink-server models/Inkling-2-Mini-AD-Q4_K.gguf --port 18979 --ctx 24576 --slots 4 --suffix --dense off
@@ -102,8 +102,14 @@ python3 tools/eval/swift_iterations.py "$runs/audit" --audit
 python3 tools/eval/grade_swift_iterations.py "$runs/train" "$runs/audit" --out training_data/swift_iterations
 ```
 
-Use `--only Focus Ledger` to select specific projects. For additional attempts use a fresh directory and a different `--seed`. The command record retains any extra `--guidance`. Supply all run directories to the grader, which selects the longest clean prefix per training project, preferring earlier runs on ties. Audit projects never enter training. The runner expects the indicated Q4_K server, and the exporter records that teacher label.
+Use `--only Focus Ledger` to select specific projects. For additional attempts use a fresh directory and a different `--seed`. The command record retains any extra `--guidance`. Supply all run directories to the grader, which selects the run with the most clean follow-ups per project. Ties favor entirely clean histories, then longer prefixes, then the earlier run. Audit projects never enter training. The runner expects the indicated Q4_K server, and the exporter records that teacher label.
 
-The grader checks the full conversation prefix, tool linkage within each request, prompt order, source changes, the fingerprint of the linked build and cumulative source patterns. A successful compiler recovery is still flagged for review. A clean prefix stops before the first rejected request. Check `checks.json` and review the saved Swift sources before training. Source patterns can miss behavioral regressions or reject a valid alternate implementation. No generated apps are executed. Completed training projects are repackaged into app bundles.
+The grader checks the full conversation prefix, tool linkage within each request, prompt order, source changes, the fingerprint of the linked build and cumulative source patterns. A successful compiler recovery is still flagged for review. A prefix stops on a missed requirement, unverified result, tool error or other rejected request. A compiler recovery may remain as masked history. Check `checks.json` and review the saved Swift sources before training. Source patterns can miss behavioral regressions or reject a valid alternate implementation. No generated apps are executed. Completed training projects are repackaged into app bundles.
 
 Use either the single cumulative transcript per project in `clean.jsonl` or the alternative `followups/clean.jsonl`. In the latter, only assistant turns after the second user message begins receive loss. The initial build remains visible. Do not concatenate both sets or train on each cumulative snapshot. Use `teacher_routes.py --tokens-only` on each nonempty directory to get the corresponding training masks.
+
+The separate `after_repair.jsonl` covers histories with compiler repairs. Each recovery must end with a verified warning-free build. The initial build and any repaired requests are masked. Projects are never duplicated between this set and the fully clean set. Use a trainer that honors the message-level `train` flag.
+
+For feature-only training, `by_request.jsonl` contains one example per selected follow-up. Each example includes the full session up to that request. Prior assistant messages have `train=false` and later requests are absent. Filter on `history_clean` for strictly clean histories. This file is an alternative to the cumulative datasets. It repeats history in the input so that a trainer can sample specific revisions, without repeating loss on their prefixes. Choose context length to accommodate the longest example. Keep all examples from a project in one split.
+
+The train projects cover a writing app, shopping list, focus timer, expense tracker, bookmark manager and mock support queue. The held-out reading list and color board are independent projects. Run only one driver per four-slot server to avoid cache contention.

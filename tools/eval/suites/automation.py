@@ -157,6 +157,8 @@ def _load_task_from_dir(task_dir: Path, suite_name: str) -> Optional[TaskSpec]:
                 "allow_exec": bool(data.get("allow_exec", False)),
                 "timeout": float(data.get("timeout", 300)),
                 "sessions": data.get("sessions"),
+                "conversation": data.get("conversation"),
+                "hidden_tests": bool(data.get("hidden_tests")),
                 "name": data.get("name", task_id),
             },
         )
@@ -393,6 +395,8 @@ def run_automation_task(
         _stage_workspace(task, ws_dir)
         allow_exec = cfg.allow_exec or bool(task.metadata.get("allow_exec", False))
 
+        if task.metadata.get("hidden_tests") and allow_exec and not cfg.bash_image:
+            raise ValueError("Hidden tests require workspace isolation. Remove --allow-exec or use --bash-image.")
         sessions = task.metadata.get("sessions")
         trace_data: Optional[dict[str, Any]] = None
         rc = 0
@@ -473,6 +477,9 @@ def run_automation_task(
 
         err_msg = grade_err
         if rc != 0:
+            if task.metadata.get("conversation"):
+                # An early exit can leave matching files before all follow-ups ran.
+                resolved, score, reward = False, 0.0, 0.0
             ink_err = stderr.strip()[:400] or f"ink exited {rc}"
             err_msg = f"{ink_err}; {err_msg}" if err_msg else ink_err
 

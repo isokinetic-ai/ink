@@ -13,6 +13,20 @@ SYSTEM = ("Build native macOS SwiftUI apps with @main and WindowGroup in top-lev
 
 # Later requests are deliberately withheld until the preceding trace has been recorded.
 TRAIN = {
+    "Links": [
+        "Build a native Mac bookmark manager. Let me add a title and URL and show them in a List. Use a separate Bookmark.swift with an Identifiable, Codable model. Keep it local, no network calls.",
+        "I pasted junk by accident. Disable Add unless the trimmed title is nonempty and the URL has a host and an http or https scheme. Clear both fields after a successful addition.",
+        "Now add a context menu Delete option and an Undo Delete button that restores the last deleted bookmark at its original position. Disable undo when there is nothing to restore.",
+        "Keep bookmarks across launches using JSON in UserDefaults under bookmarks. Save on add, delete and undo. Keep the undo history in memory only.",
+        "I need to find things faster. Add .searchable matching either title or URL, ignoring case. Delete and undo must still use positions in the full list. Show a no-results message when a search has no matches."
+    ],
+    "Queue": [
+        "Build a native Mac support inbox. Show a List of sample tickets with a title and priority. Load them on startup with .task from an async mock function in TicketService.swift. No real network. Show a ProgressView while loading.",
+        "Add a toolbar Refresh button and prevent overlapping reloads. Simulate a short delay with Task.sleep. Keep the old tickets visible during refresh.",
+        "I need to test failure handling. Add a Simulate Failure toggle which makes the mock throw on refresh. Show a friendly error with a Retry button. Don't lose previously loaded tickets.",
+        "I'd like to pin urgent tickets myself. Add a star button per row. Keep favorites across refreshes by using stable ticket IDs and storing the favorites separately from the fetched tickets.",
+        "Add a Favorites Only toggle. If there are no favorites show an empty state with a Show All button that clears the filter. Keep the refresh and error UI accessible."
+    ],
     "Ledger": [
         "Make me a small expense tracker for macOS. Let me enter a description and amount, add an expense and see the list with a total. Use a separate Expense.swift for the Identifiable model.",
         "I sometimes mistype the amount. Disable Add for a blank description or a nonpositive or invalid amount. Let me delete a row using its context menu.",

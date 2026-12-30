@@ -37,7 +37,8 @@ let package = Package(
             resources: [.embedInCode("python_session.py"), .embedInCode("ink.py"), .embedInCode("ink_commands.py")],
             linkerSettings: [.linkedFramework("Foundation")]
         ),
-        .executableTarget(name: "InkHarnessCLI", dependencies: ["InkHarness", "InkServer"], path: "Sources/ink-harness"),
+        .executableTarget(name: "InkHarnessCLI", dependencies: ["InkHarness", "InkServer"], path: "Sources/ink-harness",
+                          resources: [.embedInCode("behavioral.py")]),
         .executableTarget(name: "InkServerCLI", dependencies: ["InkServerCore"], path: "Sources/ink-server"),
         .executableTarget(name: "InkToolCLI", dependencies: ["Ink"], path: "Sources/ink-tool"),
     ]

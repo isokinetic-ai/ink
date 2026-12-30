@@ -1,10 +1,30 @@
 import unittest
-from grade_swift_iterations import inspect_stage, probe, followups
+from grade_swift_iterations import inspect_stage, probe, followups, request_examples, candidate
 from swift_iterations import TRAIN, AUDIT
 from swift_studio_grade import fingerprint
 
 
 class IterationTests(unittest.TestCase):
+    def test_request_boundaries(self):
+        history = [dict(role=r) for r in ("system","user","assistant","user","assistant","tool","assistant","user","assistant")]
+        row = dict(task_id="test",messages=history,requests=3,complete=True,stages=[dict(selection="clean")]*3)
+        a,b = request_examples(row)
+        self.assertEqual(len(a["stages"]),2)
+        self.assertEqual(len(a["messages"]),7)
+        self.assertFalse(a["complete"])
+        self.assertEqual([m.get("train",True) for m in b["messages"] if m["role"]=="assistant"],[False,False,False,True])
+        self.assertEqual([m.get("train",True) for m in a["messages"] if m["role"]=="assistant"],[False,True,True])
+
+    def test_compiler_repair_as_context(self):
+        clean = dict(selection="clean")
+        repaired = dict(selection="build_review",compiler_recovery=True)
+        stages = [clean,repaired,clean,dict(selection="unsolved"),clean]
+        self.assertEqual(candidate(stages),(1,0,3))
+        messages = [dict(role=r) for r in ["user","assistant"]*3]
+        self.assertEqual([m.get("train",True) for m in followups(messages,stages) if m["role"]=="assistant"],[False,False,True])
+        row = dict(task_id="test",messages=messages,requests=3,complete=True,stages=stages[:3])
+        self.assertEqual([r["requests"] for r in request_examples(row)],[3])
+
     def test_followup_loss(self):
         history = [dict(role=r) for r in ("system","user","assistant","tool","assistant","user","assistant")]
         result = followups(history)

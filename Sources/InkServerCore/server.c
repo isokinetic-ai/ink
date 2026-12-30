@@ -46,7 +46,7 @@ static char g_name_buf[128] = "inkling-2-mini";
 static const char *g_name = g_name_buf;
 static char g_effort_buf[64] = "";
 static const char *g_effort = NULL;
-static int g_verbose;
+static int g_verbose, g_suppress_request_log;
 static volatile int g_stop = 0;
 
 static kvcache *g_kv;
@@ -2532,7 +2532,7 @@ static void handle_generate(int fd, const jval *req, int chat, int keep_alive) {
         snprintf(extra + len, sizeof extra - len, ", root alternatives %d/%d hit, %d omitted matches",
                  st.root_recovered, st.root_alternates, st.root_missed);
     }
-    fprintf(stderr, "%s: prompt %d tokens (%d from %s cache in %.0f ms%s), prefill %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s%s), %s%s\n",
+    if (!g_suppress_request_log) fprintf(stderr, "%s: prompt %d tokens (%d from %s cache in %.0f ms%s), prefill %.2fs (%.0f tok/s), %d generated in %.2fs (%.1f tok/s%s), %s%s\n",
             g.id, st.prompt, st.cached, st.kv.source ? st.kv.source : "no", st.kv.restore_s * 1e3,
             saved, st.prefill_s, st.prefill_s > 0 ? (st.prompt - st.cached) / st.prefill_s : 0,
             st.completion, st.decode_s, st.decode_s > 0 ? st.completion / st.decode_s : 0, extra, g.finish ? g.finish : "?",
@@ -2855,6 +2855,28 @@ static void cleanup_globals(void) {
     g_q_head = g_q_tail = NULL; g_q_len = 0;
 }
 
+// The engine identifies a saved prompt by the GGUF's layout alone, so new weights in the same layout, or a repacked
+// .inkx sidecar, would silently reuse state computed with the old ones.
+static uint64_t weights_tag(const char *path, int dense_bits) {
+    char sidecar[4096];
+    const char *sc = getenv("INK_SIDECAR"), *dense = getenv("INK_DENSE");
+    if (sc && sc[0]) snprintf(sidecar, sizeof sidecar, "%s", sc);
+    else snprintf(sidecar, sizeof sidecar, "%s.inkx", path);
+    const char *files[2] = { path, getenv("INK_NO_SIDECAR") || dense_bits < 0 ? NULL : sidecar };
+    char id[256];
+    int n = snprintf(id, sizeof id, "%d/%.32s", dense_bits, dense ? dense : "");
+    for (int i = 0; i < 2; i++) {
+        struct stat st;
+        if (files[i] && !stat(files[i], &st))
+            n += snprintf(id + n, sizeof id - (size_t)n, "/%lld.%lld.%ld", (long long)st.st_size,
+                          (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
+        else n += snprintf(id + n, sizeof id - (size_t)n, "/-");
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < n; i++) { h ^= (uint8_t)id[i]; h *= 1099511628211ull; }
+    return h;
+}
+
 ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t errlen) {
     if (!cfg || !cfg->model_path) {
         if (err && errlen) snprintf(err, errlen, "model_path is required");
@@ -2885,6 +2907,7 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
         g_effort = NULL;
     }
     g_verbose = cfg->verbose;
+    g_suppress_request_log = cfg->suppress_request_log;
     if (cfg->kv_sparse_k > 0) {
         char kbuf[32]; snprintf(kbuf, sizeof kbuf, "%d", cfg->kv_sparse_k);
         setenv("INK_KV_SPARSE", kbuf, 1);
@@ -2900,6 +2923,7 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     kvcache_opts kvo = {
         g_slots, g_ctx, cfg->checkpoints >= 0 ? cfg->checkpoints : 4,
         cfg->cache_dir, cfg->cache_max_bytes ? cfg->cache_max_bytes : (20ull << 30),
+        0,   // weights_tag: set once the sidecar exists
         cfg->cache_min_tokens > 0 ? cfg->cache_min_tokens : 512, NULL
     };
 
@@ -2937,6 +2961,7 @@ ink_server *ink_server_start(const ink_server_config *cfg, char *err, size_t err
     }
     g_model = ink_model_open_ex(path, &mopts, eb, el);
     if (!g_model) goto fail;
+    kvo.weights_tag = weights_tag(path, cfg->dense_bits);
     spec_cal_init(g_model);
     ink_model_prepare_server(g_model, cfg->dspark_path != NULL);
     if (cfg->dspark_path) {

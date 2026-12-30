@@ -12,18 +12,31 @@ from swift_studio_grade import fingerprint
 
 # Each row adds checks that must continue to pass at every later revision.
 PROBES = {
+    "Links": [
+        ["Identifiable","Codable","TextField","List",r"\.(?:append|insert)\("],
+        ["trimmingCharacters",r"\.disabled\(","https",r"\.host"],
+        [r"\.contextMenu","Undo Delete","remove",r"\.insert\("],
+        ["UserDefaults","JSONEncoder","JSONDecoder",'"bookmarks"'],
+        [r"\.searchable",r"\.filter","isEmpty|ContentUnavailableView","localizedCaseInsensitiveContains|lowercased|caseInsensitive"]],
+    "Queue": [
+        ["List","priority","async",r"\.task\b","ProgressView"],
+        [r"\.toolbar","Refresh",r"Task\.sleep",r"\.disabled\("],
+        ["Simulate Failure","Retry","throw","catch"],
+        ["star","favorite|pinned"],
+        ["Favorites Only","Show All","isEmpty|ContentUnavailableView",r"\.filter"]],
+
     "Ledger": [
-        ["Identifiable", "Expense", "TextField", "List", r"\.append\(", r"\.reduce\(|\.sum\b"],
+        ["Identifiable", "Expense", "TextField", "List", r"\.(?:append|insert)\(", r"\.reduce\(|\.sum\b"],
         [r"\.disabled\(", "trimmingCharacters",r"\.contextMenu",r"\.remove"],
         [r"\.searchable", r"\.filter", "subtotal|matching|filteredTotal"],
         ["Codable", "UserDefaults", '"expenses"', "JSONEncoder", "JSONDecoder"]],
     "Draft": [
         ["TextEditor",r'@AppStorage\(\s*"draft"', '"Clear"',r"\.split\b|\.components\(|enumerateSubstrings|wordCount"],
         [r"\.confirmationDialog\(|\.alert\(",r"\.destructive",r"\.cancel",r"\.disabled\("],
-        [r"Settings\s*\{", "Stepper", "12\s*\.\.\.\s*32", r'@AppStorage\(\s*"fontSize"',r"\.font\("],
+        [r"Settings\s*\{", "Stepper", r"12\s*\.\.\.\s*32", r'@AppStorage\(\s*"fontSize"',r"\.font\("],
         ['"Show Words"',r'@AppStorage\(\s*"showWords"',r"\.count","Toggle"]],
     "Pantry": [
-        ["Identifiable","TextField",r"\.append\(","Toggle|checkmark",r"\.filter|\.reduce"],
+        ["Identifiable","TextField",r"\.(?:append|insert)\(","Toggle|checkmark",r"\.filter|\.reduce"],
         ["Hide Purchased",r"\.filter|\bif\b"],
         [r"\.removeAll|=\s*\w+\.filter",r"\.disabled\(","ContentUnavailableView|isEmpty"],
         ['"Remove Purchased"',r"\.confirmationDialog\(|\.alert\(",r"\.cancel",r'@AppStorage\(\s*"hidePurchased"']],
@@ -38,7 +51,7 @@ PROBES = {
         ["UserDefaults",'"books"',"JSONEncoder","JSONDecoder","Codable"],
         [r"\.contextMenu",r"\.confirmationDialog\(|\.alert\(",r"\.remove"]],
     "Board": [
-        ["ColorPicker","Grid","TextField",r"\.append\("],
+        ["ColorPicker","Grid","TextField",r"\.(?:append|insert)\("],
         ["star", "Favorites Only", "Toggle",r"\.filter"],
         ["Settings", "Stepper",r'@AppStorage\(\s*"columns"',r"2\s*\.\.\.\s*6"],
         [r"\.contextMenu",r"\.remove","isEmpty|ContentUnavailableView"]],
@@ -53,9 +66,10 @@ def probe(name, stage, sources):
     if name=="Pantry" and stage==3:
         patterns.append('"Clear Purchased"')
     missing = [p for p in patterns if not re.search(p,code,re.I)]
-    if name in ("Ledger","Library") and ("Expense.swift" if name=="Ledger" else "Book.swift") not in sources:
+    required = {"Ledger":"Expense.swift","Library":"Book.swift","Links":"Bookmark.swift","Queue":"TicketService.swift"}
+    if name in required and required[name] not in sources:
         missing.append("model file")
-    if name in ("Pantry","Ledger","Library") and len(sources)<2:
+    if (name=="Pantry" or name in required) and len(sources)<2:
         missing.append("separate files")
     if name=="Pantry" and stage==4 and '"Clear Purchased"' in code:
         missing.append("old button name")
@@ -79,6 +93,8 @@ def inspect_stage(name, stage, t, previous, sources, old_digest, prompts):
     if not reason and (len(builds)!=1 or builds[-1]["stdout"].strip()):
         reason = "build_review"
     return dict(stage=stage, digest=digest, linked=linked, changed=digest!=old_digest, missing=missing,
+                compiler_recovery=bool(linked and not builds[-1]["stdout"].strip() and
+                                       any(r["value"].startswith("Build failed") for r in builds[:-1])),
                 selection=reason or "clean", builds=len(builds), errors=t["summary"]["tool_errors_count"],
                 tokens=t["summary"]["total_completion_tokens"], peak=t["summary"]["peak_context_tokens"])
 
@@ -101,15 +117,44 @@ def evaluate(root):
         yield name, split, manifest["seed"], traces, reports
 
 
-def followups(messages):
+def followups(messages, stages=None):
     """Keep the initial build as context, with loss only on later assistant turns."""
     result, users = [], 0
     for message in messages:
         users += message["role"] == "user"
-        if message["role"] == "assistant" and users < 2:
+        if message["role"] == "assistant" and (users < 2 or (stages and stages[users-1]["selection"] != "clean")):
             message = dict(message, train=False)
         result.append(message)
     return result
+
+
+def request_examples(row):
+    """A cumulative input per revision with loss on exactly that follow-up."""
+    messages = row["messages"]
+    starts = [i for i,m in enumerate(messages) if m["role"]=="user"] + [len(messages)]
+    if len(starts) != row["requests"]+1:
+        raise ValueError("Wrong number of request boundaries")
+    for i in range(1, row["requests"]):
+        if row["stages"][i]["selection"] != "clean":
+            continue
+        context = [dict(m,train=False) if m["role"]=="assistant" else m for m in messages[:starts[i]]]
+        current = messages[starts[i]:starts[i+1]]
+        yield dict(row, history_clean=all(s["selection"]=="clean" for s in row["stages"][:i]),
+                   task_id=f'{row["task_id"]}_r{i+1}', requests=i+1,
+                   complete=row["complete"] and i+1==row["requests"], stages=row["stages"][:i+1],
+                   messages=context+current)
+
+
+def candidate(stages):
+    """Stop on a violated requirement. A repaired, linked build is context only."""
+    end = 0
+    for i,stage in enumerate(stages,1):
+        if stage["selection"]=="clean":
+            end = i
+        elif not (stage["selection"]=="build_review" and stage["compiler_recovery"]):
+            break
+    clean = sum(s["selection"]=="clean" for s in stages[1:end])
+    return clean, int(all(s["selection"]=="clean" for s in stages[:end])), end
 
 
 def main():
@@ -124,9 +169,10 @@ def main():
             print(name,[(r["selection"],r["missing"]) for r in stages])
             if split != "train":
                 continue
-            length = next((i for i,r in enumerate(stages) if r["selection"]!="clean"),len(stages))
-            if length and length>selected.get(name,(0,))[0]:
-                selected[name] = length,run,seed,traces[length-1],stages[:length]
+            score = candidate(stages)
+            length = score[-1]
+            if length and (name not in selected or score>selected[name][0]):
+                selected[name] = score,run,seed,traces[length-1],stages[:length]
     if not args.out:
         return
     args.out.mkdir(parents=True,exist_ok=False)
@@ -135,15 +181,23 @@ def main():
         return
     followup_dir = args.out/"followups"
     followup_dir.mkdir()
-    with (args.out/"clean.jsonl").open("w") as out, (followup_dir/"clean.jsonl").open("w") as extra:
-        for name,(length,run,seed,t,stages) in selected.items():
+    with (args.out/"clean.jsonl").open("w") as clean, (followup_dir/"clean.jsonl").open("w") as extra, \
+            (args.out/"after_repair.jsonl").open("w") as repaired, \
+            (args.out/"by_request.jsonl").open("w") as requests:
+        for name in sorted(selected):
+            score,run,seed,t,stages = selected[name]
+            _,all_clean,length = score
             row = dict(task_id="swift_iterations_"+name,domain="code",language="swift",family=name,
                        teacher="Q4_K",split="train",seed=seed,run=str(run),requests=length,
                        complete=length==len(TRAIN[name]),messages=t["full_messages"],
                        tools=json.loads(t["tool_schema_json"]),stages=stages)
-            print(json.dumps(row),file=out)
+            if all_clean:
+                print(json.dumps(row),file=clean)
             if length >= 2:
-                print(json.dumps(dict(row,messages=followups(row["messages"]))),file=extra)
+                masked = dict(row,messages=followups(row["messages"],stages))
+                print(json.dumps(masked),file=extra if all_clean else repaired)
+                for example in request_examples(dict(row, initial_clean=stages[0]["selection"]=="clean")):
+                    print(json.dumps(example),file=requests)
             if row["complete"]:
                 package(run/name/f"stage{length}",args.out/"apps"/name,name)
 

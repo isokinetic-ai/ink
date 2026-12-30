@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,6 +33,8 @@ typedef struct {
     int32_t *toks;
     int pos;
     uint64_t bytes, used;
+    int start;       // a conversation's shared start (system prompt and tools)
+    int stale;       // written with other weights: never loaded, first to go
 } disk_ent;
 
 struct kvcache {
@@ -87,7 +90,7 @@ static int ensure_slot_session(kvcache *c, kv_slot *sl, char *err, size_t errlen
 
 // ------------------------------------------------------------------ disk tier
 
-static void disk_add(kvcache *c, const char *path, const int32_t *toks, int pos, uint64_t bytes, uint64_t used) {
+static void disk_add(kvcache *c, const char *path, const int32_t *toks, int pos, uint64_t bytes, uint64_t used, int start, int stale) {
     if (c->n_de == c->cap_de) {
         c->cap_de = c->cap_de ? c->cap_de * 2 : 16;
         c->de = realloc(c->de, (size_t)c->cap_de * sizeof *c->de);
@@ -99,6 +102,8 @@ static void disk_add(kvcache *c, const char *path, const int32_t *toks, int pos,
     e->pos = pos;
     e->bytes = bytes;
     e->used = used;
+    e->start = start;
+    e->stale = stale;
     c->disk_bytes += bytes;
 }
 
@@ -111,11 +116,22 @@ static void disk_remove(kvcache *c, int i) {
     c->de[i] = c->de[--c->n_de];
 }
 
+// Order of removal: files from other weights, then conversations, then shared starts. A shared start is small and
+// saves seconds in every new session, so a few long conversations must not push it out. Starts can differ by folder
+// or tool set, though, so they lose that protection once they fill half the budget.
+static int disk_rank(const disk_ent *e, int protect) { return e->stale ? 0 : e->start && protect ? 2 : 1; }
+
 static void disk_trim(kvcache *c, int keep) {
     while (c->disk_bytes > c->o.max_disk_bytes && c->n_de > 1) {
+        uint64_t starts = 0;
+        for (int i = 0; i < c->n_de; i++) if (c->de[i].start && !c->de[i].stale) starts += c->de[i].bytes;
+        const int protect = starts <= c->o.max_disk_bytes / 2;
         int lru = -1;
-        for (int i = 0; i < c->n_de; i++)
-            if (i != keep && (lru < 0 || c->de[i].used < c->de[lru].used)) lru = i;
+        for (int i = 0; i < c->n_de; i++) {
+            if (i == keep) continue;
+            const int ri = disk_rank(&c->de[i], protect), rl = lru < 0 ? 3 : disk_rank(&c->de[lru], protect);
+            if (ri < rl || (ri == rl && c->de[i].used < c->de[lru].used)) lru = i;
+        }
         if (lru < 0) break;
         fprintf(stderr, "kvcache: dropping %s (%d tokens)\n", c->de[lru].path, c->de[lru].pos);
         if (keep == c->n_de - 1) keep = lru;
@@ -127,7 +143,8 @@ static void disk_scan(kvcache *c) {
     DIR *d = opendir(c->o.dir);
     if (!d) return;
     struct dirent *ent;
-    char path[2048], err[256];
+    char path[2048], err[256], tag[32];
+    snprintf(tag, sizeof tag, "-w%016llx", (unsigned long long)c->o.weights_tag);
     while ((ent = readdir(d))) {
         size_t l = strlen(ent->d_name);
         if (l < 6 || strcmp(ent->d_name + l - 6, ".inkkv")) continue;
@@ -139,7 +156,8 @@ static void disk_scan(kvcache *c) {
         int32_t *toks = malloc((size_t)pos * sizeof *toks);
         struct stat st;
         if (ink_cache_inspect(c->m, path, toks, pos, NULL, NULL, err, sizeof err) == pos && !stat(path, &st))
-            disk_add(c, path, toks, pos, (uint64_t)st.st_size, (uint64_t)st.st_mtime);
+            disk_add(c, path, toks, pos, (uint64_t)st.st_size, (uint64_t)st.st_mtime,
+                     strstr(ent->d_name, "-start") != NULL, !strstr(ent->d_name, tag));
         free(toks);
     }
     closedir(d);
@@ -147,15 +165,26 @@ static void disk_scan(kvcache *c) {
 
 static int disk_has(const kvcache *c, const int32_t *toks, int pos) {
     for (int i = 0; i < c->n_de; i++)
-        if (c->de[i].pos == pos && !memcmp(c->de[i].toks, toks, (size_t)pos * sizeof *toks)) return 1;
+        if (!c->de[i].stale && c->de[i].pos == pos && !memcmp(c->de[i].toks, toks, (size_t)pos * sizeof *toks)) return 1;
     return 0;
 }
 
-static int disk_save(kvcache *c, kv_slot *sl, int pos, double *save_s) {
+// The most tokens of toks[0..n) that a file holds.
+static int disk_prefix(const kvcache *c, const int32_t *toks, int n) {
+    int best = 0;
+    for (int i = 0; i < c->n_de; i++) {
+        const disk_ent *e = &c->de[i];
+        if (!e->stale && e->pos <= n && e->pos > best && !memcmp(e->toks, toks, (size_t)e->pos * sizeof *toks)) best = e->pos;
+    }
+    return best;
+}
+
+static int disk_save(kvcache *c, kv_slot *sl, int pos, int start, double *save_s) {
     if (disk_has(c, sl->hist, pos)) return 0;
     char path[2048], err[512];
-    snprintf(path, sizeof path, "%s/%016llx-%d%s.inkkv", c->o.dir,
-             (unsigned long long)hash_tokens(sl->hist, pos), pos, c->o.drafter ? "-ds" : "");
+    snprintf(path, sizeof path, "%s/%016llx-%d%s-w%016llx%s.inkkv", c->o.dir,
+             (unsigned long long)hash_tokens(sl->hist, pos), pos, c->o.drafter ? "-ds" : "",
+             (unsigned long long)c->o.weights_tag, start ? "-start" : "");
     double t0 = now_s();
     if (ink_session_save(sl->s, path, NULL, 0, err, sizeof err)) {
         fprintf(stderr, "kvcache: save failed: %s\n", err);
@@ -163,7 +192,7 @@ static int disk_save(kvcache *c, kv_slot *sl, int pos, double *save_s) {
     }
     *save_s += now_s() - t0;
     struct stat st;
-    disk_add(c, path, sl->hist, pos, stat(path, &st) ? 0 : (uint64_t)st.st_size, ++c->clock);
+    disk_add(c, path, sl->hist, pos, stat(path, &st) ? 0 : (uint64_t)st.st_size, ++c->clock, start, 0);
     disk_trim(c, c->n_de - 1);
     return 1;
 }
@@ -209,7 +238,9 @@ static void save_departing(kvcache *c, kv_slot *sl, int keep, kvcache_stats *st)
     if (!c->o.dir || !sl->s || sl->lora_tag != 0) return;
     int deep = -1, shallow = -1;
     for (int i = 0; i < sl->n_ck; i++) {
-        if (sl->ck[i].pos - keep < c->o.min_save_tokens) continue;
+        // Skip it too if the disk already has most of it, such as the system prompt of a short conversation.
+        const int have = disk_prefix(c, sl->ck[i].toks, sl->ck[i].pos);
+        if (sl->ck[i].pos - (have > keep ? have : keep) < c->o.min_save_tokens) continue;
         if (deep < 0 || sl->ck[i].pos > sl->ck[deep].pos) deep = i;
         if (shallow < 0 || sl->ck[i].pos < sl->ck[shallow].pos) shallow = i;
     }
@@ -220,7 +251,7 @@ static void save_departing(kvcache *c, kv_slot *sl, int keep, kvcache_stats *st)
         if (i < 0) continue;
         if (ink_session_restore(sl->s, sl->ck[i].cp, err, sizeof err)) continue;
         slot_tokens(sl);
-        st->saved += disk_save(c, sl, sl->ck[i].pos, &st->save_s);
+        st->saved += disk_save(c, sl, sl->ck[i].pos, 0, &st->save_s);
     }
 }
 
@@ -338,7 +369,7 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
     if (lora_tag == 0) {
         for (int i = 0; i < c->n_de; i++) {
             const disk_ent *e = &c->de[i];
-            if (e->pos <= n && e->pos >= best + 64 && (dbest < 0 || e->pos > c->de[dbest].pos) &&
+            if (!e->stale && e->pos <= n && e->pos >= best + 64 && (dbest < 0 || e->pos > c->de[dbest].pos) &&
                 !memcmp(e->toks, P, (size_t)e->pos * sizeof *P))
                 dbest = i;
         }
@@ -375,6 +406,7 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
             how = NONE;
         } else {
             c->de[which].used = ++c->clock;
+            utimes(c->de[which].path, NULL);   // the next process orders files by modification time
         }
     }
     if (how == NONE) {
@@ -439,7 +471,7 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
     // Save a new conversation's shared start (system prompt and tools) now, so later processes can load it.
     if (take_split && cold && c->o.dir && sl->lora_tag == 0 && split >= c->o.min_save_tokens) {
         slot_tokens(sl);
-        st->saved += disk_save(c, sl, split, &st->save_s);
+        st->saved += disk_save(c, sl, split, 1, &st->save_s);
     }
     return *at >= n ? 1 : 0;
 }

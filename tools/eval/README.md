@@ -642,6 +642,8 @@ Usage and trace fields are `reasoning_boosts`, `boosted_tokens`, and
 marker. A hit immediately before the response budget expires can have no
 boosted draws.
 
+These runs used the JavaScript tool, which is now gone: the commands need an `ink` from before `fa1aafe`.
+
 Run the paired trials against a local Neo 2GB server on port 18972 with
 four slots, 16,384 context and suffix speculation. The saved controls are
 the earlier nucleus and nucleus43 runs. For fresh controls omit both
@@ -727,6 +729,8 @@ baseline pending broader validation.
 
 ### Neo reasoning repeat margin
 
+These runs used the JavaScript tool, which is now gone: the commands need an `ink` from before `fa1aafe`.
+
 Use the Neo 2GB server with `--port 18972 --ctx 16384 --slots 4 --suffix`.
 Keep the baseline tool sampling and run each seed with and without the
 temperature burst. The comparison reuses the saved nucleus and reasoning-only
@@ -775,6 +779,8 @@ suffix drafts and sampler paths can change trajectories even on the same
 seed. Keep the default unchanged.
 
 ### Neo reasoning rewind
+
+These runs used the JavaScript tool, which is now gone: the commands need an `ink` from before `fa1aafe`.
 
 Use the same 2GB Neo server, four slots and suffix decoding as the repeat
 margin experiment. Keep the native file tools, passive repeat feedback,

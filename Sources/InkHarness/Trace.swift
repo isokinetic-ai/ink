@@ -216,6 +216,12 @@ public struct HarnessTraceSummary: Sendable, Codable {
 }
 
 public struct HarnessTrace: Sendable, Codable {
+    public var requestID: String? = nil
+    public var explorationIDs: [String]? = nil
+    public var explorationID: String? = nil
+    public var sessionID: String? = nil
+    public var conversation: Int? = nil
+    public var modelPath: String? = nil
     public let schemaVersion: Int
     public let toolSchemaJSON: String?
     public let nodeCompatibility: Bool?
@@ -236,6 +242,12 @@ public struct HarnessTrace: Sendable, Codable {
     public let fullMessages: [TraceMessage]
 
     enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case explorationIDs = "exploration_ids"
+        case explorationID = "exploration_id"
+        case sessionID = "session_id"
+        case conversation
+        case modelPath = "model_path"
         case schemaVersion = "schema_version"
         case toolSchemaJSON = "tool_schema_json"
         case nodeCompatibility = "node_compatibility"

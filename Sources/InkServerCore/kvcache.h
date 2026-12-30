@@ -20,7 +20,9 @@ typedef struct {
     int max_ctx;              // context window per slot
     int max_checkpoints;      // in-memory checkpoints kept per slot (0 disables them)
     const char *dir;          // directory for .inkkv files, or NULL for no disk tier
-    uint64_t max_disk_bytes;  // disk tier budget; least recently used files go first
+    uint64_t max_disk_bytes;  // disk tier budget. Conversations go before shared starts (system prompt and tools),
+                              // least recently used first, unless shared starts take over half the budget
+    uint64_t weights_tag;     // identifies the weights beyond the GGUF (the .inkx sidecar); part of the file name
     int min_save_tokens;      // smallest state worth saving to disk
     ink_drafter *drafter;     // optional DSpark drafter attached to every slot session
 } kvcache_opts;

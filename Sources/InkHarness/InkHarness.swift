@@ -12,6 +12,10 @@ public enum HarnessEvent: Sendable {
 }
 
 public struct InkHarnessConfiguration: Sendable {
+    public var allowsExploration = false
+    public var allowsWebResearch = false
+    var isExplorer = false
+    var isResearcher = false
     public var bashTool: Bool
     public var pythonBridge: Bool
     public var pythonRuntime: URL?
@@ -84,6 +88,7 @@ public final class InkHarness: @unchecked Sendable {
     public let configuration: InkHarnessConfiguration
     public private(set) var messages: [ChatMessage] = []
     public private(set) var fullMessages: [ChatMessage] = []
+    public private(set) var explorations: [HarnessTrace] = []
     public private(set) var lastTrace: HarnessTrace?
     private var shownFiles = ""   // the file list last sent with a request
     private var keeper: HistoryKeeper
@@ -175,10 +180,52 @@ public final class InkHarness: @unchecked Sendable {
         fullMessages = [sys]
         msgLock.unlock()
         lastTrace = nil
+        explorations = []
         shownFiles = ""
         keeper = HistoryKeeper(limit: transport.contextLimit)
         workspace = Self.workspace(configuration)
         sessionStart = CFAbsoluteTimeGetCurrent()
+    }
+
+    public var estimatedContextTokens: Int { keeper.used }
+
+    /// Compact only active history. All original turns remain in the trace.
+    public func compact() {
+        msgLock.withLock {
+            var candidate = keeper
+            let shorter = candidate.trimmed(messages, turns: [])
+            guard shorter.reduce(0, { $0 + HistoryKeeper.size($1) }) <
+                    messages.reduce(0, { $0 + HistoryKeeper.size($1) }) else { return }
+            messages = shorter
+            keeper = candidate
+            shownFiles = ""
+        }
+    }
+
+    /// Restore message history between requests. Keep this harness's system prompt
+    /// and capabilities, and never replay previous tool calls or their side effects.
+    public func resume(from trace: HarnessTrace) {
+        func restore(_ entry: TraceMessage) -> ChatMessage {
+            ChatMessage(role: entry.role, content: entry.content, reasoning: entry.reasoningContent,
+                        toolCalls: entry.toolCalls?.map {
+                            ChatToolCall(id: $0.id, name: $0.function.name, arguments: $0.function.arguments)
+                        }, toolCallId: entry.toolCallId, name: entry.name)
+        }
+        reset()
+        let active = trace.messages.filter { $0.role != "system" }.map(restore)
+        let full = trace.fullMessages.filter { $0.role != "system" }.map(restore)
+        msgLock.withLock {
+            messages += active
+            fullMessages += full
+        }
+        for message in active { keeper.add(message) }
+        for message in full {
+            if message.role == "user", let text = message.content {
+                keeper.begin(text, text: text)
+            } else if message.role == "assistant", message.toolCalls?.isEmpty != false, let answer = message.content {
+                keeper.finish(answer)
+            }
+        }
     }
 
     /// Runs a user turn to completion, invoking the configured tools as needed until the model responds without tool calls.
@@ -205,12 +252,52 @@ public final class InkHarness: @unchecked Sendable {
         }
     }
 
+    private func explore(_ question: String, web: Bool, onEvent: (@Sendable (HarnessEvent) -> Void)?) async -> ToolResult {
+        guard configuration.allowsExploration, !configuration.isExplorer, !web || configuration.allowsWebResearch,
+              let source = transport as? OpenAIHTTPTransport, explorations.count < 2,
+              !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, question.utf8.count <= 2048 else {
+            return .failure("Exploration unavailable or budget exhausted. Use a short, self-contained question.")
+        }
+        var config = InkHarnessConfiguration(workspaceRoot: configuration.workspaceRoot, maxTurns: 7,
+                                             systemPromptOverride: web ? WebResearch.prompt : Explorer.prompt)
+        let role = web ? "research" : "explore"
+        config.isResearcher = web
+        config.isExplorer = true
+        config.compactsHistory = false
+        let child = InkHarness(transport: source.explorationTransport(), configuration: config)
+        let start = Date()
+        let id = UUID().uuidString
+        do {
+            var trace = try await child.runWithTrace(prompt: question, suite: role) { event in
+                if case .toolCall(let turn, let code) = event {
+                    onEvent?(.toolCall(turn: turn, code: role + " › " + code))
+                }
+            }
+            trace.explorationID = id
+            explorations.append(trace)
+            let answer = trace.finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !answer.isEmpty else { return .failure("Explorer returned no findings (\(trace.summary.exitReason)).") }
+            return ToolResult(stdout: "", value: String(answer.prefix(2048)), error: nil,
+                                elapsedSeconds: Date().timeIntervalSince(start),
+                                truncated: answer.count > 2048 || trace.summary.exitReason != "completed")
+        } catch {
+            if var trace = child.lastTrace {
+                trace.explorationID = id
+                explorations.append(trace)
+            }
+            return .failure("Exploration failed: " + error.localizedDescription)
+        }
+    }
+
     private func runTurns(
         prompt: String,
         taskId: String?,
         suite: String?,
         onEvent: (@Sendable (HarnessEvent) -> Void)?
     ) async throws -> HarnessTrace {
+        explorations = []
+        let research = configuration.allowsWebResearch && prompt.hasPrefix("/research ")
+        let direct = configuration.allowsExploration && (prompt.hasPrefix("/explore ") || research)
         let startedAt = ISO8601DateFormatter().string(from: Date())
         let t0 = CFAbsoluteTimeGetCurrent()
         let trimFirst = configuration.compactsHistory && keeper.shouldTrimBeforeRequest
@@ -220,7 +307,7 @@ public final class InkHarness: @unchecked Sendable {
         var lastBash: (command: String, output: String, block: Bool)?
         var blockedBash = 0
         var bootstrap: [ChatMessage] = []
-        if guarded || (configuration.bashTool && configuration.bootstrapBash) {
+        if !direct && (guarded || (configuration.bashTool && configuration.bootstrapBash)) {
             let command = "pwd; ls -A . | head -60; if [ -d inputs ]; then ls -A inputs | head -40; fi"
             let listing = BashTool.run(command, workspace: workspace)
             if listing.error == nil {
@@ -235,7 +322,7 @@ public final class InkHarness: @unchecked Sendable {
                 }
             }
         }
-        if configuration.pythonRuntime != nil || configuration.nativeFileTools {
+        if !direct && (configuration.pythonRuntime != nil || configuration.nativeFileTools) {
             let files = ([FileTool.overview(of: configuration.workspaceRoot)]
                 + configuration.folders.map { FileTool.overview(of: $0.location, name: $0.path) }).filter { !$0.isEmpty }.joined(separator: "\n\n")
             if !files.isEmpty && files != shownFiles { request += "\n\n" + files }
@@ -272,6 +359,10 @@ public final class InkHarness: @unchecked Sendable {
         var tools = configuration.nativeFileTools ? FileTool.allCases.map(\.schema) : []
         if bash { tools.append(BashTool.schema) } else if python { tools.append(configuration.commands != nil ? PythonTool.commandSchema : PythonTool.schema) }
         if configuration.swiftBuild { tools.append(SwiftBuildTool.schema) }
+        if configuration.allowsExploration { tools.append(Explorer.delegate) }
+        if configuration.allowsWebResearch && configuration.allowsExploration { tools.append(WebResearch.delegate) }
+        var web = WebResearch()
+        if configuration.isExplorer { tools = configuration.isResearcher ? WebResearch.tools : Explorer.tools }
         var history = ActionHistory()
         var lastAnswer = ""
         var turnTraces: [HarnessTurnTrace] = []
@@ -287,7 +378,23 @@ public final class InkHarness: @unchecked Sendable {
         var exitReason = "max_turns"
         var capturedError: Error? = nil
 
-        for turn in 1...configuration.maxTurns {
+        if direct {
+            let result = await explore(String(prompt.dropFirst(research ? "/research ".count : "/explore ".count)), web: research, onEvent: onEvent)
+            lastAnswer = result.error ?? result.value
+            exitReason = result.error == nil ? "completed" : "exploration_failed"
+            let reply = ChatMessage(role: "assistant", content: lastAnswer)
+            msgLock.withLock { messages.append(reply); fullMessages.append(reply) }
+            keeper.add(reply)
+            keeper.finish(lastAnswer)
+            onEvent?(.textDelta(lastAnswer))
+            onEvent?(.finished(answer: lastAnswer, totalTurns: explorations.last?.summary.totalTurns ?? 0, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
+        }
+        for turn in 1...configuration.maxTurns where !direct {
+            let summarize = configuration.isExplorer && (turn == configuration.maxTurns || toolCallsCount >= 6 || keeper.used >= transport.contextLimit - 1600)
+            if summarize {
+                let final = ChatMessage(role: "user", content: "Stop investigating. Summarize the evidence now, without tools.")
+                msgLock.withLock { messages.append(final); fullMessages.append(final) }
+            }
             if configuration.compactsHistory && turn > 1 && keeper.shouldTrim {
                 // Asked before anything goes, so the whole history is still in the server's cache.
                 let question = ChatMessage(role: "user", content: HistoryKeeper.question)
@@ -307,7 +414,10 @@ public final class InkHarness: @unchecked Sendable {
             let resp: CompletionResponse
             do {
                 func ask() async throws -> CompletionResponse {
-                    try await transport.complete(
+                    if summarize, let source = transport as? OpenAIHTTPTransport {
+                        return try await source.explorationSummary(messages: msgLock.withLock { messages }, tools: tools)
+                    }
+                    return try await transport.complete(
                         messages: msgLock.withLock { messages },
                         tools: tools,
                         onTextDelta: { delta in onEvent?(.textDelta(delta)) },
@@ -443,7 +553,14 @@ public final class InkHarness: @unchecked Sendable {
                 let code = tc.name == codeTool ? extractCode(from: tc) : tc.arguments
                 onEvent?(.toolCall(turn: turn, code: tc.name == codeTool ? code : "\(tc.name) \(code)"))
                 let res: ToolResult
-                if tc.name == codeTool && bash && (guarded || broken[tc.id] == nil) {
+                if configuration.isExplorer {
+                    res = summarize || toolCallsCount > 6 ? .failure("Exploration budget exhausted.")
+                        : configuration.isResearcher ? web.invoke(tc) : Explorer.invoke(tc, root: configuration.workspaceRoot)
+                } else if tc.name == "explore" || (tc.name == "research" && configuration.allowsWebResearch), configuration.allowsExploration,
+                          let args = try? JSONDecoder().decode([String: String].self, from: Data(tc.arguments.utf8)),
+                          let question = args["question"], args.count == 1 {
+                    res = await explore(question, web: tc.name == "research", onEvent: onEvent)
+                } else if tc.name == codeTool && bash && (guarded || broken[tc.id] == nil) {
                     if guarded && resp.finishReason == "length" {
                         res = .failure("Truncated Bash call. Send a shorter complete command.")
                     } else if let args = try? JSONDecoder().decode([String: String].self, from: Data(tc.arguments.utf8)),
@@ -539,6 +656,7 @@ public final class InkHarness: @unchecked Sendable {
                 content: resp.content.isEmpty ? nil : resp.content,
                 toolResults: toolTraces
             ))
+            if summarize { exitReason = "exploration_budget"; break }
             if blockedBash >= 2 {
                 exitReason = "repeated_bash_action"
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
@@ -571,9 +689,9 @@ public final class InkHarness: @unchecked Sendable {
             exitReason: exitReason,
             historyTrims: trims == 0 ? nil : trims
         )
-        let schema = python || bash || configuration.nativeFileTools
+        let schema = python || bash || configuration.nativeFileTools || configuration.allowsExploration || configuration.isExplorer
             ? try JSONSerialization.data(withJSONObject: tools, options: .sortedKeys) : nil
-        let trace = HarnessTrace(
+        var trace = HarnessTrace(
             schemaVersion: 1,
             toolSchemaJSON: schema.map { String(decoding: $0, as: UTF8.self) },
             nodeCompatibility: nil,
@@ -591,6 +709,8 @@ public final class InkHarness: @unchecked Sendable {
             messages: activeMsgs,
             fullMessages: allMsgs
         )
+        if configuration.allowsExploration { trace.requestID = UUID().uuidString }
+        if !explorations.isEmpty { trace.explorationIDs = explorations.compactMap(\.explorationID) }
         self.lastTrace = trace
         if let err = capturedError {
             throw err

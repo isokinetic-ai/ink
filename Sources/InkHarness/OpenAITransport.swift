@@ -120,7 +120,12 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
     public let sampling: SamplingOptions?
     public let seed: Int?
     public let maxTokens: Int
-    public let reasoningEffort: String?
+    private let effortLock = NSLock()
+    private var effort: String?
+    public var reasoningEffort: String? {
+        get { effortLock.withLock { effort } }
+        set { effortLock.withLock { effort = newValue } }
+    }
     public let contextLimit: Int
     private let session: URLSession
     private let embeddedServer: InkServer?
@@ -160,7 +165,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         self.sampling = sampling
         self.seed = seed
         self.maxTokens = maxTokens
-        self.reasoningEffort = reasoningEffort
+        self.effort = reasoningEffort
         self.contextLimit = contextLimit
         self.embeddedServer = embeddedServer
         let cfg = URLSessionConfiguration.default
@@ -195,6 +200,11 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             contextLimit: contextLimit,
             embeddedServer: server
         )
+    }
+
+    func explorationSummary(messages: [ChatMessage], tools: [[String: Any]]) async throws -> CompletionResponse {
+        try await send(messages: messages, tools: tools, changes: ["response_only": true],
+                       onTextDelta: nil, onReasoningDelta: nil)
     }
 
     public func complete(
@@ -259,6 +269,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             body["lora"] = lora
             body["lora_scale"] = loraScale
         }
+        let reasoningEffort = self.reasoningEffort
         if let effort = reasoningEffort, !effort.isEmpty {
             body["reasoning_effort"] = effort
         }

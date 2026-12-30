@@ -35,6 +35,7 @@ typedef struct {
     const char *const *lora_specs; // optional "[name=]path.gguf" LoRA adapters (up to 16)
     int n_lora_specs;
     int verbose;
+    int suppress_request_log;
 } ink_server_config;
 
 void ink_server_config_default(ink_server_config *cfg);
