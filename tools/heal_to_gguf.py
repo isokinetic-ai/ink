@@ -2,7 +2,7 @@
 """Writes dense and router weights healed by train_dense_2bit.py control into a copy of a GGUF, as Q8_0 and F32.
 
   heal_to_gguf.py NAME MODEL.gguf OUT.gguf        NAME.safetensors is in training_data/dense_2bit; `check` as NAME compares the untouched weights
-Then serve OUT with --dense q4, or pack it: ink-tool pack OUT.gguf --dense q4. Run from the repository root with the oMLX Python.
+OUT uses four experts a token, as in training. Then serve it with --dense q4, or pack it: ink-tool pack OUT.gguf --dense q4. Run from the repository root with the oMLX Python.
 """
 import pathlib,subprocess,sys
 import numpy as np
@@ -39,5 +39,7 @@ for i in range(24):
     if w is not None:
         ty,o,d=at[f'blk.{i}.ffn_gate_inp.weight']; assert ty==0 and d==(w.shape[1],w.shape[0]),(ty,d,w.shape); worst=min(worst,cos(np.asarray(f[o:o+4*w.size]).view('<f4').reshape(w.shape),w))
         if out: f[o:o+4*w.size]=np.frombuffer(np.ascontiguousarray(w,dtype='<f4').tobytes(),np.uint8)
-if out: f.flush()
+if out:   # healing trains with four experts a token, so the file has to ask for four
+    k=b'inkling2_loop.expert_used_count'; h=bytes(f[:doff]); j=h.index(k)+len(k); assert h.count(k)==1 and int.from_bytes(h[j:j+4],'little') in(4,5),'expert count is not a 32-bit integer'
+    f[j+4:j+8]=np.frombuffer((4).to_bytes(4,'little'),np.uint8); f.flush()
 print('lowest correlation with the weights in the file before:',round(worst,5))
