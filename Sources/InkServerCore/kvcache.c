@@ -32,6 +32,7 @@ typedef struct {
     int32_t *toks;
     int pos;
     uint64_t bytes, used;
+    int pinned;               // about to be loaded, so it must not be dropped
 } disk_ent;
 
 struct kvcache {
@@ -99,6 +100,7 @@ static void disk_add(kvcache *c, const char *path, const int32_t *toks, int pos,
     e->pos = pos;
     e->bytes = bytes;
     e->used = used;
+    e->pinned = 0;
     c->disk_bytes += bytes;
 }
 
@@ -115,7 +117,7 @@ static void disk_trim(kvcache *c, int keep) {
     while (c->disk_bytes > c->o.max_disk_bytes && c->n_de > 1) {
         int lru = -1;
         for (int i = 0; i < c->n_de; i++)
-            if (i != keep && (lru < 0 || c->de[i].used < c->de[lru].used)) lru = i;
+            if (i != keep && !c->de[i].pinned && (lru < 0 || c->de[i].used < c->de[lru].used)) lru = i;
         if (lru < 0) break;
         fprintf(stderr, "kvcache: dropping %s (%d tokens)\n", c->de[lru].path, c->de[lru].pos);
         if (keep == c->n_de - 1) keep = lru;
@@ -345,7 +347,12 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
     }
     if (dbest >= 0) { how = DISK; best = c->de[dbest].pos; which = dbest; }
 
+    if (how == DISK) c->de[which].pinned = 1;
     if (how != SESSION) save_departing(c, sl, how == MEMORY ? best : 0, st);
+    if (how == DISK) {   // saving can drop other files, which moves this one in the list
+        for (which = 0; !c->de[which].pinned; which++) {}
+        c->de[which].pinned = 0;
+    }
     sl->lora_tag = lora_tag;
     double t0 = now_s();
     if (how == MEMORY) {
@@ -375,6 +382,12 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
             how = NONE;
         } else {
             c->de[which].used = ++c->clock;
+            const int nh = slot_tokens(sl);
+            if (nh != best || memcmp(sl->hist, P, (size_t)best * sizeof *P)) {   // never answer from another conversation
+                fprintf(stderr, "kvcache: %s holds other tokens; prefilling from scratch\n", c->de[which].path);
+                disk_remove(c, which);
+                how = NONE;
+            }
         }
     }
     if (how == NONE) {
