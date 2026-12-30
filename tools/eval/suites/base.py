@@ -38,6 +38,8 @@ class HarnessRunConfig:
     detect_repeats: bool = False
     helper_server: Optional[str] = None
     helper_turns: int = 3
+    helper_unsure: Optional[int] = None
+    helper_random: Optional[float] = None
     redirect_reads: bool = False
     top_k: int | None = None
     top_p: float | None = None

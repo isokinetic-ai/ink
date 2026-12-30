@@ -18,7 +18,7 @@ def call(name, _id=[0], **args):
 
 @unittest.skipUnless(INK.exists(), "run swift build -c release first")
 class StuckTests(unittest.TestCase):
-    def session(self, reply, turns=20, helper=True, helper_turns=None):
+    def session(self, reply, turns=20, helper=True, helper_turns=None, options=()):
         """Runs ink against `reply(turns in the history, asked for the helper, messages)`. Returns the requests and the trace."""
         def handler(req):
             messages = req["messages"]
@@ -32,6 +32,7 @@ class StuckTests(unittest.TestCase):
             flags = ["--helper-server", srv.url] if helper is True else []
             if helper_turns:
                 flags += ["--helper-turns", str(helper_turns)]
+            flags += options
             subprocess.run([str(INK), "--server", srv.url, "--dir", str(work), "--max-turns", str(turns), "--trace", f"{tmp}/t.json", *flags, "-p", "Go."],
                            capture_output=True, text=True, timeout=60, check=True)
             trace = json.loads((Path(tmp) / "t.json").read_text())
@@ -128,6 +129,35 @@ class StuckTests(unittest.TestCase):
         self.assertEqual(thoughts[1].count("Try:"), 1)      # or every later thought would copy it
         self.assertIn("First I look at the table.", thoughts[1])
         self.assertEqual(trace["full_messages"][4]["reasoning_content"].count("Try:"), 40)
+
+    def test_an_unsure_turn_is_written_again_before_its_call_runs(self):
+        def reply(n, helper, messages):
+            if n == 2:
+                return {"content": "done"}
+            if n == 1 and not helper:
+                return {**call("write_file", path="wrong.txt", content="x"), "usage": {"unsure_tokens": 30}}
+            return {**call("write_file", path=f"right{n}.txt", content="x"), "usage": {"unsure_tokens": 99 if helper else 29}}
+        requests, trace = self.session(reply, options=["--helper-unsure", "30"])
+        self.assertEqual(self.helped(requests), [2])                                    # the helper's own doubt doesn't count
+        self.assertEqual(requests[2]["messages"], requests[1]["messages"])              # nothing of the dropped turn is left
+        self.assertNotIn("wrong.txt", json.dumps(requests[-1]["messages"]))
+        self.assertEqual([t.get("dropped") for t in trace["turns"]], [None, "unsure", None, None])
+        self.assertEqual([t.get("unsure_tokens") for t in trace["turns"]], [29, 30, 99, None])
+        self.assertEqual(trace["turns"][1]["tool_results"], [])
+        self.assertEqual(trace["summary"]["helper_calls"], 1)
+        requests, trace = self.session(reply)       # only when asked to
+        self.assertEqual(self.helped(requests), [])
+
+    def test_random_drops_for_comparison(self):
+        reply = lambda n, helper, m: {"content": "done"} if n == 6 else call("read_file", path=f"f{n}.txt")
+        requests, trace = self.session(reply, options=["--helper-random", "1000"])      # certain with 35 tokens per turn
+        self.assertEqual(self.helped(requests), [1, 3, 5, 7, 9, 11, 13])
+        self.assertEqual([t.get("dropped") for t in trace["turns"]], ["random", None] * 7)
+
+    def test_without_a_larger_model_an_unsure_turn_stays(self):
+        reply = lambda n, h, m: {"content": "done"} if n else {**call("read_file", path="f1.txt"), "usage": {"unsure_tokens": 50}}
+        requests, trace = self.session(reply, helper=False, options=["--helper-unsure", "30"])
+        self.assertEqual(len(requests), 2)
 
     def test_without_a_helper_nothing_changes(self):
         requests, trace = self.session(lambda n, h, m: call("read_file", path="f1.txt"), turns=8, helper=False)

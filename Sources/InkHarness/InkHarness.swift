@@ -9,6 +9,7 @@ public enum HarnessEvent: Sendable {
     case turnComplete(turn: Int, metrics: CompletionMetrics)
     case historyTrimmed(turn: Int, facts: Int, tokensBefore: Int, tokensAfter: Int)
     case helperCalled(turn: Int, turns: Int, removed: Int)
+    case turnDropped(turn: Int, unsureTokens: Int)
     case finished(answer: String, totalTurns: Int, elapsedSeconds: Double)
 }
 
@@ -42,6 +43,10 @@ public struct InkHarnessConfiguration: Sendable {
     public var helper: InkHarnessTransport?
     /// Turns the helper takes the first time. Each later time in the same request it takes twice as many.
     public var helperTurns = 3
+    /// A turn with this many unsure tokens is dropped before its calls run, and the helper writes it instead.
+    public var helperUnsure: Int?
+    /// For comparison: drops turns at random, this many for each 1,000 tokens written.
+    public var helperRandom: Double?
 
     public static func canNamePythonRoot(_ path: String) -> Bool { PythonTool.canName(path) }
 
@@ -291,6 +296,7 @@ public final class InkHarness: @unchecked Sendable {
         var stuck = StuckWatch()
         var helper = configuration.helper
         var helping = 0, helps = 0      // turns the helper still has, and how often it was called
+        var drops = 0
         /// Gives the next turns to the larger model, if there is one, without the repeats at the end of the history.
         func callHelper(turn: Int, repeated: Bool = false) async {
             if helper == nil { helper = await transport.helper() }
@@ -398,6 +404,39 @@ public final class InkHarness: @unchecked Sendable {
                 exitReason = "length_truncated"
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
                 break
+            }
+
+            let unsure = resp.metrics.unsureTokens ?? 0
+            let drop = helped ? nil : configuration.helperUnsure.map { unsure >= $0 } == true ? "unsure"
+                : configuration.helperRandom.map { Double.random(in: 0..<1) < $0 * Double(resp.metrics.completionTokens) / 1_000 } == true ? "random" : nil
+            if let drop {
+                if helper == nil { helper = await transport.helper() }
+                if helper != nil {
+                    turnTraces.append(HarnessTurnTrace(
+                        turn: turn,
+                        promptTokens: resp.metrics.promptTokens,
+                        cachedTokens: resp.metrics.cachedTokens,
+                        reasoningBoosts: resp.metrics.reasoningBoosts,
+                        reasoningPenalties: resp.metrics.reasoningPenalties,
+                        reasoningRewinds: resp.metrics.reasoningRewinds,
+                        rewoundTokens: resp.metrics.rewoundTokens,
+                        boostedTokens: resp.metrics.boostedTokens,
+                        toolTemperatureTokens: resp.metrics.toolTemperatureTokens,
+                        completionTokens: resp.metrics.completionTokens,
+                        elapsedSeconds: resp.metrics.elapsedSeconds,
+                        tokensPerSecond: resp.metrics.tokensPerSecond,
+                        finishReason: resp.finishReason,
+                        reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
+                        content: resp.content.isEmpty ? nil : resp.content,
+                        toolResults: [],
+                        unsureTokens: unsure,
+                        dropped: drop
+                    ))
+                    helping = 1
+                    drops += 1
+                    onEvent?(.turnDropped(turn: turn, unsureTokens: unsure))
+                    continue
+                }
             }
 
             // Arguments that aren't JSON make the server refuse the next request. A call that was cut off or garbled stays in the
@@ -575,7 +614,8 @@ public final class InkHarness: @unchecked Sendable {
                 reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
                 content: resp.content.isEmpty ? nil : resp.content,
                 toolResults: toolTraces,
-                helped: helped ? true : nil
+                helped: helped ? true : nil,
+                unsureTokens: resp.metrics.unsureTokens
             ))
             if isStuck || cutOff || looped { await callHelper(turn: turn, repeated: isStuck) }
             if blockedBash >= 2 {
@@ -609,7 +649,7 @@ public final class InkHarness: @unchecked Sendable {
             elapsedSeconds: elapsed,
             exitReason: exitReason,
             historyTrims: trims == 0 ? nil : trims,
-            helperCalls: helps == 0 ? nil : helps
+            helperCalls: helps + drops == 0 ? nil : helps + drops
         )
         let schema = python || bash || configuration.nativeFileTools
             ? try JSONSerialization.data(withJSONObject: tools, options: .sortedKeys) : nil

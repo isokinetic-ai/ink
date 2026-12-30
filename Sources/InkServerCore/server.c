@@ -566,6 +566,7 @@ typedef struct {
     uint64_t rng;
     const jval *logit_bias;
     int helper;        // answer with the larger compression of the model
+    int unsure;        // tokens so far at which the model had no clear choice
 } samp_t;
 
 typedef struct { int32_t id; float p; } cand;
@@ -583,6 +584,11 @@ static double rand01(uint64_t *rng) {
 // speculative rejection sampling against the point-mass draft distribution q = delta_{draft_tok}:
 // accepts draft_tok with probability p(draft_tok), otherwise samples from p(v) / (1 - p(draft_tok))
 // over v != draft_tok. The resulting token distribution is mathematically identical to plain sample().
+// Many of these within one turn mark the turns that sink a task (docs/NEO_FULL_MODEL.md, "Borrowing a larger model").
+static const float k_unsure = 1.4f;
+static void note_drawn(samp_t *sp, const ink_session *s, int rows) {
+    for (int i = 0; i < rows; i++) sp->unsure += ink_drawn_doubt(s, i) > k_unsure;
+}
 static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen, int n_gen,
                             int32_t draft_tok, int *accepted, int32_t gpu_argmax, const ink_grammar *gr) {
     if (accepted) *accepted = 0;
@@ -599,6 +605,7 @@ static int sample_or_accept(const float *logits, samp_t *sp, const int32_t *gen,
         if (accepted && draft_tok >= 0 && gpu_argmax == draft_tok) *accepted = 1;
         return gpu_argmax;
     }
+    sp->unsure += ink_logits_doubt(logits) > k_unsure;
     const float *w = logits;
     if (has_bias || has_pen) {
         float *mw = g_work;
@@ -928,6 +935,7 @@ typedef struct {
     int d2_passes, d2_drafted, d2_accepted, d2_hits;
     int root_alternates, root_recovered, root_missed;
     int thoughts_closed;    // by the thinking budget
+    int unsure;
     double prefill_s, decode_s;
     kvcache_stats kv;
 } gen_stats;
@@ -1536,6 +1544,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
             g_cal.dec_ms_ema = (g_cal.have_dec_ms == 1) ? (0.7 * g_cal.dec_ms_ema + 0.3 * dt_ms) : dt_ms;
             g_cal.have_dec_ms = 1;
             j->st.passes++;
+            note_drawn(&j->sp, a->s, 1);
             a->next = next_tok;
             slot_emit(a, a->next);
             return;
@@ -1555,6 +1564,7 @@ static void slot_step_single_spec(active_slot *a, int spec_k) {
         double ft0 = now_s();
         int frc = ink_forward_verify_sample(a->s, batch, 1 + nd, &scfg, used_dspark_ratio != 0, &acc, &pred, err, sizeof err);
         if (frc) { slot_retire(a, -1, err); return; }
+        note_drawn(&j->sp, a->s, 1 + acc);
         double ft_ms = (now_s() - ft0) * 1e3;
         if (1 + nd <= 16 && g_cal.have_dec_ms && g_cal.dec_ms_ema > 0.1) {
             double obs = ft_ms / g_cal.dec_ms_ema - 1.0;
@@ -1969,6 +1979,7 @@ static void *sched_thread(void *arg) {
                         if (is_gpu_stoch(j)) {
                             ink_sample_cfg sc = make_gpu_samp_cfg(j);
                             if (ink_sample_last(a->s, &sc, &a->next, err, sizeof err)) { slot_retire(a, -1, err); continue; }
+                            note_drawn(&j->sp, a->s, 1);
                         } else {
                             a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
                         }
@@ -2002,6 +2013,7 @@ static void *sched_thread(void *arg) {
                     if (is_gpu_stoch(j)) {
                         ink_sample_cfg sc = make_gpu_samp_cfg(j);
                         s_rc = ink_sample_last(a->s, &sc, &a->next, err, sizeof err);
+                        if (!s_rc) note_drawn(&j->sp, a->s, 1);
                     } else {
                         a->next = sample_or_accept(ink_logits(a->s), &j->sp, a->gen, a->n_gen, -1, NULL, ink_argmax(a->s), j->gram);
                     }
@@ -2033,6 +2045,7 @@ static void *sched_thread(void *arg) {
                         slot_retire(a, -1, err);
                     } else {
                         a->job->st.passes++;
+                        note_drawn(&a->job->sp, a->s, 1);
                         a->next = next_tok;
                         slot_emit(a, a->next);
                     }
@@ -2305,6 +2318,7 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
         while (sent < emitted && !local_stop) local_stop = on_token(g, generated[sent++]);
     *st = job.st;
     st->policy = job.sp.policy;
+    st->unsure = job.sp.unsure;
     st->completion = emitted;
     int rc = job.rc;
     if (rc && err && errlen) snprintf(err, errlen, "%s", job.err[0] ? job.err : "generation error");
@@ -2330,10 +2344,12 @@ static int generate(gen_ctx *g, const int32_t *prompt, int n_prompt, int split, 
             retry.think_budget = 128;
         }
         retry.rng = job.sp.rng;
+        retry.unsure = 0;
         gen_stats tail = {0};
         rc = generate(g, history, n_prompt + cut, split, max_new - (closed ? cut : emitted), &retry,
                       NULL, lora, lora_scale, lora_tag, &tail, err, errlen);
         st->completion += tail.completion;
+        st->unsure += tail.unsure;
         st->decode_s += tail.decode_s;
         st->prefill_s += tail.prefill_s;
         st->passes += tail.passes;
@@ -2360,6 +2376,7 @@ static void stats_json(sbuf *b, const gen_stats *st) {
                  "\"prompt_tokens_details\":{\"cached_tokens\":%d}",
               st->prompt, st->completion, st->prompt + st->completion, st->cached);
     if (st->decode_s > 0) sb_printf(b, ",\"completion_seconds\":%.3f", st->decode_s);
+    if (st->unsure) sb_printf(b, ",\"unsure_tokens\":%d", st->unsure);
     if (st->thoughts_closed) sb_printf(b, ",\"thoughts_closed\":%d", st->thoughts_closed);
     if (st->policy.rewind_enabled)
         sb_printf(b, ",\"reasoning_rewinds\":%d,\"rewound_tokens\":%d", st->policy.rewinds, st->policy.discarded);

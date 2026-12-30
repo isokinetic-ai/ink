@@ -13,7 +13,7 @@ private func printUsage() {
                [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
                [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]...
-               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--helper-server URL [--helper-turns N]] [--redirect-reads] [--keep-history]
+               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--helper-server URL [--helper-turns N] [--helper-unsure N] [--helper-random PER_1000_TOKENS]] [--redirect-reads] [--keep-history]
                [--system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
@@ -71,6 +71,8 @@ struct InkHarnessCLI {
         var helperURL: URL?
         var helperModel: String?
         var helperTurns = 3
+        var helperUnsure: Int?
+        var helperRandom: Double?
         var keepHistory = false
         var extraSystem: String? = nil
         var pythonRoot: String?
@@ -213,6 +215,12 @@ struct InkHarnessCLI {
             case "--helper-turns":
                 guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
                 helperTurns = n; i += 2
+            case "--helper-unsure":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperUnsure = n; i += 2
+            case "--helper-random":
+                guard i + 1 < args.count, let n = Double(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperRandom = n; i += 2
             case "--detect-repeats":
                 detectRepeats = true; i += 1
             case "--keep-history":
@@ -351,6 +359,8 @@ struct InkHarnessCLI {
             cfg.helper = helper
         }
         cfg.helperTurns = helperTurns
+        cfg.helperUnsure = helperUnsure
+        cfg.helperRandom = helperRandom
 
         var embedded: InkServer? = nil
         let harness: InkHarness
@@ -432,6 +442,8 @@ struct InkHarnessCLI {
                 break
             case .historyTrimmed(_, let facts, let before, let after):
                 if !isQuiet { stderrPrint("[history trimmed: about \(before) -> \(after) tokens, \(facts) facts noted]") }
+            case .turnDropped(_, let unsure):
+                if !isQuiet { stderrPrint("[unsure at \(unsure) points: the larger model writes this turn instead]") }
             case .helperCalled(_, let turns, let removed):
                 if !isQuiet { stderrPrint("[stuck: \(removed) repeated turns removed, the larger model takes up to \(turns)]") }
             case .finished(_, let turns, let dt):

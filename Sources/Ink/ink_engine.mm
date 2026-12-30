@@ -811,6 +811,7 @@ struct ink_session {
     id<MTLBuffer> samp_hist_cnt = nil, samp_hist_mass = nil;
     id<MTLBuffer> samp_cand_d = nil, samp_cand_id = nil, samp_cand_cnt = nil;
     id<MTLBuffer> samp_out = nil;
+    std::vector<float> raced_doubt;     // of the last pass, if draw_streamed_lm drew its tokens, as b_logits then holds no logits
     // profiling (INK_PROFILE=1): GPU seconds and dispatch counts per kernel, summed over tokens
     NSMutableArray<id<MTLCounterSampleBuffer>> *samples;
     NSMutableDictionary<NSString *, NSNumber *> *prof_time, *prof_count;
@@ -8226,6 +8227,30 @@ static void take_bonus(ink_session *s, uint32_t pos, uint64_t seed, std::vector<
 // plus bonus stays below an exact contender can't win. Top-k, top-p and min-p keep the tokens above some logit. The winner is
 // inside if the exact tokens above it hold too little mass to reach the limit; if it is outside, the next winner is above it.
 // Returns like finish_streamed_lm_screened.
+static constexpr float DOUBT_WINDOW = 2.35f;    // what sampling at temperature 0.6 with min-p 0.02 can reach
+static float doubt_of(const std::vector<float> &near) {     // logits, those too far below the best are left out here
+    float mx = -INFINITY, mass = 0, h = 0;
+    for (float l : near) mx = std::max(mx, l);
+    for (float l : near) if (l >= mx - DOUBT_WINDOW) mass += expf(l - mx);
+    for (float l : near) if (l >= mx - DOUBT_WINDOW) { const float p = expf(l - mx) / mass; h -= p * logf(p); }
+    return h;
+}
+float ink_logits_doubt(const float *logits) {
+    constexpr int PART = 512, N = (VOCAB_REAL + PART - 1) / PART;
+    float top[N], mx = -INFINITY;
+    for (int i = 0; i < N; i++) {
+        vDSP_maxv(logits + i * PART, 1, &top[i], (vDSP_Length)std::min(PART, VOCAB_REAL - i * PART));
+        mx = std::max(mx, top[i]);
+    }
+    std::vector<float> near;
+    for (int i = 0; i < N; i++) if (top[i] >= mx - DOUBT_WINDOW)
+        for (int k = i * PART; k < std::min((i + 1) * PART, (int)VOCAB_REAL); k++) if (logits[k] >= mx - DOUBT_WINDOW) near.push_back(logits[k]);
+    return doubt_of(near);
+}
+float ink_drawn_doubt(const ink_session *s, int row) {
+    if ((size_t)row < s->raced_doubt.size()) return s->raced_doubt[(size_t)row];
+    return ink_logits_doubt((const float *)s->b_logits.contents + (size_t)row * INK_VOCAB);
+}
 static int race_streamed_lm(ink_session *s, uint32_t L, const ink_sample_cfg *cfg, uint32_t pos_base, int32_t *out) {
     ink_model *m = s->m;
     if (m->lm_head_row_bytes > 8192 || m->lm_q2_scale.empty()) return 0;
@@ -8406,7 +8431,11 @@ static int race_streamed_lm(ink_session *s, uint32_t L, const ink_sample_cfg *cf
             }
         }
         out[t] = (int32_t)w.id;
+        std::vector<float> near;
+        for (const Known &k : known) near.push_back(k.l);
+        s->raced_doubt[t] = doubt_of(near);
     };
+    s->raced_doubt.assign(L, 0.f);
     if (L == 1) one(0);
     else dispatch_apply(L, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), one);
     return rc.load();
@@ -8497,6 +8526,7 @@ static void encode_samp_laws(Enc &E, ink_session *s, id<MTLBuffer> logits, size_
 static int draw_streamed_lm(ink_session *s, id<MTLBuffer> x, uint32_t xts, uint32_t L, const ink_sample_cfg *cfg, uint32_t pos_base,
                             int32_t *out, double *gpu_acc, char *err, size_t errlen) {
     const int rc = race_streamed_lm(s, L, cfg, pos_base, out);
+    if (rc != 1) s->raced_doubt.clear();
     if (rc < 0) { snprintf(err, errlen, rc == -2 ? "the model's scores are not numbers" : "pread failed in streamed lm_head"); return -1; }
     static const bool check = getenv("INK_LM_CHECK") != nullptr;
     if (!check) return rc;
@@ -8702,6 +8732,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
     if (s->pos >= s->max_ctx) { snprintf(err, errlen, "context full (%d)", s->max_ctx); return -1; }
     if (!ensure_kv_cap(s, (uint32_t)s->pos + 1u, 1u, err, errlen)) return -1;
     if (samp_cfg && !ensure_samp_bufs(s, err, errlen)) return -1;
+    s->raced_doubt.clear();
     static const bool force_shortlist = getenv("INK_LM_SHORTLIST") != nullptr;
     const bool ok_lm = m->lm_head.t->type == GGUF_TYPE_Q6_K || m->lm_head.t->type == GGUF_TYPE_Q8_0;
     const bool use_shortlist = !samp_cfg && (s->greedy_only || force_shortlist) && ok_lm && !getenv("INK_NO_LM_SHORTLIST");
@@ -9429,6 +9460,7 @@ int ink_decode_sample(ink_session *s, int32_t token, const ink_sample_cfg *cfg, 
 int ink_sample_last(ink_session *s, const ink_sample_cfg *cfg, int32_t *out_tok, char *err, size_t errlen) {
     if (!s || !cfg || !out_tok) { snprintf(err, errlen, "null session/cfg/out_tok"); return -1; }
     if (!ensure_samp_bufs(s, err, errlen)) return -1;
+    s->raced_doubt.clear();
     ink_model *m = s->m;
     @autoreleasepool {
         static const bool profiling = getenv("INK_PROFILE") != nullptr;
@@ -9467,6 +9499,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
     for (int i = 0; i < n; i++)
         if (tokens[i] < 0 || tokens[i] >= VOCAB_REAL) { snprintf(err, errlen, "token %d out of range", tokens[i]); return -1; }
     const bool is_tree = parent != nullptr;
+    s->raced_doubt.clear();
     // Wide SG projections round differently from single-token decode. Avoid
     // changing the greedy target when a Neo verification tree reaches six rows.
     // Streamed models need this too, or drafting changes their greedy output.

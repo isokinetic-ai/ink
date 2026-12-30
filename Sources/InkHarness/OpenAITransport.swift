@@ -65,6 +65,8 @@ public struct CompletionMetrics: Sendable {
     public let elapsedSeconds: Double
     /// Time spent writing the reply, without reading the prompt. Only ink-server reports it.
     public var replySeconds: Double?
+    /// Tokens at which the model had no clear choice. Only ink-server reports it.
+    public var unsureTokens: Int?
     public var tokensPerSecond: Double {
         elapsedSeconds > 0.001 ? Double(completionTokens) / elapsedSeconds : 0
     }
@@ -312,6 +314,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         var reasoningBoosts, boostedTokens, reasoningPenalties, reasoningRewinds, rewoundTokens, toolTemperatureTokens: Int?
         var completionTokens = 0
         var replySeconds: Double?
+        var unsureTokens: Int?
         var toolAcc: [Int: (id: String, name: String, args: String)] = [:]
 
         for try await line in bytes.lines {
@@ -327,6 +330,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             if let usage = obj["usage"] as? [String: Any] {
                 promptTokens = (usage["prompt_tokens"] as? Int) ?? promptTokens
                 completionTokens = (usage["completion_tokens"] as? Int) ?? completionTokens
+                unsureTokens = usage["unsure_tokens"] as? Int ?? unsureTokens
                 replySeconds = usage["completion_seconds"] as? Double ?? replySeconds
                 reasoningBoosts = usage["reasoning_boosts"] as? Int ?? reasoningBoosts
                 reasoningPenalties = usage["reasoning_penalties"] as? Int ?? reasoningPenalties
@@ -384,7 +388,8 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
                 toolTemperatureTokens: toolTemperatureTokens,
                 completionTokens: completionTokens,
                 elapsedSeconds: elapsed,
-                replySeconds: replySeconds
+                replySeconds: replySeconds,
+                unsureTokens: unsureTokens
             )
         )
     }

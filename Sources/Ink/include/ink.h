@@ -101,6 +101,10 @@ int ink_draft_sample(ink_session *s, int32_t anchor, int n, const ink_sample_cfg
 int ink_forward_verify_sample(ink_session *s, const int32_t *tokens, int n, const ink_sample_cfg *cfg,
                               int ratio_mode, int32_t *out_accepted, int32_t *out_next_tok,
                               char *err, size_t errlen);
+// How undecided the model was at one token: the entropy (nats) of the choices at least a tenth as likely as the best one. Low is sure.
+// From a row of logits, or for row `row` of the last pass that drew tokens itself. Both need only what a screened row has.
+float ink_logits_doubt(const float *logits);
+float ink_drawn_doubt(const ink_session *s, int row);
 // Seconds spent in the last ink_decode on the GPU.
 double ink_last_gpu_seconds(const ink_session *s);
 // With INK_PROFILE=1 in the environment: per-kernel GPU time summed over decoded tokens.

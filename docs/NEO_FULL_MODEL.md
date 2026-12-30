@@ -1291,8 +1291,13 @@ LARGER.gguf` lets another compression of the same model take a few turns.
 
   So the number of tokens the helper writes matters far more than the number of switches. The small model should read long tool results, and having the
   4-bit model only read a turn, to check it, costs about as much as writing 40 tokens with it. Packing the 4-bit file as `.inkx` didn't make it faster.
+- **Unsure turns (being tested, off by default).** Most failed tries never loop. `ink-server` counts the tokens at which the model had no clear choice:
+  entropy above 1.4 nats among the choices at least a tenth as likely as the best one, all of which a screened lm_head row has too. The count is in
+  `usage.unsure_tokens` and in the trace. With `--helper-unsure N`, a turn with at least N of them is dropped before its call runs, and the helper writes
+  it from the same history. `--helper-random R` drops R turns per 1,000 tokens at random instead, to compare at equal cost. Creative writing is unsure
+  by nature (45 to 59 of 200 tokens), so this is for tasks with tools only.
 - **Scoring a finished run:** `ink-tool score SMALL.gguf LARGE.gguf NAME` reads the tokens in `NAME.i32` with both models and writes, for each one marked
-  in `NAME.mask`, how far apart they are and how sure the small model was.
+  in `NAME.mask`, how far apart they are and how sure the small model was. With `-` for the large model it does the second alone, much faster.
 - A helper can't be combined with a drafter or LoRA. A killed server leaves its contexts in the temporary folder, and the next one with a helper removes them.
 
 ### Staying awake
