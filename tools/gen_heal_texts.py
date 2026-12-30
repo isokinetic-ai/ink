@@ -6,7 +6,7 @@
 The earlier chat texts end after 448 tokens of hard thinking, so most never reach an answer, and a model healed on them lost basic coding.
 These may think for up to 16,000 tokens. They cover code in many languages, debugging, explanations, automation, data, maths, writing and
 general questions, at every thinking level, in random order, so any part of the file is a balanced sample. The questions that test healed
-models (reverse a linked list, merge intervals, Roman numerals, binary search, matching brackets) are left out.
+models (eval/coding_questions.py) are left out.
 """
 import argparse, concurrent.futures as cf, hashlib, json, pathlib, random, re, time, urllib.request
 
@@ -22,7 +22,7 @@ EXPL = ['Explain {k} to a beginner.', 'Explain {k} in one paragraph.', 'Explain 
 MISC = '''Write a polite email asking to move a meeting from {n} to {m} o'clock.|Write a short story of about 200 words about a {o} that nobody can find.|Suggest a three day plan for visiting {p} on a small budget.|Give me a packing list for {n} days in {p}.|Write a product description for a {o}, under 80 words.|A shop sells {n} items at {m} dollars each and gives 15% off. How much is that in total? Show the steps.|A train leaves at 9:{n}0 and travels {m}0 km at 80 km/h. When does it arrive?|If {n} workers need {m} days, how long do {d} workers need? Explain.|What is {n}{m} times {m}{n}? Work it out step by step.|Extract the name, date and amount as JSON from: "Invoice from {p} Supplies, dated 2025-0{d}-1{d}, for {n}{m}.50 euros."|Return a JSON object describing a {o} with name, price, tags and stock. JSON only.|Summarize in two sentences: The town of {p} replaced {n}00 street lights with sensors that dim when nobody is near. Power use fell by {m} percent, but some residents said the streets felt less safe.|Translate to French: "The {o} is on the table next to the window."|Give me {n} name ideas for a shop selling a {o}.|What are the pros and cons of living in {p}?|Write a haiku about a {o}, then explain your choice of words.|Turn this into a table: apples {n}, pears {m}, plums {d}.|My friend is nervous about a job interview. What should I tell them?|Write a birthday message for a colleague who likes a good {o}.|Plan dinners for {d} days for two people who don't eat meat.'''.split('|')
 OBJ = ['lantern', 'red umbrella', 'pocket watch', 'teapot', 'bicycle', 'compass', 'camera', 'wool scarf', 'telescope', 'notebook', 'guitar', 'kite', 'chess set', 'desk lamp', 'clay pot']
 PLACE = ['Lisbon', 'Kyoto', 'Chicago', 'Oslo', 'Marrakesh', 'Edinburgh', 'Valencia', 'Hanoi', 'Montreal', 'Tallinn']
-LEAK = re.compile(r'linked list|merge.{0,20}interval|roman numeral|binary search|balanced (bracket|parenthes)|matching bracket|valid parenthes', re.I)
+LEAK = re.compile(r'linked list|merge.{0,20}interval|roman numeral|binary search|balanced (bracket|parenthes)|matching bracket|valid parenthes|spiral|spreadsheet column|excel column|without repeat|consecutive.{0,20}range|rotate.{0,30}matrix|matrix.{0,30}rotat|pascal.s triangle|rain ?water|look.and.say|product.{0,12}except|product of all', re.I)
 
 
 def prompts(count, extra):
@@ -44,7 +44,7 @@ def prompts(count, extra):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('out', type=pathlib.Path); ap.add_argument('--server', default='http://127.0.0.1:8080'); ap.add_argument('--count', type=int, default=3000)
-    ap.add_argument('--workers', type=int, default=4); ap.add_argument('--extra', type=pathlib.Path); ap.add_argument('--max-tokens', type=int, default=16384); ap.add_argument('--reverse', action='store_true', help='start from the end of the list, for a second machine'); ap.add_argument('--hours', type=float, help='ask nothing new after this long'); a = ap.parse_args()
+    ap.add_argument('--workers', type=int, default=4); ap.add_argument('--extra', type=pathlib.Path); ap.add_argument('--max-tokens', type=int, default=16384); ap.add_argument('--reverse', action='store_true', help='start from the end of the list, for a second machine'); ap.add_argument('--even', action='store_true', help='at most about a third code while other kinds last'); ap.add_argument('--hours', type=float, help='ask nothing new after this long'); a = ap.parse_args()
     extra = []
     for l in a.extra.read_text().splitlines() if a.extra else []:
         d = json.loads(l); p = d.get('prompt') or next((m['content'] for m in reversed(d.get('messages', [])) if m['role'] == 'user'), None)
@@ -53,6 +53,12 @@ def main():
     todo = [p for p in prompts(a.count, extra) if p['id'] not in done]; print(len(extra), 'extra prompts,', len(done), 'done,', len(todo), 'to do', flush=True)
 
     if a.reverse: todo.reverse()
+    if a.even:   # three code requests, then one of each other kind, and so on
+        by = {}
+        for p in todo: by.setdefault(p['kind'], []).append(p)
+        todo = []
+        while any(by.values()):
+            for k, v in by.items(): todo += v[:3 if k == 'code' else 1]; del v[:3 if k == 'code' else 1]
     t0 = time.time()
 
     def ask(p):
