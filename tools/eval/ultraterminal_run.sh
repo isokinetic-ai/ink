@@ -20,6 +20,8 @@ sys.exit(0 if json.load(r)["usage"].get("thoughts_closed") else 1)
 P
 caffeinate -is -w $$ &
 date +"start %F %T"
+# Tries share the server, so slow replies say nothing about a try's history: trim it only when the context is full.
+export INK_TRIM_SLOW=0
 # In real use a person decides when to stop, so these limits only end a try that is stuck. The 1-bit model also writes more.
 set -- --ink-bin $R/.build/release/ink --python --native-files --commands --server http://127.0.0.1:$p --ctx 32768 --workers $w --max-turns 500 \
   --max-tokens 16384 --eval-timeout 600 --episode-timeout 14400 --seed 100 --temperature 0.6 --top-p 0.95 --min-p 0.02 "$@"

@@ -1,13 +1,15 @@
 """Trimming the history of long sessions. No language model required."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from scripted_server import MockOpenAIServer
 
-INK = Path(__file__).resolve().parents[2] / ".build/release/ink"
+INK = Path(os.environ.get("INK_BIN") or Path(__file__).resolve().parents[2] / ".build/release/ink")
 LIMIT = 8000
 
 
@@ -132,6 +134,15 @@ class CompactionTests(unittest.TestCase):
                                 speed=speed, limit=32768)[1].stderr
         self.assertNotIn("trimmed", run(lambda n: 20.0))
         self.assertEqual(run(lambda n: 20.0 if n < 12 else 11.0).count("history trimmed"), 1)
+
+    def test_a_trim_that_does_not_help_is_not_repeated(self):
+        def trims(speed):
+            return self.session(lambda n, m: call("read_file", {"path": f"f{n}.txt"}) if n < 22 else {"content": "done"},
+                                speed=speed, limit=32768)[1].stderr.count("history trimmed")
+        # Slow because of something else, such as other sessions on the same server: one try, not one every three turns.
+        self.assertEqual(trims(lambda n: 20.0 if n < 9 else 8.0), 1)
+        with mock.patch.dict(os.environ, INK_TRIM_SLOW="0"):
+            self.assertEqual(trims(lambda n: 20.0 if n < 9 else 8.0), 0)
 
     def test_a_rejected_prompt_is_trimmed_and_sent_again(self):
         def reply(n, messages):

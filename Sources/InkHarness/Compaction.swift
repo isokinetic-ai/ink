@@ -25,7 +25,10 @@ struct HistoryKeeper {
     private(set) var used = 0               // tokens in the context, as far as known
     private var notesInHistory: String?
     private(set) var keptTurns: [Int] = []  // turn numbers of the assistant messages the last trim kept
-    private var speeds: [Double] = []       // reply speeds since the start, tok/s
+    private var speeds: [Double] = []       // reply speeds, tok/s: the session's first three, then those since the last trim
+    private var slowSpeed: Double?          // speed at the last trim for slow replies
+    /// Off when several sessions share a server: then replies are slow because of the others.
+    private let watchesSpeed = ProcessInfo.processInfo.environment["INK_TRIM_SLOW"] != "0"
 
     init(limit: Int) { self.limit = max(512, limit) }
 
@@ -34,10 +37,12 @@ struct HistoryKeeper {
 
     /// Replies slow down as the history grows: on a MacBook Neo, 21 tok/s at 600 tokens and 13 at 16,000.
     var isSlow: Bool {
-        guard used >= 6000, speeds.count >= 6 else { return false }
-        func mean(_ s: ArraySlice<Double>) -> Double { s.reduce(0, +) / Double(s.count) }
-        return mean(speeds.suffix(3)) < 0.65 * mean(speeds.prefix(3))
+        guard watchesSpeed, used >= 6000, speeds.count >= 6 else { return false }
+        // If the last such trim didn't help, something else is slowing the replies, and another trim would only cost more.
+        if let slowSpeed, Self.mean(speeds[3..<6]) < 1.25 * slowSpeed { return false }
+        return Self.mean(speeds.suffix(3)) < 0.65 * Self.mean(speeds.prefix(3))
     }
+    private static func mean(_ s: ArraySlice<Double>) -> Double { s.reduce(0, +) / Double(s.count) }
 
     var shouldTrim: Bool { isFull || isSlow }
 
@@ -112,6 +117,7 @@ struct HistoryKeeper {
     /// `turns` are the turn numbers of the assistant messages after the current request.
     mutating func trimmed(_ messages: [ChatMessage], turns: [Int]) -> [ChatMessage] {
         guard let system = messages.first, let text = requests.last?.text, let at = start(messages) else { return messages }
+        if isSlow { slowSpeed = Self.mean(speeds.suffix(3)) }
 
         var groups: [Group] = []
         let steps = messages[(at + 1)...].filter { !isNote($0) }

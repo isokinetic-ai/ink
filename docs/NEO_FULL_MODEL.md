@@ -1121,6 +1121,10 @@ in one chat per size:
   questions and answers stay.
 - The start of the prompt never changes, so its cached 621 tokens still count. Everything after it is read again, so a trim aims
   for less than half of the context.
+- If a trim for slow replies doesn't make them at least 25% faster, the session doesn't trim for that again. Before, it repeated
+  every three turns. That happened on the Mac mini, where six tries share one server and are slow because of each other: 36 prompts of
+  about 8,000 tokens were read from scratch in 25 minutes, 855 s of work. `INK_TRIM_SLOW=0` turns the speed rule off, and
+  `ultraterminal_run.sh` sets it.
 - `--keep-history` turns it off. Traces record `history_trims`, and `full_messages` still holds everything.
 
 **What didn't work:**
