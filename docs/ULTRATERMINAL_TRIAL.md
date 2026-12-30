@@ -140,3 +140,24 @@ December 28, 2026, commit `134e436`, same model, machine and limits as the 39-ta
 - One try ended with an error and has no trace. Six used all 40 turns, and two of those passed.
 
 Screening of the 500 tasks started right after, on the same machine.
+
+### Screening moved to the 1-bit model
+
+December 29, 2026. Whether a task is "sometimes" passed depends on the model, and the one to train is the 1-bit model of the Neo. So the
+screening started over with it. The first 65 tasks with the 4-bit model (17 hours, 244 tries) stay as a comparison.
+
+It is also faster. Mac mini (M4), 2,000-token prompt, greedy, no drafts, commit `a29063c`:
+
+| Model | One stream | Four streams | Prompt, GPU |
+|---|---|---|---|
+| 4-bit (`AD-Q4_K`) | 23 tokens/s | 41 | 253 tokens/s |
+| 4-bit, repacked | 24 (GPU) | 44 (GPU) | 266 |
+| 2-bit, repacked (`AD-IQ2_M`) | 34 | 63 | 270 |
+| 1-bit (`Full-X100-k4`) | 64 | 115 | 337 |
+
+- With a 4,000-token prompt the 1-bit model wrote 111 tokens/s in four streams, 125 in six and 131 in eight. The screening uses six.
+- Batching works, but streams mostly choose different experts, so each stream adds most of its own expert work.
+- Prompts took 31% of the 4-bit run. Outside them it wrote about 30 tokens/s, and about 35 at 9,000 tokens in the bench.
+- **Limits.** 17 of 244 tries had used all 40 turns (12 failed), 4 all 75 minutes, and 54 replies all 4,096 tokens. A person would let the
+  model finish, so the limits are now 500 turns, 4 hours, 16,384 tokens a reply and 10 minutes a command. They only end a try that is stuck.
+  A single thought still ends at 1,500 tokens, after which the model continues; that is the harness default and fixed its loops.

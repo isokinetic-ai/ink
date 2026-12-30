@@ -10,7 +10,8 @@ after another, and stop once it has both a pass and a fail. Its image is deleted
 to a file in RUN_DIR, so a run that was killed loses only the tries in progress.
 
 ultraterminal_screen.json lists the tasks in order: a main part, then substitutes for tasks that don't grade correctly and for
-families of near-copies that the model always or never does. About a fifth of the tasks, chosen by a hash of their id before any
+families of near-copies that the model always or never does. The sources that gave the most mixed tasks
+with the 4-bit model come first. About a fifth of the tasks, chosen by a hash of their id before any
 result is known, are marked "test" and must stay out of training.
 """
 from __future__ import annotations
