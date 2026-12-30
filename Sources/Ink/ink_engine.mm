@@ -3,6 +3,7 @@
 // are addressed by offset.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
 
 #include <dispatch/dispatch.h>
@@ -524,6 +525,10 @@ struct ink_model {
     bool router_bf16 = false;          // routers were halved in place by halve_routers
     bool tq15_interleaved = false;     // sidecar expert_fmt 2: compile the TQ1_5 kernels for interleaved rows
     uint32_t xor_code[2] = {0, 0};     // sidecar expert_fmt 3: experts are XOR codes, whatever type the GGUF says
+    bool wide_gpu = false;             // many cores: replies spread each row over more threads (INK_WIDE_GPU in the kernels)
+    uint32_t att_t = 256;              // threads a threadgroup of attn_rows for one token
+    uint32_t xor_y = 3;                // threadgroups an XOR expert takes in replies
+    bool xor_tc = false;               // prompts run XOR experts on the GPU's matrix units
     uint64_t kv_hash = 0;              // model_hash with the sidecar's weights: saved contexts belong to exact weights
     id<MTLBuffer> rel_half = nil;      // see rel_bias_half
     bool neo_tq15 = false;             // Apple A18 Pro with >= 30 KiB TG mem (INK_NEO_TQ15 compiled in)
@@ -954,14 +959,14 @@ static bool neo_hybrid_model(const ink_model *m);
 
 // Prefill GEMM mode (docs/INKLING.md, "Prefill"):
 //   0 = f32   (exact FP32 simdgroup_float8x8 + pf_attn2_f32; default on M1-M4 where matmul2d lowers to shader ALUs)
-//   1 = exact (hi/lo-split half matmul2d + pf_attn2; default on Apple10/M5+ with dedicated GPU Neural Accelerators)
+//   1 = exact (hi/lo-split half matmul2d + pf_attn2; default on Apple10/M5+ with dedicated GPU Neural Accelerators, but 1-bit experts use 2)
 //   2 = fast  (plain half matmul2d + 64x64 pf_attn_fast; default on A18 Pro Neo hybrid)
 static int pf_mode(const ink_model *m) {
     const char *v = getenv("INK_PF");
     if (v && !strcmp(v, "fast")) return 2;
     if (v && !strcmp(v, "exact")) return 1;
     if (v && !strcmp(v, "f32")) return 0;
-    if (m && m->has_neural_accel) return 1;
+    if (m && m->has_neural_accel) return m->xor_tc ? 2 : 1;   // 1-bit experts: fast measures the same against the unquantized model
     if (m && neo_hybrid_model(m)) return 2;
     return 0;
 }
@@ -1031,7 +1036,7 @@ static NSString *k_gate_up_b(const ink_model *m, uint32_t type, bool rp = false)
     return type == GGUF_TYPE_IQ2_XXS ? @"moe_gate_up_iq2_xxs_b" : @"moe_gate_up_b";
 }
 static uint32_t k_gate_up_b_y(const ink_model *m, uint32_t type, bool rp, uint32_t ff) {
-    if (rp && m->xor_code[0]) return ff / 384;
+    if (rp && m->xor_code[0]) return m->xor_y;
     return (rp && (type == GGUF_TYPE_IQ2_XXS || type == GGUF_TYPE_TQ1_5)) ? (ff / 64) : (ff / 8);
 }
 static uint32_t k_gate_up_b_t(const ink_model *m, uint32_t type, bool rp) {
@@ -1077,7 +1082,7 @@ static NSString *k_down_b(const ink_model *m, uint32_t type, bool rp = false) {
     return @"moe_down_b";
 }
 static uint32_t k_down_b_y(const ink_model *m, uint32_t type, bool rp, uint32_t h) {
-    if (rp && m->xor_code[0]) return h / 768;
+    if (rp && m->xor_code[0]) return m->xor_y;
     return (rp && (type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_IQ4_NL || type == GGUF_TYPE_TQ1_5)) ? (h / 64) : (h / 8);
 }
 static uint32_t k_down_b_thr(const ink_model *m, uint32_t type, bool rp) {
@@ -1115,6 +1120,17 @@ static void halve_routers(ink_model *m) {
     m->router_bf16 = true;
 }
 
+static int gpu_cores(void) {
+    int n = 0;
+    io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    if (!gpu) return 0;
+    CFTypeRef v = IORegistryEntryCreateCFProperty(gpu, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n);
+    if (v) CFRelease(v);
+    IOObjectRelease(gpu);
+    return n;
+}
+
 static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     NSError *e = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -1129,7 +1145,15 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
         m->neo_tq15 = true;
     }
     if (m->tq15_interleaved) macros[@"INK_TQ15_INTERLEAVED"] = @1;
-    if (m->xor_code[0]) { macros[@"INK_XOR_GU"] = @(m->xor_code[0]); macros[@"INK_XOR_DN"] = @(m->xor_code[1]); }
+    const char *wide = getenv("INK_WIDE_GPU");
+    m->wide_gpu = wide ? atoi(wide) != 0 : !m->streaming && gpu_cores() >= 30;
+    if (m->wide_gpu) { macros[@"INK_WIDE_GPU"] = @1; m->att_t = 512; }
+    if (m->xor_code[0]) { macros[@"INK_XOR_GU"] = @(m->xor_code[0]); macros[@"INK_XOR_DN"] = @(m->xor_code[1]);
+        // Streamed models, such as the Neo's setup tried on a bigger Mac, keep the Neo's kernels.
+        const char *tc = getenv("INK_XOR_TC");
+        if (m->wide_gpu) m->xor_y = 12;
+        m->xor_tc = m->has_neural_accel && !m->streaming && m->top_k <= 4 && !(tc && !strcmp(tc, "0"));
+    }
     if (m->router_bf16) macros[@"INK_ROUTER_BF16"] = @1;
     opts.preprocessorMacros = macros;
     id<MTLLibrary> lib = [m->dev newLibraryWithSource:@(kKernelSource) options:opts error:&e];
@@ -3859,6 +3883,8 @@ static int streamed_ane_min() {
     static const int v = getenv("INK_PF_ANE_FROM") ? std::max(64, std::min(atoi(getenv("INK_PF_ANE_FROM")), (int)ANE_WIDE)) : 320;
     return v;
 }
+// Floats that hold a prompt's rotated half-precision inputs for the matrix units, padded to whole tiles.
+static size_t xor_tc_x(size_t tokens) { return (tokens * 4 + 128 * 31) * H / 2; }
 static uint32_t prefill_group(const ink_model *m, uint32_t tokens) {
     return tokens > ANE_WIDE && m->streaming && neo_tq15_model(m) ? ANE_WIDE : tokens;
 }
@@ -3920,7 +3946,7 @@ static void ensure_prefill_scratch(ink_session *s, size_t P) {
     s->p_o = pbuf(m, P * 3072); s->p_a = pbuf(m, P * H); s->p_resid = pbuf(m, all * H); s->p_y = pbuf(m, P * 4 * H);
     s->p_router = pbuf(m, P * 128); s->p_ids = pbuf(m, all * 8); s->p_wts = pbuf(m, all * 8); s->p_counts = buf(m, 128);
     s->p_tiles = buf(m, m->xor_code[0] ? 2 * (all * m->top_k / 8 + 128) : 2 * (P * 8 / 32 + 128) + 2 * PF_FEW_TILES); s->p_args = pbuf(m, 12);
-    s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, P * 8 * H); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
+    s->p_act = pbuf(m, P * 8 * FF); s->p_z = pbuf(m, std::max(P * 8 * H, m->xor_tc ? P * 4 * H + xor_tc_x(P) : 0)); s->p_m = pbuf(m, P * H); s->p_rinv = pbuf(m, P * 16);
     s->p_qh = pbuf(m, align_up(P_attn, 64) * 3072 / 2);   // head-major half Q staging for pf_attn_fast (<= 3 MB)
     if (s->lora) {
         s->p_lora_mid = buf(m, P * 8 * 128);
@@ -6876,7 +6902,8 @@ struct Enc {
             buf(m->dense_repack_buf, 0, 0); buf(xh, (size_t)t * pr.cols * 2u, 1);
             b(y, 4, yoff + (size_t)t * pr.yts); b(state ? state : y, 5, soff); b(resid ? resid : y, 6); b(yout ? yout : y, 7);
             p(pr, 8); b(hist ? hist : y, 9, hoff); buf(m->weights, 0, 10);
-            tgs((row / (pr.L <= 2 ? 8u : 4u) + 7u) / 8u, 256);
+            const uint32_t rs = pr.L == 1 ? (m->wide_gpu ? 4u : 8u) : pr.L <= 2 ? 8u : 4u, sgs = m->wide_gpu ? 4u : 8u;
+            tgs((row / rs + sgs - 1u) / sgs, 32u * sgs);
         }
         pr.L = L;
     }
@@ -7190,7 +7217,7 @@ struct Enc {
         k = 0; for (const T *nw : norms) pr.norm_off[k++] = nw->off();
         use(@"ctrl_down");
         buf(m->weights, 0, 0); b(X, 1); b(M, 2); b(low, 3); p(pr, 4); b(rinv, 5);
-        tgs(pr.nslot * 64, 32);
+        tgs(pr.nslot * 64, m->wide_gpu ? 128 : 32);
         use(@"ctrl_up");
         buf(m->weights, 0, 0); b(X, 1); b(M, 2); b(low, 3); b(out, 4); p(pr, 5);
         tgs2((H + 63) / 64, pr.nslot, 128);
@@ -8963,7 +8990,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                             E.use(rows ? att_rows_k(1) : k_kv(@"attn_split", s->kv_fmt));
                             E.b(s->qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->rel, 3); E.b(s->att_scratch, 4);
                             E.b(s->proj, 5); E.b(s->o, 6); if (rows) E.p(rp, 7); else E.p(ap, 7);
-                            if (rows) E.tgs3(8, nch, 1, 256); else E.tgs2(8, nch, 96);
+                            if (rows) E.tgs3(8, nch, 1, m->att_t); else E.tgs2(8, nch, 96);
                             if (nch > 1) {
                                 E.use(@"attn_combine");
                                 E.b(s->att_scratch, 0); E.b(s->proj, 1); E.b(s->o, 2); E.p(ap, 3);
@@ -9018,7 +9045,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     E.use(@"mv_f32");
                     uint32_t rc[2] = {m->n_experts[i], (uint32_t)H};
                     E.w(l.router, 0); E.b(ffn_in, 1, ffn_off); E.b(s->router, 2); E.bytes(rc, sizeof rc, 3);
-                    E.tgs(64, 64);
+                    E.tgs(m->wide_gpu ? 128 : 64, m->wide_gpu ? 128 : 64);
 
                     const uint32_t tk_bits = m->top_k << 16;
                     const bool ts_here = ts.enabled && streamed && m->gpu_slot_of != nil && vi >= ts.v_lo && vi <= ts.v_hi;
@@ -9134,7 +9161,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                 const bool dn_ov_here = overlap_here && rp_moe && !has_dn_lora &&
                                         pending_hit_mask != 0u && pending_miss_mask != 0u &&
                                         (l.down.t->type == GGUF_TYPE_Q2_0 || l.down.t->type == GGUF_TYPE_IQ4_NL);
-                const uint32_t gu_y = m->xor_code[0] ? 3u : FF / 64, gu_t = m->xor_code[0] ? 192u : 256u;
+                const uint32_t gu_y = m->xor_code[0] ? m->xor_y : FF / 64, gu_t = m->xor_code[0] ? 192u : 256u;
                 const bool gu_wide = rp_moe && (l.gate_up.t->type == GGUF_TYPE_IQ2_XXS || l.gate_up.t->type == GGUF_TYPE_TQ1_5);
                 if (overlap_here) {
                     // Run resident HIT experts immediately in parallel with SsdPool pread of missed experts,
@@ -9218,7 +9245,7 @@ static int decode_impl(ink_session *s, int32_t token, const ink_sample_cfg *samp
                     if (streamed && spec_stream) E.buf(m->gpu_slot_of, (size_t)i * 128u * sizeof(uint32_t), 6);
                     else if (streamed) E.bytes(slot_map, sizeof slot_map, 6);
                     else E.p(dummy_slot, 6);
-                    E.tgs2(m->top_k, m->xor_code[0] ? 3 : H / 64, m->xor_code[0] ? 192 : 256);
+                    E.tgs2(m->top_k, m->xor_code[0] ? m->xor_y : H / 64, m->xor_code[0] ? 192 : 256);
                     E.use(@"moe_combine_1_r");
                     E.b(s->b_z, 0); E.b(s->router, 1); E.w(l.router_bias, 2); E.b(s->hb[nh], 3);
                     E.p(dp, 4); E.b(cs, 5, s_f); E.b(s->resid, 6); E.buf(m->weights, 0, 7);
@@ -9541,7 +9568,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             pr.xts = S4; pr.mts = S4; pr.ots = S4;
             E.use(@"ctrl_down_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
-            E.tgs2(pr.nslot * 64, L, 32);
+            E.tgs2(pr.nslot * 64, L, m->wide_gpu ? 128 : 32);
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
             E.tgs3((H + 63) / 64, pr.nslot, L, 128);
@@ -9940,7 +9967,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                             E.use(rows ? att_rows_k(L) : k_kv(@"attn_split_b", s->kv_fmt));
                             E.b(s->b_qn, 0); E.b(s->K[vi], 1); E.b(s->V[vi], 2); E.b(s->b_rel, 3); E.b(s->b_att, 4);
                             E.b(s->b_proj, 5); E.b(s->b_o, 6); E.p(ap, 7);
-                            if (rows) E.tgs3(8, nch, att_rows_groups(L), 256); else E.tgs3(8, nch, qgroups, sgs * 32);
+                            if (rows) E.tgs3(8, nch, att_rows_groups(L), L == 1 ? m->att_t : 256); else E.tgs3(8, nch, qgroups, sgs * 32);
                             if (nch > 1) {
                                 E.use(@"attn_combine_b");
                                 E.b(s->b_att, 0); E.b(s->b_proj, 1); E.b(s->b_o, 2); E.p(ap, 3);
@@ -9974,7 +10001,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                     E.use(@"mv_f32_b");
                     uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
                     E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
-                    E.tgs(32, 128);
+                    E.tgs(m->wide_gpu ? 128 : 32, 128);
                     TailSkipCfg ts_b = get_tail_skip_cfg();
                     if (ts_b.adaptive && m->top_k != 8) ts_b.enabled = false;
                     const uint32_t L_pk = L | (m->top_k << 16);
@@ -10460,7 +10487,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             pr.xts = S4; pr.mts = S4; pr.ots = S4;
             E.use(@"ctrl_down_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
-            E.tgs3(pr.nslot * 64, L, 1, 32);
+            E.tgs3(pr.nslot * 64, L, 1, m->wide_gpu ? 128 : 32);
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
             E.tgs3((H + 63) / 64, pr.nslot, L, 128);
@@ -10777,7 +10804,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                         E.b(s->b_qn, 0, (size_t)t * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
                         E.b(s->b_rel, 3, (size_t)t * 24 * 1024); E.b(st->att_scratch, 4);
                         E.b(s->b_proj, 5, (size_t)t * P_END); E.b(s->b_o, 6, (size_t)t * 3072); if (rows) E.p(rp, 7); else E.p(aps[t], 7);
-                        E.tgs3(8, nch, 1, rows ? 256 : 96);
+                        E.tgs3(8, nch, 1, rows ? m->att_t : 96);
                     }
                 }
                 E.barrier();
@@ -10832,7 +10859,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             E.use(@"mv_f32_b");
             uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
             E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
-            E.tgs(32, 128);
+            E.tgs(m->wide_gpu ? 128 : 32, 128);
             const uint32_t L_pk = L | (m->top_k << 16);
             E.use(@"route_group_b");
             E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
@@ -11082,7 +11109,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             pr.xts = S4; pr.mts = S4; pr.ots = S4;
             E.use(@"ctrl_down_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.p(pr, 4); E.b(s->b_rinv, 5);
-            E.tgs3(pr.nslot * 64, L, 1, 32);
+            E.tgs3(pr.nslot * 64, L, 1, m->wide_gpu ? 128 : 32);
             E.use(@"ctrl_up_b");
             W0(0); E.b(X, 1); E.b(s->b_msgs, 2); E.b(s->b_low, 3); E.b(out, 4); E.p(pr, 5);
             E.tgs3((H + 63) / 64, pr.nslot, L, 128);
@@ -11398,7 +11425,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                         E.b(s->b_qn, 0, (size_t)o * 3072); E.b(st->K[vi], 1); E.b(st->V[vi], 2);
                         E.b(s->b_rel, 3, (size_t)o * 24 * 1024); E.b(st->b_att, 4);
                         E.b(s->b_proj, 5, (size_t)o * P_END); E.b(s->b_o, 6, (size_t)o * 3072); E.p(aps[t], 7);
-                        if (rows) E.tgs3(8, nch, att_rows_groups(lt), 256); else E.tgs3(8, nch, qgroups, sgs * 32);
+                        if (rows) E.tgs3(8, nch, att_rows_groups(lt), lt == 1 ? m->att_t : 256); else E.tgs3(8, nch, qgroups, sgs * 32);
                     }
                 }
                 E.barrier();
@@ -11460,7 +11487,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             E.use(@"mv_f32_b");
             uint32_t rp[4] = {m->n_experts[i], (uint32_t)H, L, S4};
             E.w(l.router, 0); E.b(s->b_y, 1, ffn_off); E.b(s->b_router, 2); E.bytes(rp, sizeof rp, 3);
-            E.tgs(32, 128);
+            E.tgs(m->wide_gpu ? 128 : 32, 128);
             const uint32_t L_pk = L | (m->top_k << 16);
             E.use(@"route_group_b");
             E.b(s->b_router, 0); E.w(l.router_bias, 1); E.b(s->b_ids, 2); E.b(s->b_wts, 3); E.b(s->b_counts, 4);
@@ -11705,6 +11732,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         const uint32_t zs = m->xor_code[0] && m->top_k <= 4 && !has_lora ? 4u : 8u;
         static const bool no_joint = getenv("INK_PF_JOINT") && !strcmp(getenv("INK_PF_JOINT"), "0");
         const bool joint = C > G && C <= 2 * G && zs == 4 && !no_joint;
+        static const uint32_t xor_tc_min = getenv("INK_XOR_TC_MIN") ? (uint32_t)atoi(getenv("INK_XOR_TC_MIN")) : 64u;
         const uint32_t wrap = joint ? G : 0u;
         const uint32_t kv_window_keys = pf_attn_mode(m) == 2 ? ensure_kv_window(s, pos0 + C) : 0u;
         memcpy(s->p_tokens.contents, tokens, n * sizeof(int32_t));
@@ -12354,8 +12382,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 const bool xc = m->xor_code[0] != 0;   // all tiles are the small kind
                 const bool few = (xc || prefill_few(m)) && m->has_repack_moe && l.gate_up.t->type == GGUF_TYPE_TQ1_5 && l.down.t->type == GGUF_TYPE_TQ1_5;
                 const uint32_t few_at = xc ? 0u : (uint32_t)(s->p_tiles.length / 8) - PF_FEW_TILES;
-                const uint32_t few_plan[2] = {xc ? UINT32_MAX : few ? prefill_few(m) : 0u, few_at};
-                const uint32_t few_rows[2] = {xc ? 3u : 18u, xc ? 6u : 36u};   // threadgroups an expert
+                const bool lora_on = s->lora && s->lora_scale != 0.f;   // the matrix unit kernels don't take adapters
+                const bool xtc = m->xor_tc && !lora_on && !joint && zs == 4 && l.pinned && L >= xor_tc_min;
+                const uint32_t few_plan[2] = {xtc ? 0u : xc ? UINT32_MAX : few ? prefill_few(m) : 0u, xtc ? UINT32_MAX : few_at};
+                const uint32_t few_rows[2] = {xtc || !xc ? 18u : 3u, xtc ? 9u : xc ? 6u : 36u};   // threadgroups an expert
                 E.use(@"pf_plan"); E.b(s->p_counts, 0); E.b(s->p_tiles, 1); E.b(s->p_args, 2); E.bytes(few_plan, sizeof few_plan, 3); E.p(few_rows, 4); E.tgs(1, 32);
                 const bool streamed = !l.pinned;
                 struct TileSet { uint32_t big_at, nbig, few_at, nfew; } split_tiles[2] = {};   // cached experts, then the rest
@@ -12873,7 +12903,19 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         tiles(true, true);
                     }
                 };
-                if (split_wait) {
+                if (xtc) {
+                    // z fills the first half of its buffer, so the rotated inputs go behind it.
+                    const size_t x_at = (size_t)L * 4 * H;
+                    auto step = [&](NSString *name, const T &w, id<MTLBuffer> in, size_t in_at, id<MTLBuffer> out, size_t out_at, const PmoeParams &pp, int args) {
+                        E.use(name); E.buf(m->repack_buf, (NSUInteger)w.rp_off, 0); E.b(in, 1, in_at); E.b(out, 2, out_at); E.p(pp, 3);
+                        E.b(s->p_counts, 4); E.b(s->p_lists, 5); E.buf(s->p_tiles, 0, 6);
+                        E.tgs_indirect(s->p_args, args, 128);
+                    };
+                    step(@"pf_gate_up_xor_x", l.gate_up, s->p_y, ffn_off, s->p_z, x_at, gp, 24);
+                    step(@"pf_gate_up_xor_tc", l.gate_up, s->p_z, x_at, s->p_act, 0, gp, 0);
+                    step(@"pf_down_xor_x", l.down, s->p_act, 0, s->p_z, x_at, dp, 36);
+                    step(@"pf_down_xor_tc", l.down, s->p_z, x_at, s->p_z, 0, dp, 12);
+                } else if (split_wait) {
                     run_experts(&split_tiles[0]);
                     if (E.e) { [E.e endEncoding]; E.e = nil; }
                     [cb commit];

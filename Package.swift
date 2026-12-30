@@ -17,7 +17,7 @@ let package = Package(
         // Inkling 2 Mini inference engine (C/Objective-C++ + Metal). See docs/INKLING.md.
         .target(
             name: "Ink",
-            linkerSettings: [.linkedFramework("Accelerate"), .linkedFramework("Metal"), .linkedFramework("Foundation"), .linkedFramework("IOSurface")]
+            linkerSettings: [.linkedFramework("Accelerate"), .linkedFramework("Metal"), .linkedFramework("Foundation"), .linkedFramework("IOSurface"), .linkedFramework("IOKit")]
         ),
         // Embeddable OpenAI-compatible server C core (chat template, continuous batching, KV cache, LoRA, suffix).
         .target(

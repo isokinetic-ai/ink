@@ -798,6 +798,31 @@ run of the session), 6.6, 6.9, 7.3 and 7.7 s after. GPU work fell from 6.1 to 5.
 On a 7,000-token text, KL against full-precision attention averages lower than the old kernel's in every range. Against the unquantized model it is
 unchanged. `tools/neo_kernel_probe/prefill_attention.mm` times the kernels.
 
+**On an M5 Max, fully in memory.** The kernels above were made for the Neo's few GPU cores. With 40 cores most of the time went to waiting for
+memory: a thread asked for a block of its row, waited, then asked for the next, up to 18 times. Both engines from a cool start, `bench` on this
+repository's documents:
+
+| tok/s | Neo's kernels | M5 kernels |
+|---|---:|---:|
+| Prompt of 4,000 tokens, GPU time | 1,690 | 3,510 |
+| The same, wall time with first use of the weights | 1,535 | 2,890 |
+| Replies, one stream | 128 | 165 |
+| Replies, four streams together | 265 | 360 |
+
+- **Replies (`INK_WIDE_GPU`):** more threads share a row, so its blocks are fetched at the same time. Four lanes share an expert row, four SIMD groups a
+  router or controller row, and attention for one token uses 16 SIMD groups. On by itself for models fully in memory with 30 or more GPU cores. It
+  also takes the 2-bit model from 104 to 114 tok/s and does nothing for the 4-bit one. Fetching several blocks ahead in one thread was slower.
+- **Prompts (`INK_XOR_TC`):** passes of 64 tokens and up unpack experts to half precision and multiply on the M5's matrix units. Inputs are not
+  rounded to 5 bits there. Prompts with an adapter keep the old kernels. With this on, `INK_PF=fast` is the default.
+- **Memory:** 3.6 GB of mapped weights plus 0.95 GB for one conversation of a few thousand tokens, so 4.6 GB in all. A server with three
+  conversations uses 1.3 GB plus the weights.
+- **Under sustained load** the machine slows down by a third within a few minutes: 2,000 tok/s for prompts and 135 for replies.
+- **Accuracy:** KL to the unquantized model is 0.0215 code and 0.0967 harness in prompts (0.0221 and 0.0951 before). Drafts still match single
+  tokens bit for bit. The 50 tasks: 293 of 300 with seeds 42 to 47, and 148 of 150 on seeds 45 to 47 for both the new and the old kernels.
+- **The Neo and `--setup 8gb` don't change.** Streamed models keep the Neo's kernels, and their logits are bit-identical to the engine before.
+- `INK_WIDE_GPU=0 INK_XOR_TC=0 INK_PF=exact` gives the old behavior. `INK_PREFILL_CHUNK` only affects evaluation passes; prompts use `INK_PF_CHUNK`,
+  and sizes of 512 to 2,048 take the same time.
+
 **Healing overnight.** `tools/xor_trellis/heal_night.sh` continues from the last night's weights with a new text order, trains for a given number of
 hours, scores, packs a new `.inkx` beside the current one, and runs the 50 tasks with three seeds through the engine. It replaces nothing in use.
 
