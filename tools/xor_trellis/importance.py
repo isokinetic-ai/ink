@@ -1,11 +1,11 @@
-"""How much each expert matters: the change in the model's predictions if it is squeezed to a low-bit format, or removed.
+"""How much each expert matters when all of them are squeezed together.
 
   importance.py FORMAT OUT.npz [WINDOWS] [LENGTH]     FORMAT: experts saved by quality.py --save, such as q10+c
 
-Fisher estimate. Every expert gets two strengths, 0 now: one moves its weights to FORMAT, the other drops it, so that the router's fifth choice
-steps in. With labels drawn from the model's own predictions, half the mean squared gradient of the log likelihood is the KL divergence that the
-change would cause, per window. One backward pass covers all 3,072 experts. Every window is saved by itself, with its kind of text: an expert can be rare and still matter,
-and choices can be checked on windows they weren't made from. Also saves each window's routes. Run from the repository root with the MLX Python.
+Every expert gets a strength from 0 (FORMAT) to 1 (original). All of them move from 0 to 1 together, and the gradient of the KL divergence from the
+original experts, averaged over the way (a point per window), splits the whole model's loss into one share per expert. The shares add up to that loss, so experts that do harm only
+in combination are counted, which measuring one at a time missed: a mix chosen that way lost to plain 1-bit experts. Saved per window with its kind of text, so choices can be checked on windows they weren't made from.
+Run from the repository root with the MLX Python.
 """
 import sys,time,json,pathlib,numpy as np
 sys.path[:0]=['tools','tools/xor_trellis']
@@ -18,10 +18,10 @@ fmt,out=sys.argv[1:3]; NW=int(sys.argv[3]) if len(sys.argv)>3 else 240; LEN=int(
 TD=pathlib.Path('training_data'); X=pathlib.Path('eval_runs/xor_trellis')/f'experts_{fmt}'; t0=time.time(); say=lambda *a:print(f'[{time.time()-t0:5.0f}s]',*a,flush=True)
 def mix(b,p,query,scale): s=mx.stack([*b,p],axis=-2); return mx.softmax((s@query.T)*scale,axis=-2,precise=True).swapaxes(-1,-2)@s
 seen=[]
-def route(logits,bias,k,scale):   # the best five, best first; weights are those of a top-4 model, the fifth's on the same scale
-    s=mx.sigmoid(logits); i=mx.stop_gradient(mx.argsort(-(s+bias),axis=-1)[...,:5]); w=mx.take_along_axis(s,i,axis=-1); seen.append(i); return i,w/(w[:,:4].sum(-1,keepdims=True)+1e-20)*scale
+def route(logits,bias,k,scale):
+    s=mx.sigmoid(logits); i=mx.stop_gradient(mx.argpartition(-(s+bias),kth=3,axis=-1)[...,:4]); w=mx.take_along_axis(s,i,axis=-1); seen.append(i); return i,w/(w.sum(-1,keepdims=True)+1e-20)*scale
 i2.apply_inkling2_patch(); ik.attn_res_mix=mix; ik.route_topk=route; ik._use_flash=lambda *a,**k:False; mx.set_cache_limit(4<<30)
-m,_=mlx_lm.load(str(default_mlx_model_dir())); m.freeze(); A=[None,None]
+m,_=mlx_lm.load(str(default_mlx_model_dir())); m.freeze(); A=[None]   # the strengths; None: original experts
 def outputs(e,x,ids,w13,w2):   # [N,k,H], one output per routed expert
     N,k=ids.shape; f=ids.flatten(); o=mx.stop_gradient(mx.argsort(f)); idx=f[o]; y=w13(x[o//k,None,:],idx,True); q=w13.post_scale(idx)
     if q is not None: y=y*q[:,None,None].astype(y.dtype)
@@ -39,10 +39,9 @@ class Probe:
             for k,v in t.items(): p[k]=v
             p.mode,p.bits,p.group_size='affine',8,32; p.pop('global_scale',None); s.low.append(p)
     def __call__(s,x,ids,w):
-        z=outputs(s.e,x,ids,s.e.w13,s.e.w2); y=(z[:,:4]*w[:,:4,None]).sum(1); four=ids[:,:4]
-        x_,w_,z_,y_=map(mx.stop_gradient,(x,w,z,y)); d1=(outputs(s.e,x_,four,*s.low)-z_[:,:4])*w_[:,:4,None]
-        tot=w_[:,:4].sum(-1,keepdims=True); f=tot/(tot-w_[:,:4]+w_[:,4:5]); d0=(y_[:,None]-z_[:,:4]*w_[:,:4,None]+z_[:,4:5]*w_[:,4:5,None])*f[...,None]-y_[:,None]
-        return (y+(mx.stop_gradient(d1)*A[0][s.l][four][...,None]).sum(1)+(mx.stop_gradient(d0)*A[1][s.l][four][...,None]).sum(1)).astype(x.dtype)
+        if A[0] is None: z=outputs(s.e,x,ids,s.e.w13,s.e.w2)
+        else: lo=outputs(s.e,x,ids,*s.low); z=lo+A[0][s.l][ids][...,None]*(outputs(s.e,x,ids,s.e.w13,s.e.w2)-lo)
+        return (z*w[...,None]).sum(1).astype(x.dtype)
 for i,l in enumerate(m.layers):
     l._pre_compiled,l._post_compiled=l._pre,l._post; e=l.mlp.experts; l.mlp.pop('experts',None); object.__setattr__(l.mlp,'experts',Probe(e,i))
     def ck(f): g=mx.checkpoint(lambda q,k,v,r,s:f(q,k,v,r,s,None)); return lambda q,k,v,r,s,kv=None:g(q,k,v,r,s)
@@ -58,13 +57,17 @@ P=dict(chat=[ch[i] for i in r.permutation(len(ch))],general=[ca[i] for i in r.pe
 W=[]
 for j in range(NW):
     k=list(P)[j%4]; s=P[k][(j//4)%len(P[k])]; a=int(r.integers(0,max(1,len(s)-LEN))); W.append((k,s[a:a+LEN+1]))
-def ll(a1,a0,s,y): A[0],A[1]=a1,a0; p=m(mx.array(s[:-1][None]))[0].astype(mx.float32); return mx.take_along_axis(p-mx.logsumexp(p,-1,keepdims=True),y[:,None],1).sum()
-G=mx.grad(ll,argnums=(0,1)); Z=mx.zeros((24,128)); F=[]; U=[]; R=[]   # a row per window
+for l in m.layers: l.mlp.top_k=4
+def lp(s): p=m(mx.array(s[:-1][None]))[0].astype(mx.float32); return p-mx.logsumexp(p,-1,keepdims=True)
+def kl(a,s,t): A[0]=a; q=lp(s); return (mx.exp(t)*mx.where(mx.isinf(t),0,t-q)).sum(-1).mean()   # unused vocabulary is -inf in both
+G=mx.value_and_grad(kl); one=mx.ones((24,128)); F=[]; U=[]; R=[]; E=[]   # a row per window
 sch=[a for a,_ in m.model._schedule]; say('ready',f'{mx.get_active_memory()/1e9:.0f} GB, {NW} windows of {LEN}')
-def save(): np.savez(out,kinds=list(P),kind=[list(P).index(k) for k,_ in W[:len(F)]],tokens=[len(s)-1 for _,s in W[:len(F)]],fisher=np.stack(F),use=np.stack(U),routes=np.concatenate(R),schedule=sch)   # fisher: [window; to FORMAT, removed; layer; expert], KL a token
+def save(): np.savez(out,kinds=list(P),kind=[list(P).index(k) for k,_ in W[:len(F)]],tokens=[len(s)-1 for _,s in W[:len(F)]],share=np.stack(F),total=np.array(E),use=np.stack(U),routes=np.concatenate(R),schedule=sch)   # share: [window, layer, expert], KL a token; total: KL with every expert at FORMAT
 for j,(k,s) in enumerate(W):
-    seen.clear(); A[0]=A[1]=Z; p=m(mx.array(s[:-1][None]))[0].astype(mx.float32); y=mx.random.categorical(p); ids=mx.stack(seen[:48],1).astype(mx.uint8); mx.eval(y,ids); seen.clear()
-    g=G(Z,Z,s,y); mx.eval(g); g=np.array(mx.stack(g)).astype(np.float64)**2/2/(len(s)-1); assert np.isfinite(g).all(); ids=np.array(ids)[...,:4]; F.append(g.astype(np.float32)); R.append(ids); u=np.zeros((24,128),np.float32)
+    seen.clear(); A[0]=None; t=lp(s); ids=mx.stack(seen[:48],1).astype(mx.uint8); mx.eval(t,ids); seen.clear()
+    e=kl(0*one,s,t); mx.eval(e)
+    a=(((j//4)*.618034+.5)%1); _,d=G(a*one,s,t); mx.eval(d); g=-np.array(d).astype(np.float64); mx.clear_cache()   # one point on the way per window, spread evenly
+    assert np.isfinite(g).all(); ids=np.array(ids); F.append(g.astype(np.float32)); E.append(e.item()); R.append(ids); u=np.zeros((24,128),np.float32)
     for v,l in enumerate(sch): u[l]+=np.bincount(ids[:,v].ravel(),minlength=128)/(len(s)-1)
-    U.append(u); mx.clear_cache()
-    if j%20==19 or j==NW-1: save(); say(j+1,f'peak {mx.get_peak_memory()/1e9:.0f} GB, KL a token if all squeezed: median {np.median([f[0].sum() for f in F]):.3f}, mean {np.mean([f[0].sum() for f in F]):.3f}')
+    U.append(u)
+    if j%20==19 or j==NW-1: save(); say(j+1,f'peak {mx.get_peak_memory()/1e9:.0f} GB, KL a token at {fmt}: {np.mean(E):.3f}, shares add up to {np.mean([f.sum() for f in F]):.3f}')

@@ -4,26 +4,29 @@
 
 An expert's bits cost memory while it is loaded and a read whenever it comes back, so the price of a byte differs per expert: the rare ones cost
 reads, the busy ones memory. On saved routes, a cache that keeps an expert for G tokens after its last use holds a known share of each expert and
-misses a known number of times. Every format's damage is the importance measurement (importance.py), scaled by the format's error. The best choice
+misses a known number of times. An expert's damage is its share of the 1-bit model's loss (importance.py), scaled by how much of that loss each
+format leaves when all experts use it (LEFT, measured with quality.py). Removing is only allowed for the experts listed in --free, which were tested
+as a group: estimates of removals one at a time were far too low, since several of a token's experts can be missing at once. The best choice
 for a limit on time is then the cheapest format per expert at one exchange rate between damage and time. Tuned on the profile traces, reported on
 the test traces. Time a token on the Neo: 18.2 ms + unpacking and multiplying (US, measured there) + 0.58 ms per MB read, fitted to its speeds with uniform
 1, 1.25 and 1.6-bit experts.
 """
 import sys,json,argparse,pathlib,numpy as np
-ap=argparse.ArgumentParser(); ap.add_argument('importance'); ap.add_argument('out'); ap.add_argument('--cache',type=float,default=1600); ap.add_argument('--formats',default='0,q10,q125,x20,p3,q4'); ap.add_argument('--ms',type=float,default=0); A=ap.parse_args()
-BITS={'0':0,'q10':1.065,'q125':1.315,'tq15':1.627,'x20':2.065,'p3':3.065,'q4':4.5}   # stored
-DB={'q10':5.44,'q125':6.94,'tq15':8.38,'x20':11.3,'p3':14.6,'q4':22.}               # weight error against the original
-US={'0':0,'q10':128,'q125':145,'tq15':192,'x20':204,'p3':300,'q4':340}   # one visit, four experts, on the Neo
+ap=argparse.ArgumentParser(); ap.add_argument('importance'); ap.add_argument('out'); ap.add_argument('--cache',type=float,default=1600); ap.add_argument('--formats',default='0,q10,q125,x20,q4'); ap.add_argument('--free',help='mix file whose removed experts may be removed'); ap.add_argument('--ms',type=float,default=0); A=ap.parse_args()
+BITS={'0':0,'q10':1.065,'q125':1.315,'x15p2':1.565,'x15p3':1.565,'tq15':1.627,'x20':2.065,'q4':4.5}   # stored
+LEFT={'0':0,'q10':1,'q125':.55,'x15p2':.3,'x15p3':.25,'tq15':.2,'x20':.1,'q4':0}   # of the loss at 1 bit
+US={'0':0,'q10':128,'q125':145,'x15p2':157,'x15p3':165,'tq15':192,'x20':204,'q4':340}   # one visit, four experts, on the Neo
 F=A.formats.split(','); TU=np.array([US[f]/4000 for f in F]); MB=np.array([BITS[f]*3*2304*1152/8e6 for f in F])
-z=np.load(A.importance); fi,us=z['fisher'].reshape(len(z['fisher']),2,3072).astype(float),z['use'].reshape(len(z['use']),3072); kd,tok=z['kind'],z['tokens']; K=range(len(z['kinds']))
-fi/=fi[:,:1].sum(2,keepdims=True)   # every window counts the same: a few react far more strongly than the rest and would decide everything
-PRIOR=100
-def damage(rows,prior):   # [kind, format, expert], all at 1 bit = 1. Few windows hold a rare expert, so its estimate is pulled towards the average damage per use
+z=np.load(A.importance); us=z['use'].reshape(len(z['use']),3072); kd,tok=z['kind'],z['tokens']; K=range(len(z['kinds'])); sh=z['share'].reshape(-1,3072).astype(float)
+mean=np.array([z['total'][kd==k].mean() for k in K]); sh/=mean[kd][:,None]   # every kind of text counts the same
+free=np.zeros(3072,bool) if not A.free else (lambda q:(np.array(q['pick'])==q['formats'].index('0')).ravel())(json.load(open(A.free)))
+PRIOR=2000   # tokens
+def damage(rows,prior):   # [kind, format, expert], all at 1 bit = 1. A noisy share is pulled towards the average per use
     o=[]
     for k in K:
-        r=rows[kd[rows]==k]; u=us[r].mean(0); seen=(us[r]*tok[r,None]).sum(0); q=[]
-        for h in(1,0): x=fi[r,h].mean(0); q.append((seen*x+prior*(u+1e-4)*x.sum()/u.sum())/np.maximum(seen+prior,1e-9))
-        o.append(np.stack([q[0] if i=='0' else q[1]*10**((DB['q10']-DB[i])/10) for i in F]))
+        r=rows[kd[rows]==k]; u=us[r].mean(0); seen=(us[r]*tok[r,None]).sum(0); x=sh[r].mean(0)
+        if prior: x=np.maximum((seen*x+prior*(u+1e-4)*x.sum()/u.sum())/(seen+prior),0)
+        o.append(np.stack([x*LEFT[i]+(np.where(free,0,1e3) if i=='0' else 0) for i in F]))
     return np.stack(o)
 w=np.ones(len(K)); value=lambda kl:kl.mean(0).T
 every=np.arange(len(kd)); A1,A2=every[every//4%2==0],every[every//4%2==1]; kl=damage(every,0); D=value(damage(every,PRIOR)); Dh=value(damage(A1,PRIOR)); kl2=damage(A2,0)

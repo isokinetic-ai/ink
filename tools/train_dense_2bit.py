@@ -34,6 +34,7 @@ ap=argparse.ArgumentParser(); ap.add_argument('mode',choices=['teacher','baselin
 ap.add_argument('--steps',type=int,default=400); ap.add_argument('--accum',type=int,default=4); ap.add_argument('--lr',type=float,default=0.01,help='in code units; codes are 2 apart')
 ap.add_argument('--scale-lr',type=float,default=5e-4); ap.add_argument('--max-len',type=int,default=768); ap.add_argument('--eval-every',type=int,default=100); ap.add_argument('--seed',type=int,default=1); ap.add_argument('--order-seed',type=int,help='order of the texts, if not --seed; change it when resuming')
 ap.add_argument('--hours',type=float,help='train for this long instead of --steps')
+ap.add_argument('--router',type=float,default=0,help='also train the router weights, at this step relative to their size, such as 1e-4')
 ap.add_argument('--until-flat',action='store_true',help='train until the held-out scores stop improving (until_flat.py); --hours or --steps are then only a limit')
 ap.add_argument('--resume',type=pathlib.Path); ap.add_argument('--runs',default='pilot,control'); ap.add_argument('--tool',default='.build/release/ink-tool'); ap.add_argument('--models',default=''); ap.add_argument('--experts',type=pathlib.Path,help='use the TQ1_5 experts of this GGUF, or a folder saved by tools/xor_trellis/quality.py, instead of the original ones'); ap.add_argument('--traces',type=int,default=0,help='train: also use this many verified_v3 traces and the harness runs not kept for scoring'); ap.add_argument('--decode',action='store_true',help='engine: one token at a time instead of prefill'); ap.add_argument('--every',type=int,default=1,help='engine: score every Nth text'); ap.add_argument('--recovery',type=pathlib.Path,help='train: recheck_tokens.py file; each window sees the whole conversation before it'); ap.add_argument('--share',type=float,default=.4,help='share of training windows from --recovery'); ap.add_argument('--recovery-test',type=pathlib.Path,help='recheck_tokens.py file to score'); A=ap.parse_args()
 D=pathlib.Path('training_data/track_b'); C=pathlib.Path('training_data/neo_dflash2_v4_full_k4'); O=pathlib.Path('training_data/dense_2bit'); O.mkdir(exist_ok=True); E.nn=nn
@@ -125,6 +126,8 @@ def recovery(path):   # (tokens, first position to score, unquantized model's pr
     print(f'{path.name}: {len(o)} runs, {sum(len(x[4]) for x in o)} positions, {int(sum(x[4].sum() for x in o))} from the assistant ({time.time()-t0:.0f}s)',flush=True); return o
 def usable(o):   # a run can end before the assistant writes anything after the starting point; its loss would be 0/0
     r=[x for x in o if x[4].sum()>=8]; print(f'{len(o)-len(r)} of {len(o)} runs dropped: under 8 assistant tokens to score',flush=True); return r
+rec_kind=[]
+if A.recovery_test and 'kinds' in np.load(A.recovery_test).files: rec_kind=np.load(A.recovery_test)['kinds'].tolist()
 rec=usable(recovery(A.recovery)) if A.recovery else []; rec_test=usable(recovery(A.recovery_test)) if A.recovery_test else []
 if A.mode=='engine':
     import subprocess,tempfile
@@ -195,7 +198,9 @@ def ev(name,route_stats=False):
     if rec_test:
         v=[]
         for s,a,ti,tl,w in rec_test: x=kl_terms(logp(s)[a:],mx.array(ti),mx.array(tl.astype(np.float32)))[2]; v.append(((x*mx.array(w)).sum()/w.sum()).item())
-        out['recheck']=v; msg.append(f'recheck {np.mean(v):.4f}')
+        by=collections.defaultdict(list)
+        for x,q in zip(v,rec_kind if len(rec_kind)==len(v) else ['recheck']*len(v)): by[q if q=='recheck' else 'new '+q].append(x)
+        for q,x in by.items(): out[q]=x; msg.append(f'{q} {np.mean(x):.4f}')
     if route_stats:
         out['misses']=misses(R); msg.append(f"misses/token {out['misses']:.2f}"); f=O/'routes_T3.npz'
         if name=='T3': np.savez_compressed(f,**{str(i):r for i,r in enumerate(R)})
@@ -302,7 +307,15 @@ def refresh():
 refresh(); del src
 M={k:[mx.zeros(P[k][j].shape) for j in(0,0,1,1)] for k in keys}
 for k in keys: lin[k].unfreeze()
+RW=[l.mlp.router_weight.astype(mx.float32) for l in m.layers]; RM=[[mx.zeros(w.shape)]*2 for w in RW]; RS=[mx.sqrt((w*w).mean()) for w in RW]
+if A.router:
+    for l in m.layers: l.mlp.unfreeze(keys=['router_weight'],recurse=False)
+    if A.resume and '0.router' in z: RW=[z[f'{i}.router'] for i in range(24)]
+def routers():
+    for l,w in zip(m.layers,RW): l.mlp.router_weight=w
+routers()
 items=[(*x,None) for x in training()]+extra
+mx.save_safetensors(str(O/f'{A.name}_columns.safetensors'),{f'{i}.{a}':v for (i,a),v in Z.items()})   # for heal_to_gguf.py
 rng=random.Random(A.seed if A.order_seed is None else A.order_seed); order=[]
 def windows():   # one random run, one window of it starting at an assistant turn or at the first check
     s,a,ti,tl,w=rec[rng.randrange(len(rec))]; n=len(w); at=[0]+[i for i in range(1,n) if w[i]>w[i-1]]; at=[i for i in at if w[i:i+A.max_len].sum()>=8] or [0]
@@ -319,7 +332,7 @@ if rec:   # windows after cached context must predict the same as the whole text
     print(f'context check: KL {np.mean(q):.4f} between cached and whole context over {len(q)} assistant tokens',flush=True); assert np.mean(q)<.03
 vg=nn.value_and_grad(m,loss); warm=min(20,A.steps//10+1); hist=[]; best=None; run=[]; rrun=[]; toks=0
 print(f'{len(items)} training texts, {sum(len(i[0])-1 for i in items)} tokens',flush=True)
-def save(f): mx.save_safetensors(str(f),{f'{k[0]}.{k[1]}.{n}':(v.astype(mx.float16) if n=='u' else v) for k in keys for n,v in zip('usd',P[k])})
+def save(f): mx.save_safetensors(str(f),{f'{k[0]}.{k[1]}.{n}':(v.astype(mx.float16) if n=='u' else v) for k in keys for n,v in zip('usd',P[k])}|({f'{i}.router':w for i,w in enumerate(RW)} if A.router else {}))
 if rec_test: hist.append({'step':0,**ev('start')})
 if A.hours: A.steps=10**6; warm=20
 if A.until_flat:
@@ -337,7 +350,7 @@ for step in range(1,A.steps+1):
             if not order: order=list(range(len(items))); rng.shuffle(order)
             s,ti,tl,wt=items[order.pop()]
         v,g=vg(m,mx.array(s[:-1][None]),mx.array(ti.astype(np.int32)),mx.array(tl.astype(np.float32)),None if wt is None else mx.array(wt),c)
-        g=[g['model']['layers'][i]['attn'][a]['weight'].astype(mx.float32) for i,a in keys]; G=g if G is None else [a+b for a,b in zip(G,g)]; mx.eval(v,G); assert math.isfinite(v.item()),f'step {step}: loss {v.item()}'; (run if c is None else rrun).append(v.item()); toks+=len(s)-1
+        rg=[g['model']['layers'][i]['mlp']['router_weight'].astype(mx.float32) for i in range(24)] if A.router else []; g=[g['model']['layers'][i]['attn'][a]['weight'].astype(mx.float32) for i,a in keys]+rg; G=g if G is None else [a+b for a,b in zip(G,g)]; mx.eval(v,G); assert math.isfinite(v.item()),f'step {step}: loss {v.item()}'; (run if c is None else rrun).append(v.item()); toks+=len(s)-1
     # gradient for the rotated, scaled weights, then for the code units (straight through the rounding) and the scales
     gn=0
     for j,k in enumerate(keys):
@@ -346,6 +359,11 @@ for step in range(1,A.steps+1):
         a,b,c,e=M[k]; a=.9*a+.1*gu; b=.99*b+.01*gu*gu; c=.9*c+.1*gs; e=.99*e+.01*gs*gs; c1,c2=1-.9**(step-since),1-.99**(step-since); M[k]=[a,b,c,e]
         u=u-A.lr*f*(a/c1)/(mx.sqrt(b/c2)+1e-12); u=mx.clip(u,-6,6) if quant else u
         P[k]=[u,s-A.scale_lr*f*(c/c1)/(mx.sqrt(e/c2)+1e-12),d]; n=(gu*gu).sum(); mx.eval(P[k],M[k],n); gn+=n.item()
+    if A.router:
+        c1,c2=1-.9**(step-since),1-.99**(step-since)
+        for i in range(24):
+            g=G[len(keys)+i]/A.accum; a,b=RM[i]; a=.9*a+.1*g; b=.99*b+.01*g*g; RM[i]=[a,b]; RW[i]=RW[i]-A.router*f*RS[i]*(a/c1)/(mx.sqrt(b/c2)+1e-12); mx.eval(RW[i],RM[i])
+        routers()
     assert math.isfinite(gn),f'step {step}: gradient {gn}'
     refresh(); mx.clear_cache(); spent+=(time.time()-t1)/3600; last=spent>=A.hours if A.hours else step==A.steps
     if step%10==0 or step==1: print(f'step {step} loss {np.mean(run or [0]):.4f} recovery {np.mean(rrun or [0]):.4f} grad {gn**.5:.2e} lr {A.lr*f:.1e} peak {mx.get_peak_memory()/1e9:.0f} GB {toks/(time.time()-t0):.0f} tok/s {time.time()-t0:.0f}s',flush=True); run=[]; rrun=[]
@@ -357,6 +375,7 @@ for step in range(1,A.steps+1):
         if d in('cut','stop') or last:
             z=mx.load(str(O/f'{A.name}_best.safetensors'))
             for k in keys: n=f'{k[0]}.{k[1]}'; P[k]=[z[n+'.u'].astype(mx.float32),z[n+'.s'],z[n+'.d']]; M[k]=[mx.zeros(P[k][j].shape) for j in(0,0,1,1)]
+            if A.router: RW=[z[f'{i}.router'] for i in range(24)]; RM=[[mx.zeros(w.shape)]*2 for w in RW]; routers()
             refresh(); since=step
         if d=='stop' or last: save(O/f'{A.name}.safetensors'); print(f'stopped at step {step}, kept the best check',flush=True); break
     if last: break
