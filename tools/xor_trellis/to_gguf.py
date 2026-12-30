@@ -3,7 +3,7 @@
   to_gguf.py EXPERTS_DIR MODEL-AD-Q4_K.gguf OUT.gguf     then: ink-tool pack OUT.gguf --dense s2 --dense-weights HEALED.s2w
 Q4_K (gate, up) and Q5_0 (down) add far less error than the experts already carry.
 """
-import sys,shutil,struct,pathlib,subprocess,numpy as np,mlx.core as mx
+import sys,json,shutil,struct,pathlib,subprocess,numpy as np,mlx.core as mx
 sys.path.insert(0,'tools'); from export_neo_gguf import read_gguf_raw_kvs_and_tensors
 src,base,out=map(pathlib.Path,sys.argv[1:4]); subprocess.run(['cp','-c',str(base),str(out)],check=True)
 _,doff,_,ts=read_gguf_raw_kvs_and_tensors(out); at={n:(t,doff+o,d) for n,d,t,o in ts}
@@ -19,8 +19,9 @@ def q50(w):
     x=mx.array(w).reshape(-1,32); i=mx.argmax(mx.abs(x),-1,keepdims=True); d=mx.take_along_axis(x,i,-1)/-16; dh=d.astype(mx.float16); df=dh.astype(mx.float32); q=mx.clip(mx.floor(x/mx.where(df==0,1,df)+16.5),0,31); e=((x-(q-16)*df)**2).sum()/(x**2).sum(); mx.eval(q,dh,e)
     q=np.array(q).astype(np.uint32); n=len(q); b=np.zeros((n,22),np.uint8); b[:,:2]=np.array(dh).view(np.uint8).reshape(n,2); b[:,2:6]=((q>>4)<<np.arange(32,dtype=np.uint32)).sum(1).astype('<u4').view(np.uint8).reshape(n,4); l=(q&15).astype(np.uint8); b[:,6:]=l[:,:16]|(l[:,16:]<<4); return b.tobytes(),e.item()
 f=np.memmap(out,np.uint8,'r+'); k=b'inkling2_loop.expert_used_count'; h=bytes(f[:4<<20]); i=h.index(k)+len(k); assert struct.unpack('<II',h[i:i+8])==(4,8),h[i:i+8]; f[i+4:i+8]=np.frombuffer(struct.pack('<I',4),np.uint8)
+off=json.loads((src/'removed.json').read_text()) if (src/'removed.json').exists() else [[]]*24   # experts that routing must never pick
 for l in range(24):
-    E=[]
+    E=[]; ty,o,d=at[f'blk.{l}.exp_probs_b.bias']; assert (ty,d)==(0,(128,)); b=np.frombuffer(bytes(f[o:o+512]),'<f4').copy(); b[off[l]]=-1e9; f[o:o+512]=np.frombuffer(b.tobytes(),np.uint8)
     for n,g,c in(('w13','ffn_gate_up_exps',2304),('w2','ffn_down_exps',1152)):
         t=mx.load(str(src/f'{n}_{l}.safetensors')); ty,o,d=at[f'blk.{l}.{g}.weight']; assert (ty,d)==((12,(2304,2304,128)) if n=='w13' else (6,(1152,2304,128))),(ty,d); size=2304*c//256*144 if n=='w13' else 2304*c//32*22
         for e in range(128):

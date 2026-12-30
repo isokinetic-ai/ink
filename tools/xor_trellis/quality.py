@@ -2,6 +2,7 @@
 
   quality.py calibrate      input statistics of every expert (once)
   quality.py score hot300:q10+c,q125+c   the 300 most damaging experts of a saved format in another saved one
+  quality.py score bits:FILE.json   the bits per expert that choose_bits.py wrote (--save keeps the mix, for to_gguf.py)
   quality.py score NAMES [--save] [--dense=FILE.s2w]
   quality.py score NAMES --pack   also writes experts_NAME.inkq, the stored bits for ink-tool pack --experts
                             --save keeps the experts for train_dense_2bit.py --experts DIR.   e.g. tq15 tq15+c x15p3+c  ("+c" uses the statistics while compressing); formats are in FORMATS
@@ -159,6 +160,25 @@ def blend(name):   # hot300:q10+c,q125+c -> the 300 experts that cause most erro
             p.mode,p.bits,p.group_size='affine',8,32; p.pop('global_scale',None); mx.eval(p.parameters())
         T[i]=None
     z=json.loads(R.read_text()); bits=[next(v['bits'] for q,v in z.items() if q.split('@')[0]==f) for f in(lo,hi)]; say('hot experts per layer',m_.sum(1).tolist()); return bits[0]+(bits[1]-bits[0])*N/3072
+def mixed(name):   # bits:FILE.json. Needs the formats saved; "q4" is the original, "0" is never routed to
+    z=json.loads(pathlib.Path(name[5:]).read_text()); pick=np.array(z['pick']); F=z['formats']; full=dict(q10='q10+c',q125='q125+c',tq15='tq15',x20='x20+c'); bits=dict(q10=1.065,q125=1.315,tq15=1.627,x20=2.065,q4=4.5); D=O/('experts_'+pathlib.Path(name[5:]).stem)
+    if SAVE: D.mkdir(exist_ok=True); (D/'removed.json').write_text(json.dumps([np.nonzero(pick[i]==F.index('0'))[0].tolist() if '0' in F else [] for i in range(24)]))
+    for i,l in enumerate(m.layers):
+        off=mx.array(pick[i]==F.index('0')) if '0' in F else mx.zeros(128,mx.bool_); assert off.sum().item()<=120,'a layer needs 8 experts'
+        l.mlp.router_bias=mx.where(off,-1e9,l.mlp.router_bias)
+        for w in('w13','w2'):
+            q=None
+            for n,f in enumerate(F):
+                if f=='0' or not (pick[i]==n).any(): continue
+                if f=='q4': c=[mx.quantize(orig(SRC_[i][w],j,j+16),group_size=32,bits=8) for j in range(0,128,16)]; t={k:mx.concatenate([x[v] for x in c]) for v,k in enumerate(('weight','scales','biases'))}
+                else: t=mx.load(str(O/f'experts_{full[f]}'/f'{w}_{i}.safetensors'))
+                k=mx.array(pick[i]==n)[:,None,None]; q={a:mx.where(k,t[a],q[a] if q else mx.zeros_like(t[a])) for a in t}; mx.eval(q)
+            p=getattr(l.mlp.experts,w)
+            for a in q: setattr(p,a,q[a])
+            p.mode,p.bits,p.group_size='affine',8,32; p.pop('global_scale',None); mx.eval(p.parameters())
+            if SAVE: mx.save_safetensors(str(D/f'{w}_{i}.safetensors'),q)
+        mx.clear_cache()
+    n=[int((pick==j).sum()) for j in range(len(F))]; say(dict(zip(F,n))); return sum(bits.get(f,0)*c for f,c in zip(F,n))/3072
 class Src:
     def __init__(s,p): s.d={k:p[k] for k in('weight','scales','biases','global_scale') if p.get(k) is not None}; s.mode,s.bits,s.group_size=p.mode,p.bits,p.group_size
     def __getattr__(s,k): return s.__dict__['d'][k]
@@ -203,4 +223,4 @@ def ev(name,size):
 R=O/'scores.json'; s2_dense(); top_k(4); SRC_=[{w:Src(getattr(l.mlp.experts,w)) for w in('w13','w2')} for l in m.layers]; STATS=[mx.load(str(O/f'stats{i}.safetensors')) for i in range(24)] if (O/'stats23.safetensors').exists() else None
 for n in sys.argv[2:]:
     if n=='original': ev(n,4)
-    else: size=blend(n) if ':' in n else install(n); ev(n+('' if 'recheck' in DENSE else '@'+pathlib.Path(DENSE).stem),size)
+    else: size=mixed(n) if n[:5]=='bits:' else blend(n) if ':' in n else install(n); ev(n+('' if 'recheck' in DENSE else '@'+pathlib.Path(DENSE).stem),size)

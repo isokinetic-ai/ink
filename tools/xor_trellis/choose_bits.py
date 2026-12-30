@@ -1,0 +1,82 @@
+"""Bits for every expert under a memory limit: 0 (removed), 1, 1.25, 1.6, 2 or 4.
+
+  choose_bits.py IMPORTANCE.npz OUT.json [--cache MB] [--formats 0,q10,q125,tq15,x20,q4] [--ms LIMIT]
+
+An expert's bits cost memory while it is loaded and a read whenever it comes back, so the price of a byte differs per expert: the rare ones cost
+reads, the busy ones memory. On saved routes, a cache that keeps an expert for G tokens after its last use holds a known share of each expert and
+misses a known number of times. Every format's damage is the importance measurement (importance.py), scaled by the format's error. The best choice
+for a limit on time is then the cheapest format per expert at one exchange rate between damage and time. Tuned on the profile traces, reported on
+the test traces. Time a token on the Neo: 18.2 ms + unpacking and multiplying (US, measured there) + 0.58 ms per MB read, fitted to its speeds with uniform
+1, 1.25 and 1.6-bit experts.
+"""
+import sys,json,argparse,pathlib,numpy as np
+ap=argparse.ArgumentParser(); ap.add_argument('importance'); ap.add_argument('out'); ap.add_argument('--cache',type=float,default=1600); ap.add_argument('--formats',default='0,q10,q125,x20,p3,q4'); ap.add_argument('--ms',type=float,default=0); A=ap.parse_args()
+BITS={'0':0,'q10':1.065,'q125':1.315,'tq15':1.627,'x20':2.065,'p3':3.065,'q4':4.5}   # stored
+DB={'q10':5.44,'q125':6.94,'tq15':8.38,'x20':11.3,'p3':14.6,'q4':22.}               # weight error against the original
+US={'0':0,'q10':128,'q125':145,'tq15':192,'x20':204,'p3':300,'q4':340}   # one visit, four experts, on the Neo
+F=A.formats.split(','); TU=np.array([US[f]/4000 for f in F]); MB=np.array([BITS[f]*3*2304*1152/8e6 for f in F])
+z=np.load(A.importance); fi,us=z['fisher'].reshape(len(z['fisher']),2,3072).astype(float),z['use'].reshape(len(z['use']),3072); kd,tok=z['kind'],z['tokens']; K=range(len(z['kinds']))
+fi/=fi[:,:1].sum(2,keepdims=True)   # every window counts the same: a few react far more strongly than the rest and would decide everything
+PRIOR=100
+def damage(rows,prior):   # [kind, format, expert], all at 1 bit = 1. Few windows hold a rare expert, so its estimate is pulled towards the average damage per use
+    o=[]
+    for k in K:
+        r=rows[kd[rows]==k]; u=us[r].mean(0); seen=(us[r]*tok[r,None]).sum(0); q=[]
+        for h in(1,0): x=fi[r,h].mean(0); q.append((seen*x+prior*(u+1e-4)*x.sum()/u.sum())/np.maximum(seen+prior,1e-9))
+        o.append(np.stack([q[0] if i=='0' else q[1]*10**((DB['q10']-DB[i])/10) for i in F]))
+    return np.stack(o)
+w=np.ones(len(K)); value=lambda kl:kl.mean(0).T
+every=np.arange(len(kd)); A1,A2=every[every//4%2==0],every[every//4%2==1]; kl=damage(every,0); D=value(damage(every,PRIOR)); Dh=value(damage(A1,PRIOR)); kl2=damage(A2,0)
+ids=np.load('training_data/expert_routing/ids.npz'); sch=ids['sched'][:,0]; r4=np.load('training_data/expert_prefetch/r4_val.npz'); a=np.cumsum([0,*r4['n']])
+def traces(p):
+    n=[k for k in ids.files if k[0]==p and k[1:].isdigit()]; o=[(str(ids[p+'dom'][int(k[1:])]),ids[k][:,:,:4],ids[p+'g'+k[1:]]) for k in n]
+    c=slice(0,a[30]) if p=='p' else slice(a[30],a[60]); return o+[('chat',r4['ids'][c],np.ones(c.stop-c.start,bool))]
+GAPS=np.unique(np.concatenate([[0],np.geomspace(.02,4000,120)]))
+def profile(tr):   # per gap and expert: share of the time in memory, reads per written token
+    occ,mis,T,N=np.zeros((len(GAPS),3072)),np.zeros((len(GAPS),3072)),0,0
+    for _,x,g in tr:
+        n=len(x); key=(sch[None,:,None]*128+x.astype(int)).reshape(-1); t=(np.arange(n*48)/48).repeat(4); wr=np.repeat(g,48*4); o=np.lexsort((t,key)); k,s,wr=key[o],t[o],wr[o]; same=np.r_[k[1:]==k[:-1],False]; nx=np.where(same,np.r_[s[1:],0],n); gap=nx-s
+        back=np.r_[False,same[:-1]]; pg=np.r_[0,gap[:-1]]
+        for i,G in enumerate(GAPS): occ[i]+=np.bincount(k,np.minimum(gap,G),3072); m=back&wr&(pg>G); mis[i]+=np.bincount(k[m],minlength=3072)
+        T+=n; N+=g.sum()
+    return occ/T,mis/max(1,N)
+def at(p,mb):   # LRU with these sizes: (gap, MB read a token, experts read a token, reads saved per extra MB of memory)
+    occ,mis=p; c=occ@mb; r=mis@mb; i=min(int(np.searchsorted(c,A.cache)),len(GAPS)-1); 
+    if c[-1]<=A.cache: return len(GAPS)-1,r[-1],mis[-1].sum(),0.
+    q=(A.cache-c[i-1])/(c[i]-c[i-1]); lo,hi=max(0,i-4),min(len(GAPS)-1,i+3); return i,r[i-1]+q*(r[i]-r[i-1]),(mis[i-1]+q*(mis[i]-mis[i-1])).sum(),(r[lo]-r[hi])/(c[hi]-c[lo])
+def lru(tr,mb):   # the real thing, to check the estimate
+    import collections
+    size=mb.tolist(); tot=n=0
+    for _,x,g in tr:
+        c=collections.OrderedDict(); used=0; seen=set()
+        for row,wr in zip((sch[None,:,None]*128+x.astype(int)).tolist(),g.tolist()):
+            n+=wr
+            for v in row:
+                for k in v:
+                    if k in c: c.move_to_end(k)
+                    else:
+                        c[k]=1; used+=size[k]
+                        if wr and k in seen: tot+=size[k]
+                        seen.add(k)
+                        while used>A.cache: q,_=c.popitem(last=False); used-=size[q]
+    return tot/n
+P,Q=traces('p'),traces('t'); C=pathlib.Path('eval_runs/xor_trellis/reuse.npz')   # the profiles take 25 s
+if not C.exists(): (o,m),(u,v)=profile(P),profile(Q); np.savez(C,o=o,m=m,u=u,v=v)
+c=np.load(C); pp,pq=(c['o'],c['m']),(c['u'],c['v']); ms=lambda pick,r,p=pq:18.2+(p[1][0]*TU[pick]).sum()+.58*r
+def show(name,pick,check=False):
+    mb=MB[pick]; _,r,m,_=at(pq,mb); d=(kl[:,pick,np.arange(3072)]*w[:,None]).sum(1); cnt=' '.join(f'{x}:{(pick==i).sum()}' for i,x in enumerate(F)); print(f'{name:10s} damage {d.mean():.3f} '+'/'.join(f'{x:.2f}' for x in d)+f' | {mb.sum():.0f} MB, {m:.1f} reads, {r:.1f} MB a token, {1000/ms(pick,r):.1f} tok/s'+(f' (LRU {lru(Q,mb):.1f} MB)' if check else '')+f' | {cnt}',flush=True); return ms(pick,r)
+print('kinds',[str(k) for k in z['kinds']],len(kd),'windows | all at 1 bit = 1')
+for i,x in enumerate(F):
+    if x!='0': show('all '+x,np.full(3072,i),x in('q10','tq15'))
+def choose(rate,D):   # damage worth one ms a token
+    pick=np.full(3072,F.index('q10'))
+    for n in range(40):
+        i,_,_,save=at(pp,MB[pick]); price=.58*rate*(pp[1][i]+save*pp[0][i]); new=np.argmin(D+price[:,None]*MB[None]+rate*pp[1][0][:,None]*TU[None],1)
+        if (new==pick).all(): break
+        k=np.random.default_rng(n).random(3072)<.5; pick=np.where(k,new,pick)
+    return pick
+best=None
+for rate in np.geomspace(.0003,.3,16):
+    p=choose(rate,D); t=show(f'{rate:.4f}',p); h=choose(rate,Dh); d=(kl2[:,h,np.arange(3072)]*w[:,None]).sum(1); print(f'           chosen on one half: damage {d.mean():.3f} on the other, {1000/ms(h,at(pq,MB[h])[1]):.1f} tok/s')
+    if A.ms and t<=A.ms and best is None: best=p
+if best is not None: json.dump(dict(formats=F,pick=best.reshape(24,128).tolist()),open(A.out,'w')); show('chosen',best,True)
