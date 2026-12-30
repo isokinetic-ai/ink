@@ -9,7 +9,7 @@ import sys
 
 import numpy as np
 
-VOCAB, REAL = 200064, 200058
+VOCAB, REAL = 201024, 200058
 
 
 def log_probs(path):
