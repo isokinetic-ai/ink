@@ -1783,7 +1783,10 @@ void ink_keep_awake_end(void) {
 static kvcache_opts g_kvo;
 
 static int open_representation(int rep, char *err, size_t errlen) {
-    g_model = ink_model_open_ex(g_paths[rep], &g_mopts, err, errlen);
+    // The 2-bit dense layers are trained for the small model alone and come with its .inkx file.
+    ink_model_opts o = g_mopts;
+    if (rep && o.dense_bits == INK_DENSE_S2) o.dense_bits = 4;
+    g_model = ink_model_open_ex(g_paths[rep], &o, err, errlen);
     if (!g_model) return -1;
     spec_cal_init(g_model);
     ink_model_prepare_server(g_model, 0);

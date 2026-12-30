@@ -6,6 +6,7 @@
 //   ink generate MODEL.gguf --tokens 1,2,3 [--n 128] [--spec K] [--dspark D.gguf]   (greedy; K = draft length)
 //   ink draft MODEL.gguf --dspark D.gguf --tokens ... --start N [--every K] [--prefill] --dump drafts.bin
 //       (for each anchor n = N, N+K, ...: 7 int32 draft tokens, then 7 x 200058 float32 logits)
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@ static int usage(void) {
                     "       ink-tool draft MODEL.gguf --dspark|--dflash D.gguf --tokens ... --start N [--every K] [--dump drafts.bin]\n"
                     "       ink-tool taps MODEL.gguf --in seqs.bin --out taps.bin [--ctx N] [--dense q8|q6|q4|q3|t3|s2|off] [--argmax]\n"
                     "       ink-tool handoff FROM.gguf TO.gguf AT:TOKENS.i32[:MASK] ...      how well TO continues from the context FROM built\n"
+                    "       ink-tool score SMALL.gguf LARGE.gguf NAME ...            what LARGE makes of each token in NAME.i32 that SMALL wrote (NAME.mask)\n"
                     "       ink-tool tokenize MODEL.gguf --in texts.bin --out seqs.bin\n");
     return 2;
 }
@@ -127,7 +129,64 @@ static int handoff(int argc, char **argv) {   // ink-tool handoff FROM.gguf TO.g
     return 0;
 }
 
+// What the larger model B makes of a text that A wrote. For each token with MASK 1 writes seven floats: its position, KL(B, A), A's and B's
+// log probability of it, A's entropy, A's lead of the first choice over the second (log), and whether both have the same first choice.
+static void score_row(const float *b, const float *a, int32_t token, float *out) {
+    const int V = 200058;
+    const double za = logsum(a, V), zb = logsum(b, V);
+    double kl = 0, h = 0, first = -1e30, second = -1e30; int ia = 0, ib = 0;
+    for (int i = 0; i < V; i++) {
+        const double la = a[i] - za, lb = b[i] - zb;
+        if (lb > -30) kl += exp(lb) * (lb - la);
+        if (la > -30) h -= exp(la) * la;
+        if (la > first) { second = first; first = la; ia = i; } else if (la > second) second = la;
+        if (b[i] > b[ib]) ib = i;
+    }
+    out[1] = (float)kl; out[2] = (float)(a[token] - za); out[3] = (float)(b[token] - zb);
+    out[4] = (float)h; out[5] = (float)(first - second); out[6] = ia == ib;
+}
+static int score(int argc, char **argv) {   // ink-tool score A.gguf B.gguf NAME ...   reads NAME.i32 and NAME.mask, writes NAME.score
+    if (argc < 5) return usage();
+    enum { MAXN = 65536, STEP = 256 };
+    char err[512] = "", path[2048];
+    ink_model_opts o = {4, 0, NULL, 0};
+    ink_model *m[2]; for (int k = 0; k < 2; k++) TRY(!(m[k] = ink_model_open_ex(argv[2 + k], &o, err, sizeof err)));
+    int32_t *tok = malloc(MAXN * 4); unsigned char *mask = malloc(MAXN);
+    float *L[2]; for (int k = 0; k < 2; k++) L[k] = malloc((size_t)STEP * INK_VOCAB * sizeof(float));
+    for (int a = 4; a < argc; a++) {
+        snprintf(path, sizeof path, "%s.i32", argv[a]); FILE *f = fopen(path, "rb"); if (!f) { perror(path); return 1; }
+        const int n = (int)fread(tok, 4, MAXN, f); fclose(f);
+        snprintf(path, sizeof path, "%s.mask", argv[a]); f = fopen(path, "rb"); if (!f) { perror(path); return 1; }
+        if ((int)fread(mask, 1, MAXN, f) != n) { fprintf(stderr, "%s: not one byte for each token\n", path); return 1; } fclose(f);
+        float *rows = malloc((size_t)n * 7 * sizeof(float)); int nr = 0; const double t0 = secs();
+        ink_session *s[2]; for (int k = 0; k < 2; k++) TRY(!(s[k] = ink_session_new(m[k], n + 64, err, sizeof err)));
+        for (int at = 0; at < n;) {
+            // Long stretches of other text need no logits, which makes them faster to read.
+            int quiet = 0; while (at + quiet < n - 1 && !mask[at + quiet + 1]) quiet++;
+            const int all = quiet < 64 && at < n - 1, want = all ? STEP : quiet ? quiet : 1, len = at + want > n ? n - at : want;
+            for (int k = 0; k < 2; k++) TRY(ink_prefill(s[k], tok + at, len, all ? L[k] : NULL, err, sizeof err));
+            if (all) {
+                int *which = malloc((size_t)len * sizeof *which), c = 0;
+                for (int i = 0; i < len && at + i + 1 < n; i++) if (mask[at + i + 1]) which[c++] = i;
+                float *out = rows + (size_t)nr * 7, *A = L[0], *B = L[1]; const int32_t *t = tok + at;
+                dispatch_apply((size_t)c, DISPATCH_APPLY_AUTO, ^(size_t j) {
+                    const int i = which[j]; float *r = out + j * 7; r[0] = (float)(at + i + 1);
+                    score_row(B + (size_t)i * INK_VOCAB, A + (size_t)i * INK_VOCAB, t[i + 1], r);
+                });
+                nr += c; free(which);
+            }
+            at += len;
+        }
+        for (int k = 0; k < 2; k++) ink_session_free(s[k]);
+        snprintf(path, sizeof path, "%s.score", argv[a]); f = fopen(path, "wb"); if (!f) { perror(path); return 1; }
+        fwrite(rows, 28, (size_t)nr, f); fclose(f); free(rows);
+        printf("%s: %d tokens, %d scored, %.1f s\n", argv[a], n, nr, secs() - t0); fflush(stdout);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "score")) return score(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "handoff")) return handoff(argc, argv);
     if (argc < 3) return usage();
     const char *cmd = argv[1], *path = argv[2];

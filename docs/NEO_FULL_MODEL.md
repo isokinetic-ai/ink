@@ -1267,7 +1267,7 @@ LARGER.gguf` lets another compression of the same model take a few turns.
 - **The helper** then gets three turns, and twice as many each further time in the same request, up to 24. Requests ask for it with `"helper": true`, and
   the harness does that by itself when `/health` says that there is one.
 - **Only one model is in memory.** The server lets running replies finish, saves its contexts, closes one file, opens the other and loads the contexts. On
-  the M5 a switch took 0.8 s with a 7,000-token history; reading it again would have taken 16 s. Not yet timed on the Neo.
+  the M5 a switch took 0.8 s with a 7,000-token history; reading it again would have taken 16 s.
 - **Contexts carry over without any conversion**, because it is the same network. Measured as KL from the 4-bit model reading everything itself
   (`ink-tool handoff`):
 
@@ -1277,6 +1277,22 @@ LARGER.gguf` lets another compression of the same model take a few turns.
 | 6,144 | .110 | .058 | .075 |
 | 14,336 | .201 | .071 | .043 |
 
+- **On the Neo, the switch is cheap and the 4-bit model is slow.** 2,560 MB, about 3,500 tokens of history, 1-bit model with 4-bit helper, one or two
+  runs each on a Mac that was also swapping for other apps:
+
+| | 1-bit | 4-bit |
+|---|---:|---:|
+| switch to it (save, open, load) | 2.9 s | 1.6–3.0 s |
+| write | 23–29 tok/s | 2.2–2.8 tok/s |
+| read about 30 new tokens | 0.8 s | 8.4 s |
+| read about 100 | | 12.9 s |
+| read about 280 | | 15.7 s |
+| read about 1,350 | 5.7 s | 47.8 s |
+
+  So the number of tokens the helper writes matters far more than the number of switches. The small model should read long tool results, and having the
+  4-bit model only read a turn, to check it, costs about as much as writing 40 tokens with it. Packing the 4-bit file as `.inkx` didn't make it faster.
+- **Scoring a finished run:** `ink-tool score SMALL.gguf LARGE.gguf NAME` reads the tokens in `NAME.i32` with both models and writes, for each one marked
+  in `NAME.mask`, how far apart they are and how sure the small model was.
 - A helper can't be combined with a drafter or LoRA. A killed server leaves its contexts in the temporary folder, and the next one with a helper removes them.
 
 ### Staying awake
