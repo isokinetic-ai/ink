@@ -1291,6 +1291,29 @@ LARGER.gguf` lets another compression of the same model take a few turns.
 
   So the number of tokens the helper writes matters far more than the number of switches. The small model should read long tool results, and having the
   4-bit model only read a turn, to check it, costs about as much as writing 40 tokens with it. Packing the 4-bit file as `.inkx` didn't make it faster.
+- **What limits 4-bit is the SSD, and only reading less helps.** It uses eight experts a visit, so 132 of about 350 a token have to be read: 635 MB. The Neo's SSD
+  gives 1.78 GB/s at most (a burst of three experts 1.65), and the engine already gets 1.4. Guessing the next layer's experts with its own router, from
+  the state that the waiting layer has, was right for 76–91% of the reads but gained nothing, because the disk was already busy. Neither did other
+  read sizes or thread counts. That code isn't kept.
+- **Two ways to read less**, measured on 8 unsure thoughts from finished tries (89 tokens each after 1,500 of context). The first column is the KL from 4-bit
+  with everything in memory. Speeds are for one 66-token reply on the Neo each, 2,560 MB:
+
+| | KL from 4-bit | Same first choice | Neo, tok/s |
+|---|---:|---:|---:|
+| healed 1-bit mix, all in memory | .289 | 74% | about 26, estimated |
+| 4-bit | .029 | 91% | 2.2 |
+| 4-bit, `INK_STALL_BUDGET=0.3` | .037 | 90% | 2.8 |
+| 4-bit, 0.6 | .058 | 87% | 3.4 |
+| 4-bit, 1.0 | .114 | 83% | 4.5 |
+| 4-bit, 2.0 | .415 | 68% | 7.3 |
+| 2-bit (`IQ2_M`) | .131 | 80% | 5.9 |
+| **2-bit, 0.6** | .162 | 80% | **9.5** |
+| 2-bit, 1.0 | .228 | 76% | 10.9 |
+| 2-bit, 2.0 | .51 (7 texts) | 67% | 15.0 |
+
+  The 2-bit model also reads twice as fast: 8 s instead of 16 s for 105 or 295 tokens. A helper that reads 300 tokens and writes a thought of 100
+  would take about 18 s instead of 61 s. Whether its thoughts rescue as many tasks isn't known yet: closeness on single tokens isn't success.
+  `ink-tool force` and `tools/reply_drift.py` make this comparison.
 - **Unsure turns (being tested, off by default).** Most failed tries never loop. `ink-server` counts the tokens of a turn's thoughts at which the model had no clear choice:
   entropy above 1.8 nats among the choices at least a tenth as likely as the best one, all of which a screened lm_head row has too. The count is in
   `usage.unsure_tokens` and in the trace. With `--helper-unsure N`, a turn with at least N of them is dropped before its call runs, and the helper writes

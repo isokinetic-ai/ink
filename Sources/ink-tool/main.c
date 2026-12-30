@@ -194,7 +194,34 @@ static int score(int argc, char **argv) {   // ink-tool score A.gguf B.gguf|- NA
     return 0;
 }
 
+// Writes the logits for tokens START to START+N as they come out one token at a time, the way replies are written.
+// Routing shortcuts such as INK_STALL_BUDGET only work there.
+static int force(int argc, char **argv) {   // ink-tool force MODEL.gguf TOKENS.i32 START N OUT.f16
+    if (argc != 7) return usage();
+    char err[512] = "", rep[1024];
+    const int start = atoi(argv[4]), n = atoi(argv[5]);
+    if (start < 1 || n < 1) return usage();
+    ink_model_opts o = {4, 0, NULL, 0};
+    ink_model *m; TRY(!(m = ink_model_open_ex(argv[2], &o, err, sizeof err)));
+    int32_t *tok = malloc((size_t)(start + n) * 4); FILE *f = fopen(argv[3], "rb"); if (!f) { perror(argv[3]); return 1; }
+    if ((int)fread(tok, 4, (size_t)(start + n), f) != start + n) { fprintf(stderr, "%s: too short\n", argv[3]); return 1; } fclose(f);
+    ink_session *s; TRY(!(s = ink_session_new(m, start + n + 64, err, sizeof err)));
+    TRY(ink_prefill(s, tok, start, NULL, err, sizeof err));
+    if (!(f = fopen(argv[6], "wb"))) { perror(argv[6]); return 1; }
+    __fp16 *row = malloc(INK_VOCAB * sizeof *row); const double t0 = secs();
+    for (int i = 0; i < n; i++) {     // the first row follows the first of the N tokens
+        TRY(ink_decode(s, tok[start + i], err, sizeof err));
+        const float *l = ink_logits(s); for (int k = 0; k < INK_VOCAB; k++) row[k] = (__fp16)l[k];
+        fwrite(row, sizeof *row, INK_VOCAB, f);
+    }
+    fclose(f);
+    if (!ink_memory_report(m, rep, sizeof rep)) *rep = 0;
+    printf("%s: %.1f tok/s; %s\n", argv[6], n / (secs() - t0), rep);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "force")) return force(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "score")) return score(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "handoff")) return handoff(argc, argv);
     if (argc < 3) return usage();
