@@ -72,6 +72,7 @@ class Fixed:   # one visit's keys, values and convolution states for the text be
     def __getitem__(s,i): return s.c[i]
     def __setitem__(s,i,x): pass
 def context(t):
+    if not len(t): return None   # a window can start at the first token
     c=m.make_cache()
     for i in range(0,len(t),1024): h=m.model(mx.array(t[i:i+1024][None]),c); mx.eval(h,[(x[0].keys,x[0].values,[x[1][j] for j in range(4)]) for x in c])
     c=[Fixed(x) for x in c]; return [(x,x) for x in c]
