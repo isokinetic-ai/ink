@@ -11,17 +11,17 @@ enum BashTool {
         ] as [String: Any]]
     }
 
-    static func run(_ command: String, sandbox: JSSandbox) -> JSEvalResult {
-        guard case let .appleContainer(name, workdir, binary, _, setup) = sandbox.shellBackend,
-              setup == nil, !command.utf8.contains(0) else {
-            return .failure("Bash requires an Apple container without a setup command and valid command text.")
+    static func run(_ command: String, workspace: Workspace) -> ToolResult {
+        guard case let .appleContainer(name, workdir, binary, _, setup) = workspace.shellBackend,
+              !command.utf8.contains(0) else {
+            return .failure("Bash requires an Apple container and valid command text.")
         }
         let start = Date()
-        let timeout = sandbox.defaultTimeoutSeconds
+        let timeout = workspace.defaultTimeoutSeconds
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = [binary, "exec", "-w", workdir, name, "/usr/bin/timeout", "-k", "1",
-                             String(timeout), "/bin/bash", "-c", command]
+                             String(timeout), "/bin/bash", "-c", (setup.map { $0 + "\n" } ?? "") + command]
         let pipe = Pipe()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
@@ -31,7 +31,7 @@ enum BashTool {
         _ = fcntl(reader, F_SETFL, O_NONBLOCK)
         var bytes = Data()
         var chunk = [UInt8](repeating: 0, count: 8192)
-        let cap = min(max(1, sandbox.maxOutputChars), 16_777_216)
+        let cap = min(max(1, workspace.maxOutputChars), 16_777_216)
         let deadline = DispatchTime.now() + timeout + 3
         while DispatchTime.now() < deadline {
             let count = read(reader, &chunk, chunk.count)
@@ -45,7 +45,7 @@ enum BashTool {
         let text = String(decoding: bytes, as: UTF8.self)
         let clipped = text.count > cap || bytes.count > cap * 4
         let status = process.terminationStatus
-        return JSEvalResult(stdout: String(text.prefix(cap)) + (clipped ? "\n... [truncated]" : ""),
+        return ToolResult(stdout: String(text.prefix(cap)) + (clipped ? "\n... [truncated]" : ""),
                             value: "", error: status == 0 ? nil : "Bash exited with status \(status)",
                             elapsedSeconds: Date().timeIntervalSince(start), truncated: clipped)
     }

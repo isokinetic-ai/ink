@@ -197,6 +197,16 @@ print('ok')
         self.assertIn("stdout:\n37", outputs[1])
         self.assertIn("stdout:\nFalse", outputs[2])
 
+    def test_default_tools(self):
+        """Without a choice of tools the model gets Python and the file tools."""
+        files = ["edit_file", "list_directory", "read_file", "write_file"]
+        for flags, wanted in (((), ["eval_python", *files]), (("--python",), ["eval_python"]), (("--native-files",), ["eval_python", *files])):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+                subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", *flags, "-p", "x"], check=True, capture_output=True, timeout=30)
+                self.assertEqual(sorted(t["function"]["name"] for t in srv.requests[0]["tools"]), sorted(wanted))
+        for flag in ("--js", "--node-compat", "--neo", "--allow-exec"):   # the JavaScript tool is gone
+            self.assertEqual(subprocess.run([str(INK), flag, "-p", "x"], capture_output=True, timeout=30).returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

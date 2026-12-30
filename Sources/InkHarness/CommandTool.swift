@@ -1,8 +1,8 @@
 import Foundation
 
-/// Where Bash commands started from Python run. Python itself stays in its WASI sandbox.
+/// Where Bash commands started from Python run. Python itself stays in its WASI workspace.
 public enum CommandBackend: Equatable, Sendable {
-    /// On this Mac, in Apple's sandbox: it can change only the shared folders and temporary files.
+    /// On this Mac, in Apple's workspace: it can change only the shared folders and temporary files.
     case local(network: Bool)
     /// Through a program that gets one JSON request on standard input and prints one JSON reply. Used to reach a container.
     case runner(String)
@@ -11,10 +11,10 @@ public enum CommandBackend: Equatable, Sendable {
 /// Runs the commands. Requests come from the guest, so check every field.
 final class CommandTool {
     static let longest = 600.0, outputLimit = 4_000_000
-    private let backend: CommandBackend, sandbox: JSSandbox
+    private let backend: CommandBackend, workspace: Workspace
     private var background: [pid_t] = []
 
-    init(_ backend: CommandBackend, sandbox: JSSandbox) { self.backend = backend; self.sandbox = sandbox }
+    init(_ backend: CommandBackend, workspace: Workspace) { self.backend = backend; self.workspace = workspace }
 
     deinit {
         for pid in background { kill(-pid, SIGKILL) }   // servers and the like that Python left running
@@ -31,7 +31,7 @@ final class CommandTool {
         let timeout = min(wanted, Self.longest)
         switch backend {
         case .local(let network):
-            let folders = [sandbox.workspaceRoot.path] + sandbox.folders.map(\.location.path)
+            let folders = [workspace.workspaceRoot.path] + workspace.folders.map(\.location.path)
             guard folders.contains(where: { cwd == $0 || cwd.hasPrefix($0 + "/") }) else { return ["error": "\(cwd) can't be used as the current folder"] }
             var all = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("INK_") }
             all.merge(env) { $1 }

@@ -13,7 +13,7 @@ INK = Path(__file__).resolve().parents[2] / ".build/release/ink"
 @unittest.skipUnless(INK.exists(), "build ink first")
 class BashTests(unittest.TestCase):
     def test_no_host_fallback(self):
-        proc = subprocess.run([str(INK), "--bash", "--allow-exec", "-p", "demo"], capture_output=True, timeout=5)
+        proc = subprocess.run([str(INK), "--bash", "-p", "demo"], capture_output=True, timeout=5)
         self.assertEqual(proc.returncode, 2)
 
     def test_command_as_one_argument(self):

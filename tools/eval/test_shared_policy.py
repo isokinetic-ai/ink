@@ -54,11 +54,11 @@ class SharedPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checked_metrics(root, 1)
             trace = dict(task_id="training", summary=dict(exit_reason="completed"),
-                         messages=[dict(role="tool", content="ERROR: Can't find variable: require SECRET")],
+                         messages=[dict(role="tool", content="ERROR: ModuleNotFoundError: No module named SECRET")],
                          eval=dict(resolved=False, reward=0))
             (root / "traces.jsonl").write_text(json.dumps(trace) + "\n")
             hint = propose(root, "")
-            self.assertIn("fs.list", hint)
+            self.assertIn("standard library", hint)
             self.assertNotIn("SECRET", hint)
             self.assertEqual(hint, propose(root, hint))
             self.assertEqual("", propose(root, "", {hint}))

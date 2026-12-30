@@ -5,17 +5,13 @@ public enum HarnessEvent: Sendable {
     case textDelta(String)
     case reasoningDelta(String)
     case toolCall(turn: Int, code: String)
-    case toolResult(turn: Int, result: JSEvalResult, meter: String)
+    case toolResult(turn: Int, result: ToolResult, meter: String)
     case turnComplete(turn: Int, metrics: CompletionMetrics)
     case historyTrimmed(turn: Int, facts: Int, tokensBefore: Int, tokensAfter: Int)
     case finished(answer: String, totalTurns: Int, elapsedSeconds: Double)
 }
 
 public struct InkHarnessConfiguration: Sendable {
-    /// Compact file-tool profile for Neo. Pass as systemPromptOverride.
-    public static let neoFilePrompt = String(decoding: PackageResources.neo_prompt_txt, as: UTF8.self)
-
-    public var nodeCompatibility: Bool
     public var bashTool: Bool
     public var pythonBridge: Bool
     public var pythonRuntime: URL?
@@ -32,7 +28,6 @@ public struct InkHarnessConfiguration: Sendable {
     public var workspaceRoot: URL
     /// Other folders the agent can use, by full path.
     public var folders: [SharedFolder] = []
-    public var allowExec: Bool
     public var shellBackend: ShellBackend
     public var maxTurns: Int
     public var evalTimeoutSeconds: Double
@@ -41,21 +36,17 @@ public struct InkHarnessConfiguration: Sendable {
     public var compactsHistory = true
     public var systemPromptOverride: String?
     public var extraSystemPrompt: String?
-    public var customCapabilities: [InkCapability]
 
     public static func canNamePythonRoot(_ path: String) -> Bool { PythonTool.canName(path) }
 
     public init(
         workspaceRoot: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
-        allowExec: Bool = false,
         shellBackend: ShellBackend = .local,
         maxTurns: Int = 24,
         evalTimeoutSeconds: Double? = nil,
         maxOutputChars: Int = 8_192,
         systemPromptOverride: String? = nil,
         extraSystemPrompt: String? = nil,
-        customCapabilities: [InkCapability] = [],
-        nodeCompatibility: Bool = false,
         bashTool: Bool = false,
         pythonBridge: Bool = false,
         pythonRuntime: URL? = nil,
@@ -66,10 +57,8 @@ public struct InkHarnessConfiguration: Sendable {
     ) {
         self.workspaceRoot = workspaceRoot
         if case .appleContainer = shellBackend {
-            self.allowExec = true
             self.evalTimeoutSeconds = evalTimeoutSeconds ?? 90.0
         } else {
-            self.allowExec = allowExec
             self.evalTimeoutSeconds = evalTimeoutSeconds ?? 10.0
         }
         self.shellBackend = shellBackend
@@ -77,8 +66,6 @@ public struct InkHarnessConfiguration: Sendable {
         self.maxOutputChars = maxOutputChars
         self.systemPromptOverride = systemPromptOverride
         self.extraSystemPrompt = extraSystemPrompt
-        self.customCapabilities = customCapabilities
-        self.nodeCompatibility = nodeCompatibility
         self.bashTool = bashTool
         self.pythonBridge = pythonBridge
         self.pythonRuntime = pythonRuntime
@@ -91,8 +78,8 @@ public struct InkHarnessConfiguration: Sendable {
 
 /// Minimalist, embeddable agent harness combining Microsoft FreeHand's four pillars
 /// (minimalist prompt, single code tool, self-managed transcript, per-turn resource meter)
-/// with locked-down macOS JavaScriptCore Code Mode and live Suffix Tree seeding.
-public final class InkHarness: TranscriptBackend, @unchecked Sendable {
+/// with a sandboxed Python session, or Bash in a container, as the code tool.
+public final class InkHarness: @unchecked Sendable {
     public let transport: InkHarnessTransport
     public let configuration: InkHarnessConfiguration
     public private(set) var messages: [ChatMessage] = []
@@ -101,7 +88,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
     private var shownFiles = ""   // the file list last sent with a request
     private var keeper: HistoryKeeper
     private let pythonTool = PythonTool()
-    private var sandbox: JSSandbox!
+    private var workspace: Workspace
     private let msgLock = NSLock()
     private var sessionStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
 
@@ -109,19 +96,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         self.transport = transport
         self.configuration = configuration
         self.keeper = HistoryKeeper(limit: transport.contextLimit)
-        self.sandbox = JSSandbox(
-            workspaceRoot: configuration.workspaceRoot,
-            allowExec: configuration.allowExec,
-            shellBackend: configuration.shellBackend,
-            maxOutputChars: configuration.maxOutputChars,
-            defaultTimeoutSeconds: configuration.evalTimeoutSeconds,
-            transcript: self,
-            suffix: transport.makeSuffixBackend(),
-            nodeCompatibility: configuration.nodeCompatibility,
-            customCapabilities: configuration.customCapabilities
-        )
-        if configuration.pythonRuntime != nil { sandbox.guestRoot = configuration.pythonRoot }
-        sandbox.folders = configuration.folders
+        self.workspace = Self.workspace(configuration)
         let sys = ChatMessage(role: "system", content: activePrompt())
         self.messages = [sys]
         self.fullMessages = [sys]
@@ -183,7 +158,15 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         self.init(transport: transport, configuration: configuration)
     }
 
-    /// Resets conversation history (keeping the system prompt and a fresh JS sandbox).
+    private static func workspace(_ c: InkHarnessConfiguration) -> Workspace {
+        let w = Workspace(workspaceRoot: c.workspaceRoot, shellBackend: c.shellBackend, maxOutputChars: c.maxOutputChars,
+                          defaultTimeoutSeconds: c.evalTimeoutSeconds)
+        if c.pythonRuntime != nil { w.guestRoot = c.pythonRoot }
+        w.folders = c.folders
+        return w
+    }
+
+    /// Resets conversation history (keeping the system prompt) and starts a fresh Python session.
     public func reset() {
         pythonTool.reset()
         let sys = ChatMessage(role: "system", content: activePrompt())
@@ -194,19 +177,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         lastTrace = nil
         shownFiles = ""
         keeper = HistoryKeeper(limit: transport.contextLimit)
-        sandbox = JSSandbox(
-            workspaceRoot: configuration.workspaceRoot,
-            allowExec: configuration.allowExec,
-            shellBackend: configuration.shellBackend,
-            maxOutputChars: configuration.maxOutputChars,
-            defaultTimeoutSeconds: configuration.evalTimeoutSeconds,
-            transcript: self,
-            suffix: transport.makeSuffixBackend(),
-            nodeCompatibility: configuration.nodeCompatibility,
-            customCapabilities: configuration.customCapabilities
-        )
-        if configuration.pythonRuntime != nil { sandbox.guestRoot = configuration.pythonRoot }
-        sandbox.folders = configuration.folders
+        workspace = Self.workspace(configuration)
         sessionStart = CFAbsoluteTimeGetCurrent()
     }
 
@@ -251,7 +222,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         var bootstrap: [ChatMessage] = []
         if guarded || (configuration.bashTool && configuration.bootstrapBash) {
             let command = "pwd; ls -A . | head -60; if [ -d inputs ]; then ls -A inputs | head -40; fi"
-            let listing = BashTool.run(command, sandbox: sandbox)
+            let listing = BashTool.run(command, workspace: workspace)
             if listing.error == nil {
                 if configuration.bootstrapBash {
                     let id = "ink_bootstrap_" + UUID().uuidString
@@ -297,8 +268,9 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
 
         let python = configuration.pythonRuntime != nil
         let bash = configuration.bashTool
-        let codeTool = bash ? "bash" : python ? "eval_python" : "eval_js"
-        var tools = (configuration.nativeFileTools ? FileTool.allCases.map { $0.schema } : []) + [bash ? BashTool.schema : python ? (configuration.commands != nil ? PythonTool.commandSchema : PythonTool.schema) : Self.evalJSToolSchema()]
+        let codeTool = bash ? "bash" : "eval_python"
+        var tools = configuration.nativeFileTools ? FileTool.allCases.map(\.schema) : []
+        if bash { tools.append(BashTool.schema) } else if python { tools.append(configuration.commands != nil ? PythonTool.commandSchema : PythonTool.schema) }
         if configuration.swiftBuild { tools.append(SwiftBuildTool.schema) }
         var history = ActionHistory()
         var lastAnswer = ""
@@ -385,7 +357,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                     lengthNudges += 1
                     let nudge = ChatMessage(
                         role: "user",
-                        content: (python || bash) ? "Reasoning hit the token limit. Call \(codeTool) now or give a brief final answer." : "Your previous response hit the token limit during reasoning before calling `eval_js` or answering. Keep reasoning very brief, prune stale turns via `transcript.replace`/`transcript.prune` if context is high, and immediately emit your next `eval_js` tool call or final answer."
+                        content: tools.isEmpty ? "Reasoning hit the token limit. Give a brief final answer." : "Reasoning hit the token limit. Call \(python || bash ? codeTool : "a tool") now or give a brief final answer."
                     )
                     msgLock.withLock {
                         messages.append(nudge)
@@ -470,7 +442,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 toolCallsCount += 1
                 let code = tc.name == codeTool ? extractCode(from: tc) : tc.arguments
                 onEvent?(.toolCall(turn: turn, code: tc.name == codeTool ? code : "\(tc.name) \(code)"))
-                let res: JSEvalResult
+                let res: ToolResult
                 if tc.name == codeTool && bash && (guarded || broken[tc.id] == nil) {
                     if guarded && resp.finishReason == "length" {
                         res = .failure("Truncated Bash call. Send a shorter complete command.")
@@ -480,7 +452,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                             blockedBash += 1
                             res = .failure("Blocked repeated command. Use a different action from the directory listing or finish.")
                         } else {
-                            res = BashTool.run(command, sandbox: sandbox)
+                            res = BashTool.run(command, workspace: workspace)
                             if guarded {
                                 let unchanged = lastBash?.command == command && lastBash?.output == res.stdout
                                 lastBash = (command, res.stdout, res.error != nil || (unchanged && !res.truncated))
@@ -493,13 +465,11 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
                 } else if let message = broken[tc.id] {
                     res = .failure(message)
                 } else if tc.name == codeTool, let runtime = configuration.pythonRuntime {
-                    res = pythonTool.run(code, runtime: runtime, sandbox: sandbox, bridge: configuration.pythonBridge, commands: configuration.commands)
-                } else if tc.name == codeTool {
-                    res = sandbox.evaluate(code)
+                    res = pythonTool.run(code, runtime: runtime, workspace: workspace, bridge: configuration.pythonBridge, commands: configuration.commands)
                 } else if configuration.swiftBuild && tc.name == "build_swift" {
                     res = SwiftBuildTool.run(tc.arguments, root: configuration.workspaceRoot)
                 } else if configuration.nativeFileTools, let file = FileTool(rawValue: tc.name) {
-                    res = file.invoke(tc.arguments, sandbox: sandbox)
+                    res = file.invoke(tc.arguments, workspace: workspace)
                 } else {
                     res = .failure("Unknown tool: " + tc.name)
                 }
@@ -527,15 +497,15 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
 
                 let payload: String
                 if redirect {
-                    let action = configuration.nativeFileTools ? "edit_file or write_file" : "fs.edit or fs.write"
+                    let action = configuration.nativeFileTools ? "edit_file or write_file" : codeTool
                     payload = """
                     Read loop stopped. The previous result is unchanged. Do not read it again.
                     Goal: \(prompt.prefix(800))
-                    If done, answer now. Otherwise use \(action) for the requested change, or return the computed answer. If missing an input, read only that new input. \(python ? "" : "Only the first JavaScript return runs.")
-                    """ + (showsMeter ? "\n" + meter : "")
+                    If done, answer now. Otherwise use \(action) for the requested change, or return the computed answer. If missing an input, read only that new input.
+                    """
                 } else {
                     let file = configuration.nativeFileTools ? FileTool(rawValue: tc.name) : nil
-                    payload = formatToolResult(res, meter: meter, file: file, arguments: tc.arguments) + (hint.map { "\n" + $0 } ?? "")
+                    payload = formatToolResult(res, file: file, arguments: tc.arguments) + (hint.map { "\n" + $0 } ?? "")
                 }
                 keeper.record(turn: turn, tool: tc.name, code: code, result: res)
                 let toolMsg = ChatMessage(
@@ -581,7 +551,6 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             onEvent?(.finished(answer: lastAnswer, totalTurns: configuration.maxTurns, elapsedSeconds: elapsed))
         }
 
-        let telem = sandbox.telemetrySnapshot()
         let meanTps = totalGenSeconds > 0.001 ? Double(totalCompletionTokens) / totalGenSeconds : 0.0
         let (activeMsgs, allMsgs) = msgLock.withLock {
             (messages.map(TraceMessage.init(from:)), fullMessages.map(TraceMessage.init(from:)))
@@ -595,9 +564,9 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             meanTokensPerSecond: meanTps,
             toolCallsCount: toolCallsCount,
             toolErrorsCount: toolErrorsCount,
-            transcriptOpsCount: telem.transcriptOpsCount,
-            suffixSeedCount: telem.suffixSeedCount,
-            shellCallsCount: telem.shellCallsCount,
+            transcriptOpsCount: 0,
+            suffixSeedCount: 0,
+            shellCallsCount: bash ? toolCallsCount : 0,
             elapsedSeconds: elapsed,
             exitReason: exitReason,
             historyTrims: trims == 0 ? nil : trims
@@ -607,7 +576,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         let trace = HarnessTrace(
             schemaVersion: 1,
             toolSchemaJSON: schema.map { String(decoding: $0, as: UTF8.self) },
-            nodeCompatibility: configuration.nodeCompatibility,
+            nodeCompatibility: nil,
             taskId: taskId,
             suite: suite,
             startedAt: startedAt,
@@ -629,16 +598,14 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         return trace
     }
 
-    // MARK: - Minimalist FreeHand + Code Mode Prompt (~175 words, autoresearch-optimized)
+    // MARK: - Minimalist FreeHand + Code Mode Prompt 
 
     private func activePrompt() -> String {
         if configuration.bashTool {
             return "Work in the current folder with bash. Each command runs in a fresh shell. Use relative paths. Inspect the input, make the requested changes, verify once, then briefly report the result." + (configuration.extraSystemPrompt.map { "\n" + $0 } ?? "")
         }
         if configuration.pythonRuntime != nil {
-            if let override = configuration.systemPromptOverride, override != InkHarnessConfiguration.neoFilePrompt {
-                return buildSystemPrompt()
-            }
+            if configuration.systemPromptOverride?.isEmpty == false { return overridePrompt() }
             let files = configuration.nativeFileTools
                 ? "Use the separate read_file, list_directory, edit_file and write_file tools for file operations."
                 : !configuration.pythonBridge ? "Use open() or pathlib for file operations."
@@ -663,76 +630,14 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             Inspect the input, make the requested changes, verify once, then briefly report the result.
             """ + folders + extra
         }
-        guard configuration.nativeFileTools else { return buildSystemPrompt() }
-        let instructions = "Prefer read_file, list_directory, edit_file and write_file for file operations. Use eval_js for computation. Use relative paths. Verify changes once, then finish."
-        if let override = configuration.systemPromptOverride {
-            // Keep the working JavaScript examples when offering direct tools.
-            guard override == InkHarnessConfiguration.neoFilePrompt else { return buildSystemPrompt() }
-            let mixed = override.replacingOccurrences(of: "with eval_js,", with: "with the available tools,")
-            return mixed + "\n" + instructions + (configuration.extraSystemPrompt.map { "\n" + $0 } ?? "")
-        }
-        return buildSystemPrompt() + "\n" + instructions
+        if configuration.systemPromptOverride?.isEmpty == false { return overridePrompt() }
+        return "Work in the current folder. Use read_file, list_directory, edit_file and write_file with relative paths. Inspect the input, make the requested changes, verify once, then briefly report the result."
+            + (configuration.extraSystemPrompt.map { "\n" + $0 } ?? "")
     }
 
-    private func buildSystemPrompt() -> String {
-        if let override = configuration.systemPromptOverride, !override.isEmpty {
-            let expanded = override
-                .replacingOccurrences(of: "{{workspace}}", with: configuration.workspaceRoot.path)
-            if let extra = configuration.extraSystemPrompt, !extra.isEmpty {
-                return expanded + "\n\n" + extra
-            }
-            return expanded
-        }
-        var lines: [String] = [
-            "You are a coding and automation assistant in workspace: \(configuration.workspaceRoot.path).",
-            "Tool: `eval_js({ code })` — runs synchronous JavaScript in a sandboxed JavaScriptCore VM (all globals are synchronous; do not use `.then`/Promises).",
-            "Batch related searches, reads, or edits in one call and return only concise slices. Always use JS backtick template literals (`...`) for multiline strings or shell commands—never put raw newlines inside `'...'` or `\"...\"`. Store cross-turn data on `state`.",
-            "",
-            "Globals:",
-            "- `fs`: `read(path, startLine?, endLine?) -> {content, totalLines}`, `write(path, content)`, `edit(path, oldText, newText, replaceAll?)`, `list(dir?)`, `stat(path)`, `remove(path)` (jailed to workspace).",
-            "- `search`: `glob(pattern) -> string[]`, `grep(pattern, pathOrGlob?, maxResults?) -> [{file, line, text}]`.",
-            "- `transcript`: `list()`, `get(i)`, `replace(i, summary)`, `prune(indices)` — compress stale outputs when `ctx` grows (indices 0–1 are protected).",
-            "- `suffix`: `seed(pathsOrText)`, `stats()` — index key files you are editing.",
-            "- `state`, `console`."
-        ]
-        if configuration.allowExec {
-            switch configuration.shellBackend {
-            case .local:
-                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` (workspace shell).")
-            case .appleContainer(_, let workdir, _, _, _):
-                lines.append("- `sh`: `run(command, timeoutSec?) -> {exitCode, stdout, stderr}` (Linux container at `\(workdir)`; `fs`/`search` map `\(workdir)` to workspace).")
-            }
-        }
-        for cap in configuration.customCapabilities {
-            lines.append("- `\(cap.name)`: \(cap.summary)")
-        }
-        lines.append("")
-        lines.append("Keep reasoning brief and move quickly from reading to editing and running tests. After each tool result, `[meter: ...]` reports `ctx` and `tok/s`.")
-        if let extra = configuration.extraSystemPrompt, !extra.isEmpty {
-            lines.append("")
-            lines.append(extra)
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private static func evalJSToolSchema() -> [String: Any] {
-        [
-            "type": "function",
-            "function": [
-                "name": "eval_js",
-                "description": "Execute JavaScript in the persistent workspace sandbox with fs, search, transcript, and suffix globals. Return a value or use console.log.",
-                "parameters": [
-                    "type": "object",
-                    "properties": [
-                        "code": [
-                            "type": "string",
-                            "description": "JavaScript code to execute. Top-level `return` is supported."
-                        ]
-                    ],
-                    "required": ["code"]
-                ]
-            ]
-        ]
+    private func overridePrompt() -> String {
+        (configuration.systemPromptOverride ?? "").replacingOccurrences(of: "{{workspace}}", with: configuration.workspaceRoot.path)
+            + (configuration.extraSystemPrompt.map { "\n\n" + $0 } ?? "")
     }
 
     private func extractCode(from tc: ChatToolCall) -> String {
@@ -756,12 +661,7 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
         )
     }
 
-    /// Only the JavaScript prompt tells the model to watch `ctx`. Elsewhere the line would just be 50 more tokens to read.
-    private var showsMeter: Bool {
-        configuration.pythonRuntime == nil && !configuration.bashTool && !configuration.nativeFileTools
-    }
-
-    private func formatToolResult(_ res: JSEvalResult, meter: String, file: FileTool?, arguments: String) -> String {
+    private func formatToolResult(_ res: ToolResult, file: FileTool?, arguments: String) -> String {
         if let file, res.error == nil { return file.render(res.value, arguments: arguments) }
         var parts: [String] = []
         if let err = res.error {
@@ -771,53 +671,11 @@ public final class InkHarness: TranscriptBackend, @unchecked Sendable {
             parts.append("stdout:\n\(res.stdout)")
         }
         if !res.value.isEmpty {
-            parts.append(configuration.pythonRuntime == nil ? "return:\n\(res.value)" : "[\(res.value)]")
+            parts.append("[\(res.value)]")
         }
         if parts.isEmpty {
-            parts.append(configuration.pythonRuntime == nil && !configuration.bashTool ? "(ok, undefined)" : "(ok, no output)")
+            parts.append("(ok, no output)")
         }
-        if showsMeter { parts.append(meter) }
         return parts.joined(separator: "\n")
-    }
-
-    // MARK: - TranscriptBackend (FreeHand self-managed memory)
-
-    public func listEntries() -> [[String: Any]] {
-        msgLock.lock()
-        defer { msgLock.unlock() }
-        return messages.enumerated().map { idx, m in
-            let txt = m.content ?? (m.toolCalls?.map { "\($0.name)(\($0.arguments.prefix(80)))" }.joined(separator: ", ") ?? "")
-            let preview = String(txt.prefix(120)).replacingOccurrences(of: "\n", with: " ")
-            return ["index": idx, "role": m.role, "chars": txt.count, "preview": preview]
-        }
-    }
-
-    public func getEntry(index: Int) -> [String: Any] {
-        msgLock.lock()
-        defer { msgLock.unlock() }
-        guard index >= 0 && index < messages.count else { return ["error": "index out of range"] }
-        let m = messages[index]
-        return ["index": index, "role": m.role, "content": m.content ?? ""]
-    }
-
-    public func replaceEntry(index: Int, summary: String) -> [String: Any] {
-        msgLock.lock()
-        defer { msgLock.unlock() }
-        // Protect index 0 (system prompt) and index 1 (initial user task prompt) from accidental loss.
-        guard index > 1 && index < messages.count else {
-            return ["ok": false, "error": "cannot replace system prompt, initial task prompt (index 0–1), or out-of-range index"]
-        }
-        let oldLen = messages[index].content?.count ?? 0
-        messages[index].content = summary
-        return ["ok": true, "savedChars": oldLen - summary.count]
-    }
-
-    public func pruneEntries(indices: [Int]) -> [String: Any] {
-        msgLock.lock()
-        defer { msgLock.unlock() }
-        let unique = Set(indices.filter { $0 > 1 && $0 < messages.count })
-        if unique.isEmpty { return ["pruned": 0] }
-        messages = messages.enumerated().compactMap { unique.contains($0.offset) ? nil : $0.element }
-        return ["pruned": unique.count, "remaining": messages.count]
     }
 }

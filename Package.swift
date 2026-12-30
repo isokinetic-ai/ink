@@ -30,12 +30,12 @@ let package = Package(
             name: "InkServer",
             dependencies: ["InkServerCore"]
         ),
-        // Minimalist FreeHand + JavaScriptCore Code Mode agent harness (embeddable Swift library).
+        // Minimalist agent harness with a sandboxed Python tool (embeddable Swift library).
         .target(
             name: "InkHarness",
             dependencies: ["InkServer"],
-            resources: [.embedInCode("python_session.py"), .embedInCode("ink.py"), .embedInCode("ink_commands.py"), .embedInCode("neo_prompt.txt"), .embedInCode("node_compat.js")],
-            linkerSettings: [.linkedFramework("JavaScriptCore"), .linkedFramework("Foundation")]
+            resources: [.embedInCode("python_session.py"), .embedInCode("ink.py"), .embedInCode("ink_commands.py")],
+            linkerSettings: [.linkedFramework("Foundation")]
         ),
         .executableTarget(name: "InkHarnessCLI", dependencies: ["InkHarness", "InkServer"], path: "Sources/ink-harness"),
         .executableTarget(name: "InkServerCLI", dependencies: ["InkServerCore"], path: "Sources/ink-server"),

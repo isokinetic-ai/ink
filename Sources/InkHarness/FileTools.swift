@@ -1,6 +1,6 @@
 import Foundation
 
-/// Fixed capability list. Native arguments are data, never JavaScript source.
+/// Fixed capability list. Native arguments are data.
 enum FileTool: String, CaseIterable {
     case read = "read_file", list = "list_directory", edit = "edit_file", write = "write_file"
 
@@ -24,13 +24,13 @@ enum FileTool: String, CaseIterable {
     /// The tool whose fields these are, for a call sent to the wrong tool. Reading and listing take the same field, so neither is guessed.
     static func meant(by keys: Set<String>) -> FileTool? { [edit, write].first { Set($0.spec.keys) == keys } }
 
-    func invoke(_ arguments: String, sandbox: JSSandbox) -> JSEvalResult {
+    func invoke(_ arguments: String, workspace: Workspace) -> ToolResult {
         guard let args = try? JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)),
               Set(args.keys) == Set(spec.keys), let path = args["path"],
               !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !path.contains("\0") else {
             return .failure("\(rawValue) expects string fields: \(spec.keys.joined(separator: ", "))")
         }
-        return sandbox.invokeFile(self, arguments: spec.keys.compactMap { args[$0] })
+        return workspace.invokeFile(self, arguments: spec.keys.compactMap { args[$0] })
     }
 }
 
@@ -81,14 +81,14 @@ extension FileTool {
     }
 }
 
-extension JSSandbox {
+extension Workspace {
     /// After an edit whose text isn't in the file: what the file has there instead.
     static func nearMiss(_ old: String, in text: String) -> String {
         func trim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
         let core = trim(old)
         guard !core.isEmpty, text.utf8.count < 1_000_000 else { return "" }
         let matches = text.components(separatedBy: core).count - 1
-        let spaces = matches == 0 ? "" : " It is there without the spaces or line breaks at the start or end of oldText."
+        let spaces = matches == 0 ? "" : " It is there without the spaces or line breaks at the start or end of old_text."
         let lines = text.components(separatedBy: "\n"), wanted = core.components(separatedBy: "\n").map(trim)
         var best = (score: 0, at: 0)
         for i in lines.indices {
@@ -108,14 +108,14 @@ extension JSSandbox {
     }
 }
 
-extension JSEvalResult {
+extension ToolResult {
     static func failure(_ message: String) -> Self {
         Self(stdout: "", value: "", error: message, elapsedSeconds: 0, truncated: false)
     }
 }
 
 /// Per-request history. Observe results after execution so reads following an
-/// edit and calls that advance persistent JS state can still return new data.
+/// edit and calls that advance persistent Python state can still return new data.
 struct ActionHistory {
     private struct Entry: Equatable {
         let name, action, stdout, value: String
@@ -123,11 +123,9 @@ struct ActionHistory {
     }
     private var recent: [Entry] = []
 
-    mutating func observe(name: String, action: String, result: JSEvalResult) -> String? {
+    mutating func observe(name: String, action: String, result: ToolResult) -> String? {
         var key = action.trimmingCharacters(in: .whitespacesAndNewlines)
-        if name == "eval_js" {
-            if key.last == ";" { key.removeLast() }
-        } else if let args = try? JSONSerialization.jsonObject(with: Data(key.utf8)) as? [String: Any],
+        if let args = try? JSONSerialization.jsonObject(with: Data(key.utf8)) as? [String: Any],
                   let data = try? JSONSerialization.data(withJSONObject: args, options: .sortedKeys) {
             key = String(decoding: data, as: UTF8.self)
         }
@@ -146,17 +144,13 @@ struct ActionHistory {
         if result.error != nil {
             return "Repeated error. Change the failing operation or arguments before retrying."
         }
-        return "Repeated action with unchanged output. Use the data above to make the requested change now, or finish if verified." + (name == "eval_js" ? " In JavaScript, only the first return runs." : "")
+        return "Repeated action with unchanged output. Use the data above to make the requested change now, or finish if verified."
     }
 }
 
 extension ActionHistory {
-    // Only recognize direct, literal reads. A JS computation that happens to
-    // read a file may also change state or produce valuable derived output.
+    // Only the read tools. Code that reads a file may also change state or produce useful output.
     static func isRead(name: String, code: String) -> Bool {
-        if name == FileTool.read.rawValue || name == FileTool.list.rawValue { return true }
-        guard name == "eval_js" else { return false }
-        let pattern = #"^\s*(?:(?:const|let|var)\s+fs\s*=\s*require\(['"](?:node:)?fs['"]\)\s*;\s*)?(?:(?:return\s+)?(?:await\s+)?fs\.(?:read|list|readFileSync|readFile|readdirSync)\(\s*(?:'[^'\\]*'|"[^"\\]*")\s*(?:,\s*['"]utf-?8['"]\s*)?\)(?:\.content)?\s*;?\s*)+$"#
-        return code.range(of: pattern, options: .regularExpression) != nil
+        name == FileTool.read.rawValue || name == FileTool.list.rawValue
     }
 }

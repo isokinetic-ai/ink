@@ -89,7 +89,6 @@ public protocol InkHarnessTransport: Sendable {
     ) async throws -> CompletionResponse
     /// Asks for the facts a task still needs. The last message is the question.
     func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes?
-    func makeSuffixBackend() -> SuffixBackend
 }
 
 public struct HistoryNotes: Sendable {
@@ -370,76 +369,5 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
                 replySeconds: replySeconds
             )
         )
-    }
-
-    public func makeSuffixBackend() -> SuffixBackend {
-        if let srv = embeddedServer {
-            return InProcessSuffixBackend(server: srv)
-        }
-        return HTTPSuffixBackend(baseURL: baseURL)
-    }
-}
-
-private final class InProcessSuffixBackend: SuffixBackend {
-    let server: InkServer
-    init(server: InkServer) { self.server = server }
-    func seed(paths: [String], text: String?) -> [String: Any] {
-        var files = 0, skipped = 0, added = 0
-        for p in paths {
-            if let st = try? server.seed(path: p) {
-                files += st.filesIndexed; skipped += st.filesSkipped; added += st.tokensAdded
-            } else { skipped += 1 }
-        }
-        if let t = text, !t.isEmpty { added += server.seed(text: t) }
-        let cur = server.suffixStats()
-        return [
-            "files_indexed": files, "files_skipped": skipped, "tokens_added": added,
-            "total_tokens": cur.totalTokens, "capacity": cur.capacity
-        ]
-    }
-    func stats() -> [String: Any] {
-        let cur = server.suffixStats()
-        return ["enabled": cur.capacity > 0, "tokens": cur.totalTokens, "capacity": cur.capacity]
-    }
-}
-
-private final class HTTPSuffixBackend: SuffixBackend {
-    let baseURL: URL
-    init(baseURL: URL) { self.baseURL = baseURL }
-
-    func seed(paths: [String], text: String?) -> [String: Any] {
-        var payload: [String: Any] = [:]
-        if !paths.isEmpty { payload["paths"] = paths }
-        if let text, !text.isEmpty { payload["text"] = text }
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [:] }
-        return syncRequest(path: "v1/suffix/seed", method: "POST", body: body)
-    }
-
-    func stats() -> [String: Any] {
-        syncRequest(path: "v1/suffix/stats", method: "GET", body: nil)
-    }
-
-    private final class SyncBox: @unchecked Sendable {
-        var value: [String: Any] = [:]
-    }
-
-    private func syncRequest(path: String, method: String, body: Data?) -> [String: Any] {
-        var req = URLRequest(url: baseURL.appendingPathComponent(path))
-        req.httpMethod = method
-        req.timeoutInterval = 15
-        if let body {
-            req.httpBody = body
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        let sem = DispatchSemaphore(value: 0)
-        let box = SyncBox()
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                box.value = obj
-            }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 15)
-        return box.value
     }
 }

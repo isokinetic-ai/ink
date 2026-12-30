@@ -50,12 +50,12 @@ final class PythonTool {
 
     // Treat the guest as untrusted. Accept only the same fixed file operations
     // and argument shapes that the direct native tools accept.
-    private static func reply(_ frame: Data, sandbox: JSSandbox) -> Data {
+    private static func reply(_ frame: Data, workspace: Workspace) -> Data {
         var response: [String: Any] = ["error": "Invalid Ink file request"]
         if let parts = try? JSONSerialization.jsonObject(with: frame) as? [Any],
            parts.count == 2, let name = parts[0] as? String, let tool = FileTool(rawValue: name),
            let args = parts[1] as? [String: String], let json = try? JSONEncoder().encode(args) {
-            let result = tool.invoke(String(decoding: json, as: UTF8.self), sandbox: sandbox)
+            let result = tool.invoke(String(decoding: json, as: UTF8.self), workspace: workspace)
             if let error = result.error {
                 response = ["error": error]
             } else if tool == .read && !result.truncated {
@@ -74,12 +74,12 @@ final class PythonTool {
 
     func reset() { lock.withLock { session = nil } }
 
-    func run(_ code: String, runtime: URL, sandbox: JSSandbox, bridge: Bool, commands: CommandBackend? = nil) -> JSEvalResult {
+    func run(_ code: String, runtime: URL, workspace: Workspace, bridge: Bool, commands: CommandBackend? = nil) -> ToolResult {
         lock.withLock {
             let start = Date()
             do {
-                let active = try session ?? Session(runtime: runtime, sandbox: sandbox, bridge: bridge, commands: commands)
-                let result = try active.execute(code, sandbox: sandbox, start: start)
+                let active = try session ?? Session(runtime: runtime, workspace: workspace, bridge: bridge, commands: commands)
+                let result = try active.execute(code, workspace: workspace, start: start)
                 session = active.broken ? nil : active
                 return result
             } catch {
@@ -98,24 +98,24 @@ final class PythonTool {
         let commands: CommandTool?
         var broken = false
 
-        init(runtime: URL, sandbox: JSSandbox, bridge: Bool, commands: CommandBackend?) throws {
+        init(runtime: URL, workspace: Workspace, bridge: Bool, commands: CommandBackend?) throws {
             self.bridge = bridge
-            self.commands = commands.map { CommandTool($0, sandbox: sandbox) }
+            self.commands = commands.map { CommandTool($0, workspace: workspace) }
             let fm = FileManager.default
             do {
-                let root = sandbox.guestRoot ?? PythonTool.workspace
+                let root = workspace.guestRoot ?? PythonTool.workspace
                 let lib = scratch.appendingPathComponent("python3.12")
                 try fm.createDirectory(at: lib.appendingPathComponent("lib-dynload"), withIntermediateDirectories: true)
                 try fm.copyItem(at: runtime.appendingPathComponent("python312.zip"), to: scratch.appendingPathComponent("python312.zip"))
                 if bridge { try Data(PackageResources.ink_py).write(to: lib.appendingPathComponent("ink.py")) }
                 if commands != nil { try Data(PackageResources.ink_commands_py).write(to: lib.appendingPathComponent("ink_commands.py")) }
                 process.executableURL = runtime.appendingPathComponent("wasmtime")
-                process.currentDirectoryURL = sandbox.workspaceRoot
+                process.currentDirectoryURL = workspace.workspaceRoot
                 // The compiled module loads in milliseconds. It is as trusted as the wasmtime binary beside it.
                 let compiled = runtime.appendingPathComponent("python.cwasm")
                 let ready = fm.isReadableFile(atPath: compiled.path)
-                let shared = sandbox.folders.flatMap { ["--dir", $0.location.path + "::" + $0.path] }
-                let names = ([root] + sandbox.folders.map(\.path)).joined(separator: ":")
+                let shared = workspace.folders.flatMap { ["--dir", $0.location.path + "::" + $0.path] }
+                let names = ([root] + workspace.folders.map(\.path)).joined(separator: ":")
                 process.arguments = ["run", "-C", "cache=n", "-W", "max-memory-size=268435456"]
                     + (ready ? ["--allow-precompiled"] : [])
                     + shared
@@ -141,19 +141,19 @@ final class PythonTool {
             try? FileManager.default.removeItem(at: scratch)
         }
 
-        func execute(_ code: String, sandbox: JSSandbox, start: Date) throws -> JSEvalResult {
+        func execute(_ code: String, workspace: Workspace, start: Date) throws -> ToolResult {
             let token = UUID().uuidString
             let end = Data(("\u{1e}" + token).utf8)
             var pending = try JSONEncoder().encode([token, code])
             pending.append(10)
-            let limit = sandbox.defaultTimeoutSeconds
+            let limit = workspace.defaultTimeoutSeconds
             let reader = output.fileHandleForReading.fileDescriptor
             let writer = input.fileHandleForWriting.fileDescriptor
             _ = fcntl(writer, F_SETNOSIGPIPE, 1)
             _ = fcntl(writer, F_SETFL, O_NONBLOCK)
             _ = fcntl(reader, F_SETFL, O_NONBLOCK)
             var deadline = DispatchTime.now() + limit
-            let cap = min(max(1, sandbox.maxOutputChars), 16_777_216)
+            let cap = min(max(1, workspace.maxOutputChars), 16_777_216)
             var bytes = Data(), frame = Data()
             var chunk = [UInt8](repeating: 0, count: 8192)
             var failure: String?
@@ -200,7 +200,7 @@ final class PythonTool {
                                 pending = try JSONSerialization.data(withJSONObject: answer) + Data([10])
                                 deadline = deadline + .nanoseconds(Int(DispatchTime.now().uptimeNanoseconds - began))
                             } else if bridge && frame.starts(with: prefix) && pending.isEmpty {
-                                pending = PythonTool.reply(Data(frame.dropFirst(prefix.count)), sandbox: sandbox)
+                                pending = PythonTool.reply(Data(frame.dropFirst(prefix.count)), workspace: workspace)
                             } else {
                                 bytes.append(frame.prefix(max(0, cap * 4 + 1 - bytes.count)))
                             }
@@ -217,7 +217,7 @@ final class PythonTool {
             bytes.append(frame.prefix(max(0, cap * 4 + 1 - bytes.count)))
             let text = String(decoding: bytes, as: UTF8.self)
             let clipped = text.count > cap || bytes.count > cap * 4
-            return JSEvalResult(stdout: String(text.prefix(cap)) + (clipped ? "\n... [truncated]" : ""),
+            return ToolResult(stdout: String(text.prefix(cap)) + (clipped ? "\n... [truncated]" : ""),
                                 value: wrote, error: failure, elapsedSeconds: Date().timeIntervalSince(start), truncated: clipped)
         }
     }

@@ -94,7 +94,7 @@ struct HistoryKeeper {
         else { requests[r].steps.append(Step(turn: turn, line: "Thought", thought: thought)) }
     }
 
-    mutating func record(turn: Int, tool: String, code: String, result: JSEvalResult) {
+    mutating func record(turn: Int, tool: String, code: String, result: ToolResult) {
         let path = (try? JSONDecoder().decode([String: String].self, from: Data(code.utf8)))?["path"] ?? ""
         let failed = result.error.map { " failed: " + Self.short($0, 160) }
         switch FileTool(rawValue: tool) {
@@ -187,7 +187,7 @@ struct HistoryKeeper {
         return result
     }
 
-    /// Where the current request is. Found by its text, since JavaScript code can remove messages itself.
+    /// Where the current request is. Found by its text.
     private func start(_ messages: [ChatMessage]) -> Int? {
         guard let text = requests.last?.text else { return nil }
         return messages.lastIndex { $0.role == "user" && $0.content?.hasPrefix(text) == true }

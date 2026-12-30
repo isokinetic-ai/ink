@@ -1102,7 +1102,7 @@ Saved runs, labelled turn by turn. Neo times are estimated from its measured rea
 The first two and the JSON are the harness's doing: together 3.4 s, 18%. Failed tool calls are rare, 27 of 1,249. Of those, 12 are `edit_file` with
 indentation the file doesn't have, in 8 runs, where the error doesn't show what the file does contain.
 
-The harness now leaves the meter out (except in the JavaScript mode, whose prompt teaches the model to trim its history by it), lists the
+The harness now leaves the meter out , lists the
 files with the request, answers `edited config.json` instead of JSON, names the file in front of its text, and shows a failed edit
 what the file really contains. Four of these tasks on the Neo, three seeds each, old and new alternating with the usual apps open:
 

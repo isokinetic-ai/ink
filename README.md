@@ -33,22 +33,19 @@ make            # builds .build/release/ink, ink-server, and ink-tool
 ```
 
 The binaries are:
-- `.build/release/ink` — minimalist FreeHand + JavaScriptCore Code Mode agent harness (interactive REPL or `-p "..."`)
+- `.build/release/ink` — minimalist agent harness with a sandboxed Python tool (interactive REPL or `-p "..."`)
 - `.build/release/ink-server` — OpenAI-compatible HTTP server (continuous batching, multi-slot `--suffix`, dynamic LoRA)
 - `.build/release/ink-tool` — low-level model & engine utility (`info`, `pack`, `index`, `eval`, `bench`, `kernels`, `generate`, `draft`)
 
-All three components are also exposed as zero-dependency SwiftPM library products (`Ink`, `InkServer`, `InkHarness`) so macOS applications can embed the inference engine (via [`Sources/Ink/include/ink.h`](Sources/Ink/include/ink.h)), the OpenAI HTTP server (`InkServer`), or the JavaScriptCore Code Mode agent harness (`InkHarness`).
+All three components are also exposed as zero-dependency SwiftPM library products (`Ink`, `InkServer`, `InkHarness`) so macOS applications can embed the inference engine (via [`Sources/Ink/include/ink.h`](Sources/Ink/include/ink.h)), the OpenAI HTTP server (`InkServer`), or the agent harness (`InkHarness`).
 
 ## Harness (`ink` & `InkHarness`)
 
-A minimalist agent harness inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand) and Code Mode (Pi / Claude / Cloudflare), built in Swift on macOS `JavaScriptCore`:
+A minimalist agent harness inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand) and Code Mode (Pi / Claude / Cloudflare), built in Swift with a sandboxed Python session:
 
 ```bash
 # Connect 1..16 `ink` harnesses in parallel to a shared ink-server:
 ink --server http://127.0.0.1:8080 --dir /path/to/repo --lora harness -p "Find all LoRA entry points"
-
-# Compact file-tool instructions for Neo (same server and sandbox):
-ink --neo --server http://127.0.0.1:8080 --dir /path/to/repo -p "Summarize Package.swift"
 
 # Or run single-process with an embedded InkServer on an ephemeral port:
 ink --model MODEL.gguf --dir /path/to/repo -p "Summarize Package.swift"
@@ -57,22 +54,12 @@ ink --model MODEL.gguf --dir /path/to/repo -p "Summarize Package.swift"
 ink --server http://127.0.0.1:8080
 ```
 
-- **Minimalist ~200-word prompt + single `eval_js` tool:** executes JavaScript in a persistent, locked-down `JavaScriptCore` VM with zero ambient host access (with persistent `state` across turns and automatic expression return evaluation).
-- **Capability-injected globals:** workspace-jailed `fs` (`read`, `write`, `edit`, `list`, `stat`, `remove`), `search` (`glob`, `grep`), self-managed `transcript` (`list`, `get`, `replace`, `prune`), live `suffix` (`seed`, `stats`), optional opt-in `sh` (`--allow-exec`, locally or inside an Apple Containerization Linux microVM via `--container NAME`), and host-app custom capabilities via `InkCapability`.
+- **Python is the code tool:** `ink` gives the model a sandboxed Python session and four file tools ([below](#python-code-mode-on-apple-silicon)). It needs `make ink-python` once. `--container NAME` gives it Bash inside that Apple container instead.
 - **Per-turn resource meter & trajectory tracing:** reports context usage (`ctx`), KV cache reuse, turn count, and live decode `tok/s` after every tool result, and writes full JSON/JSONL traces (`--trace`, `--trace-jsonl`) with both active and unpruned transcripts for analysis and LoRA SFT/RL training.
-- **Embeddable in Swift:** import `InkServer` and `InkHarness` directly from SwiftPM to embed both the server and custom-capability Code Mode agents in macOS apps.
+- **Embeddable in Swift:** import `InkServer` and `InkHarness` directly from SwiftPM to embed both the server and agents in macOS apps. For the Python tool, pass the `InkPython` folder as `pythonRuntime`.
 
-The opt-in `--neo` profile gives the model short examples of reading, editing,
-and writing workspace files. It only changes the instructions. It does not
-select a model, load an adapter, enable shell access, or change the sandbox.
-Use the default prompt for tasks requiring shell or custom capability instructions.
-Embedded apps can set `systemPromptOverride: InkHarnessConfiguration.neoFilePrompt`.
-
-Four experimental switches work independently with `--neo` or the default prompt.
-
-- `--node-compat` adds a small UTF-8 file and path API inside JavaScriptCore. It accepts `require("fs")`, `require("path")`, `require("fs/promises")`, their `node:` forms, `global` and a virtual `process.cwd()`. It does not start Node or load packages. Host processes, environment variables and network APIs remain unavailable through this layer.
-- `--native-files` exposes `read_file`, `list_directory`, `edit_file` and `write_file` alongside `eval_js`. They use the existing workspace sandbox. Edits require one exact match.
-- `--redirect-reads` enables repeat detection and replaces unchanged, successful direct reads with a goal reminder and next steps on repetition. The trace retains the actual output and marks `read_redirect`. Works with or without `--node-compat`.
+Two experimental switches:
+- `--redirect-reads` enables repeat detection and replaces unchanged, successful direct reads with a goal reminder and next steps on repetition. The trace retains the actual output and marks `read_redirect`.
 - `--detect-repeats` adds recovery feedback when a call or two-call sequence returns the same result again. It detects repeats after execution and does not prevent duplicate writes or shell commands.
 
 Embedded clients can set `nodeCompatibility`, `nativeFileTools`, `redirectReads` and `detectRepeatedActions` in `InkHarnessConfiguration`.
@@ -87,15 +74,15 @@ For an experimental alternative, use `--reasoning-rewind` (API `reasoning_rewind
 
 ### Python code mode on Apple Silicon
 
-Build with `make ink-python`. This downloads checksum-pinned [CPython 3.12.12 for WASI](https://github.com/brettcannon/cpython-wasi-build/releases/tag/v3.12.12) and [Wasmtime 52.0.1](https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1) and installs an optional `InkPython` directory beside the release executable. Distribute that directory with `ink`, outside the writable task workspace. Swift clients can pass its URL as `pythonRuntime` in `InkHarnessConfiguration`. The runtime does not require a system Python installation.
+Build with `make ink-python`. This downloads checksum-pinned [CPython 3.12.12 for WASI](https://github.com/brettcannon/cpython-wasi-build/releases/tag/v3.12.12) and [Wasmtime 52.0.1](https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1) and installs the `InkPython` directory `ink` needs beside the release executable. Distribute that directory with `ink`, outside the writable task workspace. Swift clients can pass its URL as `pythonRuntime` in `InkHarnessConfiguration`. The runtime does not require a system Python installation.
 
+- `ink` with no choice of tools is `ink --python --native-files`. A `--system-prompt-file` works with it too.
 - `ink --python --dir /path/to/task -p "…"` exposes one persistent `eval_python` tool. Use ordinary `open()`, `pathlib`, and standard library modules.
 - `ink --python --native-files` adds four independent file tools.
 - `--add-dir FOLDER` lets Python and the file tools read and change another folder too, by its full path. Repeat it for more folders. `--add-dir FOLDER::PATH` shows the folder under a different path. Everything else stays out of reach. In Swift, set `folders` in `InkHarnessConfiguration`.
 - `--commands` (with `--python`) lets Python run Bash commands, so it replaces a Bash tool. A plain Bash command works as code (`grep -rn TODO src | head`). In Python, `bash("make test")` prints the output and returns the exit code, and `subprocess`, `os.system`, `os.popen`, `os.chmod` and `shutil.which` work. `os.chdir()` and `os.environ` carry over. A command gets 120 s unless it asks for more (at most 600). Python itself stays in its sandbox; the commands run on your Mac in Apple's sandbox. They can change only the workspace, `--add-dir` folders and temporary files, can't read keys such as `~/.ssh`, and can reach only this Mac over the network (`--commands-network` lifts that). They can read your other files. `--command-runner PROGRAM` sends each command to a program instead, as the evaluation does to reach a container.
 - `ink --python-ink` selects the optional `ink` module previously preloaded by `--python`. Swift callers can set `pythonBridge: true`. The module supplies `read_file`, `list_directory`, `edit_file` and `write_file`.
 - `ink --bash --container NAME --container-workdir /work` exposes one Bash tool in a running Apple container. Commands use fresh shells and require GNU timeout and Bash in the guest. The caller controls networking and mounts. There is no host Bash fallback.
-- Without a profile flag, Ink retains its JavaScriptCore behavior.
 
 Python starts lazily on the first tool call. Imports, variables, functions and open handles persist across calls and user messages in one harness. A script can read a file once and reuse the parsed data in later turns.
 
@@ -120,7 +107,7 @@ An ordinary Python exception preserves prior changes to the namespace. A timeout
 
 A unified benchmark, trace-analysis, and LoRA training-export suite for `InkHarness` lives in [`tools/eval`](tools/eval/README.md):
 
-- **Coding (`--suite swebench`):** SWE-bench Verified running inside **Apple's native `container` microVMs** (no Docker/Podman), with `/testbed` Virtiofs-synced so `InkHarness` stays native in macOS `JavaScriptCore` while `sh.run` executes inside the Linux VM.
+- **Coding (`--suite swebench`):** SWE-bench Verified running inside **Apple's native `container` microVMs** (no Docker/Podman), with `/testbed` Virtiofs-synced while the agent's Bash commands run inside the Linux VM.
 - **OpenClaw-style Automation (`--suite automation`):** built-in 6-task deterministic messy-workspace pack plus direct support for external PinchBench/ShellBench Markdown+YAML suites (`--tasks-dir`).
 - **Analysis & LoRA export:** [`analyze_traces.py`](tools/eval/analyze_traces.py) (failure taxonomy, turn inspection, A/B run diffs) and [`export_training.py`](tools/eval/export_training.py) (SFT, GRPO, and DPO JSONL for Google Colab or local Apple Silicon LoRA training).
 
@@ -213,7 +200,7 @@ python tools/reference/compare_ink.py MODEL.gguf --tokens 1,2,3 --gguf-py PATH/T
 ## Roadmap
 
 - Testing on M1 through M3 (M4 and M5 verified)
-- Harness adapter training recipes for `InkHarness` Code Mode
+- Harness adapter training recipes for `InkHarness`
 
 ## Contributing
 

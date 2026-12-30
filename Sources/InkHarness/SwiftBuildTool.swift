@@ -11,7 +11,7 @@ enum SwiftBuildTool {
         ] as [String: Any]]
     }
 
-    static func run(_ arguments: String, root: URL) -> JSEvalResult {
+    static func run(_ arguments: String, root: URL) -> ToolResult {
         guard let args = try? JSONDecoder().decode([String:String].self, from: Data(arguments.utf8)),
               args.isEmpty else { return .failure("build_swift takes no arguments. Use {}.") }
         let fm = FileManager.default
@@ -60,7 +60,7 @@ enum SwiftBuildTool {
                 .replacingOccurrences(of: scratch.path + "/", with: "")
             let success = p.terminationStatus == 0 && fm.isExecutableFile(atPath: scratch.appendingPathComponent("DeskApp").path)
             let hash = digest.finalize().map { String(format: "%02x", $0) }.joined()
-            return JSEvalResult(stdout: String(text.prefix(4096)), value: (success ? "Build succeeded" : "Build failed") + " sha256=" + hash,
+            return ToolResult(stdout: String(text.prefix(4096)), value: (success ? "Build succeeded" : "Build failed") + " sha256=" + hash,
                                 error: nil, elapsedSeconds: Date().timeIntervalSince(start), truncated: text.count > 4096)
         } catch { return .failure(error.localizedDescription) }
     }

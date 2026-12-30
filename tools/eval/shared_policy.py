@@ -1,22 +1,79 @@
 """Bounded harness proposals and paired checkpoint selection for Ink and Blot."""
 from __future__ import annotations
 
+from typing import Any
 import json
 from pathlib import Path
 
-from autoresearch import summarize_results
 
 # Never copy model output, workspace data or verifier feedback into the next prompt.
 RULES = (
-    (("Can't find variable: require", "Can't find variable: global", "Cannot declare a const variable twice:"),
-     "Use fs, state, search and transcript directly without imports or redeclarations. Example: return fs.list('.')"),
-    (("is not a function",),
-     "Read file text with fs.read(path).content and check existence with fs.stat(path).exists."),
-    (("Can't find variable:",),
-     "Keep cross-call values on state. Return the data you need to inspect in the same call."),
+    (("ModuleNotFoundError",),
+     "Only the Python standard library is available. Use json, csv, re and pathlib."),
+    (("NameError",),
+     "Define or import a name before using it. Names from an earlier successful call are still there."),
+    (("FileNotFoundError", "there is no "),
+     "Use relative paths, and names from the list of files in the request."),
     (("max_turns", "length_truncated"),
      "Batch related reads, make the requested changes promptly, then verify the result."),
 )
+
+
+def summarize_results(run_dir: Path) -> dict[str, Any]:
+    res_path = run_dir / "results.jsonl"
+    if not res_path.exists():
+        return {"n": 0, "resolved": 0, "resolve_rate": 0.0, "mean_reward": 0.0}
+    rows = [json.loads(l) for l in res_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    n = len(rows)
+    if n == 0:
+        return {"n": 0, "resolved": 0, "resolve_rate": 0.0, "mean_reward": 0.0}
+
+    resolved = sum(1 for r in rows if r.get("resolved"))
+    mean_reward = sum(float(r.get("reward", 0.0)) for r in rows) / n
+    mean_score = sum(float(r.get("score", 0.0)) for r in rows) / n
+    turns = [int((r.get("harness_summary") or {}).get("total_turns", 0)) for r in rows]
+    peak_ctx = [int((r.get("harness_summary") or {}).get("peak_context_tokens", 0)) for r in rows]
+    tps = [
+        float((r.get("harness_summary") or {}).get("mean_tokens_per_second", 0.0))
+        for r in rows
+        if float((r.get("harness_summary") or {}).get("mean_tokens_per_second", 0.0)) > 0
+    ]
+    tool_calls = sum(int((r.get("harness_summary") or {}).get("tool_calls_count", 0)) for r in rows)
+    tool_errs = sum(int((r.get("harness_summary") or {}).get("tool_errors_count", 0)) for r in rows)
+    tr_ops = sum(int((r.get("harness_summary") or {}).get("transcript_ops_count", 0)) for r in rows)
+    sx_ops = sum(int((r.get("harness_summary") or {}).get("suffix_seed_count", 0)) for r in rows)
+    len_trunc = sum(1 for r in rows if (r.get("harness_summary") or {}).get("exit_reason") == "length_truncated")
+    http_errs = sum(1 for r in rows if (r.get("harness_summary") or {}).get("exit_reason") == "error")
+
+    per_task = {
+        str(r["task_id"]): {
+            "resolved": bool(r.get("resolved")),
+            "reward": round(float(r.get("reward", 0.0)), 3),
+            "turns": int((r.get("harness_summary") or {}).get("total_turns", 0)),
+            "peak_ctx": int((r.get("harness_summary") or {}).get("peak_context_tokens", 0)),
+            "exit": (r.get("harness_summary") or {}).get("exit_reason", "?"),
+        }
+        for r in rows
+    }
+
+    return {
+        "n": n,
+        "resolved": resolved,
+        "resolve_rate": resolved / n,
+        "mean_score": round(mean_score, 4),
+        "mean_reward": round(mean_reward, 4),
+        "mean_turns": round(sum(turns) / n, 1),
+        "mean_peak_ctx": int(sum(peak_ctx) / n),
+        "mean_tok_s": round(sum(tps) / max(1, len(tps)), 1),
+        "tool_calls": tool_calls,
+        "tool_errors": tool_errs,
+        "tool_error_rate": round(tool_errs / max(1, tool_calls), 4),
+        "transcript_ops": tr_ops,
+        "suffix_seeds": sx_ops,
+        "length_truncations": len_trunc,
+        "http_errors": http_errs,
+        "per_task": per_task,
+    }
 
 
 def propose(run: Path, current: str, tried=()) -> str:

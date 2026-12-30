@@ -4,7 +4,7 @@ A unified evaluation and trajectory-collection suite for **`InkHarness`** coveri
 1. **Coding (`--suite swebench`):** **SWE-bench Verified** running in isolated Linux microVMs via **Apple's native Containerization framework (`apple/container`)** — no Docker or Podman required.
 2. **OpenClaw-Style Automation (`--suite automation`):** Native macOS evaluation over messy multi-file workspaces, including a built-in 6-task deterministic starter pack (`tasks/automation_starter/`) plus direct support for **PinchBench** and **ShellBench** Markdown+YAML task suites (`--tasks-dir`).
 
-Every episode keeps `InkHarness` 100% intact (locked-down macOS `JavaScriptCore` Code Mode + `fs` / `search` / `transcript` / `suffix` / `state` / `[meter]`) and emits structured JSON/JSONL traces ready for failure analysis, A/B comparisons, and LoRA SFT/DPO/GRPO training on Google Colab or Apple Silicon.
+Every episode runs the real `ink` harness and emits structured JSON/JSONL traces ready for failure analysis, A/B comparisons, and LoRA SFT/DPO/GRPO training on Google Colab or Apple Silicon.
 
 ---
 
@@ -70,7 +70,7 @@ INK_PF=fast .build/release/ink-server models/Inkling-2-Mini-AD-IQ2_M.gguf \
 #### How `InkHarness` Works Inside Apple MicroVMs (No Docker/Podman)
 - Each SWE-bench instance boots an OCI Linux microVM (`ghcr.io/epoch-research/swe-bench.eval.arm64.<id>`, falling back automatically to `x86_64` via Rosetta if an ARM64 build is unavailable).
 - Inside a quick one-shot export VM, `/testbed` is normalized (`chmod -R u+rwX`) and copied via `cp -rP --no-preserve=ownership,timestamps` into a host temp directory, then the task microVM starts with that directory Virtiofs-mounted **directly at `/testbed`** (zero symlinks, so `realpath('/testbed') == '/testbed'` and `pytest` `conftest.py` discovery works cleanly) with `safe.directory '*'` and `core.fileMode false`.
-- `InkHarness` executes `fs.*`, `search.*`, and `suffix.seed(...)` **natively in macOS `JavaScriptCore`** (transparently mapping `/testbed/...` paths onto the Virtiofs host workspace), while `sh.run(...)` proxies into the microVM via `container exec -w /testbed <name>` with the `testbed` conda environment activated.
+- The agent's only tool is Bash inside the microVM, through `container exec -w /testbed <name>` with the `testbed` conda environment activated.
 - At episode end, the runner captures `git diff`, applies the official `test_patch`, executes the repo's test suite (`pytest`, Django `runtests.py`, SymPy `bin/test`), and grades `FAIL_TO_PASS` + `PASS_TO_PASS`.
 
 ---
@@ -98,7 +98,7 @@ Use the deterministic `dev` split (~50 tasks) while iterating on harness prompts
 # Preview tasks without running:
 python3 tools/eval/run_eval.py --suite swebench --split dev --limit 10 --list
 
-# Run 5 dev tasks across 4 Apple microVMs (uses autoresearch-optimized minimal prompt & 8K output cap):
+# Run 5 dev tasks across 4 Apple microVMs :
 python3 tools/eval/run_eval.py --suite swebench --split dev --limit 5 \
     --max-turns 40 --ctx 65536 --workers 4 --server http://127.0.0.1:8080
 ```
@@ -143,20 +143,8 @@ python3.11 tools/eval/run_eval.py --suite harbor --tasks-dir training_data/ultra
 - `ultraterminal_run.sh NAME WORKERS screen` looks for tasks that the model sometimes passes; see `screen.py`.
 - `python3.11 -m suites.harbor TASKS --python` (or `--commands`) also checks that the reference solution passes after being copied out and back. All 39 do. `ultraterminal_run.sh` does a whole run on a Mac kept for it, and always builds the server first.
 
-### Autoresearch Prompt & Settings Optimizer (`autoresearch.py`)
-Sweep minimal system prompts, SWE-bench instance prompt styles (`minimal` | `concise` | `workflow`), `reasoning_effort`, `--max-output-chars`, sampling settings, or LoRA adapters against a fixed slice and automatically generate `leaderboard.md` + `experiments.jsonl` with `KEEP` / `DISCARD` decisions:
-```bash
-# Built-in minimal-prompt + settings sweep on 5 SWE-bench dev tasks:
-python3 tools/eval/autoresearch.py --suite swebench --split dev --limit 5 \
-    --ctx 65536 --workers 4 --server http://127.0.0.1:8080 --validate-automation
-
-# Custom experiment plan (JSON list of arm dicts) or post-LoRA re-optimization:
-python3 tools/eval/autoresearch.py --plan my_arms.json --lora v1 \
-    --ctx 65536 --workers 4 --server http://127.0.0.1:8080
-```
-
 > **Verified M5 Max Baseline (`IQ2_M` + `INK_KV=q4` + `--kv-sparse 32` + `INK_PF=fast`, greedy `temp=0.0`, `effort=low`, `--max-turns 40`):**
-> - **Autoresearch winner (`minimal` prompt + ~175-word FreeHand system prompt + 6K–8K output cap):** **5/10 (50.0%)** across the first 10 SWE-bench Verified dev tasks (`3/5` on tasks 1–5, `2/5` on held-out tasks 6–10), **3.5% tool error rate** (down from 9.2%), **94.5% KV cache hit**, `0` HTTP errors, `0` length truncations.
+> - **With the removed JavaScript tool (`minimal` prompt + ~175-word FreeHand system prompt + 6K–8K output cap):** **5/10 (50.0%)** across the first 10 SWE-bench Verified dev tasks (`3/5` on tasks 1–5, `2/5` on held-out tasks 6–10), **3.5% tool error rate** (down from 9.2%), **94.5% KV cache hit**, `0` HTTP errors, `0` length truncations.
 > - **OpenClaw Automation Starter Pack:** **6/6 (100.0%)**, `2.5%` tool error rate, `7.7` mean turns.
 
 ### Combined Suite (Coding + Automation)
@@ -193,46 +181,12 @@ python3 tools/eval/analyze_traces.py eval_runs/<base_run> --compare eval_runs/<l
 
 You can run the full **collect → curate → train MLX QLoRA → export `.gguf` → validate (held-out SWE-bench + Automation gate) → KEEP/DISCARD** loop locally overnight on a 64–128 GB Apple Silicon Mac—zero cloud GPUs required.
 
-### Compare Node-style file APIs without training
+### Results from the removed JavaScript tool
 
-After starting the local Neo server below, run:
+`ink` ran JavaScript until December 29, 2026. That tool, its prompts and the scripts that only compared or trained it (`compare_node_runtime`,
+`compare_neo_tools`, `run_neo_course`, `neo_demos`, `compare_python`, `autoresearch`) are gone. Python did better and git keeps the old files. Results
+below that mention JavaScript, `--neo` or `--node-compat` were measured with it, and those commands no longer run. The trace tools still read old recordings.
 
-```bash
-python3 tools/eval/compare_node_runtime.py --out eval_runs/neo_runtime_new
-```
-
-The runner uses eight separate `runtime` exercises. It holds native tools,
-repeat detection, model and budgets constant. It first runs the mixed Neo
-prompt unchanged, then enables `--node-compat`, then supplies Node examples
-from `neo_node.txt`. Counts of Node-style snippets come from generated source
-text, so a syntax error or unreachable statement may count as an attempt.
-
-The compatibility layer is opt-in. It implements common UTF-8 reads, writes,
-directory listing, stat and existence checks, POSIX-style path helpers and
-a virtual working directory of `/workspace`. Calls go through the same
-workspace checks as Ink's file tools. The callback-free `fs.readFile` returns
-text immediately, including when no encoding is supplied. Callbacks run
-synchronously. `fs.promises` and top-level `await` support immediately settling
-operations. There is no Node event loop, binary Buffer, package loader or
-ES module loader. Use the existing Ink APIs for nonstandard capabilities.
-The compatibility flag is independent of the prompt and does not change
-the tool declarations.
-
-#### Local runtime check, December 19, 2026
-
-| Configuration | Coding | Automation | Errors / tool calls | Node-style snippets with errors |
-|---|---:|---:|---:|---:|
-| Mixed Neo | 3/4 | 1/4 | 9/73 | 0/0 |
-| Mixed Neo + compatibility | 3/4 | 1/4 | 15/60 | 0/0 |
-| Node examples + compatibility | 2/4 | 2/4 | 19/73 | 19/47 |
-
-Neither mixed run attempted the Node APIs. Differences in tool counts between
-those runs are not evidence that compatibility helped. Explicit examples gained
-a catalog lookup but lost a Python edit. In a separate rerun of the earlier
-eight direct-prompt exercises, errors fell from 71/93 calls to 20/73 with
-compatibility, including 50/51 to 18/51 among Node-style snippets. Both runs
-solved the same three tasks. These are single attempts, with the original
-direct-prompt results used as a historical control. Keep compatibility opt-in.
 
 ### Compare file tools and repeat feedback without training
 

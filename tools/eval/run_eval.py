@@ -130,8 +130,6 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             str(prompt_file),
             "--quiet",
         ]
-        if cfg.node_compat:
-            cmd.append("--node-compat")
         if cfg.python_wasi:
             cmd.append("--python-ink" if cfg.python_bridge else "--python")
         if cfg.swift_build:
@@ -160,12 +158,10 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.extend(["--max-output-chars", str(cfg.max_output_chars)])
         if cfg.system_prompt_file is not None:
             cmd.extend(["--system-prompt-file", str(cfg.system_prompt_file)])
-        if allow_exec:
-            cmd.append("--allow-exec")
+        if allow_exec and not container_name and not cfg.python_bridge:
+            cmd.append("--commands")
         if container_name:
             cmd.extend(["--container", container_name])
-            if task.suite == "harbor":
-                cmd.append("--bash")
             if container_workdir:
                 cmd.extend(["--container-workdir", container_workdir])
             if cfg.container_bin:
@@ -239,9 +235,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--eval-timeout", type=float, default=None, help="Per code tool call timeout (seconds)")
     p.add_argument("--max-output-chars", type=int, default=None, help="Max tool output chars before truncation")
     p.add_argument("--episode-timeout", type=float, default=600.0, help="Max wall time per episode (seconds)")
-    p.add_argument("--allow-exec", action="store_true", help="Enable local `sh.run` for automation tasks")
+    p.add_argument("--allow-exec", action="store_true", help="Let Python run Bash commands in automation tasks")
     p.add_argument("--system-prompt-file", type=Path, default=None, help="Override InkHarness system prompt from file")
-    p.add_argument("--node-compat", action="store_true")
     p.add_argument("--bash-image", help="Run Bash in a fresh offline Apple container per automation episode")
     p.add_argument("--network", action="store_true", help="harbor: give task containers a network")
     p.add_argument("--python-ink", dest="python_bridge", action="store_true")
@@ -301,12 +296,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     if args.swift_build and not (args.python_wasi and args.native_files and args.suite == "automation"):
         p.error("--swift-build requires --suite automation --python --native-files")
     if args.bash_image and (args.suite != "automation" or args.python_wasi or args.native_files or
-                            args.node_compat or args.allow_exec or args.system_prompt_file):
+                            args.allow_exec or args.system_prompt_file):
         p.error("--bash-image is a standalone automation profile")
     if args.commands and not (args.suite == "harbor" and args.python_wasi):
         p.error("--commands requires --suite harbor --python")
-    if args.python_wasi and (args.allow_exec or args.node_compat):
-        p.error("--python cannot be combined with --allow-exec or --node-compat")
+    if args.suite == "automation" and not args.python_wasi and not args.bash_image:
+        args.python_wasi = args.native_files = True   # ink's default
     if args.top_k is not None and not 0 <= args.top_k <= 2147483647:
         p.error("--top-k must be a nonnegative 32-bit integer")
     if args.tool_temperature is not None and not 0 <= args.tool_temperature <= 2:
@@ -352,7 +347,6 @@ def make_config(args: argparse.Namespace) -> HarnessRunConfig:
         system_prompt_file=args.system_prompt_file.resolve() if args.system_prompt_file else None,
         extra_system=args.extra_system,
         redirect_reads=args.redirect_reads,
-        node_compat=args.node_compat,
         bash_image=args.bash_image, python_bridge=args.python_bridge,
         python_wasi=args.python_wasi, commands=args.commands,
         native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats,
@@ -458,7 +452,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         "guard_bash": os.environ.get("INK_GUARD_BASH") == "1",
         "bootstrap_bash": os.environ.get("INK_BOOTSTRAP_BASH") == "1",
         "redirect_reads": args.redirect_reads,
-        "node_compat": args.node_compat,
         "bash_image": args.bash_image, "python_bridge": args.python_bridge,
         "python_wasi": args.python_wasi, "commands": args.commands,
         "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats,

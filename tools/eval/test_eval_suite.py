@@ -161,76 +161,21 @@ exit 0
             self.assertIn("stop ink-test-vm", calls)
             self.assertIn("rm --force ink-test-vm", calls)
 
-            # Now test real `.build/release/ink` with `--container`, `--trace`, persistent `state`,
-            # `fs.edit` ambiguity guard, `transcript.replace`, and `suffix.seed`!
+            # Now the real `ink` with `--container`: its only tool is Bash inside the container.
             step = {"n": 0}
 
             def script_handler(req: dict[str, Any]) -> dict[str, Any]:
                 step["n"] += 1
+                def bash(arguments):
+                    return {"reasoning": "Testing.", "tool_calls": [{"index": 0, "id": f"call_{step['n']}", "function": {"name": "bash", "arguments": arguments}}]}
                 if step["n"] == 1:
-                    code = (
-                        "state.saved = 42;\n"
-                        "suffix.seed('/testbed/hello.txt');\n"
-                        "let shOut = sh.run('echo hi');\n"
-                        "let ambigErr = null;\n"
-                        "try { fs.edit('/testbed/hello.txt', 'alpha', 'ALPHA'); } catch (e) { ambigErr = String(e); }\n"
-                        "return { saved: state.saved, shOut: shOut.stdout.trim(), ambigErr };"
-                    )
-                    return {
-                        "reasoning": "Testing container exec and sandbox features.",
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_1",
-                                "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
-                            }
-                        ],
-                    }
-                if step["n"] == 2:
-                    # Bare expression without `return` (with trailing semicolon) + `/testbed` glob!
-                    code = "({ grep: search.grep('beta', '/testbed/hello.txt'), glob: search.glob('/testbed/*.txt') });"
-                    return {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_2",
-                                "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
-                            }
-                        ],
-                    }
-                if step["n"] == 3:
-                    # Malformed JSON arguments (unterminated string) must be sanitized before next turn so server never 400s!
-                    return {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_3_badjson",
-                                "function": {"name": "eval_js", "arguments": '{"code": "sh.run(\'unterminated'},
-                            }
-                        ],
-                    }
-                if step["n"] == 4:
-                    # Verify every previous tool_call argument sent back in `req["messages"]` is valid JSON!
-                    for m in req.get("messages", []):
-                        for tc in m.get("tool_calls", []) or []:
-                            json.loads(tc["function"]["arguments"])
-                    code = (
-                        "const p = transcript.prune([0, 1]);\n"
-                        "transcript.replace(3, 'compressed tool result 1');\n"
-                        "return { persisted: state.saved, prunedProtected: p.pruned };"
-                    )
-                    return {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_4",
-                                "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
-                            }
-                        ],
-                    }
-                if step["n"] == 5:
-                    # Simulate hitting max_tokens inside reasoning with no tool call or content:
-                    # InkHarness should inject a recovery nudge instead of aborting as "completed".
+                    return bash(json.dumps({"command": "echo hi"}))
+                if step["n"] == 2:   # not valid JSON: must be cleaned up, or the server refuses the next request
+                    return bash('{"command": "echo unterminated')
+                for m in req.get("messages", []):
+                    for tc in m.get("tool_calls", []) or []:
+                        json.loads(tc["function"]["arguments"])
+                if step["n"] == 3:   # out of tokens while thinking: the harness asks once more
                     return {"reasoning": "long reasoning...", "content": "", "finish_reason": "length"}
                 return {"content": "All checks succeeded."}
 
@@ -249,6 +194,8 @@ exit 0
                         str(fake_bin),
                         "--container-workdir",
                         "/testbed",
+                        "--container-setup",
+                        "export SETUP=1",
                         "--temperature",
                         "0.5",
                         "--seed",
@@ -275,28 +222,14 @@ exit 0
             tr = json.loads(trace_out.read_text(encoding="utf-8"))
             self.assertEqual(tr["task_id"], "smoke_test_1")
             self.assertEqual(tr["shell_backend"], "apple-container:ink-test-vm@/testbed")
-            self.assertEqual(tr["summary"]["total_turns"], 6)
+            self.assertEqual(tr["summary"]["total_turns"], 4)
             self.assertEqual(tr["summary"]["exit_reason"], "completed")
-            self.assertEqual(tr["turns"][4]["finish_reason"], "length")
-            self.assertEqual(tr["summary"]["suffix_seed_count"], 1)
-            self.assertEqual(tr["summary"]["transcript_ops_count"], 2)
-            self.assertEqual(tr["summary"]["shell_calls_count"], 1)
-            t1_val = json.loads(tr["turns"][0]["tool_results"][0]["value"])
-            self.assertEqual(t1_val["saved"], 42)
-            self.assertIn("FAKE_VM_EXEC_OK", t1_val["shOut"])
-            self.assertIn("matched 2 times", t1_val["ambigErr"])
-            # Turn 2: bare expression without `return` + `/testbed/*.txt` glob!
-            t2_obj = json.loads(tr["turns"][1]["tool_results"][0]["value"])
-            self.assertEqual(len(t2_obj["grep"]), 1)
-            self.assertEqual(t2_obj["grep"][0]["line"], 2)
-            self.assertEqual(t2_obj["glob"], ["hello.txt"])
-            # Turn 4: persistent state survived malformed turn 3 cleanly & index 0–1 protected from prune
-            t4_val = json.loads(tr["turns"][3]["tool_results"][0]["value"])
-            self.assertEqual(t4_val["persisted"], 42)
-            self.assertEqual(t4_val["prunedProtected"], 0)
-            # Active messages should have the replaced summary, while full_messages retains unpruned history
-            self.assertEqual(tr["messages"][3]["content"], "compressed tool result 1")
-            self.assertNotEqual(tr["full_messages"][3].get("content"), "compressed tool result 1")
+            self.assertEqual(tr["turns"][2]["finish_reason"], "length")
+            self.assertEqual([t["function"]["name"] for t in srv.requests[0]["tools"]], ["bash"])
+            first, second = (tr["turns"][i]["tool_results"][0] for i in (0, 1))
+            self.assertIn("FAKE_VM_EXEC_OK", first["stdout"])
+            self.assertIn("export SETUP=1\necho hi", first["stdout"])
+            self.assertIn("nothing ran", second["error"])
 
     def test_all_six_automation_verifiers_positive_and_negative(self):
         """Verify all 6 automation starter verifiers score 1.0 on exact ground truth and catch failures."""
@@ -480,127 +413,43 @@ exit 0
                 subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--quiet", *flags, "-p", "test"], check=True, timeout=30)
             self.assertEqual([r.get("reasoning_budget") for r in srv.requests], [1500, 300, None, None])
 
-    def test_node_disabled_by_default(self):
-        ink = REPO_ROOT / ".build/release/ink"
-        if not ink.exists():
-            self.skipTest("release ink binary not built")
-
-        def handler(req):
-            if req["messages"][-1]["role"] == "tool":
-                return {"content": "done"}
-            code = "return [typeof process, typeof require, typeof fs.readFile]"
-            return {"tool_calls": [{"index": 0, "id": "scope", "function":
-                    {"name": "eval_js", "arguments": json.dumps({"code": code})}}]}
-
-        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
-            trace = Path(d) / "trace.json"
-            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace),
-                            "--quiet", "-p", "test"], check=True, timeout=30, capture_output=True)
-            data = json.loads(trace.read_text())
-            self.assertFalse(data["node_compatibility"])
-            self.assertEqual(json.loads(data["turns"][0]["tool_results"][0]["value"]), ["undefined"] * 3)
-
-    def test_node_compat(self):
-        ink = REPO_ROOT / ".build/release/ink"
-        if not ink.exists():
-            self.skipTest("release ink binary not built")
-        codes = iter([
-            "const fs=require('fs'); const path=require('node:path'); "
-            "return fs.readFile(path.join(process.cwd(),'sample.txt'),'utf8')",
-            "const f=require('node:fs'); f.writeFileSync('out.txt','café'); return f.readFileSync('out.txt')",
-            "return await require('fs/promises').readFile('out.txt','utf-8')",
-            "await fs.readFile('sample.txt')",
-            "fs.readFile('out.txt', (err, s) => console.log(s))",
-            "return [global.fs === fs, fs.existsSync('out.txt'), fs.statSync('out.txt').isFile(), "
-            "fs.readdirSync('.'), path.extname('x.js'), fs.read('sample.txt').content]",
-            "return require('child_process')",
-            "return require('./sample.txt')",
-            "return require('node:fs').readFileSync('../outside')",
-            "fs.writeFileSync('escape', 'wrong')",
-            "return fs.promises.readFile('missing.txt')",
-            "return [typeof process.env, typeof process.exit, typeof fetch, path.resolve('a','..','b')]",
-            "return fs.readFileSync('sample.txt', 'base64')",
-            "return fs.promises.readFile('out.txt')",
-            "return new Promise(() => {})",
-            "await fs.promises.writeFile('other.txt','text'); return await fs.promises.readFile('other.txt')",
-        ])
-
-        def handler(req):
-            code = next(codes, None)
-            if code is None:
-                return {"content": "done"}
-            return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
-                                    "function": {"name": "eval_js", "arguments": json.dumps({"code": code})}}]}
-
-        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
-            root = Path(d)
-            work = root / "ws"
-            work.mkdir()
-            (work / "sample.txt").write_text("hello")
-            (work / "escape").symlink_to(root / "outside")
-            (root / "outside").write_text("private")
-            trace = root / "trace.json"
-            subprocess.run([str(ink), "--server", srv.url, "--dir", str(work), "--node-compat",
-                            "--trace", str(trace), "--quiet", "-p", "test"], check=True,
-                           timeout=30, capture_output=True)
-            results = [t["tool_results"][0] for t in json.loads(trace.read_text())["turns"] if t["tool_results"]]
-            self.assertEqual([r["value"] for r in results[:4]], ["hello", "café", "café", "hello"], results[:4])
-            self.assertIn("café", results[4]["stdout"])
-            self.assertEqual(json.loads(results[5]["value"]),
-                             [True, True, True, ["escape", "out.txt", "sample.txt"], ".js", "hello"])
-            for i in (6, 7, 8, 9, 10, 12):
-                self.assertTrue(results[i].get("error"), results[i])
-            self.assertEqual((root / "outside").read_text(), "private")
-            self.assertEqual(json.loads(results[11]["value"]), ["undefined"] * 3 + ["/workspace/b"])
-            self.assertEqual(results[13]["value"], "café")
-            self.assertIn("Pending promise", results[14]["error"])
-            self.assertEqual(results[15]["value"], "text")
-            self.assertTrue(json.loads(trace.read_text())["node_compatibility"])
-
     def test_read_redirect(self):
         ink = REPO_ROOT / ".build/release/ink"
         if not ink.exists():
             self.skipTest("release ink binary not built")
-        for node in (False, True):
-            with self.subTest(node=node), tempfile.TemporaryDirectory() as d:
-                root = Path(d)
-                source = root / "a.txt"
-                source.write_text("first")
-                read = ("read_file", {"path": "a.txt"})
-                listing = ("list_directory", {"path": "."})
-                js = ("eval_js", {"code": "const fs = require('fs'); return fs.readFileSync('a.txt', 'utf8')"
-                                  if node else "return fs.read('a.txt').content;"})
-                mutation = ("eval_js", {"code": "fs.write('b', 'ok'); return fs.read('a.txt').content"})
-                calls = iter([read, read, read, js, js, mutation, mutation, read, listing, read, listing])
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "a.txt"
+            source.write_text("first")
+            read, listing = ("read_file", {"path": "a.txt"}), ("list_directory", {"path": "."})
+            code = ("eval_python", {"code": "open('b', 'w').write('ok'); print(open('a.txt').read())"})
+            calls = iter([read, read, read, code, code, read, listing, read, listing])
 
-                def handler(req):
-                    item = next(calls, None)
-                    if not item:
-                        return {"content": "done"}
-                    if len(req["messages"]) == 4:
-                        source.write_text("second version")
-                    name, args = item
-                    return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
-                                            "function": {"name": name, "arguments": json.dumps(args)}}]}
+            def handler(req):
+                item = next(calls, None)
+                if not item:
+                    return {"content": "done"}
+                if len(req["messages"]) == 4:
+                    source.write_text("second version")
+                return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
+                                        "function": {"name": item[0], "arguments": json.dumps(item[1])}}]}
 
-                trace = root / "trace.json"
-                with MockOpenAIServer(handler) as srv:
-                    subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--neo",
-                                    "--native-files", "--redirect-reads", "--trace", str(trace),
-                                    *(["--node-compat"] if node else []), "--quiet", "-p", "Fix a.txt"],
-                                   check=True, timeout=30, capture_output=True)
-                results = [r for t in json.loads(trace.read_text())["turns"] for r in t["tool_results"]]
-                self.assertEqual([i for i, r in enumerate(results) if r.get("read_redirect")], [2, 4, 10])
-                self.assertEqual(results[2]["value"], "second version")
-                self.assertIn("Goal: Fix a.txt", srv.requests[3]["messages"][-1]["content"])
-                self.assertNotIn("second version", srv.requests[3]["messages"][-1]["content"])
-                self.assertTrue(results[6]["repeat_hint"])
+            trace = root / "trace.json"
+            with MockOpenAIServer(handler) as srv:
+                subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--redirect-reads", "--trace", str(trace), "--quiet",
+                                "-p", "Fix a.txt"], check=True, timeout=30, capture_output=True)
+            results = [r for t in json.loads(trace.read_text())["turns"] for r in t["tool_results"]]
+            self.assertEqual([i for i, r in enumerate(results) if r.get("read_redirect")], [2, 8])
+            self.assertEqual(results[2]["value"], "second version")
+            self.assertIn("Goal: Fix a.txt", srv.requests[3]["messages"][-1]["content"])
+            self.assertNotIn("second version", srv.requests[3]["messages"][-1]["content"])
+            self.assertTrue(results[4]["repeat_hint"])
 
     def test_native_files_and_repeat_recovery(self):
         ink = REPO_ROOT / ".build/release/ink"
         if not ink.exists():
             self.skipTest("release ink binary not built")
-        literal = "hello\n\"; fs.write('injected','oops'); //"
+        literal = "hello\n\"; open('injected','w').write('oops'); #"
         read = ("read_file", {"path": "a.txt"})
         listing = ("list_directory", {"path": "."})
         calls = iter([
@@ -610,10 +459,10 @@ exit 0
             read, listing, read, listing,
             ("write_file", {"path": "a.txt"}),
             ("read_file", {"path": "../outside"}),
-            ("eval_js", {"code": "fs.read = () => 'fake'; return 1"}),
+            ("eval_python", {"code": "open = None; print(1)"}),
             read,
-            ("eval_js", {"code": "return 7;"}),
-            ("eval_js", {"code": "return 7"}),
+            ("eval_python", {"code": "print(7)"}),
+            ("eval_python", {"code": "print(7)"}),
             ("write_file", {"path": "link", "content": "wrong"}),
             ("write_file", {"path": "nested/new.txt", "content": "ok"}),
         ])
@@ -633,16 +482,10 @@ exit 0
             (root / "outside").write_text("private")
             (work / "link").symlink_to(root / "other")
             trace = root / "trace.json"
-            subprocess.run([str(ink), "--server", srv.url, "--dir", str(work), "--neo",
-                            "--native-files", "--detect-repeats", "--trace", str(trace), "--quiet", "-p", "test"],
+            subprocess.run([str(ink), "--server", srv.url, "--dir", str(work), "--detect-repeats", "--trace", str(trace), "--quiet", "-p", "test"],
                            check=True, timeout=30, capture_output=True)
             data = json.loads(trace.read_text())
             from export_training import trace_tools
-            prompt = srv.requests[0]["messages"][0]["content"]
-            neo = (REPO_ROOT / "Sources/InkHarness/neo_prompt.txt").read_text()
-            self.assertEqual(prompt, neo.replace("with eval_js,", "with the available tools,") +
-                             "\nPrefer read_file, list_directory, edit_file and write_file for file operations. "
-                             "Use eval_js for computation. Use relative paths. Verify changes once, then finish.")
             self.assertEqual(trace_tools(data), srv.requests[0]["tools"])
             self.assertEqual(len(trace_tools(data)), 5)
             self.assertEqual(len(trace_tools({})), 1)
@@ -657,37 +500,6 @@ exit 0
             self.assertEqual(data["summary"]["tool_errors_count"], 3)
             self.assertFalse((root / "other").exists())
             self.assertEqual((work / "nested/new.txt").read_text(), "ok")
-
-    def test_neo_prompt_matches_training(self):
-        ink = REPO_ROOT / ".build/release/ink"
-        if not ink.exists():
-            self.skipTest("release ink binary not built")
-        expected = (REPO_ROOT / "Sources/InkHarness/neo_prompt.txt").read_text()
-        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
-            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--neo", "--quiet", "-p", "test"],
-                           check=True, timeout=30, capture_output=True)
-            self.assertEqual(srv.requests[0]["messages"][0]["content"], expected)
-
-    def test_expression_error_does_not_repeat_side_effects(self):
-        ink = REPO_ROOT / ".build/release/ink"
-        if not ink.exists():
-            self.skipTest("release ink binary not built")
-        calls = iter(["(state.n = (state.n || 0) + 1, missingFunction())", "state.n"])
-
-        def handler(req):
-            code = next(calls, None)
-            if not code:
-                return {"content": "done"}
-            return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
-                                    "function": {"name": "eval_js", "arguments": json.dumps({"code": code})}}]}
-
-        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
-            trace = Path(d) / "trace.json"
-            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace),
-                            "--quiet", "-p", "test"], check=True, timeout=30, capture_output=True)
-            turns = json.loads(trace.read_text())["turns"]
-            self.assertIn("missingFunction", turns[0]["tool_results"][0]["error"])
-            self.assertEqual(turns[1]["tool_results"][0]["value"], "1")
 
     def test_end_to_end_run_eval_analyze_and_export(self):
         """Run `run_eval.py` against a real `.build/release/ink` + mock server on task 3, then analyze & export."""
@@ -704,38 +516,23 @@ exit 0
             call_state[key] = call_state.get(key, 0) + 1
             if call_state[key] == 1:
                 if seed == 10:
-                    code = """
-const gw = fs.read('logs/gateway.log').content.trim().split('\\n');
-const db = fs.read('logs/db.log').content.trim().split('\\n');
-const reqs = [];
-let endpoint = '';
-for (const l of gw) {
-  const m = l.match(/(req_\\d+)\\s+\\S+\\s+(\\S+)\\s+status=(5\\d\\d)/);
-  if (m) { reqs.push(m[1]); endpoint = m[2]; }
-}
-const dbErrs = db.filter(l => l.includes('ERROR'));
-const firstTs = dbErrs[0].split(' ')[0];
-const lastTs = dbErrs[dbErrs.length - 1].split(' ')[0];
-const codeMatch = dbErrs[0].match(/code=(\\S+)/);
-fs.write('output/incident.json', JSON.stringify({
-  failing_endpoint: endpoint,
-  root_cause_service: 'db',
-  root_cause_error_code: codeMatch[1],
-  affected_request_ids: reqs.sort(),
-  first_error_ts: firstTs,
-  last_error_ts: lastTs,
-  total_5xx_count: reqs.length
-}, null, 2));
-return 'wrote incident.json';
+                    code = r"""
+import json, os, re
+os.makedirs('output', exist_ok=True)
+hits = [m for m in re.finditer(r'(req_\d+)\s+\S+\s+(\S+)\s+status=5\d\d', open('logs/gateway.log').read())]
+errors = [line for line in open('logs/db.log') if 'ERROR' in line]
+json.dump(dict(failing_endpoint=hits[-1][2], root_cause_service='db', root_cause_error_code=re.search(r'code=(\S+)', errors[0])[1],
+               affected_request_ids=sorted(m[1] for m in hits), first_error_ts=errors[0].split()[0], last_error_ts=errors[-1].split()[0],
+               total_5xx_count=len(hits)), open('output/incident.json', 'w'))
 """
                 else:
-                    code = "fs.write('output/incident.json', JSON.stringify({failing_endpoint: '/wrong'})); return 'bad';"
+                    code = "import os; os.makedirs('output', exist_ok=True); open('output/incident.json', 'w').write('{\"failing_endpoint\": \"/wrong\"}')"
                 return {
                     "tool_calls": [
                         {
                             "index": 0,
                             "id": "call_solve",
-                            "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
+                            "function": {"name": "eval_python", "arguments": json.dumps({"code": code})},
                         }
                     ]
                 }

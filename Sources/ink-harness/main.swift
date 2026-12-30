@@ -10,14 +10,15 @@ private func printUsage() {
                [--reasoning-rewind] [--reasoning-repeat-margin M] [--tool-temperature T] [--reasoning-loop-temperature T]
                [--presence-penalty N] [--frequency-penalty N] [--seed INT] [--max-tokens 4096]
                [--ctx 32768] [--max-turns 24] [--eval-timeout 10] [--max-output-chars 8192]
-               [--allow-exec] [--container NAME] [--container-workdir /testbed]
+               [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
                [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]...
-               [--commands | --commands-network | --command-runner PROGRAM] [--node-compat] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
-               [--neo | --system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
+               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
+               [--system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
                [-p "PROMPT" | --prompt-file PATH]
+    Without a choice of tools, ink uses --python --native-files. --container uses Bash inside that container.
     """
     FileHandle.standardError.write(Data((msg + "\n").utf8))
 }
@@ -55,13 +56,11 @@ struct InkHarnessCLI {
         var maxTurns = 24
         var evalTimeout: Double? = nil
         var maxOutputChars = 8_192
-        var allowExec = false
         var containerName: String? = nil
         var containerWorkdir = "/testbed"
         var containerBin = "container"
         var containerSetup: String? = nil
         var systemPromptOverride: String? = nil
-        var nodeCompat = false
         var bash = false
         var pythonBridge = false
         var python = false
@@ -162,11 +161,9 @@ struct InkHarnessCLI {
             case "--max-output-chars":
                 guard i + 1 < args.count, let v = Int(args[i + 1]) else { printUsage(); exit(2) }
                 maxOutputChars = max(512, v); i += 2
-            case "--allow-exec":
-                allowExec = true; i += 1
             case "--container":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
-                containerName = args[i + 1]; allowExec = true; i += 2
+                containerName = args[i + 1]; bash = true; i += 2
             case "--container-workdir":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 containerWorkdir = args[i + 1]; i += 2
@@ -176,8 +173,6 @@ struct InkHarnessCLI {
             case "--container-setup":
                 guard i + 1 < args.count else { printUsage(); exit(2) }
                 containerSetup = args[i + 1]; i += 2
-            case "--node-compat":
-                nodeCompat = true; i += 1
             case "--bash":
                 bash = true; i += 1
             case "--python-ink":
@@ -210,10 +205,6 @@ struct InkHarnessCLI {
                 detectRepeats = true; i += 1
             case "--keep-history":
                 keepHistory = true; i += 1
-            case "--neo":
-                guard systemPromptOverride == nil else { printUsage(); exit(2) }
-                systemPromptOverride = InkHarnessConfiguration.neoFilePrompt
-                i += 1
             case "--system-prompt-file":
                 guard systemPromptOverride == nil else { printUsage(); exit(2) }
                 guard i + 1 < args.count else { printUsage(); exit(2) }
@@ -288,9 +279,11 @@ struct InkHarnessCLI {
         } else {
             shellBackend = .local
         }
+        // Python and the file tools are the default, and all there is outside a container.
+        if !(python || bash) { python = true; nativeFiles = true }
         if swiftBuild && (!python || !nativeFiles || bash || containerName != nil) { stderrPrint("ink: --swift-build requires local --python --native-files"); exit(2) }
-        if bash && (containerName == nil || containerSetup != nil || python || nodeCompat || nativeFiles || systemPromptOverride != nil) {
-            stderrPrint("ink: --bash requires --container and cannot be combined with setup commands, custom prompts or other tool profiles")
+        if bash && (containerName == nil || python || nativeFiles || systemPromptOverride != nil) {
+            stderrPrint("ink: --bash needs --container, which cannot be combined with custom prompts, --python or --native-files")
             exit(2)
         }
         if !folders.isEmpty && (containerName != nil || !(python || nativeFiles)) {
@@ -308,28 +301,22 @@ struct InkHarnessCLI {
         var runtime: URL?
         if python {
             guard !pythonBridge || !nativeFiles else { stderrPrint("ink: choose --python-ink or --native-files"); exit(2) }
-            guard !nodeCompat, !allowExec, containerName == nil else {
-                stderrPrint("ink: --python is WASI-only and incompatible with --node-compat, --allow-exec and --container")
-                exit(2)
-            }
             guard let dir = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("InkPython"),
                   FileManager.default.isExecutableFile(atPath: dir.appendingPathComponent("wasmtime").path),
                   ["python.wasm", "python312.zip"].allSatisfy({ FileManager.default.isReadableFile(atPath: dir.appendingPathComponent($0).path) }) else {
-                stderrPrint("ink: missing InkPython runtime next to ink. Run make ink-python.")
+                stderrPrint("ink: the Python tool is missing its InkPython folder next to ink. Run make ink-python.")
                 exit(2)
             }
             runtime = dir
         }
         var cfg = InkHarnessConfiguration(
             workspaceRoot: workspaceURL,
-            allowExec: allowExec,
             shellBackend: shellBackend,
             maxTurns: maxTurns,
             evalTimeoutSeconds: evalTimeout,
             maxOutputChars: maxOutputChars,
             systemPromptOverride: systemPromptOverride,
             extraSystemPrompt: extraSystem,
-            nodeCompatibility: nodeCompat,
             bashTool: bash,
             pythonBridge: pythonBridge,
             pythonRuntime: runtime,
@@ -401,7 +388,7 @@ struct InkHarnessCLI {
         }
         defer { embedded?.stop() }
 
-        let toolLabel = nativeFiles ? "tool" : bash ? "bash" : python ? "eval_python" : "eval_js"
+        let toolLabel = nativeFiles ? "tool" : bash ? "bash" : "eval_python"
         let showR = showReasoning
         let isQuiet = quiet
         let onEvent: @Sendable (HarnessEvent) -> Void = { ev in

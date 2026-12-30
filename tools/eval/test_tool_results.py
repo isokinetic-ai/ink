@@ -26,7 +26,7 @@ class ToolResultTests(unittest.TestCase):
             for name, text in files.items():
                 (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
                 (Path(tmp) / name).write_text(text)
-            subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", *(flags or ("--native-files",)), "-p", "Do it."],
+            subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", *flags, "-p", "Do it."],
                            check=True, timeout=30)
             messages = srv.requests[-1]["messages"]
             return (next(m["content"] for m in messages if m["role"] == "user"),
@@ -50,11 +50,11 @@ class ToolResultTests(unittest.TestCase):
         _, results, _ = self.run_calls({"d/order.txt": "K", "d/s/x": ""},
             [[("read_file", {"path": p}) for p in ("d/codes.txt", "nope/x.txt", "d/order.txt/x", "../x", "/etc/nothing")]
              + [("list_directory", {"path": "e"}), ("edit_file", {"path": "d/s/y", "old_text": "a", "new_text": "b"})]])
-        self.assertEqual([r.split("fs.")[1] for r in results], [
-            "read: there is no d/codes.txt. d has: order.txt, s/", "read: there is no nope/x.txt. The current folder has: d/",
-            "read: there is no d/order.txt/x. d has: order.txt, s/", "read: path outside workspace: ../x",
-            "read: path outside workspace: /etc/nothing", "list: there is no e. The current folder has: d/",
-            "edit: there is no d/s/y. d/s has: x"])
+        self.assertEqual([r.removeprefix("ERROR: ") for r in results], [
+            "there is no d/codes.txt. d has: order.txt, s/", "there is no nope/x.txt. The current folder has: d/",
+            "there is no d/order.txt/x. d has: order.txt, s/", "path outside workspace: ../x",
+            "path outside workspace: /etc/nothing", "there is no e. The current folder has: d/",
+            "there is no d/s/y. d/s has: x"])
 
     def test_failed_edits_show_the_real_text(self):
         line = '{"web": {"limit": 3}, "jobs": {"limit": 3}}'
@@ -75,31 +75,45 @@ class ToolResultTests(unittest.TestCase):
         """The broken text must not stay in the history: the model copied the shape it was stored in."""
         half, call = '{"name":"write_file","args":{"content":"x = 1\\ny', lambda i, n, a: {"index": i, "id": f"c{n}{a[:3]}", "function": {"name": n, "arguments": a}}
         replies = [{"tool_calls": [call(0, "read_file", '{"path": "a"}'), call(1, "write_file", half)], "finish_reason": "length"},
-                   {"tool_calls": [call(0, "eval_js", 'fs.write("a", "bad")')], "finish_reason": "length"},
+                   {"tool_calls": [call(0, "eval_python", 'open("a","w").write("bad")')], "finish_reason": "length"},
                    {"tool_calls": [call(0, "edit_file", '{"path" "a"}')]},
-                   {"tool_calls": [call(0, "eval_js", 'return 40 + 2')]}]
+                   {"tool_calls": [call(0, "eval_python", 'print(40 + 2)')]}]
         with tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(lambda req: (replies + [{"content": "done"}])[len(srv.requests) - 1]) as srv:
             (Path(tmp) / "a").write_text("A")
-            subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", "--native-files", "-p", "Go."], check=True, timeout=30)
+            subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", "-p", "Go."], check=True, timeout=30)
             messages, left = srv.requests[-1]["messages"], (Path(tmp) / "a").read_text()
         self.assertEqual(left, "A")
         calls = [c["function"] for m in messages for c in m.get("tool_calls") or []]
-        self.assertEqual([json.loads(c["arguments"]) for c in calls], [{"path": "a"}, {}, {}, {}, {"code": "return 40 + 2"}])
+        self.assertEqual([json.loads(c["arguments"]) for c in calls], [{"path": "a"}, {}, {}, {}, {"code": "print(40 + 2)"}])
         results = [m["content"] for m in messages if m["role"] == "tool"]
         self.assertEqual(results[0], "a:\nA")
         for r in results[1:3]:
-            self.assertRegex(r, r"cut off after \d+ tokens, so nothing ran. Write a long file in parts: .* with eval_js, one call for each.")
+            self.assertRegex(r, r"cut off after \d+ tokens, so nothing ran. Write a long file in parts: .* with eval_python, one call for each.")
         self.assertIn("not valid JSON", results[3]); self.assertIn("42", results[4])
 
     def test_calls_with_another_tools_fields(self):
         """Their JSON used to run as code and report success. An edit now happens; anything unclear says that nothing ran."""
         edit = {"path": "a", "old_text": "1", "new_text": "2"}
-        for flags in ((), ("--python",)):
-            name = "eval_python" if flags else "eval_js"
-            _, results, files = self.run_calls({"a": "V = 1\n"}, [[(name, edit), (name, {"path": "a"}), (name, {}), (name, {"code": 5})],
-                                               [(name, {"path": "b", "content": "hi"})]], "--native-files", *flags)
-            self.assertEqual(results, ["edited a"] + [f"ERROR: {name} expects one string field named code, so nothing ran."] * 3 + ["wrote b"])
-            self.assertEqual(files["a"], "V = 2\n")
+        name = "eval_python"
+        _, results, files = self.run_calls({"a": "V = 1\n"}, [[(name, edit), (name, {"path": "a"}), (name, {}), (name, {"code": 5})],
+                                           [(name, {"path": "b", "content": "hi"})]])
+        self.assertEqual(results, ["edited a"] + [f"ERROR: {name} expects one string field named code, so nothing ran."] * 3 + ["wrote b"])
+        self.assertEqual(files["a"], "V = 2\n")
+
+    def test_files_that_cannot_be_read(self):
+        """A pipe would block the harness for good, and a folder or binary file isn't text."""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkfifo(Path(tmp) / "pipe"); (Path(tmp) / "bin").write_bytes(b"\xff\xfe\x00\x81"); (Path(tmp) / "d").mkdir(); (Path(tmp) / "two").write_text("a a")
+            asks = [("read_file", {"path": p}) for p in ("pipe", "bin", "d")] + [("write_file", {"path": p, "content": "x"}) for p in ("pipe", "d")]
+            asks.append(("edit_file", {"path": "two", "old_text": "a", "new_text": "b"}))
+            def handler(req):
+                if any(m["role"] == "tool" for m in req["messages"]): return {"content": "done"}
+                return {"tool_calls": [{"index": i, "id": str(i), "function": {"name": n, "arguments": json.dumps(a)}} for i, (n, a) in enumerate(asks)]}
+            with MockOpenAIServer(handler) as srv:
+                subprocess.run([str(INK), "--server", srv.url, "--dir", tmp, "--quiet", "-p", "Go."], check=True, timeout=30)
+                results = [m["content"] for m in srv.requests[-1]["messages"] if m["role"] == "tool"]
+        for got, want in zip(results, ("cannot read pipe", "cannot read bin", "d is a folder", "pipe is not a file", "d is not a file", "old_text matched 2 times"), strict=True):
+            self.assertIn("ERROR: " + want, got)
 
     def test_large_and_empty_folders(self):
         user, _, _ = self.run_calls({f"pkg/f{i}.py": "" for i in range(60)} | {"README.md": "", "node_modules/x/y.js": ""}, [])
@@ -107,10 +121,6 @@ class ToolResultTests(unittest.TestCase):
         user, _, _ = self.run_calls({}, [])
         self.assertEqual(user, "Do it.\n\nThe current folder is empty.")
 
-    def test_javascript_mode_keeps_its_meter(self):
-        user, results, _ = self.run_calls({"a.txt": "x"}, [[("eval_js", {"code": "return 1"})]], "--ctx", "32768")
-        self.assertEqual(user, "Do it.")
-        self.assertIn("[meter: ctx=", results[0])
 
 
 if __name__ == "__main__":

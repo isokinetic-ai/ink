@@ -32,7 +32,7 @@ call.n = _next
 class CompactionTests(unittest.TestCase):
     asked = None    # the messages of each request for facts
 
-    def session(self, reply, prompts=("Sum up the files.",), speed=lambda n: 20.0, flags=(), limit=LIMIT, report=True, native=True, facts=lambda messages: {"error": {"message": "no"}}):
+    def session(self, reply, prompts=("Sum up the files.",), speed=lambda n: 20.0, flags=(), limit=LIMIT, report=True, facts=lambda messages: {"error": {"message": "no"}}):
         """Runs ink against `reply(number, messages)`. Returns every request's messages and stderr."""
         def handler(req):
             messages = req["messages"]
@@ -50,7 +50,7 @@ class CompactionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, MockOpenAIServer(handler) as srv:
             for i in range(30):
                 (Path(tmp) / f"f{i}.txt").write_text(f"file {i} " + f"word{i} " * 250)
-            args = [str(INK), "--server", srv.url, "--dir", tmp, *(["--native-files"] if native else []), "--ctx", str(limit), "--max-turns", "24", *flags]
+            args = [str(INK), "--server", srv.url, "--dir", tmp, "--ctx", str(limit), "--max-turns", "24", *flags]
             run = subprocess.run(args if len(prompts) > 1 else [*args, "-p", prompts[0]], input="\n".join(prompts) + "\n",
                                  capture_output=True, text=True, timeout=60)
             requests = [r["messages"] for r in srv.requests]
@@ -160,16 +160,6 @@ class CompactionTests(unittest.TestCase):
         requests, run = self.session(reply, report=False)
         self.assertIn("[history trimmed: ", run.stderr)
         self.assertLess(max(map(size, requests)) / 3, LIMIT)
-
-    def test_javascript_code_can_still_prune(self):
-        def reply(n, messages):
-            if n == 20:
-                return {"content": "done"}
-            code = "transcript.prune([2, 3])" if n == 3 else f"return fs.read('f{n}.txt')"
-            return call("eval_js", {"code": code})
-        requests, run = self.session(reply, prompts=("First.", "Second."), native=False)
-        self.assertIn("[history trimmed: ", run.stderr)
-        self.assertIn("- First.\n  Answer: ", requests[-1][1]["content"])
 
     def test_the_next_request_starts_without_the_old_steps(self):
         def reply(n, messages):

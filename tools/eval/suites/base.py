@@ -29,7 +29,6 @@ class HarnessRunConfig:
     container_bin: Optional[str] = None
     system_prompt_file: Optional[Path] = None
     extra_system: Optional[str] = None
-    node_compat: bool = False
     bash_image: str | None = None
     python_bridge: bool = False
     python_wasi: bool = False
