@@ -292,12 +292,15 @@ public final class InkHarness: @unchecked Sendable {
         var helper = configuration.helper
         var helping = 0, helps = 0      // turns the helper still has, and how often it was called
         /// Gives the next turns to the larger model, if there is one, without the repeats at the end of the history.
-        func callHelper(turn: Int) async {
+        func callHelper(turn: Int, repeated: Bool = false) async {
             if helper == nil { helper = await transport.helper() }
             guard helper != nil else { return }
             let cut = msgLock.withLock {
                 let cut = StuckWatch.cut(messages)
                 messages = cut.messages
+                if repeated, let last = messages.indices.last, messages[last].role == "tool" {
+                    messages[last].content = (messages[last].content ?? "") + StuckWatch.note(cut.turns)
+                }
                 return cut.turns
             }
             liveTurns.removeLast(min(cut, liveTurns.count))
@@ -431,8 +434,12 @@ public final class InkHarness: @unchecked Sendable {
                 reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
                 toolCalls: safeToolCalls.isEmpty ? nil : safeToolCalls
             )
+            // The trace keeps the reply as it was.
+            let thought = StuckWatch.unlooped(resp.reasoning)
+            let looped = resp.reasoning.count - thought.count > 200
+            let kept = !looped ? assistantMsg : ChatMessage(role: "assistant", content: assistantMsg.content, reasoning: thought, toolCalls: assistantMsg.toolCalls)
             msgLock.withLock {
-                messages.append(assistantMsg)
+                messages.append(kept)
                 fullMessages.append(assistantMsg)
             }
             liveTurns.append(turn)
@@ -570,7 +577,7 @@ public final class InkHarness: @unchecked Sendable {
                 toolResults: toolTraces,
                 helped: helped ? true : nil
             ))
-            if isStuck || cutOff { await callHelper(turn: turn) }
+            if isStuck || cutOff || looped { await callHelper(turn: turn, repeated: isStuck) }
             if blockedBash >= 2 {
                 exitReason = "repeated_bash_action"
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))

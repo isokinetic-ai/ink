@@ -1250,9 +1250,20 @@ A strongly compressed model sometimes repeats itself for hours: one try called t
 LARGER.gguf` lets another compression of the same model take a few turns.
 
 - **Noticing it:** `StuckWatch` in the harness fires when the same call gives the same result three times within eight calls, or four calls give the same
-  error. A reply cut off at the token limit counts too: from one stuck point the model wrote 3,000 tokens of the same lines. In 27 finished tries it fired in the looping one and briefly in two others. Those two kept sending a command that failed the same way.
-- **Before the switch**, the harness removes the turns at the end that only repeat earlier ones. What is left is the start of the old history, so it is
-  still in the server's cache.
+  error. In 27 finished tries it fired in the looping one and briefly in two others. Those two kept sending a command that failed the same way. A reply
+  cut off at the token limit counts too, and so does a thought that repeats the same lines. Such thoughts appeared only in the looping try, ten turns
+  before its calls began to repeat.
+- **Cleaning the history** comes first, because a larger model copies what it sees too. Repeated lines within a thought are kept once, with or without a
+  helper. Turns at the end that only repeat earlier ones go, so what is left is a start that the server still has in its cache. A note on the last
+  result says how often the call was made. Next step from two stuck points, 6 samples each, counted as good if it wasn't an earlier call again:
+
+| History | 1-bit mix | 4-bit |
+|---|---|---|
+| as it was | 7 of 12 | 10 of 12 |
+| repeats cut | 4 | 6 |
+| repeats cut, with the note | 3 | **12** |
+
+  At a third point ten looping thoughts were already in the history, and neither model got out with any of these. So help has to come early.
 - **The helper** then gets three turns, and twice as many each further time in the same request, up to 24. Requests ask for it with `"helper": true`, and
   the harness does that by itself when `/health` says that there is one.
 - **Only one model is in memory.** The server lets running replies finish, saves its contexts, closes one file, opens the other and loads the contexts. On

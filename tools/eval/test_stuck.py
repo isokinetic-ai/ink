@@ -67,6 +67,8 @@ class StuckTests(unittest.TestCase):
         self.assertEqual(self.helped(requests)[0], 4)               # after the third copy
         before, after = requests[1]["messages"], requests[4]["messages"]
         self.assertEqual(after[:len(before)], before)               # the server still has this start in its cache
+        self.assertIn("You already made this call 3 times", after[-1]["content"])
+        self.assertNotIn("already made", json.dumps(after[:-1]))
         self.assertEqual(sum(m["role"] == "assistant" for m in after), 2)
         self.assertEqual(trace["summary"]["exit_reason"], "completed")
         self.assertEqual(trace["summary"]["helper_calls"], 1)
@@ -103,6 +105,7 @@ class StuckTests(unittest.TestCase):
         requests, trace = self.session(reply)
         self.assertEqual(self.helped(requests), [4])
         self.assertEqual(sum(m["role"] == "assistant" for m in requests[4]["messages"]), 4)     # different calls stay
+        self.assertIn("Several calls gave this same result", requests[4]["messages"][-1]["content"])
 
     def test_the_servers_own_helper_is_used_without_any_option(self):
         requests, trace = self.session(lambda n, helper, m: {"content": "done"} if helper else call("read_file", path="f1.txt"), helper="server")
@@ -114,6 +117,17 @@ class StuckTests(unittest.TestCase):
             requests, trace = self.session(lambda n, helper, m: {"content": "done"} if helper else {**part, "finish_reason": "length"})
             self.assertEqual(self.helped(requests), [1])
             self.assertEqual(trace["summary"]["exit_reason"], "completed")
+
+    def test_a_thought_that_loops(self):
+        loop = "First I look at the table.\n" + "Try: 6 + 3 = 5? no.\n\n" * 40
+        def reply(n, helper, messages):
+            return {"content": "done"} if helper else {**call("read_file", path=f"f{n}.txt"), "reasoning": loop if n == 1 else "Next file."}
+        requests, trace = self.session(reply)
+        self.assertEqual(self.helped(requests), [2])
+        thoughts = [m.get("reasoning_content") for m in requests[2]["messages"] if m["role"] == "assistant"]
+        self.assertEqual(thoughts[1].count("Try:"), 1)      # or every later thought would copy it
+        self.assertIn("First I look at the table.", thoughts[1])
+        self.assertEqual(trace["full_messages"][4]["reasoning_content"].count("Try:"), 40)
 
     def test_without_a_helper_nothing_changes(self):
         requests, trace = self.session(lambda n, h, m: call("read_file", path="f1.txt"), turns=8, helper=False)
