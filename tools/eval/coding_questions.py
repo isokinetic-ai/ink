@@ -66,19 +66,24 @@ def run(code, test):   # '' if it passes, else why not
     return '' if p.returncode == 0 else p.stderr.decode()[-200:] or 'failed'
 
 
+def grade(k, text):   # runs the longest block that defines the function; an example after it can be longer
+    name = re.search(r'`(\w+)\(', Q[k][0])[1]; m = [c for c in re.findall(r'```(?:python)?\n(.*?)```', text, re.S) if re.search(rf'\bdef {name}\b', c)]
+    return run(max(m, key=len), Q[k][1]) if m else 'no code'
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--server', default='http://127.0.0.1:8080'); ap.add_argument('--seeds', type=int, default=4); ap.add_argument('--workers', type=int, default=4)
     ap.add_argument('--only', default=''); ap.add_argument('--log'); ap.add_argument('--check', action='store_true'); a = ap.parse_args()
     names = list(Q)[:5] if a.only == 'first' else a.only.split(',') if a.only else list(Q)
     if a.check:
-        bad = {k: e for k in names if (e := run(Q[k][2], Q[k][1]))}; print(len(names) - len(bad), 'of', len(names), 'known good answers pass', bad or ''); sys.exit(bool(bad))
+        bad = {k: e for k in names if (e := grade(k, f'```python\n{Q[k][2]}\n```\nExample:\n```python\n' + '# example\n' * 200 + '```'))}; print(len(names) - len(bad), 'of', len(names), 'known good answers pass', bad or ''); sys.exit(bool(bad))
     log = open(a.log, 'w') if a.log else None
 
     def one(k, seed):
         b = dict(messages=[dict(role='user', content=Q[k][0])], max_tokens=8000, temperature=.6, top_p=.95, min_p=.02, seed=seed, reasoning_effort='low', reasoning_budget=1500)
         with urllib.request.urlopen(urllib.request.Request(a.server + '/v1/chat/completions', json.dumps(b).encode(), {'Content-Type': 'application/json'}), timeout=3600) as f: d = json.load(f)
-        c = d['choices'][0]; text = c['message']['content'] or ''; m = re.findall(r'```(?:python)?\n(.*?)```', text, re.S)
-        why = run(max(m, key=len), Q[k][1]) if m else 'no code'
+        c = d['choices'][0]; text = c['message']['content'] or ''
+        why = grade(k, text)
         if log and why: log.write(f"### {k} {seed} {c['finish_reason']} {why}\n{text[-3000:]}\n"); log.flush()
         return k, not why, c['finish_reason'] == 'length', d['usage']['completion_tokens']
     ok = collections.Counter({k: 0 for k in names}); cut = tokens = 0
