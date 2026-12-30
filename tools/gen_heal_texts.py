@@ -8,7 +8,7 @@ These may think for up to 16,000 tokens. They cover code in many languages, debu
 general questions, at every thinking level, in random order, so any part of the file is a balanced sample. The questions that test healed
 models (reverse a linked list, merge intervals, Roman numerals, binary search, matching brackets) are left out.
 """
-import argparse, concurrent.futures as cf, hashlib, json, pathlib, random, re, urllib.request
+import argparse, concurrent.futures as cf, hashlib, json, pathlib, random, re, time, urllib.request
 
 CODE = '''a priority queue with decrease-key|a trie with prefix counts|a rate limiter using a token bucket|a retry helper with exponential backoff and jitter|a CSV parser that handles quoted fields|a tokenizer for arithmetic expressions|a recursive descent parser for JSON|topological sort of a dependency graph|Dijkstra's shortest path|union-find with path compression|a ring buffer|a bloom filter|longest common subsequence|edit distance between two strings|a text diff by lines|a glob matcher supporting * and ?|a debounce function|a thread-safe counter|a worker pool that keeps results in order|a bounded blocking queue|a matrix multiplication routine|the number of islands in a grid|flood fill|a flattening of nested lists|a function that groups words that are anagrams|the top k frequent words in a file|a run-length encoder and decoder|a base64 encoder|a caesar cipher|a simple LL(1) calculator|a parser for INI files|a parser for command line flags|a function that formats byte sizes|a function that parses durations like 1h30m|a date range iterator|a moving average over a stream|the median of a stream|reservoir sampling|a k-means clustering step|linear regression by least squares|a sparse vector dot product|an iterator that yields sliding windows|quickselect|merge sort|heap sort|counting sort|a stable partition|a permutation generator|all subsets of a set|the coin change problem|the knapsack problem|n queens|a sudoku checker|game of life|a maze solver using BFS|a tree traversal without recursion|the lowest common ancestor in a tree|balanced tree insertion|serialization of a binary tree|an LFU cache|an event emitter|a dependency injection container|a state machine for a vending machine|an undo and redo stack|a template string renderer|a URL parser|a query string builder|an HTTP client wrapper with timeouts|a router matching paths with parameters|a middleware chain|pagination over an API|a file watcher|a log rotation helper|a function that walks a directory and sums file sizes|a duplicate file finder|a word count tool|a markdown heading extractor|a semantic version comparer|an email address validator|a password strength checker|a UUID generator|a pseudo random number generator|a prime sieve|the greatest common divisor|modular exponentiation|big integer addition on strings|a fraction class|a complex number class|a 2D vector class|a money type that avoids rounding errors|a temperature converter|a tic tac toe winner check|a hangman game|a dice roller parsing 3d6+2|a bank account with transactions|an inventory with low stock alerts|a seat booking system|a meeting room scheduler|a parking lot model|an elevator model|a text wrapper at a given width|a table printer with aligned columns|a progress bar|a spell checker using edit distance|a TF-IDF search over documents|an inverted index'''.split('|')
 LANG = ['Python'] * 6 + ['Swift'] * 3 + ['TypeScript', 'JavaScript', 'Rust', 'Go', 'C', 'C++', 'Java', 'Kotlin', 'Ruby', 'Bash', 'C#']
@@ -44,7 +44,7 @@ def prompts(count, extra):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('out', type=pathlib.Path); ap.add_argument('--server', default='http://127.0.0.1:8080'); ap.add_argument('--count', type=int, default=3000)
-    ap.add_argument('--workers', type=int, default=4); ap.add_argument('--extra', type=pathlib.Path); ap.add_argument('--max-tokens', type=int, default=16384); a = ap.parse_args()
+    ap.add_argument('--workers', type=int, default=4); ap.add_argument('--extra', type=pathlib.Path); ap.add_argument('--max-tokens', type=int, default=16384); ap.add_argument('--reverse', action='store_true', help='start from the end of the list, for a second machine'); ap.add_argument('--hours', type=float, help='ask nothing new after this long'); a = ap.parse_args()
     extra = []
     for l in a.extra.read_text().splitlines() if a.extra else []:
         d = json.loads(l); p = d.get('prompt') or next((m['content'] for m in reversed(d.get('messages', [])) if m['role'] == 'user'), None)
@@ -52,7 +52,11 @@ def main():
     done = {json.loads(l)['id'] for l in a.out.read_text().splitlines()} if a.out.exists() else set()
     todo = [p for p in prompts(a.count, extra) if p['id'] not in done]; print(len(extra), 'extra prompts,', len(done), 'done,', len(todo), 'to do', flush=True)
 
+    if a.reverse: todo.reverse()
+    t0 = time.time()
+
     def ask(p):
+        if a.hours and time.time() - t0 > a.hours * 3600: return
         b = dict(messages=[dict(role='user', content=p['prompt'])], temperature=.6, max_tokens=a.max_tokens, reasoning_effort=p['effort'], seed=int(p['id'][:7], 16))
         q = urllib.request.Request(a.server + '/v1/chat/completions', json.dumps(b).encode(), {'Content-Type': 'application/json'})
         with urllib.request.urlopen(q, timeout=3600) as f: d = json.load(f)
@@ -63,6 +67,7 @@ def main():
         for j in cf.as_completed([ex.submit(ask, p) for p in todo]):
             try: r = j.result()
             except Exception as e: print('failed:', e, flush=True); continue
+            if r is None: continue
             f.write(json.dumps(r) + '\n'); f.flush(); n += 1; t += r['tokens']
             if n % 10 == 0: print(n, 'answers,', t, 'tokens', flush=True)
 

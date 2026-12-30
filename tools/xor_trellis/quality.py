@@ -163,7 +163,7 @@ def blend(name):   # hot300:q10+c,q125+c -> the 300 experts that cause most erro
     z=json.loads(R.read_text()); bits=[next(v['bits'] for q,v in z.items() if q.split('@')[0]==f) for f in(lo,hi)]; say('hot experts per layer',m_.sum(1).tolist()); return bits[0]+(bits[1]-bits[0])*N/3072
 BIAS=[l.mlp.router_bias for l in m.layers]
 def mixed(name):   # bits:FILE.json. Needs the formats saved; "q4" is the original, "0" is never routed to
-    z=json.loads(pathlib.Path(name[5:]).read_text()); pick=np.array(z['pick']); F=z['formats']; full=dict(q10='q10+c',q125='q125+c',tq15='tq15',x20='x20+c'); bits=dict(q10=1.065,q125=1.315,tq15=1.627,x20=2.065,q4=4.5); D=O/('experts_'+pathlib.Path(name[5:]).stem)
+    z=json.loads(pathlib.Path(name[5:]).read_text()); pick=np.array(z['pick']); F=z['formats']; full=dict(q10='q10+c',q125='q125+c',x15p2='x15p2+c',x15p3='x15p3+c',tq15='tq15',x20='x20+c'); bits=dict(q10=1.065,q125=1.315,x15p2=1.565,x15p3=1.565,tq15=1.627,x20=2.065,q4=4.5); D=O/('experts_'+pathlib.Path(name[5:]).stem)
     if SAVE: D.mkdir(exist_ok=True); (D/'removed.json').write_text(json.dumps([np.nonzero(pick[i]==F.index('0'))[0].tolist() if '0' in F else [] for i in range(24)]))
     for i,l in enumerate(m.layers):
         off=mx.array(pick[i]==F.index('0')) if '0' in F else mx.zeros(128,mx.bool_); assert off.sum().item()<=120,'a layer needs 8 experts'

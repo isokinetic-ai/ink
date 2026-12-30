@@ -12,24 +12,23 @@ the test traces. Time a token on the Neo: 18.2 ms + unpacking and multiplying (U
 1, 1.25 and 1.6-bit experts.
 """
 import sys,json,argparse,pathlib,numpy as np
-ap=argparse.ArgumentParser(); ap.add_argument('importance'); ap.add_argument('out'); ap.add_argument('--cache',type=float,default=1600); ap.add_argument('--formats',default='0,q10,q125,x20,q4'); ap.add_argument('--free',help='mix file whose removed experts may be removed'); ap.add_argument('--ms',type=float,default=0); A=ap.parse_args()
+ap=argparse.ArgumentParser(); ap.add_argument('importance'); ap.add_argument('out'); ap.add_argument('--cache',type=float,default=1600); ap.add_argument('--formats',default='0,q10,q125,x15p3,x20'); ap.add_argument('--free',help='mix file whose removed experts may be removed'); ap.add_argument('--ms',type=float,default=0); A=ap.parse_args()
 BITS={'0':0,'q10':1.065,'q125':1.315,'x15p2':1.565,'x15p3':1.565,'tq15':1.627,'x20':2.065,'q4':4.5}   # stored
-LEFT={'0':0,'q10':1,'q125':.55,'x15p2':.3,'x15p3':.25,'tq15':.2,'x20':.1,'q4':0}   # of the loss at 1 bit
+# of the loss at 1 bit, by kind of text, with the original dense weights (quality.py)
+LEFT={k:dict(zip(('chat','general','code','agent'),v)) for k,v in {'0':[0]*4,'q10':[1]*4,'q125':[.66,.66,.28,.39],'x15p2':[.34,.36,.19,.20],'x15p3':[.27,.33,.06,.10],'tq15':[.34,.18,.45,.26],'x20':[.11,.04,.01,.01],'q4':[0]*4}.items()}
 US={'0':0,'q10':128,'q125':145,'x15p2':157,'x15p3':165,'tq15':192,'x20':204,'q4':340}   # one visit, four experts, on the Neo
 F=A.formats.split(','); TU=np.array([US[f]/4000 for f in F]); MB=np.array([BITS[f]*3*2304*1152/8e6 for f in F])
 z=np.load(A.importance); us=z['use'].reshape(len(z['use']),3072); kd,tok=z['kind'],z['tokens']; K=range(len(z['kinds'])); sh=z['share'].reshape(-1,3072).astype(float)
 mean=np.array([z['total'][kd==k].mean() for k in K]); sh/=mean[kd][:,None]   # every kind of text counts the same
 free=np.zeros(3072,bool) if not A.free else (lambda q:(np.array(q['pick'])==q['formats'].index('0')).ravel())(json.load(open(A.free)))
-PRIOR=2000   # tokens
-def damage(rows,prior):   # [kind, format, expert], all at 1 bit = 1. A noisy share is pulled towards the average per use
+def damage(rows,_=None):   # [kind, format, expert], all at 1 bit = 1. Half an expert's share, half its use: this predicted the measured loss of four mixes within .03, shares alone were up to .10 too low
     o=[]
     for k in K:
-        r=rows[kd[rows]==k]; u=us[r].mean(0); seen=(us[r]*tok[r,None]).sum(0); x=sh[r].mean(0)
-        if prior: x=np.maximum((seen*x+prior*(u+1e-4)*x.sum()/u.sum())/(seen+prior),0)
-        o.append(np.stack([x*LEFT[i]+(np.where(free,0,1e3) if i=='0' else 0) for i in F]))
+        r=rows[kd[rows]==k]; u=us[r].mean(0); x=np.maximum(sh[r].mean(0),0); x=.5*x/x.sum()+.5*u/u.sum()
+        o.append(np.stack([x*LEFT[i][str(z['kinds'][k])]+(np.where(free,0,1e3) if i=='0' else 0) for i in F]))
     return np.stack(o)
 w=np.ones(len(K)); value=lambda kl:kl.mean(0).T
-every=np.arange(len(kd)); A1,A2=every[every//4%2==0],every[every//4%2==1]; kl=damage(every,0); D=value(damage(every,PRIOR)); Dh=value(damage(A1,PRIOR)); kl2=damage(A2,0)
+every=np.arange(len(kd)); A1,A2=every[every//4%2==0],every[every//4%2==1]; kl=damage(every); D=value(kl); Dh=value(damage(A1)); kl2=damage(A2)
 ids=np.load('training_data/expert_routing/ids.npz'); sch=ids['sched'][:,0]; r4=np.load('training_data/expert_prefetch/r4_val.npz'); a=np.cumsum([0,*r4['n']])
 def traces(p):
     n=[k for k in ids.files if k[0]==p and k[1:].isdigit()]; o=[(str(ids[p+'dom'][int(k[1:])]),ids[k][:,:,:4],ids[p+'g'+k[1:]]) for k in n]
@@ -78,8 +77,13 @@ def choose(rate,D):   # damage worth one ms a token
         if (new==pick).all(): break
         k=np.random.default_rng(n).random(3072)<.5; pick=np.where(k,new,pick)
     return pick
-best=None
-for rate in np.geomspace(.0003,.3,16):
-    p=choose(rate,D); t=show(f'{rate:.4f}',p); h=choose(rate,Dh); d=(kl2[:,h,np.arange(3072)]*w[:,None]).sum(1); print(f'           chosen on one half: damage {d.mean():.3f} on the other, {1000/ms(h,at(pq,MB[h])[1]):.1f} tok/s')
-    if A.ms and t<=A.ms and best is None: best=p
-if best is not None: json.dump(dict(formats=F,pick=best.reshape(24,128).tolist()),open(A.out,'w')); show('chosen',best,True)
+for rate in np.geomspace(.001,.1,7):
+    p=choose(rate,D); show(f'{rate:.4f}',p); h=choose(rate,Dh); d=(kl2[:,h,np.arange(3072)]*w[:,None]).sum(1); print(f'           chosen on one half: damage {d.mean():.3f} on the other, {1000/ms(h,at(pq,MB[h])[1]):.1f} tok/s')
+if A.ms:   # the lowest price of time that keeps to the limit
+    lo,hi,best=1e-4,1.,None
+    for _ in range(14):
+        x=(lo*hi)**.5; p=choose(x,D)
+        if ms(p,at(pq,MB[p])[1])<=A.ms: hi,best=x,p
+        else: lo=x
+    if best is None: raise SystemExit('no mix is that fast')
+    json.dump(dict(formats=F,pick=best.reshape(24,128).tolist()),open(A.out,'w')); show('chosen',best,True)

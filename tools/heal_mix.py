@@ -22,7 +22,9 @@ def piece(split,kind,ids,mask):
 tok=AutoTokenizer.from_pretrained(default_mlx_model_dir(),local_files_only=True); sp=resolve_special_ids(tok); n=0
 for f in filter(None,A.texts.split(',')):
     for line in open(f):
-        d=json.loads(line); m=[{'role':'user','content':d['prompt']},{'role':'assistant','content':d['content'],**({'reasoning_content':d['reasoning']} if d['reasoning'] else {})}]
+        d=json.loads(line)
+        if d['finish']!='stop' or not d['content'].strip(): continue   # stuck in its thinking
+        m=[{'role':'user','content':d['prompt']},{'role':'assistant','content':d['content'],**({'reasoning_content':d['reasoning']} if d['reasoning'] else {})}]
         ids,mask=encode_ink_trajectory(tok,sp,m,None,d['effort']); split='test' if int(d['id'],16)%15==0 else 'train'; kind='general' if d['kind'] not in('code','debug') else 'code'
         for _ in range(1 if split=='test' else min(3,1+len(ids)//(2*A.length))): piece(split,kind,ids,mask)
 if A.traces:
