@@ -38,6 +38,7 @@ class HarnessRunConfig:
     detect_repeats: bool = False
     helper_server: Optional[str] = None
     helper_turns: int = 3
+    helper_first: Optional[int] = None
     helper_unsure: Optional[int] = None
     helper_random: Optional[float] = None
     helper_thinks: bool = False

@@ -13,7 +13,7 @@ private func printUsage() {
                [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
                [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]...
-               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--helper-server URL [--helper-turns N] [--helper-unsure N [--helper-thinks]] [--helper-random PER_1000_TOKENS]] [--redirect-reads] [--keep-history]
+               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--helper-server URL [--helper-turns N] [--helper-first N] [--helper-unsure N [--helper-thinks]] [--helper-random PER_1000_TOKENS]] [--redirect-reads] [--keep-history]
                [--system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--show-reasoning] [--quiet]
@@ -71,6 +71,7 @@ struct InkHarnessCLI {
         var helperURL: URL?
         var helperModel: String?
         var helperTurns = 3
+        var helperFirst = 0
         var helperUnsure: Int?
         var helperRandom: Double?
         var helperThinks = false
@@ -216,6 +217,9 @@ struct InkHarnessCLI {
             case "--helper-turns":
                 guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
                 helperTurns = n; i += 2
+            case "--helper-first":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperFirst = n; i += 2
             case "--helper-unsure":
                 guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
                 helperUnsure = n; i += 2
@@ -362,6 +366,7 @@ struct InkHarnessCLI {
             cfg.helper = helper
         }
         cfg.helperTurns = helperTurns
+        cfg.helperFirst = helperFirst
         cfg.helperUnsure = helperUnsure
         cfg.helperRandom = helperRandom
         cfg.helperThinks = helperThinks

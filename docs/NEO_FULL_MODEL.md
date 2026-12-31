@@ -1324,6 +1324,8 @@ LARGER.gguf` lets another compression of the same model take a few turns.
 - **The trouble is in the thoughts, not the calls.** Per 1,000 tokens the small model had 24 unsure ones in thoughts and 1 in calls, and 4-bit would have
   begun 13% of the thoughts' tokens differently but 3% of the calls'. Doubt in thoughts alone told failed from passed 94% of the time, with 15 reached in
   10 of 12 and 1 of 17. Doubt in calls alone: 52%. Confident slips in calls exist, but were as common in passed tries. So the count above covers thoughts only.
+- **`--helper-first N`**: the helper takes the first N turns of a request and the small model goes on from there. Being tested, to see how few of
+  its tokens keep its pass rate.
 - **`--helper-thinks`** makes use of that: the small model stops when an unsure thought ends, the helper writes only a new thought, and the small model
   goes on from it. Helping with whole turns would rewrite 12% of all tokens in those tries, this 9%. Requests: `"stop_after_thought": true`, or a number of
   unsure tokens, ends the reply there with finish reason `thought`. `"continue_thought": true` goes on from a last message that has only

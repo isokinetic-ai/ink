@@ -43,6 +43,8 @@ public struct InkHarnessConfiguration: Sendable {
     public var helper: InkHarnessTransport?
     /// Turns the helper takes the first time. Each later time in the same request it takes twice as many.
     public var helperTurns = 3
+    /// Turns the helper takes at the start of each request; the usual model goes on from there.
+    public var helperFirst = 0
     /// A turn with this many unsure tokens is dropped before its calls run, and the helper writes it instead.
     public var helperUnsure: Int?
     /// Then the helper writes only the thought, and the usual model goes on from it. Writing the call needs no better model,
@@ -300,6 +302,10 @@ public final class InkHarness: @unchecked Sendable {
         var helper = configuration.helper
         var helping = 0, helps = 0      // turns the helper still has, and how often it was called
         var drops = 0
+        if configuration.helperFirst > 0 {
+            if helper == nil { helper = await transport.helper() }
+            if helper != nil { helping = configuration.helperFirst }
+        }
         /// Gives the next turns to the larger model, if there is one, without the repeats at the end of the history.
         func callHelper(turn: Int, repeated: Bool = false) async {
             if helper == nil { helper = await transport.helper() }

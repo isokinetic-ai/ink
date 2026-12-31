@@ -173,6 +173,14 @@ class StuckTests(unittest.TestCase):
         self.assertEqual(trace["summary"]["helper_calls"], 1)
         self.assertEqual(trace["summary"]["exit_reason"], "completed")
 
+    def test_the_helper_starts_and_hands_over(self):
+        reply = lambda n, helper, m: {"content": "done"} if n == 6 else call("read_file", path=f"f{n}.txt")
+        requests, trace = self.session(reply, options=["--helper-first", "3"])
+        self.assertEqual(self.helped(requests), [0, 1, 2])
+        self.assertEqual([t.get("helped") for t in trace["turns"]], [True] * 3 + [None] * 4)
+        requests, _ = self.session(reply, helper=False, options=["--helper-first", "3"])       # without one, nothing changes
+        self.assertEqual(self.helped(requests), [])
+
     def test_random_drops_for_comparison(self):
         reply = lambda n, helper, m: {"content": "done"} if n == 6 else call("read_file", path=f"f{n}.txt")
         requests, trace = self.session(reply, options=["--helper-random", "1000"])      # certain with 35 tokens per turn
