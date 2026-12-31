@@ -366,6 +366,25 @@ def make_config(args: argparse.Namespace) -> HarnessRunConfig:
     )
 
 
+def infrastructure_error(record: dict[str, Any]) -> bool:
+    """Whether an episode (or its trace) ended because the machinery failed, which says nothing about the model."""
+    error = record.get("error") or (record.get("eval") or {}).get("error")
+    return str(error or "").startswith("infrastructure")
+
+
+def drop_infrastructure_errors(path: Path) -> int:
+    """Move such lines of a .jsonl file to NAME.infrastructure.jsonl beside it; returns how many."""
+    if not path.exists():
+        return 0
+    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    bad = [l for l in lines if infrastructure_error(json.loads(l))]
+    if bad:
+        with path.with_suffix(".infrastructure.jsonl").open("a", encoding="utf-8") as f:
+            f.write("\n".join(bad) + "\n")
+        path.write_text("".join(l + "\n" for l in lines if l not in set(bad)), encoding="utf-8")
+    return len(bad)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     id_list = [x.strip() for x in args.ids.split(",") if x.strip()] if args.ids else None
@@ -476,6 +495,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     completed_keys: set[tuple[str, int]] = set()
     existing_records: list[dict[str, Any]] = []
     if args.resume and results_jsonl.exists():
+        redo = drop_infrastructure_errors(results_jsonl)
+        drop_infrastructure_errors(traces_jsonl)
+        if redo:
+            print(f"Redoing {redo} episode(s) that a container or other infrastructure error ended")
         for line in results_jsonl.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -564,6 +587,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             all_records.append(fut.result())
 
     elapsed_total = time.monotonic() - t_start
+    broken = sum(1 for r in all_records if infrastructure_error(r))
+    all_records = [r for r in all_records if not infrastructure_error(r)]
     total = len(all_records)
     resolved_n = sum(1 for r in all_records if r.get("resolved"))
     mean_score = sum(float(r.get("score", 0.0)) for r in all_records) / max(1, total)
@@ -583,6 +608,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     if args.rollouts > 1:
         print(f"pass@{args.rollouts}: {pass_at_k}/{len(by_task)} ({100.0 * pass_at_k / max(1, len(by_task)):.1f}%)")
+    if broken:
+        print(f"Left out: {broken} episode(s) ended by infrastructure errors; run again with --resume to redo them")
     print(f"Inspect traces:  python3 tools/eval/analyze_traces.py {run_dir}")
     print(f"Export training: python3 tools/eval/export_training.py {run_dir} --format sft")
     print("=" * 72)
