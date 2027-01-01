@@ -25,6 +25,9 @@ typedef struct {
     int auto_pack;
     // Optional explicit .inkx sidecar path (NULL = MODEL.gguf.inkx or $INK_SIDECAR).
     const char *sidecar;
+    // MiB the caller will load next to a streamed model, such as a drafter. Comes out of the expert cache once
+    // the RAM budget and this together pass half of physical memory.
+    int reserve_mb;
 } ink_model_opts;
 
 // Opens and validates a GGUF, maps it and builds the Metal pipelines.
@@ -38,6 +41,15 @@ int ink_model_has_neural_accel(const ink_model *model);
 // Resident repacked TQ1_5 model on MacBook Neo.
 int ink_model_is_neo_hybrid(const ink_model *model);
 int ink_model_top_k(const ink_model *model);
+// Shrink or grow the streamed expert cache, for example while a compiler needs the memory. Replies stay the same; missing
+// experts are read from the SSD. Call only while no session of the model is running. Returns the bytes given back
+// (negative when growing), or 0 if nothing changed or the model isn't streamed.
+int64_t ink_model_resize_cache(ink_model *model, uint64_t bytes);
+// After a GPU error, replace the GPU queue so later calls work again. Call only while no session of the model is running,
+// and reset the sessions that failed.
+void ink_model_recover_gpu(ink_model *model);
+// The cache's current size, and in full its size at open. Both are 0 when it can't be resized.
+uint64_t ink_model_cache_bytes(const ink_model *model, uint64_t *full);
 // Start optional asynchronous read-ahead before admitting server requests.
 void ink_model_prepare_server(ink_model *model, int draft);
 
@@ -58,6 +70,11 @@ const int32_t *ink_batch_argmax(const ink_session *s);
 // Hint that only GPU argmax (not full 200K logits) will be read for subsequent decode/forward calls,
 // enabling the 2-bit shortlist lm_head screen (exact greedy argmax, ~2.6x-3.5x less lm_head DRAM).
 void ink_session_set_greedy(ink_session *s, int greedy_only);
+// Hint that ink_logits / ink_batch_logits need only be exact within `window` of the best token (0 = everywhere).
+// Models that stream lm_head from disk can then avoid reading the whole layer for every token.
+void ink_session_set_screened(ink_session *s, float window);
+// If the last ink_prefill (or the restored checkpoint of one) was screened, make ink_logits exact everywhere.
+int ink_session_exact_logits(ink_session *s, char *err, size_t errlen);
 
 // GPU-side stochastic sampling configuration (temperature > 0, no logit_bias/penalties/grammar).
 typedef struct {
@@ -84,6 +101,10 @@ int ink_draft_sample(ink_session *s, int32_t anchor, int n, const ink_sample_cfg
 int ink_forward_verify_sample(ink_session *s, const int32_t *tokens, int n, const ink_sample_cfg *cfg,
                               int ratio_mode, int32_t *out_accepted, int32_t *out_next_tok,
                               char *err, size_t errlen);
+// How undecided the model was at one token: the entropy (nats) of the choices at least a tenth as likely as the best one. Low is sure.
+// From a row of logits, or for row `row` of the last pass that drew tokens itself. Both need only what a screened row has.
+float ink_logits_doubt(const float *logits);
+float ink_drawn_doubt(const ink_session *s, int row);
 // Seconds spent in the last ink_decode on the GPU.
 double ink_last_gpu_seconds(const ink_session *s);
 // With INK_PROFILE=1 in the environment: per-kernel GPU time summed over decoded tokens.
@@ -127,6 +148,7 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
 typedef struct {
     int generated, passes, drafted, accepted;
     double prefill_gpu_seconds, gpu_seconds, draft_gpu_seconds;   // gpu_seconds includes the others
+    double prefill_wall_seconds;  // generation entry to first predicted token, including setup
 } ink_gen_stats;
 // Greedy generation from the current session position: prefills any uncached suffix of `prompt`
 // (if the session already holds a matching prefix, prefill skips it automatically), then decodes
@@ -159,6 +181,10 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
 // without loading KV buffers. Returns cached position (>= 0) on success, or -1 on error / mismatch.
 int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out, int max_tokens,
                       int *out_n_tokens, int *out_has_drafter, char *err, size_t errlen);
+
+// Saved contexts belong to exact weights. Compressions of one model can continue from each other's: call this for each
+// after opening it, and this process accepts the contexts of all of them. Unrelated models stay apart.
+void ink_context_share(const ink_model *m);
 
 // Returns the number of committed tokens currently tracked in the session and optionally copies up
 // to max_tokens of them into tokens_out (for prefix matching in servers).
@@ -237,6 +263,13 @@ size_t ink_microbench(ink_model *model, char *out, size_t outlen);
 // dense_bits: 8 (lossless Q8_0), 6 (6.5 bpw symmetric Q6), or 4 (5.0 bpw asymmetric Q4_1).
 int ink_pack_sidecar(const char *gguf_path, const char *out_path, char *err, size_t errlen);
 int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen);
+// INK_DENSE_T3 (3.125 bpw trellis) also needs the activation sizes in side_path (tools/luts/dense_act_rms.f16).
+// INK_DENSE_S2 (plain 2-bit codes, 2.125 bpw) needs trained weights there instead (tools/train_dense_2bit.py export).
+#define INK_DENSE_T3 31
+#define INK_DENSE_S2 21
+// dense_q4 (or NULL): with S2, the tensors that get 4 bits (Q4_1, from the GGUF) instead, such as "output,12-17". Numbers are layers.
+// experts_path (or NULL): experts as XOR codes from tools/xor_trellis/quality.py --pack, in place of the GGUF's.
+int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *side_path, const char *dense_q4, const char *experts_path, char *err, size_t errlen);
 // Reports physical memory footprint and (when streaming is active) expert cache hit rate and SSD I/O bytes.
 size_t ink_memory_report(const ink_model *model, char *out, size_t outlen);
 

@@ -87,6 +87,8 @@ def run(args, draft, mode, server):
     if draft:
         cmd.extend(["--dflash", draft])
     env = {k: v for k, v in os.environ.items() if not k.startswith("INK_")}
+    if args.ram_mb:
+        env["INK_RAM_MB"] = str(args.ram_mb)
     replies = {}
     durations = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -170,6 +172,7 @@ def main():
     parser.add_argument("--baseline-server", type=Path,
                         help="Compare against this hybrid server instead of plain decode")
     parser.add_argument("--tokens", type=int, default=64)
+    parser.add_argument("--ram-mb", type=int, help="Stream experts under this INK_RAM_MB budget")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--holdout", action="store_true", help="Use the second set of decode prompts")
     mode.add_argument("--ttft-idle", type=float, metavar="SECONDS",

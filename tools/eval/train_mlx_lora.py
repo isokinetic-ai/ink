@@ -5,7 +5,7 @@ Uses the cached `mlx-community/Inkling-2-Mini-oQ4e-mtp` weights (under `~/.omlx/
 by default) via `oMLX`'s `inkling2` MLX implementation, attaches separate per-projection
 LoRA adapters across all 24 layers (`attn_q`, `attn_k`, `attn_v`, `attn_rel`, `attn_gate`,
 `attn_output`), computes assistant-only masked cross-entropy (SFT / RFT / advantage-weighted
-GRPO), and exports directly to a `.gguf` LoRA loadable by `ink-server --lora` and `ink-tool`.
+GRPO) or paired DPO, and exports directly to a `.gguf` LoRA loadable by `ink-server --lora` and `ink-tool`.
 
 Run with the oMLX Python environment (which ships `mlx` + `omlx`):
   /opt/homebrew/Cellar/omlx/0.8.2/libexec/bin/python3.11 tools/eval/train_mlx_lora.py \
@@ -14,6 +14,7 @@ Run with the oMLX Python environment (which ships `mlx` + `omlx`):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -143,7 +144,7 @@ def encode_ink_trajectory(
             effort_emitted = True
 
         hname = m.get("name") if rt == "tool" else None
-        train = 1 if is_asst else 0
+        train = int(is_asst and m.get("train", True))
 
         rc = m.get("reasoning_content") or m.get("reasoning") or ""
         tcs = m.get("tool_calls") or []
@@ -251,6 +252,61 @@ def load_training_examples(
 
 
 # ------------------------------------------------------------------ MLX Inkling 2 QLoRA
+
+def load_preferences(paths, tokenizer, sp, limit, effort):
+    pairs, tasks, prompts = [], set(), set()
+    skipped = 0
+    for path in paths:
+        with path.open(encoding="utf-8") as stream:
+            for i, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                prompt = row.get("prompt")
+                error = ValueError(f"{path}:{i}: expected a task_id and conversational DPO pair")
+                if not isinstance(row.get("task_id"), str) or not row["task_id"] or not prompt or not isinstance(prompt, list):
+                    raise error
+                if any(not isinstance(m, dict) or m.get("role") not in
+                       ("system", "developer", "user", "tool", "assistant") for m in prompt):
+                    raise error
+                users = [m.get("content") for m in prompt if m.get("role") == "user"]
+                if not users or not all(isinstance(u, str) and u.strip() for u in users):
+                    raise error
+                prefix = [dict(m, train=False) for m in prompt]
+                pair = []
+                for key in ("chosen", "rejected"):
+                    side = row.get(key)
+                    if (not isinstance(side, list) or not side or
+                            any(not isinstance(m, dict) or m.get("role") not in ("assistant", "tool", "user")
+                                for m in side) or side[0]["role"] != "assistant" or
+                            not any(m["role"] == "assistant" and m.get("train", True) and
+                                    (m.get("content") or m.get("tool_calls") or m.get("reasoning_content"))
+                                    for m in side)):
+                        raise error
+                    ids, mask = encode_ink_trajectory(tokenizer, sp, prefix + side, row.get("tools"), effort)
+                    if not any(mask[1:]):
+                        raise error
+                    # No loss after the last assistant token (often a long tool observation).
+                    end = len(mask) - mask[::-1].index(1)
+                    pair.append((ids[:end], mask[:end]))
+                if pair[0] == pair[1] or any(len(ids) > limit for ids, _ in pair):
+                    skipped += 1
+                    continue
+                pairs.append(pair)
+                tasks.add(row["task_id"])
+                prompts.add(hashlib.sha256(users[0].strip().encode()).hexdigest())
+    print(f"[dpo] {len(pairs)} pairs, {skipped} identical or over length limit", flush=True)
+    return pairs, sorted(tasks), sorted(prompts)
+
+
+def dpo_loss_and_scale(chosen_nll, rejected_nll, reference_gap, beta):
+    """Return softplus(-margin) and its derivative w.r.t. chosen NLL."""
+    margin = beta * (rejected_nll - chosen_nll - reference_gap)
+    if not math.isfinite(margin):
+        raise ValueError("Non-finite DPO margin")
+    z = math.exp(-abs(margin))
+    return max(0., -margin) + math.log1p(z), beta * (z if margin >= 0 else 1.) / (1. + z)
+
 
 def read_gguf_lora_weights(gguf_path: Path) -> dict[str, tuple[tuple[int, ...], Any]]:
     """Read F16/F32 LoRA tensors from an existing `ink` GGUF adapter for warm-start."""
@@ -387,10 +443,12 @@ def export_lora_adapters(
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Native Apple Silicon MLX QLoRA trainer for Inkling 2 Mini -> ink GGUF")
-    ap.add_argument("--data", nargs="+", type=Path, required=True, help="One or more SFT or GRPO JSONL files")
+    ap.add_argument("--data", nargs="+", type=Path, required=True, help="SFT/GRPO or conversational DPO JSONL files")
     ap.add_argument("--out", type=Path, required=True, help="Output native `ink` GGUF LoRA path")
     ap.add_argument("--peft-out", type=Path, default=None, help="Optional HF PEFT adapter output directory")
     ap.add_argument("--mlx-model", type=Path, default=default_mlx_model_dir(), help="Local MLX Inkling-2-Mini dir")
+    ap.add_argument("--neo-gguf", type=Path, help="Train against a full Neo GGUF plus its X100/X125 .inkx. "
+                    "--mlx-model supplies only config.json and tokenizer.json in this mode.")
     ap.add_argument("--init-lora", type=Path, default=None, help="Optional existing ink .gguf LoRA to warm-start from")
     ap.add_argument("--rank", type=int, default=16, help="LoRA rank (default: 16)")
     ap.add_argument("--alpha", type=float, default=32.0, help="LoRA alpha (default: 32.0)")
@@ -402,7 +460,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--reasoning-effort", default="low", help="Reasoning effort matching eval server")
     ap.add_argument("--no-checkpoint", action="store_true", help="Disable gradient checkpointing")
     ap.add_argument("--seed", type=int, default=42, help="RNG seed")
+    ap.add_argument("--objective", choices=["sft", "dpo"], default="sft")
+    ap.add_argument("--beta", type=float, default=0.1, help="Positive DPO inverse temperature")
     args = ap.parse_args(argv)
+    dpo = args.objective == "dpo"
+    if not math.isfinite(args.beta) or args.beta <= 0 or min(args.steps, args.grad_accum, args.max_seq_len) <= 0:
+        ap.error("Use positive beta, steps, accumulation and sequence length")
 
     # Import MLX + oMLX Inkling 2 patch
     import omlx.patches.inkling2 as i2
@@ -436,20 +499,54 @@ def main(argv: Optional[list[str]] = None) -> int:
     ik._use_flash = lambda *a, **kw: False
 
     t_load = time.monotonic()
-    model, tokenizer = mlx_lm.load(str(args.mlx_model))
-    print(f"[train] loaded {args.mlx_model.name} in {time.monotonic() - t_load:.2f}s", flush=True)
+    if args.neo_gguf:
+        from neo_weights import load
+        model, tokenizer, training_base = load(args.neo_gguf, args.mlx_model)
+    else:
+        model, tokenizer = mlx_lm.load(str(args.mlx_model))
+        training_base = dict(model=str(args.mlx_model))
+    print(f"[train] loaded {training_base['model']} in {time.monotonic() - t_load:.2f}s", flush=True)
 
     sp = resolve_special_ids(tokenizer)
-    examples = load_training_examples(args.data, tokenizer, sp, args.max_seq_len, args.reasoning_effort)
-    if not examples:
-        print("[train] ERROR: 0 trainable examples produced from input datasets.", file=sys.stderr)
-        return 1
-    avg_len = sum(len(t) for t, _, _ in examples) / len(examples)
-    avg_asst = sum(sum(m) for _, m, _ in examples) / len(examples)
-    print(
-        f"[train] prepared {len(examples)} window(s) (avg_len={avg_len:.0f} tok, avg_asst={avg_asst:.0f} tok)",
-        flush=True,
-    )
+
+    def nll(m, toks_arr, mask_arr):
+        logits = m(toks_arr[:, :-1])
+        ce = nn.losses.cross_entropy(logits.astype(mx.float32), toks_arr[:, 1:], reduction="none")
+        return mx.sum(ce * mask_arr[:, 1:])
+
+    def arrays(side):
+        ids, mask = side
+        return mx.array([ids], dtype=mx.int32), mx.array([mask], dtype=mx.float32)
+
+    if dpo:
+        examples, task_ids, prompts = load_preferences(args.data, tokenizer, sp, args.max_seq_len, args.reasoning_effort)
+        if not examples:
+            ap.error("No usable preference pairs. Check --max-seq-len")
+        # Materialize fixed base log-probability gaps before installing any adapters.
+        # If the run is shorter than one epoch, cache just the sampled pairs.
+        order = list(range(len(examples)))
+        random.shuffle(order)
+        selected = order[:args.steps * args.grad_accum]
+        reference = {}
+        for position, index in enumerate(selected, 1):
+            chosen, rejected = examples[index]
+            pos = float(nll(model, *arrays(chosen)))
+            neg = float(nll(model, *arrays(rejected)))
+            reference[index] = neg - pos
+            if position == 1 or position % 10 == 0 or position == len(selected):
+                print(f"[dpo] reference {position}/{len(selected)}", flush=True)
+        mx.clear_cache()
+    else:
+        examples = load_training_examples(args.data, tokenizer, sp, args.max_seq_len, args.reasoning_effort)
+        if not examples:
+            print("[train] ERROR: 0 trainable examples produced from input datasets.", file=sys.stderr)
+            return 1
+        avg_len = sum(len(t) for t, _, _ in examples) / len(examples)
+        avg_asst = sum(sum(m) for _, m, _ in examples) / len(examples)
+        print(
+            f"[train] prepared {len(examples)} window(s) (avg_len={avg_len:.0f} tok, avg_asst={avg_asst:.0f} tok)",
+            flush=True,
+        )
 
     class SlicedLoRA(nn.Module):
         def __init__(self, base, in_dim: int, slice_specs: list[tuple[str, int, int]], r: int, alpha: float):
@@ -533,12 +630,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         layer._pre_compiled = layer._pre
         layer._post_compiled = layer._post
     if not args.no_checkpoint:
-        for layer in model.layers:
-            orig_mlp = layer.mlp.__call__
-            orig_attend = layer.attn.attend
+        class CheckpointMLP(nn.Module):
+            # Python resolves special methods on the class. Assigning __call__
+            # on the individual module would silently retain all expert activations.
+            def __init__(self, frozen):
+                super().__init__()
+                self.frozen = frozen
+                self.forward = mx.checkpoint(frozen.__call__)
 
-            def _make_ckpt_mlp(fn):
-                return mx.checkpoint(fn)
+            def __call__(self, x):
+                return self.forward(x)
+
+        for layer in model.layers:
+            orig_attend = layer.attn.attend
 
             def _make_ckpt_attend(fn):
                 ckpt_fn = mx.checkpoint(lambda q, k, v, rel, sink: fn(q, k, v, rel, sink, None))
@@ -550,7 +654,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
                 return _wrapped
 
-            layer.mlp.__call__ = _make_ckpt_mlp(orig_mlp)
+            layer.mlp = CheckpointMLP(layer.mlp)
             layer.attn.attend = _make_ckpt_attend(orig_attend)
 
     n_train = sum(v.size for _, v in tree_flatten(model.trainable_parameters()))
@@ -567,18 +671,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     optimizer = optim.AdamW(learning_rate=args.lr, weight_decay=args.weight_decay)
 
     def loss_fn(m, toks_arr, mask_arr, weight_scalar):
-        logits = m(toks_arr[:, :-1])
-        targets = toks_arr[:, 1:]
-        m_shift = mask_arr[:, 1:].astype(mx.float32)
-        ce = nn.losses.cross_entropy(logits.astype(mx.float32), targets, reduction="none")
-        denom = mx.maximum(mx.sum(m_shift), mx.array(1.0, dtype=mx.float32))
-        return (mx.sum(ce * m_shift) / denom) * weight_scalar
+        return nll(m, toks_arr, mask_arr) * weight_scalar / mx.maximum(mx.sum(mask_arr[:, 1:]), 1.)
 
-    value_and_grad = nn.value_and_grad(model, loss_fn)
+    value_and_grad = nn.value_and_grad(model, nll if dpo else loss_fn)
+
+    def preference_step(index):
+        chosen, rejected = examples[index]
+        pos, gp = value_and_grad(model, *arrays(chosen))
+        mx.eval(pos, gp)
+        neg, gn = value_and_grad(model, *arrays(rejected))
+        mx.eval(neg, gn)
+        # Chain rule on separate forward/backward passes bounds peak activation memory.
+        loss, scale = dpo_loss_and_scale(float(pos), float(neg), reference[index], args.beta)
+        grads = tree_map(lambda a, b: (a - b) * scale, gp, gn)
+        mx.eval(grads)
+        return loss, grads, len(chosen[0]) + len(rejected[0])
 
     t_train = time.monotonic()
-    order = list(range(len(examples)))
-    random.shuffle(order)
+    if not dpo:
+        order = list(range(len(examples)))
+        random.shuffle(order)
     cursor = 0
 
     for step in range(args.steps):
@@ -591,14 +703,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             if cursor >= len(order):
                 random.shuffle(order)
                 cursor = 0
-            toks_list, mask_list, w_val = examples[order[cursor]]
+            index = order[cursor]
             cursor += 1
-            toks_arr = mx.array([toks_list], dtype=mx.int32)
-            mask_arr = mx.array([mask_list], dtype=mx.float32)
-            loss, grads = value_and_grad(model, toks_arr, mask_arr, mx.array(w_val, dtype=mx.float32))
-            mx.eval(loss, grads)
+            if dpo:
+                loss, grads, count = preference_step(index)
+            else:
+                ids, mask, weight = examples[index]
+                loss, grads = value_and_grad(model, *arrays((ids, mask)), mx.array(weight, dtype=mx.float32))
+                mx.eval(loss, grads)
+                count = len(ids)
             step_loss += float(loss)
-            step_toks += len(toks_list)
+            step_toks += count
             if acc_grads is None:
                 acc_grads = grads
             else:
@@ -609,6 +724,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         acc_grads = tree_map(lambda g: g * scale_inv, acc_grads)
         # Global gradient norm clipping (1.0)
         sq_norm = sum(float(mx.sum(g.astype(mx.float32) ** 2)) for _, g in tree_flatten(acc_grads))
+        if not math.isfinite(sq_norm):
+            raise ValueError("Non-finite gradient norm")
         gnorm = math.sqrt(max(0.0, sq_norm))
         if gnorm > 1.0:
             clip = 1.0 / (gnorm + 1e-6)
@@ -633,6 +750,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         out_gguf=args.out,
         peft_dir=args.peft_out,
     )
+    if dpo:
+        metadata = dict(training_base=training_base, task_ids=task_ids, prompt_hashes=prompts, beta=args.beta, pairs=len(examples),
+                        steps=args.steps, effort=args.reasoning_effort, init_lora=str(args.init_lora or ""),
+                        sha256=hashlib.sha256(args.out.read_bytes()).hexdigest())
+        Path(str(args.out) + ".dpo.json").write_text(json.dumps(metadata, indent=2) + "\n")
     dt_total = time.monotonic() - t_train
     print(
         f"[train] DONE in {dt_total:.1f}s -> wrote {n_written} tensors ({args.out.stat().st_size / 1e6:.1f} MB) to {args.out}",

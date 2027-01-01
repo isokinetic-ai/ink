@@ -2,7 +2,7 @@
 CONFIG ?= release
 
 .PHONY: all ink ink-server ink-tool clean
-all: ink ink-server ink-tool
+all: ink-python ink-server ink-tool
 
 ink:
 	swift build -c $(CONFIG) --product ink
@@ -18,3 +18,7 @@ ink-tool:
 
 clean:
 	rm -rf .build
+
+.PHONY: ink-python
+ink-python: ink
+	bash tools/package_python.sh $(CONFIG)

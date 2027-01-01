@@ -20,7 +20,9 @@ typedef struct {
     int max_ctx;              // context window per slot
     int max_checkpoints;      // in-memory checkpoints kept per slot (0 disables them)
     const char *dir;          // directory for .inkkv files, or NULL for no disk tier
-    uint64_t max_disk_bytes;  // disk tier budget; least recently used files go first
+    uint64_t max_disk_bytes;  // disk tier budget. Conversations go before shared starts (system prompt and tools),
+                              // least recently used first, unless shared starts take over half the budget
+    uint64_t weights_tag;     // identifies the weights beyond the GGUF (the .inkx sidecar); part of the file name
     int min_save_tokens;      // smallest state worth saving to disk
     ink_drafter *drafter;     // optional DSpark drafter attached to every slot session
 } kvcache_opts;
@@ -45,15 +47,20 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *prompt, int n, const ink_lora 
 
 // Runs up to `max_tokens` of prefill on an acquired slot (stopping at `split` to take a checkpoint
 // if split is within the chunk). Advances *at. Returns 1 when prefill is complete (*at == n),
-// 0 if more chunks remain, or -1 on error (resetting the slot).
+// 0 if more chunks remain, or -1 on error (resetting the slot). The final logits need only be exact within
+// `window` of the best token (0 = everywhere).
 int kvcache_prefill_step(kvcache *c, int slot, const int32_t *prompt, int n, int split,
-                         int *at, int max_tokens, kvcache_stats *st, char *err, size_t errlen);
+                         int *at, int max_tokens, float window, kvcache_stats *st, char *err, size_t errlen);
 
 // Returns the ink_session owned by `slot`.
 ink_session *kvcache_session(kvcache *c, int slot);
 
 // Releases `slot` back to the idle pool after generation finishes (or fails if reset != 0).
 void kvcache_release(kvcache *c, int slot, int reset);
+
+// Writes what another cache on the same directory needs to go on: the longest cached start of prompt[0..n), and every slot's
+// latest context. For handing over to another compression of the model. All slots must be idle.
+void kvcache_hand_over(kvcache *c, const int32_t *prompt, int n);
 
 // A short JSON summary for /health and logs.
 size_t kvcache_describe(const kvcache *c, char *out, size_t n);

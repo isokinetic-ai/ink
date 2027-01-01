@@ -27,6 +27,8 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -37,6 +39,7 @@ if str(EVAL_DIR) not in sys.path:
 
 from suites.automation import DEFAULT_STARTER_DIR, load_automation_tasks, run_automation_task
 from suites.base import EvalRecord, HarnessRunConfig, TaskSpec
+from suites.harbor import fit_python, load_harbor_tasks, run_harbor_task
 from suites.swebench import (
     DEFAULT_CACHE_PATH,
     DEFAULT_IMAGE_TEMPLATE,
@@ -51,6 +54,24 @@ def default_ink_bin() -> Path:
         if p.exists():
             return p
     return REPO_ROOT / ".build/release/ink"
+
+
+@contextmanager
+def bash_container(cfg, workspace, cmd):
+    if not cfg.bash_image:
+        yield
+        return
+    binary = cfg.container_bin or "container"
+    name = "ink-bash-" + uuid.uuid4().hex
+    subprocess.run([binary, "run", "-d", "--rm", "--name", name, "--network", "none",
+                    "--cpus", "1", "--memory", "512M", "-v", f"{workspace.resolve()}:/work",
+                    "--entrypoint", "/bin/sleep", cfg.bash_image, "infinity"],
+                   check=True, timeout=120, stdout=subprocess.DEVNULL)
+    try:
+        cmd.extend(["--bash", "--container", name, "--container-workdir", "/work", "--container-bin", binary])
+        yield
+    finally:
+        subprocess.run([binary, "stop", name], check=True, timeout=60, stdout=subprocess.DEVNULL)
 
 
 def check_server_health(server_url: str) -> dict[str, Any]:
@@ -79,7 +100,14 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
     ) -> tuple[int, str, str, Optional[dict[str, Any]]]:
         prompt_file = trace_json_path.parent / f"prompt_{task.task_id}.txt"
         prompt_file.parent.mkdir(parents=True, exist_ok=True)
-        prompt_file.write_text(task.prompt, encoding="utf-8")
+        conversation = task.metadata.get("conversation")
+        if conversation is not None:
+            if not isinstance(conversation, list) or not conversation or not all(isinstance(p, str) and p for p in conversation):
+                raise ValueError("conversation must be a nonempty list of prompts")
+            prompt_file = prompt_file.with_suffix(".json")
+            prompt_file.write_text(json.dumps(conversation, ensure_ascii=False), encoding="utf-8")
+        else:
+            prompt_file.write_text(task.prompt, encoding="utf-8")
 
         cmd = [
             str(cfg.ink_bin),
@@ -105,12 +133,42 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             task.task_id,
             "--suite",
             task.suite,
-            "--prompt-file",
+            "--conversation-file" if conversation is not None else "--prompt-file",
             str(prompt_file),
             "--quiet",
         ]
+        if conversation is not None:
+            turns_path = trace_json_path.with_suffix(".requests.jsonl")
+            turns_path.write_text("", encoding="utf-8")
+            cmd.extend(["--trace-jsonl", str(turns_path)])
+        if cfg.python_wasi:
+            cmd.append("--python-ink" if cfg.python_bridge else "--python")
+        if cfg.swift_build:
+            cmd.append("--swift-build")
+        if cfg.native_files:
+            cmd.append("--native-files")
+        if cfg.redirect_reads:
+            cmd.append("--redirect-reads")
+        if cfg.reasoning_rewind:
+            cmd.append("--reasoning-rewind")
+        if cfg.detect_repeats:
+            cmd.append("--detect-repeats")
+        if cfg.helper_server:
+            cmd.extend(["--helper-server", cfg.helper_server, "--helper-turns", str(cfg.helper_turns)])
+        if cfg.helper_first:
+            cmd.extend(["--helper-first", str(cfg.helper_first)])
+        if cfg.helper_unsure:
+            cmd.extend(["--helper-unsure", str(cfg.helper_unsure)])
+        if cfg.helper_thinks:
+            cmd.append("--helper-thinks")
+        if cfg.helper_random:
+            cmd.extend(["--helper-random", str(cfg.helper_random)])
         if cfg.lora:
             cmd.extend(["--lora", cfg.lora, "--lora-scale", str(cfg.lora_scale)])
+        for key in ("top_k", "top_p", "min_p", "tool_temperature", "reasoning_loop_temperature", "reasoning_repeat_margin", "presence_penalty", "frequency_penalty"):
+            value = getattr(cfg, key)
+            if value is not None:
+                cmd.extend(["--" + key.replace("_", "-"), str(value)])
         if cfg.seed is not None:
             cmd.extend(["--seed", str(cfg.seed + rollout_idx)])
         elif rollout_idx > 0:
@@ -121,8 +179,8 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.extend(["--max-output-chars", str(cfg.max_output_chars)])
         if cfg.system_prompt_file is not None:
             cmd.extend(["--system-prompt-file", str(cfg.system_prompt_file)])
-        if allow_exec:
-            cmd.append("--allow-exec")
+        if allow_exec and not container_name and not cfg.python_bridge:
+            cmd.append("--commands")
         if container_name:
             cmd.extend(["--container", container_name])
             if container_workdir:
@@ -131,18 +189,20 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
                 cmd.extend(["--container-bin", cfg.container_bin])
             if container_setup:
                 cmd.extend(["--container-setup", container_setup])
+        elif cfg.python_wasi and container_workdir:
+            cmd.extend(["--python-root", container_workdir])
+            for name, place in task.metadata.get("add_dirs", {}).items():
+                cmd.extend(["--add-dir", f"{place}::{name}"])
+            if runner := task.metadata.get("command_runner"):
+                cmd.extend(["--command-runner", str(runner)])
         if extra_system:
             extra_file = trace_json_path.parent / "extra_system.txt"
             extra_file.write_text(extra_system, encoding="utf-8")
             cmd.extend(["--extra-system-file", str(extra_file)])
 
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=cfg.episode_timeout,
-            )
+            with bash_container(cfg, workspace_dir, cmd):
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=cfg.episode_timeout)
             rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
             rc = -1
@@ -169,7 +229,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--suite",
-        choices=["automation", "swebench", "all"],
+        choices=["automation", "swebench", "harbor", "all"],
         default="automation",
         help="Which benchmark suite(s) to run",
     )
@@ -180,15 +240,39 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--lora-scale", type=float, default=1.0, help="LoRA scale")
     p.add_argument("--reasoning-effort", default="low", help="Reasoning effort (none|minimal|low|medium|high)")
     p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (use >0 with --rollouts >1)")
+    p.add_argument("--top-k", type=int)
+    p.add_argument("--top-p", type=float)
+    p.add_argument("--min-p", type=float)
+    p.add_argument("--reasoning-rewind", action="store_true")
+    p.add_argument("--reasoning-repeat-margin", type=float)
+    p.add_argument("--reasoning-loop-temperature", type=float)
+    p.add_argument("--tool-temperature", type=float)
+    p.add_argument("--presence-penalty", type=float)
+    p.add_argument("--frequency-penalty", type=float)
     p.add_argument("--seed", type=int, default=None, help="Base RNG seed (incremented per rollout)")
     p.add_argument("--max-tokens", type=int, default=4096, help="Max completion tokens per turn")
     p.add_argument("--ctx", type=int, default=32768, help="Server context limit for meter reporting")
     p.add_argument("--max-turns", type=int, default=24, help="Max tool-use turns per episode")
-    p.add_argument("--eval-timeout", type=float, default=None, help="Per eval_js call timeout (seconds)")
+    p.add_argument("--eval-timeout", type=float, default=None, help="Per code tool call timeout (seconds)")
     p.add_argument("--max-output-chars", type=int, default=None, help="Max tool output chars before truncation")
     p.add_argument("--episode-timeout", type=float, default=600.0, help="Max wall time per episode (seconds)")
-    p.add_argument("--allow-exec", action="store_true", help="Enable local `sh.run` for automation tasks")
+    p.add_argument("--allow-exec", action="store_true", help="Let Python run Bash commands in automation tasks")
     p.add_argument("--system-prompt-file", type=Path, default=None, help="Override InkHarness system prompt from file")
+    p.add_argument("--bash-image", help="Run Bash in a fresh offline Apple container per automation episode")
+    p.add_argument("--network", action="store_true", help="harbor: give task containers a network")
+    p.add_argument("--python-ink", dest="python_bridge", action="store_true")
+    p.add_argument("--python", dest="python_wasi", action="store_true")
+    p.add_argument("--commands", action="store_true", help="with --suite harbor --python: Python's bash() and subprocess run in the task's container")
+    p.add_argument("--swift-build", action="store_true", help="Enable local Xcode builds for Swift app tasks")
+    p.add_argument("--native-files", action="store_true")
+    p.add_argument("--redirect-reads", action="store_true")
+    p.add_argument("--detect-repeats", action="store_true")
+    p.add_argument("--helper-server", help="Server with a larger version of the model, which takes over for a few turns when the agent is stuck")
+    p.add_argument("--helper-turns", type=int, default=3)
+    p.add_argument("--helper-first", type=int, help="The helper takes this many turns at the start")
+    p.add_argument("--helper-unsure", type=int, help="The helper rewrites turns with this many unsure tokens")
+    p.add_argument("--helper-thinks", action="store_true", help="With --helper-unsure: it writes only the thought, the usual model the rest")
+    p.add_argument("--helper-random", type=float, help="For comparison: the helper rewrites this many turns per 1,000 tokens, at random")
     p.add_argument("--extra-system", default=None, help="Optional extra system prompt instructions")
     p.add_argument(
         "--swebench-prompt-style",
@@ -231,7 +315,88 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--resume", action="store_true", help="Skip (task_id, rollout) pairs already in results.jsonl")
     p.add_argument("--list", action="store_true", help="List selected tasks and exit without running")
     p.add_argument("--skip-health-check", action="store_true", help="Skip initial server /health check")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.python_bridge:
+        args.python_wasi = True
+        if args.native_files:
+            p.error("--python-ink and --native-files are exclusive")
+    if args.swift_build and not (args.python_wasi and args.native_files and args.suite == "automation"):
+        p.error("--swift-build requires --suite automation --python --native-files")
+    if args.bash_image and (args.suite != "automation" or args.python_wasi or args.native_files or
+                            args.allow_exec or args.system_prompt_file):
+        p.error("--bash-image is a standalone automation profile")
+    if args.commands and not (args.suite == "harbor" and args.python_wasi):
+        p.error("--commands requires --suite harbor --python")
+    if args.suite == "automation" and not args.python_wasi and not args.bash_image:
+        args.python_wasi = args.native_files = True   # ink's default
+    if args.top_k is not None and not 0 <= args.top_k <= 2147483647:
+        p.error("--top-k must be a nonnegative 32-bit integer")
+    if args.tool_temperature is not None and not 0 <= args.tool_temperature <= 2:
+        p.error("--tool-temperature must be in [0, 2]")
+    if args.reasoning_rewind and (args.reasoning_loop_temperature is not None or
+                                  args.reasoning_repeat_margin is not None or
+                                  args.presence_penalty or args.frequency_penalty):
+        p.error("--reasoning-rewind cannot be combined with penalties or adaptive temperature")
+    if args.reasoning_repeat_margin is not None and not 0 < args.reasoning_repeat_margin <= 5:
+        p.error("--reasoning-repeat-margin must be in (0, 5]")
+    if args.reasoning_loop_temperature is not None and not args.temperature < args.reasoning_loop_temperature <= 2:
+        p.error("--reasoning-loop-temperature must exceed --temperature and be at most 2")
+    return args
+
+
+def make_config(args: argparse.Namespace) -> HarnessRunConfig:
+    return HarnessRunConfig(
+        ink_bin=args.ink_bin.resolve(),
+        server_url=args.server,
+        model_name=args.model_name,
+        lora=args.lora,
+        lora_scale=args.lora_scale,
+        reasoning_effort=args.reasoning_effort,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        min_p=args.min_p,
+        reasoning_rewind=args.reasoning_rewind,
+        reasoning_repeat_margin=args.reasoning_repeat_margin,
+        reasoning_loop_temperature=args.reasoning_loop_temperature,
+        tool_temperature=args.tool_temperature,
+        presence_penalty=args.presence_penalty,
+        frequency_penalty=args.frequency_penalty,
+        seed=args.seed,
+        max_tokens=args.max_tokens,
+        context_limit=args.ctx,
+        max_turns=args.max_turns,
+        eval_timeout=args.eval_timeout,
+        max_output_chars=args.max_output_chars,
+        episode_timeout=args.episode_timeout,
+        allow_exec=args.allow_exec,
+        container_bin=args.container_bin,
+        system_prompt_file=args.system_prompt_file.resolve() if args.system_prompt_file else None,
+        extra_system=args.extra_system,
+        redirect_reads=args.redirect_reads,
+        bash_image=args.bash_image, python_bridge=args.python_bridge,
+        python_wasi=args.python_wasi, commands=args.commands,
+        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats, helper_server=args.helper_server, helper_turns=args.helper_turns, helper_first=args.helper_first, helper_unsure=args.helper_unsure, helper_random=args.helper_random, helper_thinks=args.helper_thinks,
+    )
+
+
+def infrastructure_error(record: dict[str, Any]) -> bool:
+    """Whether an episode (or its trace) ended because the machinery failed, which says nothing about the model."""
+    error = record.get("error") or (record.get("eval") or {}).get("error")
+    return str(error or "").startswith("infrastructure")
+
+
+def drop_infrastructure_errors(path: Path) -> int:
+    """Move such lines of a .jsonl file to NAME.infrastructure.jsonl beside it; returns how many."""
+    if not path.exists():
+        return 0
+    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    bad = [l for l in lines if infrastructure_error(json.loads(l))]
+    if bad:
+        with path.with_suffix(".infrastructure.jsonl").open("a", encoding="utf-8") as f:
+            f.write("\n".join(bad) + "\n")
+        path.write_text("".join(l + "\n" for l in lines if l not in set(bad)), encoding="utf-8")
+    return len(bad)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -263,6 +428,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         tasks.extend(swe_tasks)
 
+    if args.suite == "harbor":
+        if not args.tasks_dir:
+            print("--suite harbor needs --tasks-dir", file=sys.stderr)
+            return 2
+        found, left_out = load_harbor_tasks(args.tasks_dir, id_list, args.limit, args.offset), {}
+        if args.python_wasi:   # works on a local copy of each task's folder, see suites/local_files.py
+            found, left_out = fit_python(found, args.commands)
+            for k, v in left_out.items():
+                print(f"left out {k}: {v}")
+        tasks.extend(found)
+
     if not tasks:
         print("No tasks matched the given filters.", file=sys.stderr)
         return 1
@@ -272,6 +448,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         for idx, t in enumerate(tasks, start=1):
             print(f"  {idx:3d}. [{t.suite}] {t.task_id} ({t.category})")
         return 0
+
+    if any(t.metadata.get("hidden_tests") and (args.allow_exec or t.metadata.get("allow_exec"))
+           for t in tasks) and not args.bash_image:
+        print("Hidden tests require workspace isolation. Remove --allow-exec or use --bash-image.", file=sys.stderr)
+        return 2
 
     if not args.ink_bin.exists():
         print(f"Error: ink binary not found at {args.ink_bin}. Run `make ink` first.", file=sys.stderr)
@@ -292,26 +473,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     results_jsonl = run_dir / "results.jsonl"
     traces_jsonl = run_dir / "traces.jsonl"
 
-    cfg = HarnessRunConfig(
-        ink_bin=args.ink_bin.resolve(),
-        server_url=args.server,
-        model_name=args.model_name,
-        lora=args.lora,
-        lora_scale=args.lora_scale,
-        reasoning_effort=args.reasoning_effort,
-        temperature=args.temperature,
-        seed=args.seed,
-        max_tokens=args.max_tokens,
-        context_limit=args.ctx,
-        max_turns=args.max_turns,
-        eval_timeout=args.eval_timeout,
-        max_output_chars=args.max_output_chars,
-        episode_timeout=args.episode_timeout,
-        allow_exec=args.allow_exec,
-        container_bin=args.container_bin,
-        system_prompt_file=args.system_prompt_file.resolve() if args.system_prompt_file else None,
-        extra_system=args.extra_system,
-    )
+    cfg = make_config(args)
 
     manifest = {
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -325,8 +487,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         "lora_scale": args.lora_scale,
         "reasoning_effort": args.reasoning_effort,
         "temperature": args.temperature,
+        "top_k": args.top_k,
+        "top_p": args.top_p,
+        "min_p": args.min_p,
+        "reasoning_rewind": args.reasoning_rewind,
+        "reasoning_repeat_margin": args.reasoning_repeat_margin,
+        "reasoning_loop_temperature": args.reasoning_loop_temperature,
+        "tool_temperature": args.tool_temperature,
+        "presence_penalty": args.presence_penalty,
+        "frequency_penalty": args.frequency_penalty,
         "seed": args.seed,
         "max_turns": args.max_turns,
+        "extra_system": args.extra_system,
+        "max_tokens": args.max_tokens,
+        "guard_bash": os.environ.get("INK_GUARD_BASH") == "1",
+        "bootstrap_bash": os.environ.get("INK_BOOTSTRAP_BASH") == "1",
+        "redirect_reads": args.redirect_reads,
+        "bash_image": args.bash_image, "python_bridge": args.python_bridge,
+        "python_wasi": args.python_wasi, "commands": args.commands,
+        "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats, "helper_server": args.helper_server, "helper_turns": args.helper_turns, "helper_first": args.helper_first, "helper_unsure": args.helper_unsure, "helper_random": args.helper_random, "helper_thinks": args.helper_thinks,
         "ctx": args.ctx,
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -335,6 +514,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     completed_keys: set[tuple[str, int]] = set()
     existing_records: list[dict[str, Any]] = []
     if args.resume and results_jsonl.exists():
+        redo = drop_infrastructure_errors(results_jsonl)
+        drop_infrastructure_errors(traces_jsonl)
+        if redo:
+            print(f"Redoing {redo} episode(s) that a container or other infrastructure error ended")
         for line in results_jsonl.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -370,6 +553,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 cpus=args.vm_cpus,
                 memory=args.vm_memory,
             )
+        elif task.suite == "harbor":
+            rec = run_harbor_task(task, cfg, invoker, ep_dir, network=args.network)
         else:
             rec = run_automation_task(
                 task,
@@ -421,6 +606,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             all_records.append(fut.result())
 
     elapsed_total = time.monotonic() - t_start
+    broken = sum(1 for r in all_records if infrastructure_error(r))
+    all_records = [r for r in all_records if not infrastructure_error(r)]
     total = len(all_records)
     resolved_n = sum(1 for r in all_records if r.get("resolved"))
     mean_score = sum(float(r.get("score", 0.0)) for r in all_records) / max(1, total)
@@ -440,6 +627,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     if args.rollouts > 1:
         print(f"pass@{args.rollouts}: {pass_at_k}/{len(by_task)} ({100.0 * pass_at_k / max(1, len(by_task)):.1f}%)")
+    if broken:
+        print(f"Left out: {broken} episode(s) ended by infrastructure errors; run again with --resume to redo them")
     print(f"Inspect traces:  python3 tools/eval/analyze_traces.py {run_dir}")
     print(f"Export training: python3 tools/eval/export_training.py {run_dir} --format sft")
     print("=" * 72)

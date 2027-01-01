@@ -22,6 +22,13 @@ public struct InkSuffixStats: Sendable, Codable {
     }
 }
 
+/// Keeps the Mac from sleeping by itself while `body` runs. The display may still turn off.
+public func keepingAwake<T>(_ body: () async throws -> T) async rethrows -> T {
+    ink_keep_awake_begin()
+    defer { ink_keep_awake_end() }
+    return try await body()
+}
+
 /// Embeddable OpenAI-compatible Inkling 2 Mini HTTP server.
 ///
 /// Hosts one shared Metal model with up to 16 concurrent continuous-batching slots,
@@ -30,6 +37,8 @@ public struct InkSuffixStats: Sendable, Codable {
 public final class InkServer: @unchecked Sendable {
     public struct Configuration: Sendable {
         public var modelPath: String
+        /// A larger compression of the same model, for requests that ask for it. Only one of the two is in memory.
+        public var helperPath: String?
         public var host: String
         public var port: Int
         public var contextLength: Int
@@ -50,6 +59,7 @@ public final class InkServer: @unchecked Sendable {
         public var seedDirs: [String]
         public var loraSpecs: [String]
         public var verbose: Bool
+        public var suppressRequestLog = false
 
         public init(
             modelPath: String,
@@ -72,9 +82,11 @@ public final class InkServer: @unchecked Sendable {
             suffixFile: String? = nil,
             seedDirs: [String] = [],
             loraSpecs: [String] = [],
-            verbose: Bool = false
+            verbose: Bool = false,
+            helperPath: String? = nil
         ) {
             self.modelPath = modelPath
+            self.helperPath = helperPath
             self.host = host
             self.port = port
             self.contextLength = contextLength
@@ -120,8 +132,10 @@ public final class InkServer: @unchecked Sendable {
         c.cache_max_bytes = configuration.cacheMaxBytes
         c.cache_min_tokens = Int32(configuration.cacheMinTokens)
         c.verbose = configuration.verbose ? 1 : 0
+        c.suppress_request_log = configuration.suppressRequestLog ? 1 : 0
 
         let cModel = strdup(configuration.modelPath)
+        let cHelper = configuration.helperPath.map { strdup($0) }
         let cHost = strdup(configuration.host)
         let cName = strdup(configuration.modelName)
         let cDspark = configuration.dsparkPath.map { strdup($0) }
@@ -134,6 +148,7 @@ public final class InkServer: @unchecked Sendable {
         defer {
             free(cModel); free(cHost); free(cName)
             if let p = cDspark { free(p) }
+            if let p = cHelper { free(p) }
             if let p = cEffort { free(p) }
             if let p = cCache { free(p) }
             if let p = cSuffix { free(p) }
@@ -142,6 +157,7 @@ public final class InkServer: @unchecked Sendable {
         }
 
         c.model_path = UnsafePointer(cModel)
+        c.helper_path = cHelper.flatMap { UnsafePointer($0) }
         c.host = UnsafePointer(cHost)
         c.name = UnsafePointer(cName)
         c.dspark_path = cDspark.flatMap { UnsafePointer($0) }

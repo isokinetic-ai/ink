@@ -8,7 +8,7 @@ Architecture:
      (trying ARM64 first, then AMD64 via Rosetta if ARM64 isn't available).
   3. Mirrors `/testbed` to a Virtiofs-mounted macOS temp directory and bind-mounts it
      back to `/testbed`, so `InkHarness` runs 100% natively in macOS JavaScriptCore
-     while `sh.run(...)` executes inside the Linux VM with the `testbed` conda env.
+     while Bash commands execute inside the Linux VM with the `testbed` conda env.
   4. After `ink` finishes, extracts `git diff`, applies the official `test_patch` inside
      the VM, runs the repo-specific test suite, and grades FAIL_TO_PASS & PASS_TO_PASS.
 """
@@ -123,15 +123,15 @@ def build_swebench_prompt(repo_name: str, problem: str, style: str = "workflow")
             f"{problem}\n\n"
             "Make a minimal, general fix to regular non-test source files in `/testbed` "
             "(do not modify tests or build configs, leave changes uncommitted, remove any temporary files, "
-            "and verify with existing tests via `sh.run`)."
+            "and verify with existing tests )."
         )
     if style == "concise":
         return (
             f"<issue repo=\"{repo_name}\" dir=\"/testbed\">\n{problem}\n</issue>\n\n"
             "Fix the root cause in non-test source files under `/testbed` (leave your fix uncommitted; "
             "do not edit test files or `pyproject.toml`/`setup.cfg`; delete any temp scripts).\n"
-            "Work efficiently: locate the exact lines with `search.grep` + bounded `fs.read(path, start, end)`, "
-            "apply a clean `fs.edit`, and run the relevant unit test file via `sh.run` to verify."
+            "Work efficiently: locate the exact lines with grep and read only those, "
+            "make a clean edit, and run the relevant unit test file to verify."
         )
     # Default: `workflow` (mini-swe-agent inspired)
     return (
@@ -144,13 +144,13 @@ def build_swebench_prompt(repo_name: str, problem: str, style: str = "workflow")
         f"Important boundaries:\n"
         f"- MODIFY only regular non-test source files in `/testbed` (leave your fix uncommitted in the working tree).\n"
         f"- DO NOT modify existing test files or build/packaging configs (`pyproject.toml`, `setup.cfg`, etc.).\n"
-        f"- `fs` is jailed to `/testbed`; if you create a temporary reproduction script, place it inside `/testbed` and remove it before finishing.\n\n"
+        f"- If you create a temporary reproduction script, place it inside `/testbed` and remove it before finishing.\n\n"
         f"Recommended workflow:\n"
-        f"1. Locate relevant files with `search.grep`/`search.glob` and read targeted line ranges with `fs.read(path, startLine, endLine)`. Call `suffix.seed([paths])` once you identify the key files.\n"
-        f"2. Reproduce the bug via `sh.run(...)` (use JS template literals for multiline commands/Python snippets).\n"
-        f"3. Apply a minimal, general fix using `fs.edit(...)`.\n"
-        f"4. Re-run your reproduction and the relevant existing tests via `sh.run(...)` to verify the fix and check for regressions.\n"
-        f"5. Run `sh.run('git status && git diff')` before giving your final answer to verify only intended source changes remain.\n"
+        f"1. Find the relevant files with grep and read only the parts you need, such as `sed -n 40,120p file`.\n"
+        f"2. Reproduce the bug with a small script.\n"
+        f"3. Apply a minimal, general fix to the source.\n"
+        f"4. Re-run your reproduction and the relevant existing tests to verify the fix and check for regressions.\n"
+        f"5. Run `git status && git diff` before giving your final answer to verify only intended source changes remain.\n"
         f"</instructions>"
     )
 
@@ -415,7 +415,7 @@ def run_swebench_task(
             # mistake an untouched repo for an agent patch.
             baseline_diff = vm.exec("git diff", workdir="/testbed", timeout=30.0).stdout
 
-            # Run InkHarness natively on macOS with `sh.run` proxied into the Apple microVM
+            # Run InkHarness natively on macOS with its Bash tool running into the Apple microVM
             rc, _stdout, stderr, trace_data = invoke_ink(
                 task,
                 host_repo_dir,

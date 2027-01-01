@@ -1,10 +1,36 @@
 import Foundation
 
+public struct SamplingOptions: Sendable, Codable {
+    public var topK: Int?
+    public var topP: Double?
+    public var minP: Double?
+    public var toolTemperature: Double?
+    public var reasoningRepeatMargin: Double?
+    public var reasoningRewind: Bool?
+    /// Tokens of thinking before the server ends the thought. 0 = no limit.
+    public var reasoningBudget: Int?
+    public var reasoningLoopTemperature: Double?
+    public var presencePenalty: Double?
+    public var frequencyPenalty: Double?
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case reasoningRepeatMargin = "reasoning_repeat_margin"
+        case reasoningRewind = "reasoning_rewind", reasoningBudget = "reasoning_budget"
+        case toolTemperature = "tool_temperature", reasoningLoopTemperature = "reasoning_loop_temperature"
+        case topK = "top_k"
+        case topP = "top_p", minP = "min_p"
+        case presencePenalty = "presence_penalty", frequencyPenalty = "frequency_penalty"
+    }
+}
+
 public struct HarnessTransportMetadata: Sendable, Codable {
     public let model: String
     public let lora: String?
     public let loraScale: Double
     public let temperature: Double
+    public let sampling: SamplingOptions?
     public let seed: Int?
     public let maxTokens: Int
     public let reasoningEffort: String?
@@ -14,7 +40,7 @@ public struct HarnessTransportMetadata: Sendable, Codable {
         case model
         case lora
         case loraScale = "lora_scale"
-        case temperature
+        case temperature, sampling
         case seed
         case maxTokens = "max_tokens"
         case reasoningEffort = "reasoning_effort"
@@ -26,6 +52,7 @@ public struct HarnessTransportMetadata: Sendable, Codable {
         lora: String? = nil,
         loraScale: Double = 1.0,
         temperature: Double = 0.0,
+        sampling: SamplingOptions? = nil,
         seed: Int? = nil,
         maxTokens: Int = 4096,
         reasoningEffort: String? = nil,
@@ -35,6 +62,7 @@ public struct HarnessTransportMetadata: Sendable, Codable {
         self.lora = lora
         self.loraScale = loraScale
         self.temperature = temperature
+        self.sampling = sampling
         self.seed = seed
         self.maxTokens = maxTokens
         self.reasoningEffort = reasoningEffort
@@ -97,6 +125,8 @@ public struct HarnessToolTrace: Sendable, Codable {
     public let elapsedSeconds: Double
     public let truncated: Bool
     public let meter: String
+    public let repeatHint: String?
+    public let readRedirect: Bool?
 
     enum CodingKeys: String, CodingKey {
         case toolCallId = "tool_call_id"
@@ -108,6 +138,8 @@ public struct HarnessToolTrace: Sendable, Codable {
         case elapsedSeconds = "elapsed_seconds"
         case truncated
         case meter
+        case repeatHint = "repeat_hint"
+        case readRedirect = "read_redirect"
     }
 }
 
@@ -115,6 +147,12 @@ public struct HarnessTurnTrace: Sendable, Codable {
     public let turn: Int
     public let promptTokens: Int
     public let cachedTokens: Int
+    public let reasoningBoosts: Int?
+    public let reasoningPenalties: Int?
+    public let reasoningRewinds: Int?
+    public let rewoundTokens: Int?
+    public let boostedTokens: Int?
+    public let toolTemperatureTokens: Int?
     public let completionTokens: Int
     public let elapsedSeconds: Double
     public let tokensPerSecond: Double
@@ -122,11 +160,23 @@ public struct HarnessTurnTrace: Sendable, Codable {
     public let reasoning: String?
     public let content: String?
     public let toolResults: [HarnessToolTrace]
+    /// Whether the larger model took this turn.
+    public var helped: Bool? = nil
+    /// Tokens at which the model had no clear choice.
+    public var unsureTokens: Int? = nil
+    /// Why the larger model wrote this turn again: "unsure" or "random". Nothing of it is in the history, and no tool ran.
+    public var dropped: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case turn
         case promptTokens = "prompt_tokens"
         case cachedTokens = "cached_tokens"
+        case reasoningBoosts = "reasoning_boosts"
+        case reasoningPenalties = "reasoning_penalties"
+        case reasoningRewinds = "reasoning_rewinds"
+        case rewoundTokens = "rewound_tokens"
+        case boostedTokens = "boosted_tokens"
+        case toolTemperatureTokens = "tool_temperature_tokens"
         case completionTokens = "completion_tokens"
         case elapsedSeconds = "elapsed_seconds"
         case tokensPerSecond = "tokens_per_second"
@@ -134,6 +184,9 @@ public struct HarnessTurnTrace: Sendable, Codable {
         case reasoning
         case content
         case toolResults = "tool_results"
+        case helped
+        case unsureTokens = "unsure_tokens"
+        case dropped
     }
 }
 
@@ -151,6 +204,8 @@ public struct HarnessTraceSummary: Sendable, Codable {
     public let shellCallsCount: Int
     public let elapsedSeconds: Double
     public let exitReason: String
+    public let historyTrims: Int?
+    public var helperCalls: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case totalTurns = "total_turns"
@@ -166,11 +221,21 @@ public struct HarnessTraceSummary: Sendable, Codable {
         case shellCallsCount = "shell_calls_count"
         case elapsedSeconds = "elapsed_seconds"
         case exitReason = "exit_reason"
+        case historyTrims = "history_trims"
+        case helperCalls = "helper_calls"
     }
 }
 
 public struct HarnessTrace: Sendable, Codable {
+    public var requestID: String? = nil
+    public var explorationIDs: [String]? = nil
+    public var explorationID: String? = nil
+    public var sessionID: String? = nil
+    public var conversation: Int? = nil
+    public var modelPath: String? = nil
     public let schemaVersion: Int
+    public let toolSchemaJSON: String?
+    public let nodeCompatibility: Bool?
     public let taskId: String?
     public let suite: String?
     public let startedAt: String
@@ -188,7 +253,15 @@ public struct HarnessTrace: Sendable, Codable {
     public let fullMessages: [TraceMessage]
 
     enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case explorationIDs = "exploration_ids"
+        case explorationID = "exploration_id"
+        case sessionID = "session_id"
+        case conversation
+        case modelPath = "model_path"
         case schemaVersion = "schema_version"
+        case toolSchemaJSON = "tool_schema_json"
+        case nodeCompatibility = "node_compatibility"
         case taskId = "task_id"
         case suite
         case startedAt = "started_at"

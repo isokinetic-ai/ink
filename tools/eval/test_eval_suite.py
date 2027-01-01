@@ -4,16 +4,13 @@ SWE-bench grading parsers, OpenClaw automation starter tasks, analyze_traces, an
 """
 from __future__ import annotations
 
-import http.server
 import json
 import os
 import shutil
-import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -33,92 +30,7 @@ from suites.swebench import (
 )
 
 
-def _make_sse_chunk(delta: dict[str, Any], finish_reason: str | None = None, usage: dict[str, Any] | None = None) -> bytes:
-    payload: dict[str, Any] = {
-        "id": "chatcmpl-test",
-        "object": "chat.completion.chunk",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
-    }
-    if usage is not None:
-        payload["usage"] = usage
-    return f"data: {json.dumps(payload)}\n\n".encode("utf-8")
-
-
-class MockOpenAIServer:
-    """Tiny local OpenAI SSE server scripted per request for real `.build/release/ink` tests."""
-
-    def __init__(self, handler_fn):
-        self.handler_fn = handler_fn
-        self.requests: list[dict[str, Any]] = []
-        outer = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/health":
-                    body = json.dumps({"status": "ok"}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
-                elif self.path == "/v1/suffix/stats":
-                    body = json.dumps({"enabled": True, "tokens": 128, "capacity": 262144}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length)
-                req_json = json.loads(raw.decode("utf-8")) if raw else {}
-                if self.path == "/v1/suffix/seed":
-                    body = json.dumps({"files_indexed": 1, "tokens_added": 42, "total_tokens": 170, "capacity": 262144}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-
-                outer.requests.append(req_json)
-                turn_resp = outer.handler_fn(req_json)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                usage = {
-                    "prompt_tokens": 120 + 20 * len(req_json.get("messages", [])),
-                    "completion_tokens": 35,
-                    "prompt_tokens_details": {"cached_tokens": 100},
-                }
-                if turn_resp.get("reasoning"):
-                    self.wfile.write(_make_sse_chunk({"reasoning_content": turn_resp["reasoning"]}))
-                if turn_resp.get("tool_calls"):
-                    self.wfile.write(_make_sse_chunk({"tool_calls": turn_resp["tool_calls"]}))
-                    self.wfile.write(_make_sse_chunk({}, finish_reason="tool_calls", usage=usage))
-                else:
-                    if turn_resp.get("content", "done"):
-                        self.wfile.write(_make_sse_chunk({"content": turn_resp.get("content", "done")}))
-                    self.wfile.write(_make_sse_chunk({}, finish_reason=turn_resp.get("finish_reason", "stop"), usage=usage))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        self._httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
-        self.port = self._httpd.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-
-    def __enter__(self):
-        self._thread.start()
-        return self
-
-    def __exit__(self, *args):
-        self._httpd.shutdown()
-        self._httpd.server_close()
+from scripted_server import MockOpenAIServer
 
 
 class EvalSuiteTests(unittest.TestCase):
@@ -249,76 +161,21 @@ exit 0
             self.assertIn("stop ink-test-vm", calls)
             self.assertIn("rm --force ink-test-vm", calls)
 
-            # Now test real `.build/release/ink` with `--container`, `--trace`, persistent `state`,
-            # `fs.edit` ambiguity guard, `transcript.replace`, and `suffix.seed`!
+            # Now the real `ink` with `--container`: its only tool is Bash inside the container.
             step = {"n": 0}
 
             def script_handler(req: dict[str, Any]) -> dict[str, Any]:
                 step["n"] += 1
+                def bash(arguments):
+                    return {"reasoning": "Testing.", "tool_calls": [{"index": 0, "id": f"call_{step['n']}", "function": {"name": "bash", "arguments": arguments}}]}
                 if step["n"] == 1:
-                    code = (
-                        "state.saved = 42;\n"
-                        "suffix.seed('/testbed/hello.txt');\n"
-                        "let shOut = sh.run('echo hi');\n"
-                        "let ambigErr = null;\n"
-                        "try { fs.edit('/testbed/hello.txt', 'alpha', 'ALPHA'); } catch (e) { ambigErr = String(e); }\n"
-                        "return { saved: state.saved, shOut: shOut.stdout.trim(), ambigErr };"
-                    )
-                    return {
-                        "reasoning": "Testing container exec and sandbox features.",
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_1",
-                                "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
-                            }
-                        ],
-                    }
-                if step["n"] == 2:
-                    # Bare expression without `return` (with trailing semicolon) + `/testbed` glob!
-                    code = "({ grep: search.grep('beta', '/testbed/hello.txt'), glob: search.glob('/testbed/*.txt') });"
-                    return {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_2",
-                                "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
-                            }
-                        ],
-                    }
-                if step["n"] == 3:
-                    # Malformed JSON arguments (unterminated string) must be sanitized before next turn so server never 400s!
-                    return {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_3_badjson",
-                                "function": {"name": "eval_js", "arguments": '{"code": "sh.run(\'unterminated'},
-                            }
-                        ],
-                    }
-                if step["n"] == 4:
-                    # Verify every previous tool_call argument sent back in `req["messages"]` is valid JSON!
-                    for m in req.get("messages", []):
-                        for tc in m.get("tool_calls", []) or []:
-                            json.loads(tc["function"]["arguments"])
-                    code = (
-                        "const p = transcript.prune([0, 1]);\n"
-                        "transcript.replace(3, 'compressed tool result 1');\n"
-                        "return { persisted: state.saved, prunedProtected: p.pruned };"
-                    )
-                    return {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_4",
-                                "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
-                            }
-                        ],
-                    }
-                if step["n"] == 5:
-                    # Simulate hitting max_tokens inside reasoning with no tool call or content:
-                    # InkHarness should inject a recovery nudge instead of aborting as "completed".
+                    return bash(json.dumps({"command": "echo hi"}))
+                if step["n"] == 2:   # not valid JSON: must be cleaned up, or the server refuses the next request
+                    return bash('{"command": "echo unterminated')
+                for m in req.get("messages", []):
+                    for tc in m.get("tool_calls", []) or []:
+                        json.loads(tc["function"]["arguments"])
+                if step["n"] == 3:   # out of tokens while thinking: the harness asks once more
                     return {"reasoning": "long reasoning...", "content": "", "finish_reason": "length"}
                 return {"content": "All checks succeeded."}
 
@@ -337,6 +194,8 @@ exit 0
                         str(fake_bin),
                         "--container-workdir",
                         "/testbed",
+                        "--container-setup",
+                        "export SETUP=1",
                         "--temperature",
                         "0.5",
                         "--seed",
@@ -363,28 +222,14 @@ exit 0
             tr = json.loads(trace_out.read_text(encoding="utf-8"))
             self.assertEqual(tr["task_id"], "smoke_test_1")
             self.assertEqual(tr["shell_backend"], "apple-container:ink-test-vm@/testbed")
-            self.assertEqual(tr["summary"]["total_turns"], 6)
+            self.assertEqual(tr["summary"]["total_turns"], 4)
             self.assertEqual(tr["summary"]["exit_reason"], "completed")
-            self.assertEqual(tr["turns"][4]["finish_reason"], "length")
-            self.assertEqual(tr["summary"]["suffix_seed_count"], 1)
-            self.assertEqual(tr["summary"]["transcript_ops_count"], 2)
-            self.assertEqual(tr["summary"]["shell_calls_count"], 1)
-            t1_val = json.loads(tr["turns"][0]["tool_results"][0]["value"])
-            self.assertEqual(t1_val["saved"], 42)
-            self.assertIn("FAKE_VM_EXEC_OK", t1_val["shOut"])
-            self.assertIn("matched 2 times", t1_val["ambigErr"])
-            # Turn 2: bare expression without `return` + `/testbed/*.txt` glob!
-            t2_obj = json.loads(tr["turns"][1]["tool_results"][0]["value"])
-            self.assertEqual(len(t2_obj["grep"]), 1)
-            self.assertEqual(t2_obj["grep"][0]["line"], 2)
-            self.assertEqual(t2_obj["glob"], ["hello.txt"])
-            # Turn 4: persistent state survived malformed turn 3 cleanly & index 0–1 protected from prune
-            t4_val = json.loads(tr["turns"][3]["tool_results"][0]["value"])
-            self.assertEqual(t4_val["persisted"], 42)
-            self.assertEqual(t4_val["prunedProtected"], 0)
-            # Active messages should have the replaced summary, while full_messages retains unpruned history
-            self.assertEqual(tr["messages"][3]["content"], "compressed tool result 1")
-            self.assertNotEqual(tr["full_messages"][3].get("content"), "compressed tool result 1")
+            self.assertEqual(tr["turns"][2]["finish_reason"], "length")
+            self.assertEqual([t["function"]["name"] for t in srv.requests[0]["tools"]], ["bash"])
+            first, second = (tr["turns"][i]["tool_results"][0] for i in (0, 1))
+            self.assertIn("FAKE_VM_EXEC_OK", first["stdout"])
+            self.assertIn("export SETUP=1\necho hi", first["stdout"])
+            self.assertIn("nothing ran", second["error"])
 
     def test_all_six_automation_verifiers_positive_and_negative(self):
         """Verify all 6 automation starter verifiers score 1.0 on exact ground truth and catch failures."""
@@ -509,6 +354,153 @@ exit 0
                     self.assertFalse(v_leak["resolved"])
                     self.assertEqual(v_leak["reward"], 0.0)
 
+    def test_runtime_groups_keep_legacy_traces_separate_from_node(self):
+        from export_training import group_by_runtime
+        groups = group_by_runtime([{"task_id": "same"}, {"task_id": "same", "node_compatibility": False},
+                                   {"task_id": "same", "node_compatibility": True}])
+        self.assertEqual(sorted(map(len, groups.values())), [1, 2])
+
+    def test_adaptive_sampling_channels(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "policy"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", EVAL_DIR/"adaptive_sampling_test.c",
+                            "-o", exe], check=True)
+            subprocess.run([exe], check=True)
+
+    def test_sampling_options(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        options = dict(top_k=20, top_p=0.95, min_p=0.02, presence_penalty=0.2, frequency_penalty=0.05,
+                       tool_temperature=0.0, reasoning_loop_temperature=1.0, reasoning_repeat_margin=.6)
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+            trace = Path(d) / "trace.json"
+            cmd = [str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace), "--quiet", "-p", "test"]
+            for key, value in options.items():
+                cmd.extend(["--"+key.replace("_", "-"), str(value)])
+            subprocess.run(cmd, check=True, timeout=30, capture_output=True)
+            self.assertEqual({k: srv.requests[0][k] for k in options}, options)
+            self.assertEqual(json.loads(trace.read_text())["transport"]["sampling"], options)
+            bad = subprocess.run(cmd+["--top-p","0"], timeout=10, capture_output=True)
+            self.assertEqual(bad.returncode, 2)
+            bad = subprocess.run(cmd + ["--temperature", "1"], timeout=10, capture_output=True)
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(len(srv.requests), 1)
+
+    def test_rewind_option(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+            trace = Path(d) / "trace.json"
+            subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--trace", str(trace),
+                            "--quiet", "--reasoning-rewind", "-p", "test"],
+                           check=True, timeout=30, capture_output=True)
+            bad = subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--reasoning-rewind",
+                                  "--reasoning-repeat-margin", "0.6", "-p", "test"],
+                                 timeout=10, capture_output=True)
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(len(srv.requests), 1)
+            self.assertIs(srv.requests[0]["reasoning_rewind"], True)
+            self.assertEqual(json.loads(trace.read_text())["transport"]["sampling"], {"reasoning_rewind": True})
+
+    def test_reasoning_budget(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(lambda req: {"content": "done"}) as srv:
+            for flags in ([], ["--reasoning-budget", "300"], ["--reasoning-budget", "0"], ["--reasoning-effort", "high"]):
+                subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--quiet", *flags, "-p", "test"], check=True, timeout=30)
+            self.assertEqual([r.get("reasoning_budget") for r in srv.requests], [1500, 300, None, None])
+
+    def test_read_redirect(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "a.txt"
+            source.write_text("first")
+            read, listing = ("read_file", {"path": "a.txt"}), ("list_directory", {"path": "."})
+            code = ("eval_python", {"code": "open('b', 'w').write('ok'); print(open('a.txt').read())"})
+            calls = iter([read, read, read, code, code, read, listing, read, listing])
+
+            def handler(req):
+                item = next(calls, None)
+                if not item:
+                    return {"content": "done"}
+                if len(req["messages"]) == 4:
+                    source.write_text("second version")
+                return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
+                                        "function": {"name": item[0], "arguments": json.dumps(item[1])}}]}
+
+            trace = root / "trace.json"
+            with MockOpenAIServer(handler) as srv:
+                subprocess.run([str(ink), "--server", srv.url, "--dir", d, "--redirect-reads", "--trace", str(trace), "--quiet",
+                                "-p", "Fix a.txt"], check=True, timeout=30, capture_output=True)
+            results = [r for t in json.loads(trace.read_text())["turns"] for r in t["tool_results"]]
+            self.assertEqual([i for i, r in enumerate(results) if r.get("read_redirect")], [2, 8])
+            self.assertEqual(results[2]["value"], "second version")
+            self.assertIn("Goal: Fix a.txt", srv.requests[3]["messages"][-1]["content"])
+            self.assertNotIn("second version", srv.requests[3]["messages"][-1]["content"])
+            self.assertTrue(results[4]["repeat_hint"])
+
+    def test_native_files_and_repeat_recovery(self):
+        ink = REPO_ROOT / ".build/release/ink"
+        if not ink.exists():
+            self.skipTest("release ink binary not built")
+        literal = "hello\n\"; open('injected','w').write('oops'); #"
+        read = ("read_file", {"path": "a.txt"})
+        listing = ("list_directory", {"path": "."})
+        calls = iter([
+            ("write_file", {"path": "a.txt", "content": literal}),
+            read, read,
+            ("edit_file", {"path": "a.txt", "old_text": "hello", "new_text": "ok"}),
+            read, listing, read, listing,
+            ("write_file", {"path": "a.txt"}),
+            ("read_file", {"path": "../outside"}),
+            ("eval_python", {"code": "open = None; print(1)"}),
+            read,
+            ("eval_python", {"code": "print(7)"}),
+            ("eval_python", {"code": "print(7)"}),
+            ("write_file", {"path": "link", "content": "wrong"}),
+            ("write_file", {"path": "nested/new.txt", "content": "ok"}),
+        ])
+
+        def handler(req):
+            item = next(calls, None)
+            if not item:
+                return {"content": "done"}
+            name, args = item
+            return {"tool_calls": [{"index": 0, "id": str(len(req["messages"])),
+                                    "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+        with tempfile.TemporaryDirectory() as d, MockOpenAIServer(handler) as srv:
+            root = Path(d)
+            work = root / "ws"
+            work.mkdir()
+            (root / "outside").write_text("private")
+            (work / "link").symlink_to(root / "other")
+            trace = root / "trace.json"
+            subprocess.run([str(ink), "--server", srv.url, "--dir", str(work), "--detect-repeats", "--trace", str(trace), "--quiet", "-p", "test"],
+                           check=True, timeout=30, capture_output=True)
+            data = json.loads(trace.read_text())
+            from export_training import trace_tools
+            self.assertEqual(trace_tools(data), srv.requests[0]["tools"])
+            self.assertEqual(len(trace_tools(data)), 5)
+            self.assertEqual(len(trace_tools({})), 1)
+            results = [t["tool_results"][0] for t in data["turns"] if t["tool_results"]]
+            self.assertEqual(results[1]["value"], literal)
+            self.assertEqual(results[11]["value"], literal.replace("hello", "ok"))
+            self.assertEqual([i for i, r in enumerate(results) if r.get("repeat_hint")], [2, 7, 13])
+            self.assertIn("Repeated action", srv.requests[3]["messages"][-1]["content"])
+            self.assertIn("content", results[8]["error"])
+            self.assertIn("outside workspace", results[9]["error"])
+            self.assertFalse((work / "injected").exists())
+            self.assertEqual(data["summary"]["tool_errors_count"], 3)
+            self.assertFalse((root / "other").exists())
+            self.assertEqual((work / "nested/new.txt").read_text(), "ok")
+
     def test_end_to_end_run_eval_analyze_and_export(self):
         """Run `run_eval.py` against a real `.build/release/ink` + mock server on task 3, then analyze & export."""
         ink_bin = REPO_ROOT / ".build/release/ink"
@@ -524,38 +516,23 @@ exit 0
             call_state[key] = call_state.get(key, 0) + 1
             if call_state[key] == 1:
                 if seed == 10:
-                    code = """
-const gw = fs.read('logs/gateway.log').content.trim().split('\\n');
-const db = fs.read('logs/db.log').content.trim().split('\\n');
-const reqs = [];
-let endpoint = '';
-for (const l of gw) {
-  const m = l.match(/(req_\\d+)\\s+\\S+\\s+(\\S+)\\s+status=(5\\d\\d)/);
-  if (m) { reqs.push(m[1]); endpoint = m[2]; }
-}
-const dbErrs = db.filter(l => l.includes('ERROR'));
-const firstTs = dbErrs[0].split(' ')[0];
-const lastTs = dbErrs[dbErrs.length - 1].split(' ')[0];
-const codeMatch = dbErrs[0].match(/code=(\\S+)/);
-fs.write('output/incident.json', JSON.stringify({
-  failing_endpoint: endpoint,
-  root_cause_service: 'db',
-  root_cause_error_code: codeMatch[1],
-  affected_request_ids: reqs.sort(),
-  first_error_ts: firstTs,
-  last_error_ts: lastTs,
-  total_5xx_count: reqs.length
-}, null, 2));
-return 'wrote incident.json';
+                    code = r"""
+import json, os, re
+os.makedirs('output', exist_ok=True)
+hits = [m for m in re.finditer(r'(req_\d+)\s+\S+\s+(\S+)\s+status=5\d\d', open('logs/gateway.log').read())]
+errors = [line for line in open('logs/db.log') if 'ERROR' in line]
+json.dump(dict(failing_endpoint=hits[-1][2], root_cause_service='db', root_cause_error_code=re.search(r'code=(\S+)', errors[0])[1],
+               affected_request_ids=sorted(m[1] for m in hits), first_error_ts=errors[0].split()[0], last_error_ts=errors[-1].split()[0],
+               total_5xx_count=len(hits)), open('output/incident.json', 'w'))
 """
                 else:
-                    code = "fs.write('output/incident.json', JSON.stringify({failing_endpoint: '/wrong'})); return 'bad';"
+                    code = "import os; os.makedirs('output', exist_ok=True); open('output/incident.json', 'w').write('{\"failing_endpoint\": \"/wrong\"}')"
                 return {
                     "tool_calls": [
                         {
                             "index": 0,
                             "id": "call_solve",
-                            "function": {"name": "eval_js", "arguments": json.dumps({"code": code})},
+                            "function": {"name": "eval_python", "arguments": json.dumps({"code": code})},
                         }
                     ]
                 }
@@ -699,6 +676,19 @@ return 'wrote incident.json';
         self.assertTrue(len(wins) >= 1)
         self.assertLessEqual(len(wins[0][0]), 60)
         self.assertEqual(sum(wins[0][1][:15]), 0)
+
+    def test_infrastructure_errors_are_redone(self):
+        from run_eval import drop_infrastructure_errors, infrastructure_error
+        rows = [{"task_id": "a", "error": None}, {"task_id": "b", "error": "infrastructure: container"},
+                {"task_id": "c", "error": "[episode timed out after 10s]"}, {"eval": {"error": "infrastructure: x"}}]
+        self.assertEqual([infrastructure_error(r) for r in rows], [False, True, False, True])
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "results.jsonl"
+            f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(drop_infrastructure_errors(f), 2)
+            self.assertEqual([json.loads(l)["task_id"] for l in f.read_text().splitlines()], ["a", "c"])
+            self.assertEqual(len((Path(d) / "results.infrastructure.jsonl").read_text().splitlines()), 2)
+            self.assertEqual(drop_infrastructure_errors(f), 0)
 
 
 if __name__ == "__main__":

@@ -17,25 +17,28 @@ let package = Package(
         // Inkling 2 Mini inference engine (C/Objective-C++ + Metal). See docs/INKLING.md.
         .target(
             name: "Ink",
-            linkerSettings: [.linkedFramework("Metal"), .linkedFramework("Foundation"), .linkedFramework("IOSurface")]
+            linkerSettings: [.linkedFramework("Accelerate"), .linkedFramework("Metal"), .linkedFramework("Foundation"), .linkedFramework("IOSurface"), .linkedFramework("IOKit")]
         ),
         // Embeddable OpenAI-compatible server C core (chat template, continuous batching, KV cache, LoRA, suffix).
         .target(
             name: "InkServerCore",
-            dependencies: ["Ink"]
+            dependencies: ["Ink"],
+            linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]
         ),
         // Idiomatic Swift wrapper around InkServerCore for embedding in macOS apps.
         .target(
             name: "InkServer",
             dependencies: ["InkServerCore"]
         ),
-        // Minimalist FreeHand + JavaScriptCore Code Mode agent harness (embeddable Swift library).
+        // Minimalist agent harness with a sandboxed Python tool (embeddable Swift library).
         .target(
             name: "InkHarness",
             dependencies: ["InkServer"],
-            linkerSettings: [.linkedFramework("JavaScriptCore"), .linkedFramework("Foundation")]
+            resources: [.embedInCode("python_session.py"), .embedInCode("ink.py"), .embedInCode("ink_commands.py")],
+            linkerSettings: [.linkedFramework("Foundation")]
         ),
-        .executableTarget(name: "InkHarnessCLI", dependencies: ["InkHarness", "InkServer"], path: "Sources/ink-harness"),
+        .executableTarget(name: "InkHarnessCLI", dependencies: ["InkHarness", "InkServer"], path: "Sources/ink-harness",
+                          resources: [.embedInCode("behavioral.py")]),
         .executableTarget(name: "InkServerCLI", dependencies: ["InkServerCore"], path: "Sources/ink-server"),
         .executableTarget(name: "InkToolCLI", dependencies: ["Ink"], path: "Sources/ink-tool"),
     ]

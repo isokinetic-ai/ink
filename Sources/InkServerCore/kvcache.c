@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,6 +33,9 @@ typedef struct {
     int32_t *toks;
     int pos;
     uint64_t bytes, used;
+    int start;       // a conversation's shared start (system prompt and tools)
+    int stale;       // written with other weights: never loaded, first to go
+    int pinned;               // about to be loaded, so it must not be dropped
 } disk_ent;
 
 struct kvcache {
@@ -87,7 +91,7 @@ static int ensure_slot_session(kvcache *c, kv_slot *sl, char *err, size_t errlen
 
 // ------------------------------------------------------------------ disk tier
 
-static void disk_add(kvcache *c, const char *path, const int32_t *toks, int pos, uint64_t bytes, uint64_t used) {
+static void disk_add(kvcache *c, const char *path, const int32_t *toks, int pos, uint64_t bytes, uint64_t used, int start, int stale) {
     if (c->n_de == c->cap_de) {
         c->cap_de = c->cap_de ? c->cap_de * 2 : 16;
         c->de = realloc(c->de, (size_t)c->cap_de * sizeof *c->de);
@@ -99,6 +103,9 @@ static void disk_add(kvcache *c, const char *path, const int32_t *toks, int pos,
     e->pos = pos;
     e->bytes = bytes;
     e->used = used;
+    e->start = start;
+    e->stale = stale;
+    e->pinned = 0;
     c->disk_bytes += bytes;
 }
 
@@ -111,11 +118,22 @@ static void disk_remove(kvcache *c, int i) {
     c->de[i] = c->de[--c->n_de];
 }
 
+// Order of removal: files from other weights, then conversations, then shared starts. A shared start is small and
+// saves seconds in every new session, so a few long conversations must not push it out. Starts can differ by folder
+// or tool set, though, so they lose that protection once they fill half the budget.
+static int disk_rank(const disk_ent *e, int protect) { return e->stale ? 0 : e->start && protect ? 2 : 1; }
+
 static void disk_trim(kvcache *c, int keep) {
     while (c->disk_bytes > c->o.max_disk_bytes && c->n_de > 1) {
+        uint64_t starts = 0;
+        for (int i = 0; i < c->n_de; i++) if (c->de[i].start && !c->de[i].stale) starts += c->de[i].bytes;
+        const int protect = starts <= c->o.max_disk_bytes / 2;
         int lru = -1;
-        for (int i = 0; i < c->n_de; i++)
-            if (i != keep && (lru < 0 || c->de[i].used < c->de[lru].used)) lru = i;
+        for (int i = 0; i < c->n_de; i++) {
+            if (i == keep || c->de[i].pinned) continue;
+            const int ri = disk_rank(&c->de[i], protect), rl = lru < 0 ? 3 : disk_rank(&c->de[lru], protect);
+            if (ri < rl || (ri == rl && c->de[i].used < c->de[lru].used)) lru = i;
+        }
         if (lru < 0) break;
         fprintf(stderr, "kvcache: dropping %s (%d tokens)\n", c->de[lru].path, c->de[lru].pos);
         if (keep == c->n_de - 1) keep = lru;
@@ -127,7 +145,8 @@ static void disk_scan(kvcache *c) {
     DIR *d = opendir(c->o.dir);
     if (!d) return;
     struct dirent *ent;
-    char path[2048], err[256];
+    char path[2048], err[256], tag[32];
+    snprintf(tag, sizeof tag, "-w%016llx", (unsigned long long)c->o.weights_tag);
     while ((ent = readdir(d))) {
         size_t l = strlen(ent->d_name);
         if (l < 6 || strcmp(ent->d_name + l - 6, ".inkkv")) continue;
@@ -139,7 +158,8 @@ static void disk_scan(kvcache *c) {
         int32_t *toks = malloc((size_t)pos * sizeof *toks);
         struct stat st;
         if (ink_cache_inspect(c->m, path, toks, pos, NULL, NULL, err, sizeof err) == pos && !stat(path, &st))
-            disk_add(c, path, toks, pos, (uint64_t)st.st_size, (uint64_t)st.st_mtime);
+            disk_add(c, path, toks, pos, (uint64_t)st.st_size, (uint64_t)st.st_mtime,
+                     strstr(ent->d_name, "-start") != NULL, !strstr(ent->d_name, tag));
         free(toks);
     }
     closedir(d);
@@ -147,15 +167,26 @@ static void disk_scan(kvcache *c) {
 
 static int disk_has(const kvcache *c, const int32_t *toks, int pos) {
     for (int i = 0; i < c->n_de; i++)
-        if (c->de[i].pos == pos && !memcmp(c->de[i].toks, toks, (size_t)pos * sizeof *toks)) return 1;
+        if (!c->de[i].stale && c->de[i].pos == pos && !memcmp(c->de[i].toks, toks, (size_t)pos * sizeof *toks)) return 1;
     return 0;
 }
 
-static int disk_save(kvcache *c, kv_slot *sl, int pos, double *save_s) {
+// The most tokens of toks[0..n) that a file holds.
+static int disk_prefix(const kvcache *c, const int32_t *toks, int n) {
+    int best = 0;
+    for (int i = 0; i < c->n_de; i++) {
+        const disk_ent *e = &c->de[i];
+        if (!e->stale && e->pos <= n && e->pos > best && !memcmp(e->toks, toks, (size_t)e->pos * sizeof *toks)) best = e->pos;
+    }
+    return best;
+}
+
+static int disk_save(kvcache *c, kv_slot *sl, int pos, int start, double *save_s) {
     if (disk_has(c, sl->hist, pos)) return 0;
     char path[2048], err[512];
-    snprintf(path, sizeof path, "%s/%016llx-%d%s.inkkv", c->o.dir,
-             (unsigned long long)hash_tokens(sl->hist, pos), pos, c->o.drafter ? "-ds" : "");
+    snprintf(path, sizeof path, "%s/%016llx-%d%s-w%016llx%s.inkkv", c->o.dir,
+             (unsigned long long)hash_tokens(sl->hist, pos), pos, c->o.drafter ? "-ds" : "",
+             (unsigned long long)c->o.weights_tag, start ? "-start" : "");
     double t0 = now_s();
     if (ink_session_save(sl->s, path, NULL, 0, err, sizeof err)) {
         fprintf(stderr, "kvcache: save failed: %s\n", err);
@@ -163,7 +194,7 @@ static int disk_save(kvcache *c, kv_slot *sl, int pos, double *save_s) {
     }
     *save_s += now_s() - t0;
     struct stat st;
-    disk_add(c, path, sl->hist, pos, stat(path, &st) ? 0 : (uint64_t)st.st_size, ++c->clock);
+    disk_add(c, path, sl->hist, pos, stat(path, &st) ? 0 : (uint64_t)st.st_size, ++c->clock, start, 0);
     disk_trim(c, c->n_de - 1);
     return 1;
 }
@@ -209,7 +240,9 @@ static void save_departing(kvcache *c, kv_slot *sl, int keep, kvcache_stats *st)
     if (!c->o.dir || !sl->s || sl->lora_tag != 0) return;
     int deep = -1, shallow = -1;
     for (int i = 0; i < sl->n_ck; i++) {
-        if (sl->ck[i].pos - keep < c->o.min_save_tokens) continue;
+        // Skip it too if the disk already has most of it, such as the system prompt of a short conversation.
+        const int have = disk_prefix(c, sl->ck[i].toks, sl->ck[i].pos);
+        if (sl->ck[i].pos - (have > keep ? have : keep) < c->o.min_save_tokens) continue;
         if (deep < 0 || sl->ck[i].pos > sl->ck[deep].pos) deep = i;
         if (shallow < 0 || sl->ck[i].pos < sl->ck[shallow].pos) shallow = i;
     }
@@ -220,7 +253,7 @@ static void save_departing(kvcache *c, kv_slot *sl, int keep, kvcache_stats *st)
         if (i < 0) continue;
         if (ink_session_restore(sl->s, sl->ck[i].cp, err, sizeof err)) continue;
         slot_tokens(sl);
-        st->saved += disk_save(c, sl, sl->ck[i].pos, &st->save_s);
+        st->saved += disk_save(c, sl, sl->ck[i].pos, 0, &st->save_s);
     }
 }
 
@@ -230,11 +263,13 @@ kvcache *kvcache_new(ink_model *m, const kvcache_opts *o, char *err, size_t errl
     kvcache *c = calloc(1, sizeof *c);
     c->m = m;
     c->o = *o;
+    c->o.dir = o->dir ? strdup(o->dir) : NULL;   // the caller may free its copy
     c->n_slots = o->max_slots < 1 ? 1 : o->max_slots > 16 ? 16 : o->max_slots;
     c->slots = calloc((size_t)c->n_slots, sizeof *c->slots);
     // Eagerly create slot 0 so startup fails fast on invalid ctx/drafter; slots 1..N-1 are lazy.
     if (ensure_slot_session(c, &c->slots[0], err, errlen)) {
         free(c->slots);
+        free((char *)c->o.dir);
         free(c);
         return NULL;
     }
@@ -258,6 +293,7 @@ void kvcache_free(kvcache *c) {
     free(c->slots);
     for (int i = 0; i < c->n_de; i++) { free(c->de[i].path); free(c->de[i].toks); }
     free(c->de);
+    free((char *)c->o.dir);
     free(c);
 }
 
@@ -335,14 +371,19 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
     if (lora_tag == 0) {
         for (int i = 0; i < c->n_de; i++) {
             const disk_ent *e = &c->de[i];
-            if (e->pos <= n && e->pos >= best + 64 && (dbest < 0 || e->pos > c->de[dbest].pos) &&
+            if (!e->stale && e->pos <= n && e->pos >= best + 64 && (dbest < 0 || e->pos > c->de[dbest].pos) &&
                 !memcmp(e->toks, P, (size_t)e->pos * sizeof *P))
                 dbest = i;
         }
     }
     if (dbest >= 0) { how = DISK; best = c->de[dbest].pos; which = dbest; }
 
+    if (how == DISK) c->de[which].pinned = 1;
     if (how != SESSION) save_departing(c, sl, how == MEMORY ? best : 0, st);
+    if (how == DISK) {   // saving can drop other files, which moves this one in the list
+        for (which = 0; !c->de[which].pinned; which++) {}
+        c->de[which].pinned = 0;
+    }
     sl->lora_tag = lora_tag;
     double t0 = now_s();
     if (how == MEMORY) {
@@ -372,6 +413,12 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
             how = NONE;
         } else {
             c->de[which].used = ++c->clock;
+            const int nh = slot_tokens(sl);
+            if (nh != best || memcmp(sl->hist, P, (size_t)best * sizeof *P)) {   // never answer from another conversation
+                fprintf(stderr, "kvcache: %s holds other tokens; prefilling from scratch\n", c->de[which].path);
+                disk_remove(c, which);
+                how = NONE;
+            } else utimes(c->de[which].path, NULL);   // the next process orders files by modification time
         }
     }
     if (how == NONE) {
@@ -387,12 +434,22 @@ int kvcache_acquire_ex(kvcache *c, const int32_t *P, int n, const ink_lora *lora
 }
 
 int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int split,
-                         int *at, int max_tokens, kvcache_stats *st, char *err, size_t errlen) {
+                         int *at, int max_tokens, float window, kvcache_stats *st, char *err, size_t errlen) {
     kv_slot *sl = &c->slots[slot];
     if (*at >= n) {
+        // The saved logits may have been screened for a request with other sampling settings.
+        if (ink_session_exact_logits(sl->s, err, errlen)) return -1;
         ck_take(c, sl);
         return 1;
     }
+    // Streamed models read every expert once per pass, and a call under 1,024 tokens can't use the Neo's ANE path.
+    // Take less now if that lets the leftover share the next pass.
+    // The checkpoint before the last message is for other conversations that share the start of this one. A follow-up
+    // turn already resumes from the end of the last prompt, so don't spend a whole extra pass on a few hundred tokens.
+    const int cold = st->source && !strcmp(st->source, "none");
+    if (!cold && split - *at < 512) split = -1;
+    const int end = split > *at + 16 && split < n ? split : n;
+    if (max_tokens == 2048 && end - *at > 2048 && end - *at < 3072) max_tokens = 1024;
     int target = *at + max_tokens;
     if (target > n) target = n;
     int take_split = 0;
@@ -402,8 +459,10 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
     }
     int len = target - *at;
     double t0 = now_s();
-    // Always compute full exact logits during prefill so checkpoints are valid for both greedy and stochastic reuse.
+    // Checkpoints must work for requests with any sampling settings. Those of ink_prefill keep what it takes to make
+    // screened logits exact later. The short passes don't, so they compute exact ones now.
     ink_session_set_greedy(sl->s, 0);
+    ink_session_set_screened(sl->s, len > 16 ? window : 0);
     int rc;
     if (len == 1) {
         rc = ink_decode(sl->s, P[*at], err, errlen);
@@ -421,6 +480,11 @@ int kvcache_prefill_step(kvcache *c, int slot, const int32_t *P, int n, int spli
     }
     *at = target;
     if (take_split || *at >= n) ck_take(c, sl);
+    // Save a new conversation's shared start (system prompt and tools) now, so later processes can load it.
+    if (take_split && cold && c->o.dir && sl->lora_tag == 0 && split >= c->o.min_save_tokens) {
+        slot_tokens(sl);
+        st->saved += disk_save(c, sl, split, 1, &st->save_s);
+    }
     return *at >= n ? 1 : 0;
 }
 
@@ -437,6 +501,27 @@ void kvcache_release(kvcache *c, int slot, int reset) {
     }
     sl->busy = 0;
     sl->used = ++c->clock;
+}
+
+void kvcache_hand_over(kvcache *c, const int32_t *P, int n) {
+    if (!c->o.dir) return;
+    char err[256];
+    double save_s = 0;
+    for (int k = 0; k < c->n_slots; k++) {
+        kv_slot *sl = &c->slots[k];
+        if (!sl->s || sl->busy || sl->lora_tag) continue;
+        // The live session comes first: restoring a checkpoint overwrites it.
+        const int pos = slot_tokens(sl);
+        if (pos >= c->o.min_save_tokens && pos == ink_session_pos(sl->s)) disk_save(c, sl, pos, 0, &save_s);
+        int which = -1;
+        for (int i = 0; i < sl->n_ck; i++)
+            if (sl->ck[i].pos >= c->o.min_save_tokens && sl->ck[i].pos <= n && !memcmp(sl->ck[i].toks, P, (size_t)sl->ck[i].pos * sizeof *P) &&
+                (which < 0 || sl->ck[i].pos > sl->ck[which].pos)) which = i;
+        if (which >= 0 && !ink_session_restore(sl->s, sl->ck[which].cp, err, sizeof err)) {
+            slot_tokens(sl);
+            disk_save(c, sl, sl->ck[which].pos, 0, &save_s);
+        }
+    }
 }
 
 size_t kvcache_describe(const kvcache *c, char *out, size_t n) {

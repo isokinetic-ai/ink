@@ -233,6 +233,42 @@ static std::string emit_lut_conv(BlobWriter &bf, const std::string &p, const std
     return s;
 }
 
+static std::string emit_lut_conv_ref(const std::string &p, const std::string &in,
+                                     const std::string &out, uint32_t co, uint32_t ci, uint32_t N,
+                                     int bits, uint64_t oi, uint64_t ol, uint64_t os) {
+    std::string sco = std::to_string(co), sci = std::to_string(ci), sN = std::to_string(N);
+    uint32_t n_entries = 1u << bits;
+    std::string tname = (bits == 2) ? "uint2" : "uint3";
+    std::string s;
+    s += "        tensor<fp16, [" + sco + ", " + sci + ", 1, 1]> " + p + "_w = constexpr_lut_to_dense(indices = tensor<" +
+         tname + ", [" + sco + ", " + sci + ", 1, 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" +
+         std::to_string(oi) + "))), lut = tensor<fp16, [1, 1, 1, 1, " + std::to_string(n_entries) +
+         ", 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(ol) + "))));\n";
+    s += "        tensor<fp16, [1, " + sco + ", 1, " + sN + "]> " + p + "_y0 = conv(x = " + in + ", weight = " + p +
+         "_w, strides = tensor<int32, [2]>([1, 1]), pad_type = string(\"valid\"), pad = tensor<int32, [4]>([0, 0, 0, 0]), dilations = tensor<int32, [2]>([1, 1]), groups = int32(1));\n";
+    s += "        tensor<fp16, [1, " + sco + ", 1, 1]> " + p + "_sc = const()[name = string(\"" + p +
+         "_sc\"), val = tensor<fp16, [1, " + sco + ", 1, 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" +
+         std::to_string(os) + ")))];\n";
+    s += "        tensor<fp16, [1, " + sco + ", 1, " + sN + "]> " + out + " = mul(x = " + p + "_y0, y = " + p + "_sc);\n";
+    return s;
+}
+
+static void add_lut_blobs(BlobWriter &bf, uint32_t co, uint32_t ci, int bits, uint32_t seed,
+                          uint64_t &oi, uint64_t &ol, uint64_t &os, uint64_t *wbytes) {
+    uint32_t n_entries = 1u << bits;
+    uint32_t dtype = (bits == 2) ? 10u : 12u;
+    size_t idx_bytes = ((size_t)co * ci * (size_t)bits + 7u) / 8u;
+    std::vector<uint8_t> idx(idx_bytes);
+    fill_bytes(idx, seed);
+    std::vector<_Float16> lut(n_entries);
+    for (uint32_t i = 0; i < n_entries; i++) lut[i] = (_Float16)(((float)i / (float)(n_entries - 1) - 0.5f) * 0.04f);
+    std::vector<_Float16> rsc(co, (_Float16)0.5f);
+    oi = bf.add(dtype, idx.data(), idx.size());
+    ol = bf.add(1u, lut.data(), lut.size() * 2);
+    os = bf.add(1u, rsc.data(), rsc.size() * 2);
+    if (wbytes) *wbytes += idx.size() + lut.size() * 2 + rsc.size() * 2;
+}
+
 struct LoadedLayerMoE {
     id model = nil;
     std::string dir;
@@ -242,39 +278,55 @@ struct LoadedLayerMoE {
     double compile_ms = 0, load_ms = 0;
 };
 
-static bool build_layer_moe(int layer_idx, uint32_t n_experts, uint32_t N_exp, int bits,
+static bool build_layer_moe(int layer_idx, uint32_t n_experts, uint32_t N_exp, int bits, bool multi_width,
                             AneSurf &sx, AneSurf &sy, LoadedLayerMoE &out, std::string &err_str) {
     const AneApi &a = get_ane_api();
     BlobWriter bf;
     uint64_t wb = 0;
-    std::string sN = std::to_string(N_exp);
+    std::vector<uint32_t> widths;
+    if (multi_width) widths = {64u, 128u, 256u};
+    else widths = {N_exp};
+    std::vector<AneSurf> extra_sx(widths.size()), extra_sy(widths.size());
+    for (size_t wi = 0; wi < widths.size(); wi++) {
+        extra_sx[wi].create(a.cSurf, 2304, widths[wi]);
+        extra_sy[wi].create(a.cSurf, 2304, widths[wi]);
+    }
     std::string mil = "program(1.3)\n{\n";
     for (uint32_t e = 0; e < n_experts; e++) {
-        std::string ep = "e" + std::to_string(e);
-        mil += "    func " + ep + "<ios18>(" + sx.buf_type() + " x) {\n";
-        mil += "        tensor<fp16, [1, 1, 2304, " + sN + "]> x0 = tensor_buffer_to_tensor<ios17>(input = x);\n";
-        mil += "        tensor<fp16, [1, 2304, 1, " + sN + "]> xt = reshape(shape = tensor<int32, [4]>([1, 2304, 1, " + sN + "]), x = x0);\n";
-        mil += emit_lut_conv(bf, ep + "_gu", "xt", ep + "_gu_o", 2304, 2304, N_exp, bits, (uint32_t)(layer_idx * 256 + e * 2), &wb);
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_g = slice_by_size(x = " + ep + "_gu_o, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, 1152, 1, " + sN + "]));\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_u = slice_by_size(x = " + ep + "_gu_o, begin = tensor<int32, [4]>([0, 1152, 0, 0]), size = tensor<int32, [4]>([1, 1152, 1, " + sN + "]));\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gsc = mul(x = " + ep + "_g, y = fp16(0.25));\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gth = tanh(x = " + ep + "_gsc);\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gcap = mul(x = " + ep + "_gth, y = fp16(4.0));\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gsig = sigmoid(x = " + ep + "_g);\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_ga = mul(x = " + ep + "_gcap, y = " + ep + "_gsig);\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_usc = mul(x = " + ep + "_u, y = fp16(0.04));\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_uth = tanh(x = " + ep + "_usc);\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_ucap = mul(x = " + ep + "_uth, y = fp16(25.0));\n";
-        mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_h = mul(x = " + ep + "_ga, y = " + ep + "_ucap);\n";
-        mil += emit_lut_conv(bf, ep + "_dn", ep + "_h", ep + "_yt", 2304, 1152, N_exp, bits, (uint32_t)(layer_idx * 256 + e * 2 + 1), &wb);
-        mil += "        tensor<fp16, [1, 1, 2304, " + sN + "]> " + ep + "_yr = reshape(shape = tensor<int32, [4]>([1, 1, 2304, " + sN + "]), x = " + ep + "_yt);\n";
-        mil += "        " + sy.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = " + ep + "_yr, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + sy.strides_str() + "));\n";
-        mil += "    } -> (y);\n";
+        uint64_t gu_oi, gu_ol, gu_os, dn_oi, dn_ol, dn_os;
+        add_lut_blobs(bf, 2304, 2304, bits, (uint32_t)(layer_idx * 256 + e * 2), gu_oi, gu_ol, gu_os, &wb);
+        add_lut_blobs(bf, 2304, 1152, bits, (uint32_t)(layer_idx * 256 + e * 2 + 1), dn_oi, dn_ol, dn_os, &wb);
+        for (size_t wi = 0; wi < widths.size(); wi++) {
+            uint32_t nw = widths[wi];
+            std::string sN = std::to_string(nw);
+            std::string ep = multi_width ? ("e" + std::to_string(e) + "_" + sN) : ("e" + std::to_string(e));
+            AneSurf &wsx = (widths.size() == 1) ? sx : extra_sx[wi];
+            AneSurf &wsy = (widths.size() == 1) ? sy : extra_sy[wi];
+            mil += "    func " + ep + "<ios18>(" + wsx.buf_type() + " x) {\n";
+            mil += "        tensor<fp16, [1, 1, 2304, " + sN + "]> x0 = tensor_buffer_to_tensor<ios17>(input = x);\n";
+            mil += "        tensor<fp16, [1, 2304, 1, " + sN + "]> xt = reshape(shape = tensor<int32, [4]>([1, 2304, 1, " + sN + "]), x = x0);\n";
+            mil += emit_lut_conv_ref(ep + "_gu", "xt", ep + "_gu_o", 2304, 2304, nw, bits, gu_oi, gu_ol, gu_os);
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_g = slice_by_size(x = " + ep + "_gu_o, begin = tensor<int32, [4]>([0, 0, 0, 0]), size = tensor<int32, [4]>([1, 1152, 1, " + sN + "]));\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_u = slice_by_size(x = " + ep + "_gu_o, begin = tensor<int32, [4]>([0, 1152, 0, 0]), size = tensor<int32, [4]>([1, 1152, 1, " + sN + "]));\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gsc = mul(x = " + ep + "_g, y = fp16(0.25));\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gth = tanh(x = " + ep + "_gsc);\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gcap = mul(x = " + ep + "_gth, y = fp16(4.0));\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_gsig = sigmoid(x = " + ep + "_g);\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_ga = mul(x = " + ep + "_gcap, y = " + ep + "_gsig);\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_usc = mul(x = " + ep + "_u, y = fp16(0.04));\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_uth = tanh(x = " + ep + "_usc);\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_ucap = mul(x = " + ep + "_uth, y = fp16(25.0));\n";
+            mil += "        tensor<fp16, [1, 1152, 1, " + sN + "]> " + ep + "_h = mul(x = " + ep + "_ga, y = " + ep + "_ucap);\n";
+            mil += emit_lut_conv_ref(ep + "_dn", ep + "_h", ep + "_yt", 2304, 1152, nw, bits, dn_oi, dn_ol, dn_os);
+            mil += "        tensor<fp16, [1, 1, 2304, " + sN + "]> " + ep + "_yr = reshape(shape = tensor<int32, [4]>([1, 1, 2304, " + sN + "]), x = " + ep + "_yt);\n";
+            mil += "        " + wsy.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = " + ep + "_yr, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + wsy.strides_str() + "));\n";
+            mil += "    } -> (y);\n";
+        }
     }
     mil += "}\n";
 
     char keybuf[96];
-    snprintf(keybuf, sizeof keybuf, "moe_static_L%02d_%uE_b%d_N%u", layer_idx, n_experts, bits, N_exp);
+    snprintf(keybuf, sizeof keybuf, "moe_static_L%02d_%uE_b%d_N%u%s", layer_idx, n_experts, bits, N_exp, multi_width ? "_mw" : "");
     std::string key(keybuf);
     std::string dir = std::string("/tmp/ink-ane-moe-probe/") + key;
     out.dir = dir;
@@ -317,7 +369,7 @@ static bool build_layer_moe(int layer_idx, uint32_t n_experts, uint32_t N_exp, i
         if (!pmap || !procs) { err_str = "missing model desc"; return false; }
         out.reqs.resize(n_experts, nil);
         for (uint32_t e = 0; e < n_experts; e++) {
-            NSString *enm = [NSString stringWithFormat:@"e%u", e];
+            NSString *enm = multi_width ? [NSString stringWithFormat:@"e%u_%u", e, N_exp] : [NSString stringWithFormat:@"e%u", e];
             NSNumber *pid = pmap[enm];
             NSDictionary *pe = nil;
             for (NSDictionary *cand in procs) {
@@ -339,10 +391,12 @@ int main(int argc, char **argv) {
     std::string mode = "24e_lut3";
     uint32_t n_layers = 24;
     uint32_t N_exp = 128;
+    bool multi_width = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(argv[i], "--layers") && i + 1 < argc) n_layers = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--n-exp") && i + 1 < argc) N_exp = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--multi-width")) multi_width = true;
     }
 
     char brand[128] = "unknown";
@@ -366,7 +420,7 @@ int main(int argc, char **argv) {
     for (uint32_t li = 0; li < n_layers; li++) {
         uint32_t ne = (mode == "50_32_lut2") ? ((li >= 6 && li < 18) ? 50u : 32u) : 24u;
         std::string err;
-        if (!build_layer_moe((int)li, ne, N_exp, bits, sx, sy, layers[li], err)) {
+        if (!build_layer_moe((int)li, ne, N_exp, bits, multi_width, sx, sy, layers[li], err)) {
             printf("  FAIL at layer %u (%uE): %s\n", li, ne, err.c_str());
             break;
         }
