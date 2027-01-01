@@ -105,6 +105,7 @@ struct T {                        // a tensor in the mapped file (or packed resi
     const gguf_tensor *t = nullptr;
     uint64_t res_off = 0;         // byte offset inside m->weights (equals t->offset when mmap-resident)
     uint64_t rp_off = UINT64_MAX; // byte offset inside m->repack_buf (INKX0002 kernel-order layout)
+    uint8_t rp_fmt = 0;           // its dense format there, as Inkx2Header::dense_fmt
     uint8_t rp_scale = 0;         // T3 and S2: tensors of a layer with equal numbers share their input scales
     int16_t rbias_layer = -1;     // >= 0 for router_bias (routes to padded 128-entry router_bias_buf when pruned)
     uint64_t off() const { return res_off; }
@@ -135,7 +136,7 @@ struct InkxHeader {
 };
 // Kernel-order repacked sidecar (.inkx v2/v3): repacked dense + repacked 16 KB-aligned MoE experts.
 struct Inkx2Header {
-    char magic[8];                // "INKX0002" to "INKX0006"
+    char magic[8];                // "INKX0002" to "INKX0007"
     uint64_t gguf_size;
     uint64_t dn_off;
     uint64_t blob_bytes[N_LAYERS];
@@ -145,11 +146,11 @@ struct Inkx2Header {
     uint64_t dn_bytes[N_LAYERS];
     uint64_t dense_off[N_LAYERS][9];   // q, k, v, rel, gate, sink, out, k_conv_proj, v_conv_proj
     uint64_t dense_bytes[N_LAYERS][9];
-    uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw), 3 = Q3_1 (4.0 bpw), 4 = T3 (3.125 bpw), 5 = S2 (2.125 bpw)
+    uint32_t dense_fmt;                // 0 = Q8 (lossless), 1 = Q6 (6.5 bpw), 2 = Q4_1 (5.0 bpw), 3 = Q3_1 (4.0 bpw), 4 = T3 (3.125 bpw), 5 = S2 (2.125 bpw). In INKX0007 a tensor as large as Q4_1 is Q4_1
     uint32_t pad;
 };
 struct Inkx3Header {
-    Inkx2Header v2;                    // magic = "INKX0003", "INKX0004" for expert_fmt 2 "INKX0005" for T3 dense or "INKX0006" for S2 dense, so older builds refuse them
+    Inkx2Header v2;                    // magic = "INKX0003", "INKX0004" for expert_fmt 2 "INKX0005" for T3 dense, "INKX0006" for S2 dense or "INKX0007" for S2 and Q4_1 dense, so older builds refuse them
     uint16_t n_experts[N_LAYERS];      // per-layer surviving expert count (<= 128)
     uint32_t top_k;                    // active experts per token (4, 6, or 8)
     uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved, 3 = XOR codes, 4 = a code per expert
@@ -570,7 +571,8 @@ struct ink_model {
     bool has_repack_moe = false;
     bool dense_in_ram = false;
     uint64_t dense_hash = 0;           // of every repacked dense weight, for cached ANE graphs; 0 = not computed yet
-    uint32_t repack_dense_fmt = 0;     // 0 = Q8, 1 = Q6, 2 = Q4_1, 3 = Q3_1, 4 = T3
+    uint32_t repack_dense_fmt = 0;     // 0 = Q8, 1 = Q6, 2 = Q4_1, 3 = Q3_1, 4 = T3, 5 = S2
+    bool dense_mixed = false;          // S2, but some tensors are Q4_1: see T::rp_fmt
     int repack_fd = -1;
     dispatch_group_t read_ahead = nullptr;
     dispatch_group_t shortlist_build = nullptr;
@@ -1240,9 +1242,10 @@ static void init_mtl4(ink_model *m) {
 
 static bool is_inkx3(const char *magic) {
     return memcmp(magic, "INKX0003", 8) == 0 || memcmp(magic, "INKX0004", 8) == 0 || memcmp(magic, "INKX0005", 8) == 0 ||
-           memcmp(magic, "INKX0006", 8) == 0;
+           memcmp(magic, "INKX0006", 8) == 0 || memcmp(magic, "INKX0007", 8) == 0;
 }
 static void mark_dense_scales(ink_model *m);
+static bool set_dense_fmts(ink_model *m, const Inkx2Header &h);
 constexpr uint32_t DENSE_T3 = 4;   // see T3_LUT_U16 in the kernels
 constexpr uint32_t DENSE_S2 = 5;   // see s2_unit in the kernels
 static bool dense_rotated(uint32_t fmt) { return fmt == DENSE_T3 || fmt == DENSE_S2; }   // column scales, then FWHT-128 blocks
@@ -1437,8 +1440,8 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     }
 
     if (dense_bits == INK_DENSE_S2 && (!has_inkx2 || hdr2.dense_fmt != DENSE_S2 ||
-                                      memcmp(hdr2.magic, "INKX0006", 8))) {
-        snprintf(err, errlen, "S2 requires an INKX0006 sidecar packed with trained weights: %s", sc_path.c_str());
+                                      (memcmp(hdr2.magic, "INKX0006", 8) && memcmp(hdr2.magic, "INKX0007", 8)))) {
+        snprintf(err, errlen, "S2 requires an INKX0006 or INKX0007 sidecar packed with trained weights: %s", sc_path.c_str());
         return false;
     }
     // Decide whether repacked dense attention replaces raw Q8_0 dense tensors in m->weights.
@@ -1466,6 +1469,11 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     for (T *tp : res) dense_weights_bytes = align_up(dense_weights_bytes + tp->t->size, 64);
     dense_weights_bytes = align_up(dense_weights_bytes, 4096);
     uint64_t dense_rp_bytes = use_repack_dense ? dense_repack_total_bytes(m, rp_dense_fmt) : 0;
+    if (dense_from_inkx2) {
+        dense_rp_bytes = 0;
+        for (const auto &layer : hdr2.dense_bytes) for (uint64_t b : layer) dense_rp_bytes = align_up(dense_rp_bytes, 64) + b;
+        dense_rp_bytes = align_up(dense_rp_bytes, 4096);
+    }
     uint64_t dense_bytes = dense_weights_bytes + dense_rp_bytes;
 
     uint64_t gu_max = 0, dn_max = 0;
@@ -1665,6 +1673,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     // 2. Build dense_repack_buf (before munmap(m->f.base) if repacking on the fly, or read directly from INKX0002).
     if (use_repack_dense) {
         if (dense_from_inkx2) {
+            if (!set_dense_fmts(m, hdr2)) { snprintf(err, errlen, "%s has dense weights of a wrong size", sc_path.c_str()); return false; }
             int sfd = open(sc_path.c_str(), O_RDONLY);
             if (sfd < 0) { snprintf(err, errlen, "cannot open %s", sc_path.c_str()); return false; }
             fcntl(sfd, F_NOCACHE, 1);
@@ -2594,6 +2603,7 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
         uint32_t hfmt = hdr.dense_fmt <= DENSE_S2 ? hdr.dense_fmt : 0;
         uint32_t wfmt = dense_fmt_of(want_dense_bits);
         if (out_hdr_matched) *out_hdr_matched = (want_dense_bits == 0 || hfmt == wfmt);
+        if ((want_dense_bits == 0 || hfmt == wfmt) && !set_dense_fmts(m, hdr)) { close(sfd); return false; }
         size_t rlen = ((size_t)st.st_size + page - 1) / page * page;
         void *base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, sfd, 0);
         if (base != MAP_FAILED) {
@@ -2894,6 +2904,7 @@ void ink_model_close(ink_model *m) {
 }
 
 static const char *dense_fmt_name(uint32_t f) { return f == 1 ? "q6" : f == 2 ? "q4" : f == 3 ? "q3" : f == DENSE_T3 ? "t3" : f == DENSE_S2 ? "s2" : "q8"; }
+static const char *dense_name(const ink_model *m) { return m->dense_mixed ? "s2+q4" : dense_fmt_name(m->repack_dense_fmt); }
 static NSString *k_mvs_rp(uint32_t f) { return f == 1 ? @"mvs_q6_rp" : f == 2 ? @"mvs_q4_rp" : f == 3 ? @"mvs_q3_rp" : @"mvs_q8_rp"; }
 static NSString *k_mvs_b_rp(uint32_t f, uint32_t L) {
     if (f == 1) return L <= 4 ? @"mvs_b_q6_rp_4" : L <= 8 ? @"mvs_b_q6_rp_8" : @"mvs_b_q6_rp_16";
@@ -2912,11 +2923,11 @@ size_t ink_model_describe(const ink_model *m, char *out, size_t outlen) {
     }
     char rptag[112] = "";
     if (m->has_repack_moe && m->has_repack_dense && !m->dense_in_ram)
-        snprintf(rptag, sizeof rptag, " (repacked inkx2, dense=%s)", dense_fmt_name(m->repack_dense_fmt));
+        snprintf(rptag, sizeof rptag, " (repacked inkx2, dense=%s)", dense_name(m));
     else if (m->has_repack_moe && m->has_repack_dense)
-        snprintf(rptag, sizeof rptag, " (repacked inkx2+in-ram dense=%s)", dense_fmt_name(m->repack_dense_fmt));
+        snprintf(rptag, sizeof rptag, " (repacked inkx2+in-ram dense=%s)", dense_name(m));
     else if (m->has_repack_dense)
-        snprintf(rptag, sizeof rptag, " (in-ram dense=%s)", dense_fmt_name(m->repack_dense_fmt));
+        snprintf(rptag, sizeof rptag, " (in-ram dense=%s)", dense_name(m));
     int n = snprintf(out, outlen, "inkling2_loop: %llu tensors, %.2f GB file, %d layer visits, device %s%s\n",
                      (unsigned long long)m->f.n_tensors, m->f.size / 1e9, (int)m->schedule.size(), m->dev.name.UTF8String, rptag);
     for (int t = 0; t < 64 && n > 0 && (size_t)n < outlen; t++)
@@ -2944,7 +2955,7 @@ size_t ink_memory_report(const ink_model *m, char *out, size_t outlen) {
         uint64_t tot = m->stat_hits + m->stat_misses;
         double hr = tot ? 100.0 * (double)m->stat_hits / (double)tot : 0.0;
         char dtag[32] = "";
-        if (m->has_repack_dense) snprintf(dtag, sizeof dtag, ", dense=%s", dense_fmt_name(m->repack_dense_fmt));
+        if (m->has_repack_dense) snprintf(dtag, sizeof dtag, ", dense=%s", dense_name(m));
         char etag[128] = "";
         int en = 0;
         if (m->early) en = snprintf(etag, sizeof etag, " (%llu early expert reads, %llu used)", (unsigned long long)m->stat_early, (unsigned long long)m->stat_early_used);
@@ -2958,11 +2969,11 @@ size_t ink_memory_report(const ink_model *m, char *out, size_t outlen) {
     } else {
         char rptag[64] = "";
         if (m && m->has_repack_moe && m->has_repack_dense && !m->dense_in_ram)
-            snprintf(rptag, sizeof rptag, ", inkx2 dense=%s", dense_fmt_name(m->repack_dense_fmt));
+            snprintf(rptag, sizeof rptag, ", inkx2 dense=%s", dense_name(m));
         else if (m && m->has_repack_moe && m->has_repack_dense)
-            snprintf(rptag, sizeof rptag, ", inkx2 + in-ram dense=%s", dense_fmt_name(m->repack_dense_fmt));
+            snprintf(rptag, sizeof rptag, ", inkx2 + in-ram dense=%s", dense_name(m));
         else if (m && m->has_repack_dense)
-            snprintf(rptag, sizeof rptag, ", in-ram dense=%s", dense_fmt_name(m->repack_dense_fmt));
+            snprintf(rptag, sizeof rptag, ", in-ram dense=%s", dense_name(m));
         char tktag[24] = "";
         if (m && m->top_k != (uint32_t)TOP_K) snprintf(tktag, sizeof tktag, ", top_k=%u", m->top_k);
         n = snprintf(out, outlen, "memory: %.2f GiB phys_footprint (%s mmap resident%s%s%s%s)\n",
@@ -3470,6 +3481,7 @@ static bool repack_dense_in_memory(ink_model *m, uint32_t dense_fmt, char *err, 
         if (tp->rows() % 4 != 0 || tp->cols() % 256 != 0) return;
         cur = align_up(cur, 64);
         tp->rp_off = cur;
+        tp->rp_fmt = (uint8_t)dense_fmt;
         cur += (tp->rows() / 4) * (tp->cols() / 256) * tbytes;
     };
     for (int i = 0; i < N_LAYERS; i++) {
@@ -3699,10 +3711,14 @@ static void pack_dense_t3(const ink_model *m, const Inkx2Header &hdr, const _Flo
 }
 
 // Trained S2 weights: "INKS2W01", then every dense tensor in sidecar order as column scales and s2 units
-// (tools/train_dense_2bit.py export writes it).
-static bool pack_dense_s2(const Inkx2Header &hdr, const char *path, uint8_t *dbase, char *err, size_t errlen) {
-    uint64_t want = 8;
-    for (int i = 0; i < N_LAYERS; i++) for (int d = 0; d < 9; d++) want += hdr.dense_bytes[i][d];
+// (tools/train_dense_2bit.py export writes it). Tensors packed as Q4_1 are skipped.
+static bool pack_dense_s2(const ink_model *m, const Inkx2Header &hdr, const char *path, uint8_t *dbase, char *err, size_t errlen) {
+    uint64_t want = 8, size[N_LAYERS][9] = {};
+    for (int i = 0; i < N_LAYERS; i++) {
+        const Layer &l = m->L[i];
+        const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) if (hdr.dense_bytes[i][d]) want += size[i][d] = dense_tensor_bytes(DENSE_S2, dptrs[d]->rows(), dptrs[d]->cols());
+    }
     int fd = path ? open(path, O_RDONLY) : -1;
     struct stat st{};
     char magic[8];
@@ -3711,12 +3727,53 @@ static bool pack_dense_s2(const Inkx2Header &hdr, const char *path, uint8_t *dba
     for (int i = 0; i < N_LAYERS; i++)
         for (int d = 0; d < 9; d++) {
             if (!hdr.dense_bytes[i][d]) continue;
-            ok = ok && pread_all(fd, dbase + (hdr.dense_off[i][d] - INKX_ALIGN), hdr.dense_bytes[i][d], at);
-            at += hdr.dense_bytes[i][d];
+            if (hdr.dense_bytes[i][d] == size[i][d]) ok = ok && pread_all(fd, dbase + (hdr.dense_off[i][d] - INKX_ALIGN), size[i][d], at);
+            at += size[i][d];
         }
     if (fd >= 0) close(fd);
     if (!ok) snprintf(err, errlen, "dense s2 needs trained weights for this model (ink-tool pack --dense s2 --dense-weights FILE)");
     return ok;
+}
+
+// Reads each dense tensor's format from a sidecar. Tensors multiplied together must have the same one: a layer's output is
+// on its own, the others go together.
+static bool set_dense_fmts(ink_model *m, const Inkx2Header &h) {
+    const uint32_t base = h.dense_fmt <= DENSE_S2 ? h.dense_fmt : 0u;
+    const bool mixed = !memcmp(h.magic, "INKX0007", 8);
+    for (int i = 0; i < N_LAYERS; i++) {
+        Layer &l = m->L[i];
+        T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+        for (int d = 0; d < 9; d++) {
+            dptrs[d]->rp_fmt = (uint8_t)base;
+            if (!mixed || !dptrs[d]->t || !h.dense_bytes[i][d]) continue;
+            if (h.dense_bytes[i][d] == dense_tensor_bytes(2u, dptrs[d]->rows(), dptrs[d]->cols())) dptrs[d]->rp_fmt = 2u;
+            else if (h.dense_bytes[i][d] != dense_tensor_bytes(base, dptrs[d]->rows(), dptrs[d]->cols())) return false;
+            if (d != 6 && dptrs[d]->rp_fmt != l.q.rp_fmt) return false;
+        }
+    }
+    m->dense_mixed = mixed;
+    return true;
+}
+
+// Which dense tensors get 4 bits next to S2, from a list such as output,12-17: outputs, whole layers, or both (output@6-17, inputs@3).
+static bool parse_dense_q4(const char *list, bool four[N_LAYERS][2]) {
+    for (const char *p = list; *p;) {
+        bool in = true, out = true;
+        int a = 0, b = N_LAYERS - 1, n = 0;
+        if (!strncmp(p, "output", 6)) { in = false; p += 6; }
+        else if (!strncmp(p, "inputs", 6)) { out = false; p += 6; }
+        if (in != out && *p == '@') p++;
+        else if (in != out && *p && *p != ',') return false;
+        if (*p >= '0' && *p <= '9') {
+            if (sscanf(p, "%d%n", &a, &n) != 1) return false;
+            p += n; b = a;
+            if (*p == '-') { if (p[1] < '0' || p[1] > '9' || sscanf(p + 1, "%d%n", &b, &n) != 1) return false; p += 1 + n; }
+        } else if (in == out || p[-1] == '@') return false;
+        if (a > b || b >= N_LAYERS || (*p && *p != ',') || (*p == ',' && !p[1])) return false;
+        for (int i = a; i <= b; i++) { four[i][0] |= in; four[i][1] |= out; }
+        if (*p) p++;
+    }
+    return list[0] != 0;
 }
 
 // Number each layer's distinct scale vectors, so an input is prepared once for all tensors that share one.
@@ -3727,10 +3784,10 @@ static void mark_dense_scales(ink_model *m) {
         Layer &l = m->L[i];
         T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
         for (int d = 0; d < 9; d++) {
-            if (!dptrs[d]->t || dptrs[d]->rp_off == UINT64_MAX) continue;
+            if (!dptrs[d]->t || dptrs[d]->rp_off == UINT64_MAX || !dense_rotated(dptrs[d]->rp_fmt)) continue;
             dptrs[d]->rp_scale = (uint8_t)d;
             for (int k = 0; k < d; k++)
-                if (dptrs[k]->t && dptrs[k]->rp_off != UINT64_MAX && dptrs[k]->cols() == dptrs[d]->cols() &&
+                if (dptrs[k]->t && dptrs[k]->rp_off != UINT64_MAX && dense_rotated(dptrs[k]->rp_fmt) && dptrs[k]->cols() == dptrs[d]->cols() &&
                     !memcmp(base + dptrs[k]->rp_off, base + dptrs[d]->rp_off, dptrs[d]->cols() * sizeof(float))) {
                     dptrs[d]->rp_scale = dptrs[k]->rp_scale;
                     break;
@@ -3875,10 +3932,10 @@ static int pack_drafter_sidecar(gguf_file *f, const char *gguf_path, const char 
 }
 
 int ink_pack_sidecar_ex(const char *gguf_path, const char *out_path, int dense_bits, char *err, size_t errlen) {
-    return ink_pack_sidecar_rms(gguf_path, out_path, dense_bits, nullptr, nullptr, err, errlen);
+    return ink_pack_sidecar_rms(gguf_path, out_path, dense_bits, nullptr, nullptr, nullptr, err, errlen);
 }
 
-int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *side_path, const char *experts_path,
+int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_bits, const char *side_path, const char *dense_q4, const char *experts_path,
                          char *err, size_t errlen) {
     uint32_t dense_fmt = 0;
     if (dense_bits == 8) dense_fmt = 0;
@@ -3888,6 +3945,11 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     else if (dense_bits == INK_DENSE_T3) dense_fmt = DENSE_T3;
     else if (dense_bits == INK_DENSE_S2) dense_fmt = DENSE_S2;
     else { snprintf(err, errlen, "unsupported --dense %d (expected 8, 6, 4, 3, t3 or s2)", dense_bits); return -1; }
+    bool four[N_LAYERS][2] = {};
+    if (dense_q4 && (dense_fmt != DENSE_S2 || !parse_dense_q4(dense_q4, four))) {
+        snprintf(err, errlen, "--dense-q4 goes with --dense s2 and takes outputs, layers or both, such as output,12-17 or output@6-17");
+        return -1;
+    }
     std::vector<_Float16> rms;
     if (dense_fmt == DENSE_T3 && !read_dense_rms(side_path, rms, err, errlen)) return -1;
     ink_model *m = new ink_model();
@@ -3955,7 +4017,7 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     Inkx3Header hdr3{};
     Inkx2Header &hdr = hdr3.v2;
     const bool tq15 = m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5, v3 = m->is_pruned || tq15 || dense_rotated(dense_fmt);  // v3 records the expert format
-    memcpy(hdr.magic, dense_fmt == DENSE_S2 ? "INKX0006" : dense_fmt == DENSE_T3 ? "INKX0005" : tq15 ? "INKX0004" : v3 ? "INKX0003" : "INKX0002", 8);
+    memcpy(hdr.magic, dense_q4 ? "INKX0007" : dense_fmt == DENSE_S2 ? "INKX0006" : dense_fmt == DENSE_T3 ? "INKX0005" : tq15 ? "INKX0004" : v3 ? "INKX0003" : "INKX0002", 8);
     if (xfd >= 0) gu_max = mixed ? 0 : xh.bytes[0];
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
@@ -3971,7 +4033,7 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
         T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
         for (int d = 0; d < 9; d++) {
             if (!dptrs[d]->t || dptrs[d]->t->type != GGUF_TYPE_Q8_0) continue;
-            uint64_t bytes = dense_tensor_bytes(dense_fmt, dptrs[d]->rows(), dptrs[d]->cols());
+            uint64_t bytes = dense_tensor_bytes(four[i][d == 6] ? 2u : dense_fmt, dptrs[d]->rows(), dptrs[d]->cols());
             cur = align_up(cur, 64);
             hdr.dense_off[i][d] = cur;
             hdr.dense_bytes[i][d] = bytes;
@@ -4013,7 +4075,14 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
         const uint8_t *fbase = m->f.base;
         const Inkx2Header *hp = &hdr;
         if (dense_fmt == DENSE_S2) {
-            if (!pack_dense_s2(hdr, side_path, dbase, err, errlen)) return fail(std::string(err).c_str());
+            if (!pack_dense_s2(m, hdr, side_path, dbase, err, errlen)) return fail(std::string(err).c_str());
+            const bool (*fp)[2] = four;
+            dispatch_apply(N_LAYERS, q, ^(size_t i) {
+                const Layer &l = m->L[i];
+                const T *dptrs[9] = {&l.q, &l.k, &l.v, &l.rel, &l.gate, &l.sink, &l.out, &l.k_conv_proj, &l.v_conv_proj};
+                for (int d = 0; d < 9; d++)
+                    if (hp->dense_bytes[i][d] && fp[i][d == 6]) repack_q8_to_q4(fbase + dptrs[d]->file_off(), dbase + (hp->dense_off[i][d] - INKX_ALIGN), dptrs[d]->rows(), dptrs[d]->cols());
+            });
         } else if (dense_fmt == DENSE_T3) pack_dense_t3(m, hdr, rms.data(), dbase);
         else dispatch_apply(N_LAYERS, q, ^(size_t i) {
             const Layer &l = m->L[i];
@@ -5766,7 +5835,7 @@ static uint64_t dense_weights_hash(ink_model *m) {
         const Layer &l = m->L[i];
         for (const T *t : {&l.q, &l.rel, &l.gate, &l.sink, &l.k, &l.k_conv_proj, &l.v, &l.v_conv_proj, &l.out}) {
             if (!t->t || t->rp_off == UINT64_MAX) continue;
-            const size_t n = dense_tensor_bytes(m->repack_dense_fmt, t->rows(), t->cols()) / 8;
+            const size_t n = dense_tensor_bytes(t->rp_fmt, t->rows(), t->cols()) / 8;
             const uint8_t *w = base + t->rp_off;
             for (size_t k = 0; k < n; k++) {
                 uint64_t v;
@@ -5887,19 +5956,19 @@ struct AneStaticDenseCtx {
                         AneDFlash2Ctx::BlobWriter bf;
                         std::string mil = "program(1.3)\n{\n";
                         auto emit_w4_segs = [&](const std::string &wname, uint32_t total_rows, uint32_t cols,
-                                                const std::vector<std::pair<uint64_t, uint32_t>> &segs) -> std::string {
+                                                const std::vector<const T *> &segs) -> std::string {
                             std::vector<uint8_t> qbuf((size_t)total_rows * (use_w8 ? cols : (cols / 2u)), 0);
                             std::vector<_Float16> sbuf(total_rows, (_Float16)0.f);
                             uint32_t r0 = 0;
-                            for (const auto &sg : segs) {
-                                uint64_t off = sg.first;
-                                uint32_t nr = sg.second;
+                            for (const T *sg : segs) {
+                                const uint64_t off = sg->t ? sg->rp_off : UINT64_MAX;   // local layers have no conv_proj
+                                const uint32_t nr = sg->t ? (uint32_t)sg->rows() : 32u, fmt = sg->rp_fmt;
                                 if (off != UINT64_MAX) {
                                     uint8_t *qdst = qbuf.data();
                                     _Float16 *sdst = sbuf.data();
                                     dispatch_apply((size_t)nr, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ri) {
                                         float row[3072];
-                                        dequant_repacked_dense_row(rp_base, dfmt, off, (uint64_t)ri, cols, row);
+                                        dequant_repacked_dense_row(rp_base, fmt, off, (uint64_t)ri, cols, row);
                                         if (use_w8) {
                                             float am = 0.f;
                                             for (uint32_t ci = 0; ci < cols; ci++) { float a = fabsf(row[ci]); if (a > am) am = a; }
@@ -5945,16 +6014,16 @@ struct AneStaticDenseCtx {
                                    "        tensor<fp16, [1, 1, 2304, " + sn + "]> x2r = tensor_buffer_to_tensor<ios17>(input = x2);\n"
                                    "        tensor<fp16, [1, 2304, 1, " + sn + "]> x2t = reshape(shape = tensor<int32, [4]>([1, 2304, 1, " + sn + "]), x = x2r);\n";
                             mil += emit_w4_segs("w0", 6552, H, {
-                                {l.q.rp_off, (uint32_t)l.q.rows()}, {l.rel.rp_off, (uint32_t)l.rel.rows()},
-                                {l.gate.rp_off, (uint32_t)l.gate.rows()}, {l.sink.rp_off, (uint32_t)l.sink.rows()},
+                                &l.q, &l.rel,
+                                &l.gate, &l.sink,
                             });
                             mil += emit_w4_segs("w1", 1056, H, {
-                                {l.k.rp_off, (uint32_t)l.k.rows()},
-                                {global ? l.k_conv_proj.rp_off : UINT64_MAX, 32u},
+                                &l.k,
+                                &l.k_conv_proj,
                             });
                             mil += emit_w4_segs("w2", 1056, H, {
-                                {l.v.rp_off, (uint32_t)l.v.rows()},
-                                {global ? l.v_conv_proj.rp_off : UINT64_MAX, 32u},
+                                &l.v,
+                                &l.v_conv_proj,
                             });
                             mil += emit_conv("y0", "x0t", "w0", 6552);
                             mil += emit_conv("y1", "x1t", "w1", 1056);
@@ -5966,7 +6035,7 @@ struct AneStaticDenseCtx {
                             mil += "    func out" + ls + "<ios18>(" + x_out.buf_type() + " x) {\n"
                                    "        tensor<fp16, [1, 1, 3072, " + sn + "]> xr = tensor_buffer_to_tensor<ios17>(input = x);\n"
                                    "        tensor<fp16, [1, 3072, 1, " + sn + "]> xt = reshape(shape = tensor<int32, [4]>([1, 3072, 1, " + sn + "]), x = xr);\n";
-                            mil += emit_w4_segs("wo", H, 3072, {{l.out.rp_off, (uint32_t)l.out.rows()}});
+                            mil += emit_w4_segs("wo", H, 3072, {&l.out});
                             mil += emit_conv("yo", "xt", "wo", H);
                             mil += "        tensor<fp16, [1, 1, 2304, " + sn + "]> yt = reshape(shape = tensor<int32, [4]>([1, 1, 2304, " + sn + "]), x = yo);\n"
                                    "        " + y_out.buf_type() + " y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + y_out.strides_str() + "));\n"
@@ -7147,7 +7216,7 @@ struct Enc {
         const uint32_t L = pr.L;
         for (uint32_t t = 0; t < L; t += 8) {
             pr.L = std::min(L - t, 8u);
-            use(names[m->repack_dense_fmt == DENSE_S2][pr.L - 1]);
+            use(names[segs[0]->rp_fmt == DENSE_S2][pr.L - 1]);
             buf(m->dense_repack_buf, 0, 0); buf(xh, (size_t)t * pr.cols * 2u, 1);
             b(y, 4, yoff + (size_t)t * pr.yts); b(state ? state : y, 5, soff); b(resid ? resid : y, 6); b(yout ? yout : y, 7);
             p(pr, 8); b(hist ? hist : y, 9, hoff); buf(m->weights, 0, 10);
@@ -7176,9 +7245,10 @@ struct Enc {
             pr.cols = (uint32_t)t.cols();
             pr.row_bytes = t.row_bytes();
         }
+        const uint32_t fmt = segs.begin()->first->rp_fmt;   // set_dense_fmts: equal for all
         pr.total_rows = row; pr.ep = ep; pr.ep_scale = scale;
         pr.ep_conv_off = conv ? conv->off() : 0;
-        if (use_rp && dense_rotated(m->repack_dense_fmt)) {
+        if (use_rp && dense_rotated(fmt)) {
             MvsbParams bp{};
             const T *ts[8] = {};
             for (auto &sg : segs) ts[bp.nseg++] = sg.first;
@@ -7189,7 +7259,7 @@ struct Enc {
             return;
         }
         if (use_rp) {
-            use(k_mvs_rp(m->repack_dense_fmt));
+            use(k_mvs_rp(fmt));
             buf(m->dense_repack_buf, 0, 0);
             for (int k = 0; k < 3; k++) b(x[k] ? x[k] : y, 1 + k, x[k] ? xoff[k] : 0);
             b(y, 4, yoff);
@@ -9836,6 +9906,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                         id<MTLBuffer> hist = nil, size_t hoff = 0) {
             MvsbParams pr{};
             uint32_t row = 0;
+            const uint32_t fmt = segs.begin()->first->rp_fmt;   // set_dense_fmts: equal for all
             bool use_rp = m->has_repack_dense && (ep == 0 || ep == 2 || ep == 3);
             for (auto &sg : segs) {
                 const T &tt = *sg.first;
@@ -9851,7 +9922,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
             if (is_tree) { pr.is_tree = 1u; memcpy(pr.anc, t_anc, sizeof t_anc); }
-            if (use_rp && dense_rotated(m->repack_dense_fmt)) {
+            if (use_rp && dense_rotated(fmt)) {
                 const T *ts[8] = {};
                 uint32_t k = 0;
                 for (auto &sg : segs) ts[k++] = sg.first;
@@ -9914,9 +9985,9 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
                 if (use_sg_gemm) {
-                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_sg_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                    E.use(fmt == 3 ? @"mvs_b_sg_q3" : fmt == 2 ? @"mvs_b_sg_q4" : fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
                 } else {
-                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_tf_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                    E.use(fmt == 3 ? @"mvs_b_tf_q3" : fmt == 2 ? @"mvs_b_tf_q4" : fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
                 }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
@@ -9951,7 +10022,7 @@ static int forward_impl(ink_session *s, const int32_t *tokens, const int32_t *pa
                         E.tgs2(pr.cols / 256u, L, 32);
                     }
                 }
-                E.use(prepare ? q3_tree : k_mvs_b_rp(m->repack_dense_fmt, L));
+                E.use(prepare ? q3_tree : k_mvs_b_rp(fmt, L));
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (int k = 0; k < 3; k++) {
                     if (prepare) E.buf(s->b_xh, offsets[k], 1 + k);
@@ -10752,6 +10823,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                         id<MTLBuffer> y, uint32_t yts, uint32_t ep, id<MTLBuffer> yout = nil) {
             MvsbParams pr{};
             uint32_t row = 0;
+            const uint32_t fmt = segs.begin()->first->rp_fmt;   // set_dense_fmts: equal for all
             bool use_rp = m->has_repack_dense && (ep == 0);
             for (auto &sg : segs) {
                 const T &tt = *sg.first;
@@ -10766,7 +10838,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
             pr.total_rows = row; pr.ep = ep; pr.L = L;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
-            if (use_rp && dense_rotated(m->repack_dense_fmt)) {
+            if (use_rp && dense_rotated(fmt)) {
                 const T *ts[8] = {};
                 uint32_t k = 0;
                 for (auto &sg : segs) ts[k++] = sg.first;
@@ -10818,9 +10890,9 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
                 if (use_sg_gemm) {
-                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_sg_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                    E.use(fmt == 3 ? @"mvs_b_sg_q3" : fmt == 2 ? @"mvs_b_sg_q4" : fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
                 } else {
-                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_tf_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                    E.use(fmt == 3 ? @"mvs_b_tf_q3" : fmt == 2 ? @"mvs_b_tf_q4" : fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
                 }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
@@ -10833,7 +10905,7 @@ int ink_decode_batch(ink_session **sessions, const int32_t *tokens, int n, char 
                 return;
             }
             if (use_rp) {
-                E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
+                E.use(k_mvs_b_rp(fmt, L));
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
                 E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(yout ? yout : y, 7);
@@ -11374,6 +11446,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                         id<MTLBuffer> y, uint32_t yts, uint32_t ep, id<MTLBuffer> yout = nil) {
             MvsbParams pr{};
             uint32_t row = 0;
+            const uint32_t fmt = segs.begin()->first->rp_fmt;   // set_dense_fmts: equal for all
             bool use_rp = m->has_repack_dense && (ep == 0);
             for (auto &sg : segs) {
                 const T &tt = *sg.first;
@@ -11388,7 +11461,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
             pr.total_rows = row; pr.ep = ep; pr.L = L;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
             pr.yts = yts;
-            if (use_rp && dense_rotated(m->repack_dense_fmt)) {
+            if (use_rp && dense_rotated(fmt)) {
                 const T *ts[8] = {};
                 uint32_t k = 0;
                 for (auto &sg : segs) ts[k++] = sg.first;
@@ -11440,9 +11513,9 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                 }
                 id<MTLBuffer> dst_y = (ep == 0) ? y : s->b_y;
                 if (use_sg_gemm) {
-                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_sg_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_sg_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
+                    E.use(fmt == 3 ? @"mvs_b_sg_q3" : fmt == 2 ? @"mvs_b_sg_q4" : fmt == 1 ? @"mvs_b_sg_q6" : @"mvs_b_sg_q8");
                 } else {
-                    E.use(m->repack_dense_fmt == 3 ? @"mvs_b_tf_q3" : m->repack_dense_fmt == 2 ? @"mvs_b_tf_q4" : m->repack_dense_fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
+                    E.use(fmt == 3 ? @"mvs_b_tf_q3" : fmt == 2 ? @"mvs_b_tf_q4" : fmt == 1 ? @"mvs_b_tf_q6" : @"mvs_b_tf_q8");
                 }
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (uint32_t k = 0; k < 3; k++) {
@@ -11455,7 +11528,7 @@ int ink_forward_batch(ink_session **sessions, const int32_t *tokens, const int *
                 return;
             }
             if (use_rp) {
-                E.use(k_mvs_b_rp(m->repack_dense_fmt, L));
+                E.use(k_mvs_b_rp(fmt, L));
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (int k = 0; k < 3; k++) E.b(x[k].b ? x[k].b : y, 1 + k, x[k].off);
                 E.b(y, 4); E.b(y, 5); E.b(y, 6); E.b(yout ? yout : y, 7);
@@ -12019,6 +12092,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                         id<MTLBuffer> y, uint32_t yts, uint32_t ep) {
             bool use_rp = m->has_repack_dense && ep == 0 && !segs.empty();
             if (use_rp) for (auto &sg : segs) if (sg.first->rp_off == UINT64_MAX) { use_rp = false; break; }
+            const uint32_t fmt = use_rp ? segs[0].first->rp_fmt : 0u;   // set_dense_fmts: equal for all
             PsegParams pr{};
             uint32_t row = 0;
             for (auto &sg : segs) {           // segments start on 64-row tiles
@@ -12029,7 +12103,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             }
             pr.ntok = L; pr.yts = yts; pr.ep = ep;
             for (int k = 0; k < 3; k++) pr.xts[k] = x[k].ts;
-            if (use_rp && dense_rotated(m->repack_dense_fmt)) {
+            if (use_rp && dense_rotated(fmt)) {
                 // The expert scratch is free while attention runs.
                 const T *ts[8] = {};
                 uint32_t n = 0;
@@ -12038,7 +12112,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 const size_t slot = (size_t)L * pr.cols * sizeof(float);
                 E.rot_prepare(true, ts, pr.nseg, pr.seg, in, L, s->p_z, slot);
                 for (int k = 0; k < 3; k++) pr.xts[k] = pr.cols;
-                E.use(pf_gemm(m, m->repack_dense_fmt == DENSE_S2 ? @"pf_dense_s2" : @"pf_dense_t3"));
+                E.use(pf_gemm(m, fmt == DENSE_S2 ? @"pf_dense_s2" : @"pf_dense_t3"));
                 E.buf(m->dense_repack_buf, 0, 0);
                 for (int k = 0; k < 3; k++) E.buf(s->p_z, k * slot, 1 + k);
                 E.b(y, 4); E.p(pr, 5);
@@ -12046,7 +12120,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 return;
             }
             if (use_rp) {
-                NSString *kn = m->repack_dense_fmt == 1 ? @"pf_dense_rp_q6" : m->repack_dense_fmt == 2 ? @"pf_dense_rp_q4" : m->repack_dense_fmt == 3 ? @"pf_dense_rp_q3" : @"pf_dense_rp_q8";
+                NSString *kn = fmt == 1 ? @"pf_dense_rp_q6" : fmt == 2 ? @"pf_dense_rp_q4" : fmt == 3 ? @"pf_dense_rp_q3" : @"pf_dense_rp_q8";
                 E.use(pf_gemm(m, kn));
                 E.buf(m->dense_repack_buf, 0, 0);
             } else {

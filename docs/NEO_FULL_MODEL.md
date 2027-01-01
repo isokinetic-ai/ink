@@ -851,7 +851,7 @@ tokens for every model (`tools/check_forced_decode.cc`), with the server's sampl
 
 - **One kernel for all four sizes costs nothing.** The last 1.25 row is the same weights through it, with the same output bit for bit.
 - U26 was healed with 4-bit dense weights. The 2-bit ones here are the 1.25-bit model's (`night_q125.s2w`), not trained for U26, and **they ruin its
-  coding**. Serve U26 with 4-bit dense, the default.
+  coding**. Serve U26 with 4-bit dense, or with the mix in "Which dense weights need 4 bits".
   Training 2-bit weights for U26 didn't fix this (below).
 
 **Which dense weights U26 can use.** 120 answers to `coding_questions.py` on the M5, except where noted. The Neo speeds are two runs each in one
@@ -1433,6 +1433,49 @@ python tools/reference/u26_ref.py MODEL.gguf MIX.inkm OUT --gguf-py DIR --tokens
 INK_TOP_K=4 INK_KV=f32 ink-tool eval MODEL.gguf --dense q4 --tokens 1,2,3 --batch 4 --dump batch4.f32
 python tools/reference/compare_logits.py OUT.rounded.npy OUT.nudge1.npy batch4.f32
 ```
+
+## Which dense weights need 4 bits
+
+U26 with some dense tensors at 4 bits and the rest at the 2 bits of training step 80 (`tools/xor_trellis/mix_dense.py`, stored as 8-bit, so this
+says nothing about speed). The 15 questions of `coding_questions.py`, 24 seeds each, without guess-ahead:
+
+| At 4 bits | M5 Max | M4 |
+|---|---:|---:|
+| Nothing | 179 of 360 | |
+| Attention outputs | 236 of 360 | 246 of 360 |
+| Attention outputs and layers 12-17 | 278 of 360 | 278 of 360 |
+| Everything | 294 of 360 | |
+
+With guess-ahead on, the M5 got 231 with the outputs at 4 bits. Runs of 120 questions are too small to compare mixes: the same mix got 74 to 87
+on the M5 with different kernels and guess-ahead settings, and 88 on the M4.
+
+### 2-bit and 4-bit dense weights in one file
+
+The engine runs such a mix directly. `--dense-q4` names what gets 4 bits, from the GGUF's own weights, and the rest comes from the 2-bit file:
+
+    dense_checkpoint.py --apply s80.routers MODEL.gguf                  # the routers trained with these 2-bit weights, into a copy
+    ink-tool pack MODEL.gguf --dense s2 --dense-weights s80.s2w --dense-q4 output,12-17 --experts experts_mix_u26.inkm
+
+It takes layers (`12-17`), outputs (`output`, or `output@6-17`) and everything but the output (`inputs@3`), separated by commas. The other tensors of a layer are
+multiplied together, so they share one format. Run it with `--dense s2` or without `--dense`. `ink-server` uses whatever a `-Full-U26-` model's `.inkx` was
+packed with. The file starts with `INKX0007`, so older builds refuse it.
+
+Speed on the Neo, `INK_RAM_MB=2560`, the same 900-token prompt and 400 given tokens, three rounds in alternating order on a warm machine:
+
+| At 4 bits | File | Reply tokens/s | ms per token | GPU ms | Experts read per token |
+|---|---:|---:|---:|---:|---:|
+| Nothing | 4.17 GB | 22.5 to 24.1 | 43.3 | 30.8 | 10.2 |
+| Outputs | 4.23 GB | 21.5 to 22.2 | 45.8 | 33.3 | 10.5 |
+| **Outputs and layers 12-17** | 4.28 GB | **20.3 to 20.8** | 48.6 | 36.2 | 11.0 |
+| Everything | 4.40 GB | 17.7 to 17.9 | 56.3 | 40.3 | 13.9 |
+
+- All four have step 80's routers, so these speeds aren't comparable with other tables one to one.
+- The mix gives the same bits for single tokens and passes of 4 on the Neo, the M4, and the M5 with its own kernels off.
+- KL to the NumPy reference (`u26_ref.py --dense-q4`) is 0.042 to 0.060 over all paths and chips. Moving one norm of the reference by a float's last digit gives 0.031 to
+  0.082 in five tries.
+- A file with every layer at 4 bits matches plain 4-bit dense bit for bit, and plain 2-bit files and their output are unchanged.
+- In `ink-server` on the Neo, two short questions ran at 28.5 tokens/s with 2.6 GB of memory. Longer contexts are slower, as in the table.
+- Prompts on the Neural Engine differ from the GPU's by 0.064 KL (384 tokens). Reading the whole mix as 2-bit would be 0.112.
 
 ## Which experts to keep
 
