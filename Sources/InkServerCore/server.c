@@ -3164,8 +3164,9 @@ static const setup *setup_named(const char *name) {
     for (size_t i = 0; i < sizeof k_setups / sizeof *k_setups; i++) if (!strcmp(k_setups[i].name, name)) return &k_setups[i];
     return NULL;
 }
-// 1 and 1.25-bit experts live in the .inkx beside the GGUF. Without it the GGUF would run as another model.
-static int is_small_model(const char *path) { return strstr(path, "-Full-X100-") || strstr(path, "-Full-X125-"); }
+// Experts of 1 to 2 bits live in the .inkx beside the GGUF. Without it the GGUF would run as another model.
+static int is_mixed_model(const char *path) { return strstr(path, "-Full-U26-") != NULL; }   // a size per expert, healed for 4-bit dense weights
+static int is_small_model(const char *path) { return strstr(path, "-Full-X100-") || strstr(path, "-Full-X125-") || is_mixed_model(path); }
 static int setup_installed(const char *path, const setup *s) {
     char side[4200];
     snprintf(side, sizeof side, "%s.inkx", path);
@@ -3204,7 +3205,7 @@ int ink_server_cli_main(int argc, char **argv) {
     } else cfg.model_path = argv[1];
     if (implicit || is_small_model(cfg.model_path)) {
         if (!setup_installed(cfg.model_path, use)) return 1;
-        if (is_small_model(cfg.model_path) && !getenv("INK_DENSE")) cfg.dense_bits = INK_DENSE_S2;
+        if (is_small_model(cfg.model_path) && !getenv("INK_DENSE")) cfg.dense_bits = is_mixed_model(cfg.model_path) ? 4 : INK_DENSE_S2;
     }
     if (implicit || (use->ram_mb && is_small_model(cfg.model_path))) {
         // Drafting from earlier text gains nothing on the A18, and the 8 GB setup is for trying what the Neo does.

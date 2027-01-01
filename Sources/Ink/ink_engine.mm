@@ -152,11 +152,23 @@ struct Inkx3Header {
     Inkx2Header v2;                    // magic = "INKX0003", "INKX0004" for expert_fmt 2 "INKX0005" for T3 dense or "INKX0006" for S2 dense, so older builds refuse them
     uint16_t n_experts[N_LAYERS];      // per-layer surviving expert count (<= 128)
     uint32_t top_k;                    // active experts per token (4, 6, or 8)
-    uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved, 3 = XOR codes
+    uint32_t expert_fmt;               // 0 = standard repacked, 1 = TQ1_5 (FWHT-128 + trellis), 2 = TQ1_5 with rows interleaved, 3 = XOR codes, 4 = a code per expert
     uint32_t xor_code[2];              // expert_fmt 3: codes of gate/up and of down, named by stored bits per weight x 100 (100 or 125)
     uint32_t pad[2];
-    uint64_t tag;                      // expert_fmt 3: hash of the weights, so saved contexts of other weights are refused
+    uint64_t tag;                      // expert_fmt 3 and 4: hash of the weights, so saved contexts of other weights are refused
 };
+// expert_fmt 4 gives every expert its own size: 4, 5, 6 or 8 pieces (1, 1.25, 1.5 or 2 bits), or none if it was removed and routing
+// never picks it. The header page holds these counts at XMIX_TABLE. A layer is a page of 128 expert ids, then its experts' pieces.
+// An id is an expert's first piece with its code in the top four bits. See INK_XOR_MIX in the kernels for what a piece holds.
+constexpr uint64_t XMIX_TABLE = 8192, XMIX_PIECE = 270336, XMIX_LAYER = 4096;
+constexpr uint32_t XMIX_MAX_PIECES = XMIX_PIECE / 16;   // a cache's first piece lists every other piece's expert, 16 bytes each
+static_assert(sizeof(Inkx3Header) <= XMIX_TABLE, "the sidecar header must end before the expert sizes");
+static uint32_t xmix_id(uint32_t first, uint32_t pieces) { return first | (pieces == 8 ? 3u : pieces - 4u) << 28; }
+// Where a piece that ends with column scales keeps them: behind its units of gate/up (80 + 288 bytes a word) and down (48 + 144).
+static uint64_t xmix_cols_off(uint32_t id) {
+    static const uint64_t units[4] = {144, 116, 96, 72}, words[4] = {4, 5, 6, 8};
+    return units[id >> 28] * (128 + 432 * words[id >> 28]);
+}
 // Drafter kernel-order repacked sidecar (.inkx): contiguous [r32][st][8] backbone matrices (q8/q6/q4_step4).
 // Selector codebooks and norms stay in the source GGUF so packing --dense q4 preserves Q8_0/Q6_K selector accuracy.
 struct InkdHeader {
@@ -286,7 +298,7 @@ struct D2Layer {
 
 // Persistent 4-thread F_NOCACHE pread pool for zero-bloat direct-to-Shared-MTLBuffer expert streaming.
 struct SsdPool {
-    struct Piece { int fd; uint8_t *dst; uint64_t off; size_t len; };
+    struct Piece { int fd; uint8_t *dst; uint64_t off; size_t len; uint16_t row[8] = {0}; };   // fd -1: copy row, once the GPU is done
     std::vector<std::thread> workers;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
@@ -382,6 +394,7 @@ struct SsdPool {
                 uint8_t *dst = p.dst;
                 uint64_t off = p.off;
                 size_t rem = p.len;
+                if (p.fd == -1) { memcpy(dst, p.row, sizeof p.row); rem = 0; }
                 while (rem > 0) {
                     ssize_t r = pread(p.fd, dst, rem, (off_t)off);
                     if (r <= 0) { failed.store(true, std::memory_order_relaxed); break; }
@@ -525,6 +538,14 @@ struct ink_model {
     bool router_bf16 = false;          // routers were halved in place by halve_routers
     bool tq15_interleaved = false;     // sidecar expert_fmt 2: compile the TQ1_5 kernels for interleaved rows
     uint32_t xor_code[2] = {0, 0};     // sidecar expert_fmt 3: experts are XOR codes, whatever type the GGUF says
+    bool xor_mix = false;              // sidecar expert_fmt 4: a code per expert (xor_code is then 1, which is no code)
+    uint8_t mix_pieces[N_LAYERS][128] = {{0}};      // pieces of each expert, 0 if removed
+    uint32_t mix_first[N_LAYERS][129] = {{0}};      // its first piece within the layer, then the layer's total
+    uint32_t mix_layer_max = 0;                     // pieces of the largest layer
+    uint32_t mix_total = 0;                         // pieces in the cache, with the first one, which is the table
+    std::vector<uint16_t> mix_free;                 // the next to use comes last
+    std::vector<uint64_t> mix_done;                 // GPU work that may still read a piece, as CacheSlot::gpu_done
+    std::vector<std::array<uint16_t, 8>> mix_slot;  // pieces of the expert in each cache slot
     bool wide_gpu = false;             // many cores: replies spread each row over more threads (INK_WIDE_GPU in the kernels)
     uint32_t att_t = 256;              // threads a threadgroup of attn_rows for one token
     uint32_t xor_y = 3;                // threadgroups an XOR expert takes in replies
@@ -589,6 +610,7 @@ struct ink_model {
     uint8_t *cache_map = nullptr;
     size_t cache_map_len = 0;
     uint32_t cache_slots_full = 0;
+    uint64_t cache_bytes_full = 0;
     id<MTLBuffer> cache_buf_lg = nil;   // optional 2nd pool for larger experts (e.g. IQ4_NL vs Q2_0) to avoid 35% slot waste
     id<MTLBuffer> gpu_slot_of = nil;    // [N_LAYERS][128] int32 GPU mirror of local pool slot for zero-sync speculative streaming
     id<MTLSharedEvent> io_ev = nil;
@@ -602,6 +624,10 @@ struct ink_model {
     uint32_t pool_base[2] = {0, 0}, pool_slots[2] = {0, 0};
     id<MTLBuffer> cache_buf_for(int layer) const { return (dual_cache && layer_pool[layer]) ? cache_buf_lg : cache_buf; }
     uint64_t cache_stride_for(int layer) const { return dual_cache ? pool_stride[layer_pool[layer]] : slot_stride; }
+    // Room for experts, in slots of the largest layer's average. Loading a layer ahead needs two layers, 256 slots.
+    uint32_t cache_room(int pool = 0) const { return xor_mix ? (uint32_t)((uint64_t)mix_total * 128 / std::max(1u, mix_layer_max)) : pool_slots[pool]; }
+    uint64_t cache_min_bytes() const { return xor_mix ? (2ull * mix_layer_max + 1) * XMIX_PIECE : 256ull * slot_stride; }
+    uint32_t mix_id_of(uint32_t slot) const { return xmix_id(mix_slot[slot][0], mix_pieces[cache[slot].layer][cache[slot].exp]); }
     uint64_t sidecar_layer_off[N_LAYERS] = {0}, sidecar_stride[N_LAYERS] = {0}, sidecar_blob[N_LAYERS] = {0};
     struct CacheSlot { int16_t layer; int16_t exp; uint64_t lru; uint64_t pin_gen; uint64_t gpu_done;
                        bool loading, early; };  // loading: an early read is still filling the slot
@@ -1149,6 +1175,7 @@ static bool build_pipelines(ink_model *m, char *err, size_t errlen) {
     m->wide_gpu = wide ? atoi(wide) != 0 : !m->streaming && gpu_cores() >= 30;
     if (m->wide_gpu) { macros[@"INK_WIDE_GPU"] = @1; m->att_t = 512; }
     if (m->xor_code[0]) { macros[@"INK_XOR_GU"] = @(m->xor_code[0]); macros[@"INK_XOR_DN"] = @(m->xor_code[1]);
+        if (m->xor_mix) macros[@"INK_XOR_MIX"] = @1;
         // Streamed models, such as the Neo's setup tried on a bigger Mac, keep the Neo's kernels.
         const char *tc = getenv("INK_XOR_TC");
         if (m->wide_gpu) m->xor_y = 12;
@@ -1296,18 +1323,73 @@ static float sampling_window(const ink_sample_cfg *cfg) {
 }
 
 // The expert format of a sidecar. False if this build can't run it.
-static bool read_expert_fmt(ink_model *m, const Inkx3Header &h) {
-    if (h.expert_fmt > 3u) return false;
+static bool read_expert_fmt(ink_model *m, const Inkx3Header &h, int fd) {
+    if (h.expert_fmt > 4u) return false;
+    m->xor_mix = h.expert_fmt == 4u;
     m->tq15_interleaved = h.expert_fmt == 2u;
     m->xor_code[0] = m->xor_code[1] = 0;
     m->kv_hash = m->model_hash;
-    if (h.expert_fmt != 3u) return true;
-    for (int k = 0; k < 2; k++) {
+    if (h.expert_fmt < 3u) return true;
+    if (m->xor_mix) {
+        if (!pread_all(fd, m->mix_pieces, sizeof m->mix_pieces, XMIX_TABLE)) return false;
+        m->mix_layer_max = 0;
+        for (int i = 0; i < N_LAYERS; i++) {
+            uint32_t at = 0;
+            for (int e = 0; e < 128; e++) {
+                const uint32_t n = m->mix_pieces[i][e];
+                if (n && n != 4 && n != 5 && n != 6 && n != 8) return false;
+                m->mix_first[i][e] = at; at += n;
+            }
+            m->mix_first[i][128] = at;
+            m->mix_layer_max = std::max(m->mix_layer_max, at);
+        }
+        m->xor_code[0] = m->xor_code[1] = 1u;
+    } else for (int k = 0; k < 2; k++) {
         if (h.xor_code[k] != 100u && h.xor_code[k] != 125u) return false;
         m->xor_code[k] = h.xor_code[k];
     }
     m->kv_hash = (m->model_hash ^ h.tag) * 1099511628211ull;
     return true;
+}
+
+// Mixed experts in the cache. Taking pieces returns the GPU work that has to finish before they are overwritten.
+static uint64_t mix_take_pieces(ink_model *m, uint32_t slot, int layer, uint32_t e) {
+    uint64_t wait = 0;
+    auto &at = m->mix_slot[slot];
+    at.fill(0);
+    for (uint32_t k = 0; k < m->mix_pieces[layer][e]; k++) {
+        at[k] = m->mix_free.back(); m->mix_free.pop_back();
+        wait = std::max(wait, m->mix_done[at[k]]);
+        m->mix_done[at[k]] = 0;
+    }
+    return wait;
+}
+static void mix_free_pieces(ink_model *m, uint32_t slot) {
+    const auto &c = m->cache[slot];
+    for (uint32_t k = m->mix_pieces[c.layer][c.exp]; k-- > 0;) {
+        m->mix_done[m->mix_slot[slot][k]] = c.gpu_done;
+        m->mix_free.push_back(m->mix_slot[slot][k]);
+    }
+}
+static void mix_write_row(ink_model *m, uint32_t slot) {
+    memcpy(m->cache_map + 16ull * m->mix_slot[slot][0], m->mix_slot[slot].data(), 16);
+}
+// The reads that fill a slot, joining neighbours up to a size, and its row of the table.
+static uint64_t mix_reads(ink_model *m, uint32_t slot, uint64_t most, std::vector<SsdPool::Piece> &job) {
+    const auto &c = m->cache[slot];
+    const auto &at = m->mix_slot[slot];
+    const uint32_t n = m->mix_pieces[c.layer][c.exp];
+    const uint64_t src = m->sidecar_layer_off[c.layer] + XMIX_LAYER + (uint64_t)m->mix_first[c.layer][c.exp] * XMIX_PIECE;
+    for (uint32_t k = 0; k < n;) {
+        uint32_t run = 1;
+        while (k + run < n && at[k + run] == at[k] + run && (run + 1) * XMIX_PIECE <= most) run++;
+        job.push_back(SsdPool::Piece{m->io_fd, m->cache_map + at[k] * XMIX_PIECE, src + k * XMIX_PIECE, (size_t)(run * XMIX_PIECE)});
+        k += run;
+    }
+    SsdPool::Piece row{-1, m->cache_map + 16ull * at[0], 0, 16};
+    memcpy(row.row, at.data(), sizeof row.row);
+    job.push_back(row);
+    return n * XMIX_PIECE;
 }
 
 static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cache_mb, int dense_bits,
@@ -1330,7 +1412,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             if (is_inkx3(hdr2.magic)) {
                 Inkx3Header hdr3{};
                 if (!pread_all(sfd, &hdr3, sizeof hdr3, 0)) tk_ok = false;
-                else if (!read_expert_fmt(m, hdr3)) tk_ok = false;
+                else if (!read_expert_fmt(m, hdr3, sfd)) tk_ok = false;
                 else if (hdr3.top_k >= 1u && hdr3.top_k <= (uint32_t)TOP_K) {
                     if (hdr3.top_k != m->top_k) tk_ok = false;
                     else m->top_k = hdr3.top_k;
@@ -1397,7 +1479,11 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         layer_dn_bytes[i] = dn;
         gu_max = std::max(gu_max, gu);
         dn_max = std::max(dn_max, dn);
-        if (has_inkx2) {
+        if (has_inkx2 && m->xor_mix) {   // pinned layers keep the file's layout
+            layer_pinned_dn_off[i] = 0;
+            layer_pinned_stride[i] = XMIX_PIECE;
+            layer_exp_bytes[i] = XMIX_LAYER + (uint64_t)m->mix_first[i][128] * XMIX_PIECE;
+        } else if (has_inkx2) {
             layer_pinned_dn_off[i] = align_up(gu, 64);
             layer_pinned_stride[i] = align_up(layer_pinned_dn_off[i] + dn, 64);
             layer_exp_bytes[i] = (uint64_t)m->n_experts[i] * layer_pinned_stride[i];
@@ -1409,7 +1495,8 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     }
     m->dn_off = has_inkx2 ? hdr2.dn_off : align_up(gu_max, 4096);
     m->slot_stride = align_up(m->dn_off + dn_max, 4096);
-    const uint64_t min_cache = 128ull * m->slot_stride;
+    if (m->xor_mix) { m->dn_off = 0; m->slot_stride = XMIX_PIECE; }
+    const uint64_t min_cache = m->xor_mix ? m->cache_min_bytes() : 128ull * m->slot_stride;
     const uint64_t max_buf = (uint64_t)m->dev.maxBufferLength;
     const uint64_t max_pinned_moe_buf = max_buf > (32ull << 20) ? (max_buf - (32ull << 20)) : max_buf;
 
@@ -1542,8 +1629,15 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             ? (uint32_t)std::min<uint64_t>(std::max<uint64_t>(128, cache_budget / m->slot_stride),
                                            (uint64_t)n_streamed * 128)
             : 0u;
-        m->pool_base[0] = 0; m->pool_slots[0] = m->cache_slots; m->pool_stride[0] = m->slot_stride;
         m->cache_bytes_total = (uint64_t)m->cache_slots * m->slot_stride;
+        if (m->xor_mix && n_streamed > 0) {
+            uint64_t all = 1;
+            for (int i = 0; i < N_LAYERS; i++) if (!m->L[i].pinned) all += m->mix_first[i][128];
+            m->mix_total = (uint32_t)std::min<uint64_t>({cache_budget / XMIX_PIECE, all, XMIX_MAX_PIECES});
+            m->cache_slots = std::min(m->mix_total / 4u, n_streamed * 128u);   // as many as could be there if all were small
+            m->cache_bytes_total = (uint64_t)m->mix_total * XMIX_PIECE;
+        }
+        m->pool_base[0] = 0; m->pool_slots[0] = m->cache_slots; m->pool_stride[0] = m->slot_stride;
     }
 
     // 1. Open separate cached-I/O fd for on-demand token_embd / lm_head candidate streaming before F_NOCACHE on m->f.fd.
@@ -1670,6 +1764,12 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
             std::vector<uint8_t> tmp_layer;
             for (int i = 0; i < N_LAYERS; i++) {
                 if (!m->L[i].pinned) continue;
+                if (m->xor_mix) {
+                    if (!pread_all(sfd, pdst + m->L[i].gate_up.rp_off, (size_t)layer_exp_bytes[i], hdr2.layer_off[i])) {
+                        close(sfd); snprintf(err, errlen, "pread failed for inkx2 layer %d", i); return false;
+                    }
+                    continue;
+                }
                 const uint64_t ne_i = m->n_experts[i];
                 const uint64_t lbytes = ne_i * hdr2.expert_stride[i];
                 tmp_layer.resize((size_t)lbytes);
@@ -1729,7 +1829,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
         io_path = sc_path;
     }
 
-    const bool use_mtlio = getenv("INK_USE_MTLIO") != nullptr;
+    const bool use_mtlio = getenv("INK_USE_MTLIO") != nullptr && !m->xor_mix;
     if (use_mtlio) {
         NSError *e = nil;
         NSURL *url = [NSURL fileURLWithPath:@(io_path.c_str())];
@@ -1782,18 +1882,18 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                 return false;
             }
         } else {
-            if (!use_mtlio && !getenv("INK_NO_CACHE_RESIZE")) {
-                const size_t len = (size_t)align_up((uint64_t)m->cache_slots * m->slot_stride, (uint64_t)getpagesize());
+            if (!use_mtlio && (m->xor_mix || !getenv("INK_NO_CACHE_RESIZE"))) {
+                const size_t len = (size_t)align_up(m->cache_bytes_total, (uint64_t)getpagesize());
                 void *map = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
                 if (map != MAP_FAILED) {
                     m->cache_buf = [m->dev newBufferWithBytesNoCopy:map length:len options:cache_opts deallocator:nil];
-                    if (m->cache_buf) { m->cache_map = (uint8_t *)map; m->cache_map_len = len; m->cache_slots_full = m->cache_slots; }
+                    if (m->cache_buf) { m->cache_map = (uint8_t *)map; m->cache_map_len = len; m->cache_slots_full = m->cache_slots; m->cache_bytes_full = m->cache_bytes_total; }
                     else munmap(map, len);
                 }
             }
-            if (!m->cache_buf) m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)((uint64_t)m->cache_slots * m->slot_stride)
+            if (!m->cache_buf && !m->xor_mix) m->cache_buf = [m->dev newBufferWithLength:(NSUInteger)m->cache_bytes_total
                                               options:cache_opts];
-            if (!m->cache_buf) { snprintf(err, errlen, "cannot allocate %.2f GB expert cache", (m->cache_slots * m->slot_stride) / 1e9); return false; }
+            if (!m->cache_buf) { snprintf(err, errlen, "cannot allocate %.2f GB expert cache", m->cache_bytes_total / 1e9); return false; }
         }
     }
     m->io_ev = [m->dev newSharedEvent];
@@ -1807,7 +1907,13 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     if (cpol && !strcmp(cpol, "lru")) m->cache_policy = 0;
     else if (cpol && !strcmp(cpol, "lfu")) m->cache_policy = 1;
     else m->cache_policy = 2; // default: scan-resistant ARC (best multi-turn/multi-domain hit rate + Belady prefill)
-    if (cpol && !strcmp(cpol, "blend32") && m->cache_slots) {
+    if (m->xor_mix) {   // the other policies replace one expert with one other, which needs equal sizes
+        m->cache_policy = 2;
+        m->mix_slot.assign(m->cache_slots, {});
+        m->mix_done.assign(m->mix_total, 0);
+        for (uint32_t k = m->mix_total; k-- > 1;) m->mix_free.push_back((uint16_t)k);
+    }
+    if (cpol && !strcmp(cpol, "blend32") && m->cache_slots && !m->xor_mix) {
         m->blend.reset(new InkBlend);
         fprintf(stderr, "ink: blend32 decode eviction, %u slots, %zu bytes of history\n",
                 m->cache_slots, sizeof(InkBlend));
@@ -1850,7 +1956,16 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                         return a.cnt != b.cnt ? a.cnt > b.cnt : (a.layer != b.layer ? a.layer < b.layer : a.exp < b.exp);
                     });
                     const uint32_t pbase = m->pool_base[pool];
-                    const uint32_t take = (uint32_t)std::min<size_t>(cands.size(), m->pool_slots[pool]);
+                    uint32_t take = (uint32_t)std::min<size_t>(cands.size(), m->pool_slots[pool]);
+                    if (m->xor_mix) {
+                        cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const Cand &c) { return !m->mix_pieces[c.layer][c.exp]; }), cands.end());
+                        uint32_t left = (uint32_t)m->mix_free.size();
+                        for (take = 0; take < cands.size() && take < m->pool_slots[0]; take++) {
+                            const uint32_t need = m->mix_pieces[cands[take].layer][cands[take].exp];
+                            if (need > left) break;
+                            left -= need;
+                        }
+                    }
                     if (take == 0) continue;
                     const uint64_t pstride = m->dual_cache ? m->pool_stride[pool] : m->slot_stride;
                     uint8_t *buf_base = (uint8_t *)(pool ? m->cache_buf_lg.contents : m->cache_buf.contents);
@@ -1866,7 +1981,11 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
                         m->exp_freq[layer][e] = seed_f;
                         if (use_arc) m->arc[pool].insert_slot(s, (uint16_t)(layer * 128 + e), /*to_t2=*/true, /*is_scan=*/false);
                         uint8_t *dst = buf_base + (uint64_t)s * pstride;
-                        if (m->has_sidecar) {
+                        if (m->xor_mix) {
+                            mix_take_pieces(m, cs, layer, (uint32_t)e);
+                            if (gso) gso[layer * 128 + e] = (int32_t)m->mix_id_of(cs);
+                            prewarm_bytes += mix_reads(m, cs, 2048ull << 10, job);
+                        } else if (m->has_sidecar) {
                             const uint64_t src_off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer];
                             job.push_back(SsdPool::Piece{m->io_fd, dst, src_off, (size_t)m->sidecar_blob[layer]});
                             prewarm_bytes += m->sidecar_blob[layer];
@@ -1915,7 +2034,7 @@ static bool setup_streaming(ink_model *m, const char *path, int ram_mb, int cach
     }
     if (const char *b = getenv("INK_STALL_BUDGET")) m->stall_budget = std::max(0.f, (float)atof(b));
     const char *early = getenv("INK_EARLY_READS");
-    if (m->ssd_pool && m->has_sidecar && m->cache_slots > 0 && !(early && !strcmp(early, "0"))) {
+    if (m->ssd_pool && m->has_sidecar && !m->xor_mix && m->cache_slots > 0 && !(early && !strcmp(early, "0"))) {
         auto *pred = new ExpertPredictor;
         if (pred->load((std::string(path) + ".inkr").c_str())) { m->predictor = pred; m->early = new EarlyReader(4); }
         else delete pred;
@@ -1976,6 +2095,7 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
         uint32_t e = eids[k];
         if (e >= 128 || seen[e]) continue;
         seen[e] = true;
+        if (m->xor_mix && !m->mix_pieces[layer][e]) { slot_map[e] = 0; continue; }   // removed: routing never picks it
         if (m->blend && !early) m->blend->record(layer * 128 + e);
         if (m->predictor && !is_scan && !early) m->predictor->used[(size_t)layer * 128u + e] = 1;
         if (!is_scan && !early) {
@@ -1989,7 +2109,7 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
             m->cache[cs].lru = ++m->lru_clock;
             uint32_t local_slot = (uint32_t)(cs - (int32_t)pbase);
             if (use_arc) ap.touch(local_slot, is_scan);
-            slot_map[e] = local_slot;
+            slot_map[e] = m->xor_mix ? m->mix_id_of((uint32_t)cs) : local_slot;
             m->stat_hits++;
         } else {
             misses[nmiss++] = e;
@@ -2033,20 +2153,18 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
                 ap.drop_ghost(g);
                 to_t2 = true;
             }
-            if (!ap.free_slots.empty()) {
-                uint32_t ls = ap.free_slots.back(); ap.free_slots.pop_back();
-                victim = pbase + ls;
-                ap.insert_slot(ls, key, to_t2, is_scan);
-            } else if (is_scan) {
+            // The slot to give up, or -1 if every one is in use.
+            auto scan_victim = [&]() -> int32_t {
                 // Belady optimal prefill eviction, tie-breaking to evict T1 scan slots before T2 hot decode slots.
                 // With keep_hot, layers that tie give up the experts a reply needs least.
+                int32_t victim = -1;
                 int best_dist = -2000000000;
                 uint32_t best_t = 3u;
                 float best_v = INFINITY;
                 uint64_t best_lru = UINT64_MAX;
                 for (uint32_t cs = pbase; cs < pend; cs++) {
-                    if (is_pinned_cs(cs)) continue;
                     const auto &c = m->cache[cs];
+                    if (c.layer < 0 || is_pinned_cs(cs)) continue;
                     const uint64_t gpu_done_now = (c.gpu_done > 0 && m->gpu_ev) ? m->gpu_ev.signaledValue : UINT64_MAX;
                     const bool busy = (c.gpu_done > gpu_done_now);
                     int d = busy ? -2000000 + belady_dist[c.layer] : belady_dist[c.layer];
@@ -2056,13 +2174,12 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
                     const float v = m->keep_hot && c.layer >= 0 ? m->reply_value[(size_t)c.layer * 128u + (size_t)c.exp] : 0.f;
                     if (d > best_dist || (d == best_dist && (tier < best_t || (tier == best_t &&
                         (v < best_v || (v == best_v && c.lru < best_lru)))))) {
-                        best_dist = d; best_t = tier; best_v = v; best_lru = c.lru; victim = cs;
+                        best_dist = d; best_t = tier; best_v = v; best_lru = c.lru; victim = (int32_t)(cs - pbase);
                     }
                 }
-                uint32_t ls = victim - pbase;
-                ap.remove_slot(ls, /*record_ghost=*/false);
-                ap.insert_slot(ls, key, /*to_t2=*/false, /*is_scan=*/true);
-            } else {
+                return victim;
+            };
+            auto reply_victim = [&]() -> int32_t {
                 int32_t ls = -1;
                 if (m->blend) {
                     ls = m->blend->victim(pbase, pend - pbase, m->cache_slots, ap.s_key.data(),
@@ -2073,10 +2190,30 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
                     if (pick_t1) { ls = oldest_unpinned(ap.t1); if (ls < 0) ls = oldest_unpinned(ap.t2); }
                     else         { ls = oldest_unpinned(ap.t2); if (ls < 0) ls = oldest_unpinned(ap.t1); }
                 }
-                if (ls < 0) ls = 0;
-                victim = pbase + (uint32_t)ls;
-                ap.remove_slot((uint32_t)ls, /*record_ghost=*/true);
-                ap.insert_slot((uint32_t)ls, key, to_t2, /*is_scan=*/false);
+                return ls;
+            };
+            if (m->xor_mix) {   // sizes differ, so it can take several to make room, and some room can be left over
+                while (ap.free_slots.empty() || m->mix_free.size() < m->mix_pieces[layer][e]) {
+                    const int32_t ls = is_scan ? scan_victim() : reply_victim();
+                    if (ls < 0) { fprintf(stderr, "ink: the expert cache is too small for one pass\n"); abort(); }
+                    auto &old = m->cache[pbase + (uint32_t)ls];
+                    mix_free_pieces(m, pbase + (uint32_t)ls);
+                    m->slot_of[old.layer][old.exp] = -1;
+                    if (m->gpu_slot_of) ((int32_t *)m->gpu_slot_of.contents)[old.layer * 128 + old.exp] = -1;
+                    old = ink_model::CacheSlot{-1, -1, 0, 0, 0, false, false};
+                    ap.remove_slot((uint32_t)ls, /*record_ghost=*/!is_scan);
+                    ap.free_slots.push_back((uint32_t)ls);
+                }
+            }
+            if (!ap.free_slots.empty()) {
+                uint32_t ls = ap.free_slots.back(); ap.free_slots.pop_back();
+                victim = pbase + ls;
+                ap.insert_slot(ls, key, to_t2, is_scan);
+            } else {
+                const uint32_t ls = (uint32_t)std::max(0, is_scan ? scan_victim() : reply_victim());
+                victim = pbase + ls;
+                ap.remove_slot(ls, /*record_ghost=*/!is_scan);
+                ap.insert_slot(ls, key, to_t2 && !is_scan, is_scan);
             }
         } else {
             int best_dist = -2000000000;
@@ -2113,7 +2250,9 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
         sl.loading = sl.early = early;
         m->slot_of[layer][e] = (int32_t)victim;
         uint32_t local_slot = victim - pbase;
-        slot_map[e] = local_slot;
+        if (m->xor_mix) max_gpu_wait = std::max(max_gpu_wait, mix_take_pieces(m, victim, layer, e));
+        const uint32_t where = m->xor_mix ? m->mix_id_of(victim) : local_slot;   // what the kernels look an expert up by
+        slot_map[e] = where;
         victims[k] = local_slot;
         if (early) {
             auto j = std::make_shared<EarlyReader::Job>();
@@ -2125,7 +2264,7 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
             m->stat_io_bytes += m->sidecar_blob[layer];
             continue;
         }
-        if (gso) gso[layer * 128 + e] = (int32_t)local_slot;
+        if (gso) gso[layer * 128 + e] = (int32_t)where;
         m->stat_misses++;
     }
     if (early) return 0;
@@ -2144,7 +2283,9 @@ static uint64_t ensure_experts(ink_model *m, int layer, const uint32_t *eids, in
         for (int k = 0; k < nmiss; k++) {
             uint32_t e = misses[k], local_slot = victims[k];
             uint8_t *dst = buf_base + (uint64_t)local_slot * pstride;
-            if (m->has_sidecar) {
+            if (m->xor_mix) {
+                m->stat_io_bytes += mix_reads(m, pbase + local_slot, piece_sz, job);
+            } else if (m->has_sidecar) {
                 const uint64_t src_off = m->sidecar_layer_off[layer] + (uint64_t)e * m->sidecar_stride[layer];
                 push_span(dst, src_off, m->sidecar_blob[layer]);
             } else {
@@ -2194,11 +2335,100 @@ static void update_reply_value(ink_model *m) {
         m->reply_value[k] = (float)((m->heat[k] + now[k]) * wp + (m->reply_prior[k] + (double)decoded[k]) * wr);
 }
 
+// Make the cache's Metal buffer this long and give the pages behind it back. Returns how much shorter it is.
+static int64_t remap_cache(ink_model *m, uint64_t bytes) {
+    const size_t len = (size_t)align_up(bytes, (uint64_t)getpagesize());
+    const size_t old_len = m->cache_buf.length;
+    @autoreleasepool {
+        id<MTLBuffer> was = m->cache_buf;
+        id<MTLBuffer> now = [m->dev newBufferWithBytesNoCopy:m->cache_map length:len options:MTLResourceStorageModeShared deallocator:nil];
+        if (!now) { fprintf(stderr, "ink: cannot resize the expert cache\n"); abort(); }
+        if (@available(macOS 26.0, *)) {
+            if (m->m_res4) {
+                id<MTLResidencySet> rs = m->m_res4;
+                [rs removeAllocation:was];
+                [rs addAllocation:now];
+                [rs commit];
+            }
+        }
+        m->cache_buf = now;
+        was = nil;
+    }
+    if (len < old_len && mmap(m->cache_map + len, old_len - len, PROT_READ | PROT_WRITE,
+                              MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
+        perror("ink: giving back expert cache memory");
+    return (int64_t)old_len - (int64_t)len;
+}
+
+// ink_model_resize_cache for experts of different sizes. The number of slots stays, and pieces past the new end move into gaps.
+static int64_t resize_mixed_cache(ink_model *m, uint64_t bytes) {
+    const uint32_t old_n = m->mix_total, full = (uint32_t)(m->cache_bytes_full / XMIX_PIECE);
+    const uint32_t n = (uint32_t)std::min<uint64_t>(full, std::max<uint64_t>(std::min<uint64_t>(m->cache_min_bytes(), m->cache_bytes_full), bytes) / XMIX_PIECE);
+    if (n == old_n) return 0;
+    if (m->ssd_pool) m->ssd_pool->wait_val(m->io_ev_val);
+    ArcPool &ap = m->arc[0];
+    struct Kept { uint32_t slot; bool t2; };
+    std::vector<Kept> kept;   // the next to evict comes first
+    for (int32_t s = ap.t1.head; s >= 0; s = ap.s_next[s]) kept.push_back({(uint32_t)s, false});
+    for (int32_t s = ap.t2.head; s >= 0; s = ap.s_next[s]) kept.push_back({(uint32_t)s, true});
+    if (m->keep_hot) {
+        update_reply_value(m);
+        std::stable_sort(kept.begin(), kept.end(), [&](const Kept &a, const Kept &b) {
+            const auto &x = m->cache[a.slot], &y = m->cache[b.slot];
+            return m->reply_value[(size_t)x.layer * 128u + (size_t)x.exp] < m->reply_value[(size_t)y.layer * 128u + (size_t)y.exp];
+        });
+    }
+    int32_t *gso = (int32_t *)m->gpu_slot_of.contents;
+    auto pieces = [&](uint32_t slot) { return (uint32_t)m->mix_pieces[m->cache[slot].layer][m->cache[slot].exp]; };
+    uint32_t have = 1;
+    for (const auto &k : kept) have += pieces(k.slot);
+    size_t drop = 0;
+    for (; have > n; drop++) {
+        const uint32_t slot = kept[drop].slot;
+        have -= pieces(slot);
+        m->slot_of[m->cache[slot].layer][m->cache[slot].exp] = -1;
+        gso[m->cache[slot].layer * 128 + m->cache[slot].exp] = -1;
+        m->cache[slot] = ink_model::CacheSlot{-1, -1, 0, 0, 0, false, false};
+    }
+    kept.erase(kept.begin(), kept.begin() + (long)drop);
+    std::vector<uint8_t> used(std::max(n, old_n), 0);
+    used[0] = 1;
+    for (const auto &k : kept) for (uint32_t p = 0; p < pieces(k.slot); p++) used[m->mix_slot[k.slot][p]] = 1;
+    uint32_t to = 0;
+    for (const auto &k : kept) {
+        bool moved = false;
+        for (uint32_t p = 0; p < pieces(k.slot); p++) {
+            uint16_t &at = m->mix_slot[k.slot][p];
+            if (at < n) continue;
+            while (used[to]) to++;
+            memcpy(m->cache_map + to * XMIX_PIECE, m->cache_map + at * XMIX_PIECE, XMIX_PIECE);
+            used[to] = 1; used[at] = 0; at = (uint16_t)to; moved = true;
+        }
+        if (moved) {
+            mix_write_row(m, k.slot);
+            gso[m->cache[k.slot].layer * 128 + m->cache[k.slot].exp] = (int32_t)m->mix_id_of(k.slot);
+        }
+    }
+    const int64_t freed = remap_cache(m, (uint64_t)n * XMIX_PIECE);
+    m->mix_total = n;
+    m->cache_bytes_total = (uint64_t)n * XMIX_PIECE;
+    m->mix_done.assign(n, 0);
+    m->mix_free.clear();
+    for (uint32_t p = n; p-- > 1;) if (!used[p]) m->mix_free.push_back((uint16_t)p);
+    ap.init(m->cache_slots);
+    ap.free_slots.clear();
+    for (uint32_t s = m->cache_slots; s-- > 0;) if (m->cache[s].layer < 0) ap.free_slots.push_back(s);
+    for (const auto &k : kept)
+        ap.insert_slot(k.slot, (uint16_t)(m->cache[k.slot].layer * 128 + m->cache[k.slot].exp), k.t2, false);
+    return freed;
+}
+
 // Resize the expert cache between requests. Shrinking keeps the experts replies need most, moves them to the front of the
 // mapping and gives the rest of its pages back; growing leaves the new slots empty for later passes to fill.
 // Returns the bytes given back (negative when growing), or 0 if nothing changed.
 int64_t ink_model_resize_cache(ink_model *m, uint64_t bytes) {
     if (!m || !m->cache_map || m->cache_policy != 2) return 0;
+    if (m->xor_mix) return resize_mixed_cache(m, bytes);
     const uint32_t old_n = m->cache_slots, full = m->cache_slots_full;
     // Passes load one layer ahead, so they need two layers' experts at once.
     const uint32_t n = (uint32_t)std::min<uint64_t>(full, std::max<uint64_t>(std::min<uint32_t>(256, full), bytes / m->slot_stride));
@@ -2240,26 +2470,7 @@ int64_t ink_model_resize_cache(ink_model *m, uint64_t bytes) {
         used[to] = 1; used[k.slot] = 0;
         k.slot = to;
     }
-    const size_t len = (size_t)align_up((uint64_t)n * m->slot_stride, (uint64_t)getpagesize());
-    const size_t old_len = m->cache_buf.length;
-    @autoreleasepool {
-        id<MTLBuffer> was = m->cache_buf;
-        id<MTLBuffer> now = [m->dev newBufferWithBytesNoCopy:m->cache_map length:len options:MTLResourceStorageModeShared deallocator:nil];
-        if (!now) { fprintf(stderr, "ink: cannot resize the expert cache\n"); abort(); }
-        if (@available(macOS 26.0, *)) {
-            if (m->m_res4) {
-                id<MTLResidencySet> rs = m->m_res4;
-                [rs removeAllocation:was];
-                [rs addAllocation:now];
-                [rs commit];
-            }
-        }
-        m->cache_buf = now;
-        was = nil;
-    }
-    if (len < old_len && mmap(m->cache_map + len, old_len - len, PROT_READ | PROT_WRITE,
-                              MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
-        perror("ink: giving back expert cache memory");
+    const int64_t freed = remap_cache(m, (uint64_t)n * m->slot_stride);
     m->cache.resize(n, ink_model::CacheSlot{-1, -1, 0, 0, 0, false, false});
     m->cache_slots = m->pool_slots[0] = n;
     m->cache_bytes_total = (uint64_t)n * m->slot_stride;
@@ -2268,7 +2479,7 @@ int64_t ink_model_resize_cache(ink_model *m, uint64_t bytes) {
     for (uint32_t s = n; s-- > 0;) if (!used[s]) ap.free_slots.push_back(s);
     for (const auto &k : kept)
         ap.insert_slot(k.slot, (uint16_t)(m->cache[k.slot].layer * 128 + m->cache[k.slot].exp), k.t2, false);
-    return (int64_t)old_len - (int64_t)len;
+    return freed;
 }
 
 // Metal 4 queues refuse all further work after a GPU error, such as running out of memory. Start over with a new one.
@@ -2288,7 +2499,7 @@ void ink_model_recover_gpu(ink_model *m) {
 }
 
 uint64_t ink_model_cache_bytes(const ink_model *m, uint64_t *full) {
-    if (full) *full = m && m->cache_map ? (uint64_t)m->cache_slots_full * m->slot_stride : 0;
+    if (full) *full = m && m->cache_map ? m->cache_bytes_full : 0;
     return m && m->cache_map ? m->cache_bytes_total : 0;
 }
 
@@ -2374,7 +2585,7 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
         hdr.gguf_size == m->f.size) {
         if (is_inkx3(hdr.magic)) {
             Inkx3Header hdr3{};
-            if (!pread_all(sfd, &hdr3, sizeof hdr3, 0) || !read_expert_fmt(m, hdr3) ||
+            if (!pread_all(sfd, &hdr3, sizeof hdr3, 0) || !read_expert_fmt(m, hdr3, sfd) ||
                 (hdr3.top_k >= 1u && hdr3.top_k <= (uint32_t)TOP_K && hdr3.top_k != m->top_k)) {
                 close(sfd);
                 return false;
@@ -2397,7 +2608,7 @@ static bool map_repack_sidecar(ink_model *m, const std::string &sc_path, size_t 
                 m->has_sidecar = true;
                 for (int i = 0; i < N_LAYERS; i++) {
                     Layer &l = m->L[i];
-                    l.rp_exp_stride = hdr.expert_stride[i];
+                    l.rp_exp_stride = m->xor_mix ? XMIX_PIECE : hdr.expert_stride[i];
                     l.gate_up.rp_off = hdr.layer_off[i];
                     l.down.rp_off = hdr.layer_off[i] + hdr.dn_off;
                 }
@@ -3697,10 +3908,30 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     struct XorFile { char magic[8]; uint32_t code[2], bytes[2], layers, experts; uint8_t pad[32]; } xh{};
     static_assert(sizeof(XorFile) == 64, "expert file header");
     int xfd = -1;
+    bool mixed = false;
     if (experts_path) {
         struct stat xst{};
         xfd = open(experts_path, O_RDONLY);
-        if (xfd < 0 || !pread_all(xfd, &xh, sizeof xh, 0) || memcmp(xh.magic, "INKXOR01", 8) || xh.layers != N_LAYERS || xh.experts != 128 ||
+        if (xfd >= 0 && pread_all(xfd, &xh, sizeof xh, 0) && !memcmp(xh.magic, "INKXOR02", 8)) {   // sizes at 64, pieces at 4096
+            uint64_t all = 0;
+            mixed = xh.layers == N_LAYERS && xh.experts == 128 && xh.bytes[0] == XMIX_PIECE && pread_all(xfd, m->mix_pieces, sizeof m->mix_pieces, 64);
+            for (int i = 0; i < N_LAYERS; i++) for (int e = 0; e < 128; e++) {
+                const uint32_t w = m->mix_pieces[i][e];
+                mixed = mixed && (w == 0 || w == 4 || w == 5 || w == 6 || w == 8);
+                m->mix_first[i][e] = m->mix_first[i][128]; m->mix_first[i][128] += w; all += w;
+            }
+            mixed = mixed && fstat(xfd, &xst) == 0 && (uint64_t)xst.st_size == 4096 + all * XMIX_PIECE;
+            // Routing must never pick an expert that isn't there.
+            for (int i = 0; mixed && i < N_LAYERS; i++) for (int e = 0; e < 128; e++) {
+                float b; memcpy(&b, m->f.base + m->L[i].router_bias.file_off() + 4 * e, 4);
+                if ((m->mix_pieces[i][e] == 0) != (b < -1e6f)) {
+                    snprintf(err, errlen, "layer %d expert %d is %s", i, e, m->mix_pieces[i][e] ? "stored, but the GGUF never routes to it" : "removed, but the GGUF still routes to it");
+                    close(xfd); gguf_close(&m->f); delete m; return -1;
+                }
+            }
+        }
+        if (mixed) {}
+        else if (xfd < 0 || !pread_all(xfd, &xh, sizeof xh, 0) || memcmp(xh.magic, "INKXOR01", 8) || xh.layers != N_LAYERS || xh.experts != 128 ||
             fstat(xfd, &xst) != 0 || (uint64_t)xst.st_size != sizeof xh + (uint64_t)N_LAYERS * 128 * ((uint64_t)xh.bytes[0] + xh.bytes[1]) ||
             xh.bytes[0] != xor_expert_bytes(xh.code[0], false) || xh.bytes[1] != xor_expert_bytes(xh.code[1], true)) {
             snprintf(err, errlen, "%s is not a complete file of XOR-coded experts", experts_path);
@@ -3725,13 +3956,13 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     Inkx2Header &hdr = hdr3.v2;
     const bool tq15 = m->L[0].gate_up.t->type == GGUF_TYPE_TQ1_5, v3 = m->is_pruned || tq15 || dense_rotated(dense_fmt);  // v3 records the expert format
     memcpy(hdr.magic, dense_fmt == DENSE_S2 ? "INKX0006" : dense_fmt == DENSE_T3 ? "INKX0005" : tq15 ? "INKX0004" : v3 ? "INKX0003" : "INKX0002", 8);
-    if (xfd >= 0) gu_max = xh.bytes[0];
+    if (xfd >= 0) gu_max = mixed ? 0 : xh.bytes[0];
     hdr.gguf_size = m->f.size;
     hdr.dn_off = align_up(gu_max, 4096);
     hdr.dense_fmt = dense_fmt;
     for (int i = 0; i < N_LAYERS; i++) hdr3.n_experts[i] = (uint16_t)m->n_experts[i];
     hdr3.top_k = m->top_k;
-    hdr3.expert_fmt = xfd >= 0 ? 3u : tq15 ? 2u : 0u;
+    hdr3.expert_fmt = mixed ? 4u : xfd >= 0 ? 3u : tq15 ? 2u : 0u;
     hdr3.xor_code[0] = xh.code[0]; hdr3.xor_code[1] = xh.code[1];
     uint64_t cur = INKX_ALIGN;
     // Section 1: repacked dense attention projections (q8_step4 / q6_step4 / q4_step4 / q3_step4 / t3_unit / s2_unit).
@@ -3751,6 +3982,11 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     cur = align_up(cur, INKX_ALIGN);
     // Section 2: 16 KB-aligned repacked (gate_up + down) expert blobs.
     for (int i = 0; i < N_LAYERS; i++) {
+        if (mixed) {
+            hdr.layer_off[i] = cur;
+            cur = align_up(cur + XMIX_LAYER + (uint64_t)m->mix_first[i][128] * XMIX_PIECE, INKX_ALIGN);
+            continue;
+        }
         hdr.gu_bytes[i] = xfd >= 0 ? xh.bytes[0] : repacked_expert_bytes(m->L[i].gate_up.t->type, false);
         hdr.dn_bytes[i] = xfd >= 0 ? xh.bytes[1] : repacked_expert_bytes(m->L[i].down.t->type, true);
         hdr.blob_bytes[i] = hdr.dn_off + hdr.dn_bytes[i];
@@ -3766,6 +4002,7 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     std::vector<uint8_t> hbuf(INKX_ALIGN, 0);
     if (v3) memcpy(hbuf.data(), &hdr3, sizeof hdr3);
     else memcpy(hbuf.data(), &hdr, sizeof hdr);
+    if (mixed) memcpy(hbuf.data() + XMIX_TABLE, m->mix_pieces, sizeof m->mix_pieces);
     if (!pwrite_all(ofd, hbuf.data(), INKX_ALIGN, 0)) return fail("header write failed");
 
     // Repack all 24 layers' dense attention tensors in parallel, then write sequentially in one pass.
@@ -3800,6 +4037,18 @@ int ink_pack_sidecar_rms(const char *gguf_path, const char *out_path, int dense_
     const uint8_t *fbase = m->f.base;
     for (int i = 0; i < N_LAYERS; i++) {
         const Layer &l = m->L[i];
+        if (mixed) {
+            uint64_t before = 0;
+            for (int k = 0; k < i; k++) before += m->mix_first[k][128];
+            const size_t len = (size_t)(m->mix_first[i][128] * XMIX_PIECE);
+            layer_buf.assign((size_t)(align_up(XMIX_LAYER + len, INKX_ALIGN)), 0);
+            uint32_t *ids = (uint32_t *)layer_buf.data();
+            for (int e = 0; e < 128; e++) ids[e] = m->mix_pieces[i][e] ? xmix_id(m->mix_first[i][e], m->mix_pieces[i][e]) : 0u;
+            if (!pread_all(xfd, layer_buf.data() + XMIX_LAYER, len, 4096 + before * XMIX_PIECE)) return fail("expert read failed");
+            hash_words(hdr3.tag, layer_buf.data(), layer_buf.size());
+            if (!pwrite_all(ofd, layer_buf.data(), layer_buf.size(), hdr.layer_off[i])) return fail("expert write failed");
+            continue;
+        }
         const uint64_t ne_i = m->n_experts[i];
         const uint64_t gu_b = l.gate_up.row_bytes() * l.gate_up.rows();
         const uint64_t dn_b = l.down.row_bytes() * l.down.rows();
@@ -12171,7 +12420,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
         // and loading the rest would push out what the reply needs: it takes as long, and replies are 16% slower.
         const char *sync_pf = getenv("INK_SYNC_PREFILL");
         const bool only_used = sync_pf ? strcmp(sync_pf, "0") != 0 : L < 256 && s->pos > 0;
-        const bool async_pf = m->streaming && L >= 64 && m->cache_slots >= 256 && !only_used;
+        const bool async_pf = m->streaming && L >= 64 && m->cache_room() >= 256 && !only_used;
         struct PfSlot { size_t vi; uint32_t slot_map[128]; uint64_t io_wait; uint64_t pin_gen; id<MTLIOCommandBuffer> iocb; };
         std::vector<size_t> streamed_vis;
         std::vector<PfSlot> pf_q;
@@ -12207,7 +12456,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
             // The hybrid path syncs with the CPU every visit, which left the SSD idle between layers.
             // A second queued layer keeps it reading. Needs three layers of slots per pool.
             if (use_ane_moe && m->ssd_pool && !getenv("INK_PF_AHEAD1") &&
-                m->pool_slots[0] >= 512 && (!m->dual_cache || m->pool_slots[1] >= 512)) enqueue_pf();
+                m->cache_room() >= 512 && (!m->dual_cache || m->pool_slots[1] >= 512)) enqueue_pf();
         }
 
         flush_pending_conv(E, s);
@@ -12750,7 +12999,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                             AneMoeXP xp{aj.eid, aj.s0, aj.cnt, aj.graph->N, B, S4, sl.x.stride_b / 2u, zs, wrap};
                             E.use(xc ? @"ane_pack_moe_x_xor" : @"ane_pack_moe_x_fp16");
                             E.b(s->p_y, 0, ffn_off); E.b(s->p_lists, 1); E.buf(sl.x.buf, 0, 2); E.p(xp, 3);
-                            if (xc) E.buf(gu_buf, gu_off + (streamed ? slot_map[aj.eid] : aj.eid) * gu_stride, 4);
+                            if (m->xor_mix) {   // the column scales themselves
+                                const uint32_t id = streamed ? slot_map[aj.eid] : xmix_id(m->mix_first[i][aj.eid], m->mix_pieces[i][aj.eid]);
+                                E.buf(gu_buf, gu_off + (streamed ? 0 : XMIX_LAYER) + (id & 0xFFFFFFFu) * XMIX_PIECE + xmix_cols_off(id), 4);
+                            } else if (xc) E.buf(gu_buf, gu_off + (streamed ? slot_map[aj.eid] : aj.eid) * gu_stride, 4);
                             E.disp(MTLSizeMake((aj.graph->N + 31u) / 32u, xc ? 18u : (H + 31u) / 32u, 1), xc ? MTLSizeMake(256, 1, 1) : MTLSizeMake(32, 8, 1), false);
                         }
                     };
@@ -12938,7 +13190,10 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                     [cb commit];
                     inflight_cbs.push_back(cb);
                     const uint32_t pb = m->pool_base[m->dual_cache ? m->layer_pool[i] : 0u];
-                    for (uint32_t e = 0; e < 128; e++) m->cache[pb + slot_map[e]].gpu_done = async_sig_val;
+                    for (uint32_t e = 0; e < 128; e++) {
+                        if (!m->xor_mix) m->cache[pb + slot_map[e]].gpu_done = async_sig_val;
+                        else if (m->slot_of[i][e] >= 0) m->cache[(size_t)m->slot_of[i][e]].gpu_done = async_sig_val;
+                    }
                     cb = new_cb(m);
                     E.cb = cb;
                     if (!E.prof) E.e = [cb computeCommandEncoder];
@@ -13183,8 +13438,8 @@ int ink_prefill(ink_session *s, const int32_t *tokens, int n, float *all_logits,
     if (!all_logits && !env_pf_chunk && n > PB &&
         model->cache_map && model->cache_policy == 2 && (model->tq15_interleaved || model->xor_code[0]) &&
         model->repack_dense_fmt == DENSE_S2 && model->top_k == 4 &&
-        original <= (1024ull << 20) && model->cache_slots > 256 && !s->dr && !s->lora) {
-        const uint64_t spare = original - 256ull * model->slot_stride;
+        original <= (1024ull << 20) && original > model->cache_min_bytes() && !s->dr && !s->lora) {
+        const uint64_t spare = original - model->cache_min_bytes();
         if (model->neo_tq15) {
             // Keep the ANE pass width. Its transient buffers coexist with
             // the cache, adding ~0.7 GB over decode on a 1.2k prompt.

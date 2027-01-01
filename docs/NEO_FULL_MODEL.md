@@ -828,6 +828,74 @@ hours, scores, packs a new `.inkx` beside the current one, and runs the 50 tasks
 
     nohup zsh tools/xor_trellis/heal_night.sh q10 4.5 q125 4.5 > /dev/null &     # needs 75 GB of memory; results in eval_runs/xor_trellis/heal.log
 
+### Experts of different sizes in the engine
+
+The healed mix `U26` runs on the Neo: 1,079 experts of 1 bit, 599 of 1.25, 1,036 of 1.5, 158 of 2, and 200 removed. It works in every path of
+the section above. `-Full-U26-` in the file name selects it.
+
+    mix_experts.py mixes/neo_26.json experts_mix_u26.inkm          # collects the packed formats, 4.0 GB
+    mix_gguf.py HEALED-Q4_K.gguf Inkling-2-Mini-Full-TQ15-k4.gguf Inkling-2-Mini-Full-U26-k4.gguf
+    ink-tool pack Inkling-2-Mini-Full-U26-k4.gguf --dense q4 --experts experts_mix_u26.inkm
+
+**The dense format decides the speed, not the experts.** Neo, `INK_RAM_MB=2560`, other apps open, the same 900-token prompt and 400 given
+tokens for every model (`tools/check_forced_decode.cc`), with the server's sampling window:
+
+| Experts | Dense | Runs | Reply tokens/s | GPU per token |
+|---|---|---:|---:|---:|
+| U26 | 4-bit | 2 | 16.7 to 18.2 | 39.6 ms |
+| 1.25 | 4-bit | 2 | 18.2 to 18.6 | 37.0 ms |
+| U26 | 2-bit, borrowed | 3 | 24.3 to 25.5 | 29.7 ms |
+| 1.25 | 2-bit | 7 | 24.4 to 25.7 | 27.2 ms |
+| 1.25, stored in the mixed format | 2-bit | 3 | 25.0 to 25.4 | 27.1 ms |
+| 1.0 | 2-bit | 2 | 30.2 to 30.5 | 26.6 ms |
+
+- **One kernel for all four sizes costs nothing.** The last 1.25 row is the same weights through it, with the same output bit for bit.
+- U26 was healed with 4-bit dense weights. The 2-bit ones here are the 1.25-bit model's (`night_q125.s2w`), not trained for U26, and **they ruin its
+  coding**. Serve U26 with 4-bit dense, the default.
+  Training 2-bit weights for U26 didn't fix this (below).
+
+**Which dense weights U26 can use.** 120 answers to `coding_questions.py` on the M5, except where noted. The Neo speeds are two runs each in one
+session, slower than the table above for all formats:
+
+| Dense weights | Coding questions passed | Tokens each | Neo reply tokens/s |
+|---|---:|---:|---:|
+| 4-bit | **100 of 120 (83%)** | 635 | 17.0 to 17.3 |
+| `T3`, 3.125 bits | 97 of 120 (81%) | 698 | 18.9 |
+| `Q3_1`, 4 bits with scales | 88 of 120 (73%) | 834 | 17.9 |
+| 2-bit, U26's own rounded without training (`round_dense.py`) | 59 of 120 (49%) | 2,088 | as below |
+| 2-bit, trained for U26, six versions pooled (Mac mini) | 163 of 360 (45%) | 918 | as below |
+| 2-bit, the 1.25-bit model's trained ones | 25 of 60 (42%, on the Neo, stopped early) | | 22.5 |
+
+- Rounding without training is no way out: half the answers are wrong and three times as long.
+- **Training the 2-bit weights with U26's experts in place didn't help coding.** Two hours, about 510 steps, 60 answers per version: 29 passed before
+  training, then 29, 27, 28, 28, 28 and 23 (steps 80 to 480). Answers shrank from 2,593 to 665-1,157 tokens. The stop rule ended the run early,
+  with the learning rate still at three quarters of its peak, so a full 5-hour run is untested.
+- It did bring the engine's KL down, from 0.0836 / 0.1214 rounded to 0.0551 / 0.1020 at step 480. On code that is closer than 4-bit dense, which
+  passes nearly twice as many questions. The export is therefore sound, and KL can't choose between dense formats.
+- The 3-bit formats are safe or nearly so, but gain only 1 to 2 tokens/s. `T3` against 4-bit is within noise on quality.
+- All failures of the 2-bit run on the Neo also fail when graded again with Python 3.11 and 3.15.
+- With 4-bit dense, 300 tokens decoded on the Neo match the M5's narrow kernels bit for bit.
+- **`T3` decodes to nonsense on the M5 with its wide kernels**, for the 1.5-bit model and older builds too. Prompts are fine. `INK_WIDE_GPU=0` avoids it, and
+  the Neo doesn't use those kernels.
+
+| KL to the unquantized model, code / harness | One token at a time | GPU prompt passes | With the Neural Engine |
+|---|---:|---:|---:|
+| the 4-bit stand-in that was evaluated | 0.0612 / 0.0670 | 0.0721 / 0.0651 | |
+| U26, 4-bit dense | 0.0599 / 0.0650 | 0.0624 / 0.0665 | 0.0631 / 0.0636 |
+| U26, 2-bit dense | | 0.0211 / 0.0729 | |
+
+Low KL here does not mean good coding: the 2-bit row has the best code score and fails most coding questions. So does the 1.25-bit model (0.0146).
+
+How it works:
+
+- An expert is 4, 5, 6 or 8 pieces of 270,336 bytes, for 1, 1.25, 1.5 or 2 bits. Pieces need not be neighbours in the cache, so any free ones
+  will do and eviction leaves no gaps. The cache's first piece is a table that lists the pieces of each expert.
+- 1.5 and 2-bit experts have three bit planes instead of two. `tools/xor_trellis/check.py` covers all four sizes.
+- Streamed and resident runs match bit for bit, also with evictions and after the cache was shrunk and grown (M5).
+- **Draft checks match single tokens bit for bit only with 2-bit dense weights.** With 4-bit ones rounding differs, for the 1.25-bit model and older
+  builds too.
+- These files always use the standard eviction policy, and have no early-read predictor.
+
 ### Training for plain 2-bit weights
 
 `tools/train_dense_2bit.py` trains the dense weights as plain 2-bit codes, with experts and routers frozen, to match the
