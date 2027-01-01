@@ -14,6 +14,7 @@ predictions with top-4 routing. The model runs ordinary un-rotated matrices, so 
   train_dense_2bit.py score --experts MODEL.gguf --runs A,B   the same with a model's TQ1_5 experts; run before train --experts
   train_dense_2bit.py train --name NAME --experts MODEL.gguf --traces N --resume A.safetensors
                                                      train against those experts, with tool-use traces mixed in
+  train_dense_2bit.py train ... --resume CONTROL.safetensors --refit     start from weights healed without rounding
   train_dense_2bit.py train ... --recovery R.npz     also train on runs that got stuck (tools/eval/recheck_tokens.py)
   train_dense_2bit.py export --name NAME             write NAME.s2w for `ink-tool pack --dense s2 --dense-weights`
   train_dense_2bit.py engine --models A.gguf,B.gguf   score packed models in the engine on the same texts, against A
@@ -33,6 +34,7 @@ import eval_sub2bit as E
 ap=argparse.ArgumentParser(); ap.add_argument('mode',choices=['teacher','baseline','train','control','score','export','engine']); ap.add_argument('--name',default='pilot')
 ap.add_argument('--steps',type=int,default=400); ap.add_argument('--accum',type=int,default=4); ap.add_argument('--lr',type=float,default=0.01,help='in code units; codes are 2 apart')
 ap.add_argument('--scale-lr',type=float,default=5e-4); ap.add_argument('--max-len',type=int,default=768); ap.add_argument('--eval-every',type=int,default=100); ap.add_argument('--seed',type=int,default=1); ap.add_argument('--order-seed',type=int,help='order of the texts, if not --seed; change it when resuming')
+ap.add_argument('--refit',action='store_true',help='with --resume from a control run: fit the scales for rounding before starting')
 ap.add_argument('--hours',type=float,help='train for this long instead of --steps')
 ap.add_argument('--router',type=float,default=0,help='also train the router weights, at this step relative to their size, such as 1e-4')
 ap.add_argument('--until-flat',action='store_true',help='train until the held-out scores stop improving (until_flat.py); --hours or --steps are then only a limit')
@@ -228,7 +230,10 @@ def load_experts(path):   # after the column scales above, which must not depend
                 proj=getattr(l.mlp.experts,n); t=mx.load(str(path/f'{n}_{i}.safetensors'))
                 for k,v in t.items(): setattr(proj,k,v)
                 proj.mode,proj.bits,proj.group_size='affine',8,32; proj.pop('global_scale',None); mx.eval(proj.parameters())
-        print(f'experts from {path}',flush=True); return
+        off=json.loads((path/'removed.json').read_text()) if (path/'removed.json').exists() else [[]]*len(m.layers)
+        for l,e in zip(m.layers,off):   # routing must never pick these, as in the packed model
+            if e: l.mlp.router_bias=mx.where(mx.array(np.isin(np.arange(128),e)),-1e9,l.mlp.router_bias)
+        print(f'experts from {path}, {sum(map(len,off))} removed',flush=True); return
     from export_neo_gguf import read_gguf_raw_kvs_and_tensors
     from tq15_codec import TrellisCodec
     lut=mx.array(TrellisCodec.load_lut(pathlib.Path('tools/luts/tq15_L9.npz')).full_lut_f32); _,doff,_,ts=read_gguf_raw_kvs_and_tensors(path); at={n:doff+o for n,_,_,o in ts}
@@ -301,6 +306,8 @@ for k in keys:
 if A.resume:
     z=mx.load(str(A.resume))
     for k in keys: n=f'{k[0]}.{k[1]}'; P[k]=[z[n+'.u'].astype(mx.float32),z[n+'.s'],z[n+'.d']]
+    if quant and A.refit:   # weights trained without rounding: their scales were not fitted for it
+        for k in keys: u,s,d=P[k]; R=u*d*mx.exp(s); d=fit(R); P[k]=[mx.clip(R/d,-6,6),mx.zeros(d.shape),d]; mx.eval(P[k])
 def refresh():
     for k in keys:
         u,s,d=P[k]; put(k,((code(u) if quant else u)*d*mx.exp(s)).reshape(shape[k]))
@@ -334,6 +341,7 @@ if rec:   # windows after cached context must predict the same as the whole text
 vg=nn.value_and_grad(m,loss); warm=min(20,A.steps//10+1); hist=[]; best=None; run=[]; rrun=[]; toks=0
 print(f'{len(items)} training texts, {sum(len(i[0])-1 for i in items)} tokens',flush=True)
 def save(f): mx.save_safetensors(str(f),{f'{k[0]}.{k[1]}.{n}':(v.astype(mx.float16) if n=='u' else v) for k in keys for n,v in zip('usd',P[k])}|({f'{i}.router':w for i,w in enumerate(RW)} if A.router else {}))
+if A.resume: save(O/f'{A.name}_0.safetensors')
 if rec_test: hist.append({'step':0,**ev('start')})
 if A.hours: A.steps=10**6; warm=20
 if A.until_flat:
