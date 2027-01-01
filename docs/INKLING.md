@@ -233,7 +233,7 @@ The Phase 2 baseline was 18.0 ms/token (55.5 tok/s) at short context and 59.8 ms
 - **Convs:** the short convs run sequentially over the batch inside their kernels and record their inputs, `[3 + L][C]` per conv per visit.
 - **Rollback:** `ink_rollback(s, keep)` restores every conv state from that history and rewinds the position. KV entries past the position are ignored. Sliding-window rings hold 1,024 + 16 slots, so a rejected batch never overwrites keys an accepted position still needs.
 
-The batched kernels follow exactly the same per-lane summation order as the decode kernels, so **batched and decode results are bitwise identical**. That's verified in every combination: all-batched, batch-then-decode, and batches of 5.
+The batched kernels follow exactly the same per-lane summation order as the decode kernels, so **batched and decode results are bitwise identical**. That was verified in every combination: all-batched, batch-then-decode, and batches of 5. It no longer holds for every pass: the M5's accelerator kernels (`mvs_b_tf_*`, from 4 tokens, off with `INK_NO_TARGET_TF=1`) and the M4's `mvs_b_sg_*` (from 6 tokens) round differently. 2-bit dense weights (`s2`) use neither.
 
 This matters because MoE routing is sensitive. A 2e-5 difference can flip a near-tied expert choice and change the text. With bitwise identity, speculative decoding is lossless by construction: its output is identical to plain greedy.
 

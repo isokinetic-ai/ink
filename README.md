@@ -591,9 +591,10 @@ ink-server MODEL.gguf --port 8080 --ctx 32768 --slots 8 --suffix --seed-dir . \
 
 [`tools/reference`](tools/reference) has an FP32 NumPy forward pass of the whole model and of the DSpark drafter, plus scripts that compare ink against it and against a running `llama-server`. These checks back up every optimization:
 
-- Decode, the batched forward pass and SSD-streamed decode are bitwise identical to each other.
+- Decode and SSD-streamed decode are bitwise identical. So are batched passes of up to 5 tokens, or 3 on an M5. Longer ones use faster kernels that round differently, except with `s2` dense weights. `INK_NO_TARGET_TF=1` turns off those of the M5.
+- For models with 1 to 2-bit experts, `tools/reference/u26_ref.py` is the reference, see [docs/NEO_FULL_MODEL.md](docs/NEO_FULL_MODEL.md#checked-against-a-numpy-reference).
 - Prefill matches decode to about 5e-5.
-- Speculative decoding produces exactly the same tokens as plain greedy decoding.
+- Speculative decoding produces exactly the same tokens as plain greedy decoding wherever batched passes are bitwise identical.
 
 ```bash
 python tools/reference/compare_ink.py MODEL.gguf --tokens 1,2,3 --gguf-py PATH/TO/llama.cpp/gguf-py

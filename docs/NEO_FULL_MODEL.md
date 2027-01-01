@@ -1408,6 +1408,32 @@ tokens of each reply. Greedy, so every row decodes the same tokens. One run per 
 INK_PROFILE_READONLY=1 INK_STREAM_TIMING=1 INK_RAM_MB=2560 ink-tool generate MODEL.gguf --tokens "$TOKENS" --n 160
 ```
 
+## Checked against a NumPy reference
+
+`tools/reference/u26_ref.py` computes the U26 model in plain NumPy: 1 to 2-bit experts, top-4 routing, and 2, 4 or 8-bit dense weights. It shares no code with the
+engine. `tools/reference/compare_logits.py` compares the engine's output with it. Measured on 96 tokens of one agent trace, KL to the reference:
+
+| Dense weights | Reference with one norm moved by a float's last digit | Engine, all paths and chips |
+|---|---:|---:|
+| 2-bit | 0.007 | 0.008 to 0.011 |
+| 4-bit | 0.070 | 0.053 to 0.123 |
+| 8-bit (outputs at 4 bits, the rest at 2) | 0.036 to 0.043 | 0.036 to 0.055 |
+
+- Paths: one token, passes of 4, and prompts, on an M5 Max, an M4 and the Neo. The M5's were also run with its wide and accelerator kernels on and off. No path
+  stands out as wrong. One text can't rank them, and it can't exclude small losses.
+- The Neo, the M4, and the M5 with its own kernels off give identical bits for single tokens and passes of 4. Their prompt kernels differ.
+- The model amplifies any rounding difference, because the inputs of 1 to 2-bit experts are rounded to 5 bits. Without that step the same last-digit change moves the
+  reference by 0.0000. So two correct kernels, or two chips, can write different answers to the same question at the same seed.
+- The input rounding itself costs about 0.03 KL on this text.
+- Passes of 2 to 5 tokens with 4-bit dense weights now use the same half-precision products as single tokens, and match them bit for bit on all three Macs (on the M5 up to 3
+  tokens, or all with `INK_NO_TARGET_TF=1`). Before, they never matched. No change in speed was measurable.
+
+```bash
+python tools/reference/u26_ref.py MODEL.gguf MIX.inkm OUT --gguf-py DIR --tokens FILE --count 96 --dense q4 --runs rounded,nudge1,exact
+INK_TOP_K=4 INK_KV=f32 ink-tool eval MODEL.gguf --dense q4 --tokens 1,2,3 --batch 4 --dump batch4.f32
+python tools/reference/compare_logits.py OUT.rounded.npy OUT.nudge1.npy batch4.f32
+```
+
 ## Which experts to keep
 
 `tools/expert_routing.py` replays agent traces through the unpruned model. Top-1 agreement with full top-8 routing on 11

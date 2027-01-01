@@ -4304,14 +4304,14 @@ kernel void mvs_b_q4_rp_t(device const char *Rp [[buffer(0)]], device const floa
     device const q4_step4 *tbase = (device const q4_step4 *)(Rp + s.w_off) + ulong(local0 >> 2) * nst;
     for (uint st = 0; st < nst; st++) {
         device const q4_step4 *tl = tbase + st;
-        float wd[R], wm[R]; float4 wa[R], wb[R];
+        float wd[R], wm[R]; half4 wa[R], wb[R];   // half products, as q4_dot8_h: a guess is checked with the same numbers as a single token
         #pragma unroll
         for (uint r = 0; r < R; r++) {
             uint rr = (R == 4) ? r : (rbase + r);
             wd[r] = float(tl->d[rr][bl]); wm[r] = float(tl->m[rr][bl]);
             uint q = tl->q[rr][lane];
-            wa[r] = float4(q & 0xFu, (q >> 4) & 0xFu, (q >> 8) & 0xFu, (q >> 12) & 0xFu);
-            wb[r] = float4((q >> 16) & 0xFu, (q >> 20) & 0xFu, (q >> 24) & 0xFu, q >> 28);
+            wa[r] = half4(q & 0xFu, (q >> 4) & 0xFu, (q >> 8) & 0xFu, (q >> 12) & 0xFu);
+            wb[r] = half4((q >> 16) & 0xFu, (q >> 20) & 0xFu, (q >> 24) & 0xFu, q >> 28);
         }
         uint xoff = st * 256 + lane * 8;
         #pragma unroll
@@ -4320,8 +4320,9 @@ kernel void mvs_b_q4_rp_t(device const char *Rp [[buffer(0)]], device const floa
             device const float4 *xv = (device const float4 *)(xs + t * xts + xoff);
             float4 xa = xv[0], xb = xv[1];
             float sx = dot(xa + xb, float4(1.f));
+            half4 hxa = half4(xa), hxb = half4(xb);
             #pragma unroll
-            for (uint r = 0; r < R; r++) acc[r][t] += wd[r] * (dot(wa[r], xa) + dot(wb[r], xb)) + wm[r] * sx;
+            for (uint r = 0; r < R; r++) acc[r][t] += wd[r] * (float(dot(wa[r], hxa)) + float(dot(wb[r], hxb))) + wm[r] * sx;
         }
     }
     #pragma unroll
