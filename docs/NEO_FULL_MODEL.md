@@ -875,8 +875,8 @@ session, slower than the table above for all formats:
 - The 3-bit formats are safe or nearly so, but gain only 1 to 2 tokens/s. `T3` against 4-bit is within noise on quality.
 - All failures of the 2-bit run on the Neo also fail when graded again with Python 3.11 and 3.15.
 - With 4-bit dense, 300 tokens decoded on the Neo match the M5's narrow kernels bit for bit.
-- **`T3` decodes to nonsense on the M5 with its wide kernels**, for the 1.5-bit model and older builds too. Prompts are fine. `INK_WIDE_GPU=0` avoids it, and
-  the Neo doesn't use those kernels.
+- `T3` decoded to nonsense on the M5 with its wide kernels, in older builds too. Its threads fill a lookup table together, and the wide kernel has half as many, so
+  half the table was never written. Fixed: 1.956 loss per token on 96 tokens, as with `INK_WIDE_GPU=0`, against 5.318 before. The Neo and M4 never ran it.
 
 | KL to the unquantized model, code / harness | One token at a time | GPU prompt passes | With the Neural Engine |
 |---|---:|---:|---:|
@@ -1515,6 +1515,19 @@ engine. `tools/reference/compare_logits.py` compares the engine's output with it
 - The model amplifies any rounding difference, because the inputs of 1 to 2-bit experts are rounded to 5 bits. Without that step the same last-digit change moves the
   reference by 0.0000. So two correct kernels, or two chips, can write different answers to the same question at the same seed.
 - The input rounding itself costs about 0.03 KL on this text.
+- It isn't the only such step. 4-bit dense weights (half-precision products), 4 and 8-bit context memory, and the M5's accelerator kernels (16-bit inputs) turn tiny
+  differences into visible ones in models without these experts too. That hid real bugs, so check kernels without all of them, as below.
+
+**Checked without coarse rounding.** With IQ2_M, 8-bit dense and `INK_KV=f32`, kernels that are right agree to about 1e-6 after all 48 steps, and bugs stand out.
+`tools/check_prompt_tail.cc` compares a token after a prompt with the same after single tokens. On the M5 Max:
+
+- Replies with the wide kernels are right: 1,200 tokens, the same first choice every time, KL 4e-8 to the plain ones.
+- **Prompt passes of 1 to 16 tokens were wrong with the wide kernels** since they were added (fe1874e): the loop controllers ran with 32 of their 128 threads, so most of each
+  sum was missing and the state after the prompt was off by half or more. It also hit short rests, such as the last 5 tokens of a 2,053-token prompt. Fixed: 31 lengths are
+  within 6e-6. `ink-server` was not affected, because it reads 16 tokens or fewer with `ink_forward`. `ink-tool` and callers of `ink_prefill` were.
+- `ink_forward`, for batched replies and guess-ahead, matches single tokens bit for bit with `INK_NO_TARGET_TF=1`. By default the M5's accelerator takes passes of 4 tokens
+  and up with 8 to 3-bit dense weights. It is about 1,000 times less exact at first (2e-4), so these replies differ from single ones. No loss was measured: see the 285 of 360
+  below. It saves 7 to 9% of GPU time for passes of 8 and 7 to 15% for 16 with the U26 mix, and next to nothing for 4.
 - Passes of 2 to 5 tokens with 4-bit dense weights now use the same half-precision products as single tokens, and match them bit for bit on all three Macs (on the M5 up to 3
   tokens, or all with `INK_NO_TARGET_TF=1`). Before, they never matched. No change in speed was measurable.
 
@@ -1535,6 +1548,8 @@ says nothing about speed). The 15 questions of `coding_questions.py`, 24 seeds e
 | Attention outputs | 236 of 360 | 246 of 360 |
 | Attention outputs and layers 12-17 | 278 of 360 | 278 of 360 |
 | Everything | 294 of 360 | |
+
+The packed mix itself, in `ink-server` on the M5 with all its own kernels on and four replies at a time: 285 of 360.
 
 With guess-ahead on, the M5 got 231 with the outputs at 4 bits. Runs of 120 questions are too small to compare mixes: the same mix got 74 to 87
 on the M5 with different kernels and guess-ahead settings, and 88 on the M4.

@@ -12191,7 +12191,7 @@ static int prefill_pass(ink_session *s, const int32_t *tokens, int n, float *all
                 cp.nslot = pr.nslot; cp.xts = S4; cp.mts = S4; cp.ots = S4;
                 E.use(@"ctrl_down_b");
                 W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.p(cp, 4); E.b(s->p_rinv, 5);
-                grid2(cp.nslot * 64, L, 32);
+                grid2(cp.nslot * 64, L, m->wide_gpu ? 128 : 32);
                 E.use(@"ctrl_up_b");
                 W0(0); E.b(X, 1); E.b(s->p_msgs, 2); E.b(s->p_low, 3); E.b(out, 4); E.p(cp, 5);
                 E.tgs3((H + 63) / 64, cp.nslot, L, 128);

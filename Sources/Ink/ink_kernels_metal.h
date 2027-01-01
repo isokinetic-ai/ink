@@ -5593,8 +5593,8 @@ struct T3Rows {
         const uint bit = 12u * (31u - lane);
         h0 = bit >> 4; h1 = h0 == 23u ? 0u : h0 + 1u; sh = bit & 15u;
     }
-    static void fill(threadgroup uint *lut, uint t) {
-        for (uint i = t; i < 512u; i += 256u) {
+    static void fill(threadgroup uint *lut, uint t, uint threads) {   // together they must write every entry
+        for (uint i = t; i < 512u; i += threads) {
             uint v = as_type<uint>(T3_LUT_U16[i]);
             lut[i] = v; lut[i + 512u] = v ^ 0x80008000u;
         }
@@ -5616,7 +5616,7 @@ struct S2Rows {
     static constant constexpr uint LUT = 1u;
     uint h, sh;
     S2Rows(threadgroup const uint *, uint lane) : h(lane >> 1), sh((lane & 1u) * 8u) {}
-    static void fill(threadgroup uint *, uint) {}
+    static void fill(threadgroup uint *, uint, uint) {}
     void get(device const s2_unit &w, thread half4 &w0, thread half4 &w1, thread half4 &w2, thread half4 &w3) const {
         uint4 c = (uint4(w.b[h]) >> sh) & 255u;
         w0 = s2_values(c.x); w1 = s2_values(c.y); w2 = s2_values(c.z); w3 = s2_values(c.w);
@@ -5639,7 +5639,7 @@ kernel void rot_mv_t(device const char *Rp [[buffer(0)]], device const half4 *xh
                     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint lut[ROWS::LUT];
     if (ROWS::LUT > 1u) {
-        ROWS::fill(lut, sg * 32u + lane);
+        ROWS::fill(lut, sg * 32u + lane, ROT_SGS * 32u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint r0 = (tg * ROT_SGS + sg) * (NU * 4u);
