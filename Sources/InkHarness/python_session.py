@@ -105,6 +105,43 @@ def report():
     return "Wrote " + ", ".join(parts) + (f" and {len(names) - 10} more" if len(names) > 10 else "") if names else ""
 
 
+def mend(source, tries=None):
+    """The code with triple quotes around strings that contain line breaks, or None if that doesn't make it valid.
+
+    Models often write bash('python3 - <<EOF ... EOF') over several lines, and then send the same thing again.
+    """
+    tries = [200] if tries is None else tries
+    try:
+        ast.parse(source, "<ink>")
+        return source
+    except SyntaxError as exc:
+        if not (exc.msg or "").startswith("unterminated ") or "triple" in exc.msg or not exc.lineno or not exc.offset:
+            return None
+        lines = source.split("\n")
+        start = sum(len(line) + 1 for line in lines[:exc.lineno - 1]) + exc.offset - 1
+    while start < len(source) and source[start] not in "'\"\n":     # a prefix such as f or r
+        start += 1
+    quote = source[start:start + 1]
+    if quote not in ("'", '"'):
+        return None
+    # The first end that leaves valid code is the right one. A later one could swallow other statements.
+    end = source.find("\n", start)
+    while end >= 0 and tries[0] > 0:
+        end = source.find(quote, end + 1)
+        if end < 0:
+            return None
+        before = source[start + 1:end]
+        if (len(before) - len(before.rstrip("\\"))) % 2 or quote * 3 in before or before.endswith(quote):
+            continue
+        if source[end + 1:].lstrip(" \t")[:1] not in tuple("),].:;%+}#\n") + ("",):
+            continue    # nothing can follow a string like that
+        tries[0] -= 1
+        fixed = mend(source[:start] + quote * 3 + before + quote * 3 + source[end + 1:], tries)
+        if fixed is not None:
+            return fixed
+    return None
+
+
 def parse(source):
     """Python code ready to run, or None for a Bash command sent as it is, such as: grep -rn TODO src | head"""
     try:
@@ -112,7 +149,10 @@ def parse(source):
     except SyntaxError:
         if commands and ink_commands.is_bash(source):
             return None
-        raise
+        source = mend(source)
+        if source is None:
+            raise
+        tree = ast.parse(source, "<ink>")
     # "ls", "make" and "ls -la" are also Python, but only for names that exist.
     if commands and len(tree.body) == 1 and isinstance(tree.body[0], ast.Expr):
         nodes = list(ast.walk(tree.body[0].value))

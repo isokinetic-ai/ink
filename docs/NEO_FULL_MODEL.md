@@ -734,7 +734,7 @@ How it works:
 - Up to 8 tokens share the unpacked weights. All GPU paths run the same row code, so draft checks match single tokens bit for bit
   (`check_tree_exact.cc`, M5 and Neo, with cache misses). `tools/xor_trellis/check.py` compares packed bits with the trained weights (44.8 dB, the
   8-bit rounding of the saved ones) and the kernels with a plain product (22 dB, from the 5-bit inputs).
-- Saved contexts are tied to the exact weights, so one size refuses another's.
+- Saved contexts are tied to the exact weights, so one size refuses another's, except between a model and its `--helper`.
 
 **What a bare `ink-server` runs** depends on the Mac. It stops with instructions if that model isn't in `models/` (or `$INK_MODELS_DIR`), or if the
 `.inkx` with the 1-bit experts is missing.
@@ -1311,6 +1311,96 @@ One other task used all 12 turns searching for a module that doesn't exist, and 
   Neo, but one task can have several.
 - **A stronger message for repeated calls**, with the request in it, solved as many replays as without. The old hint
   (`--detect-repeats`) was there in most of these loops.
+
+### Borrowing a larger model
+
+A strongly compressed model sometimes repeats itself for hours: one try called the same two scripts from call 29 to call 82. `ink-server SMALL.gguf --helper
+LARGER.gguf` lets another compression of the same model take a few turns.
+
+- **Noticing it:** `StuckWatch` in the harness fires when the same call gives the same result three times within eight calls, or four calls give the same
+  error. In 27 finished tries it fired in the looping one and briefly in two others. Those two kept sending a command that failed the same way. A reply
+  cut off at the token limit counts too, and so does a thought that repeats the same lines. Such thoughts appeared only in the looping try, ten turns
+  before its calls began to repeat.
+- **Cleaning the history** comes first, because a larger model copies what it sees too. Repeated lines within a thought are kept once, with or without a
+  helper. Turns at the end that only repeat earlier ones go, so what is left is a start that the server still has in its cache. A note on the last
+  result says how often the call was made. Next step from two stuck points, 6 samples each, counted as good if it wasn't an earlier call again:
+
+| History | 1-bit mix | 4-bit |
+|---|---|---|
+| as it was | 7 of 12 | 10 of 12 |
+| repeats cut | 4 | 6 |
+| repeats cut, with the note | 3 | **12** |
+
+  At a third point ten looping thoughts were already in the history, and neither model got out with any of these. So help has to come early.
+- **The helper** then gets three turns, and twice as many each further time in the same request, up to 24. Requests ask for it with `"helper": true`, and
+  the harness does that by itself when `/health` says that there is one.
+- **Only one model is in memory.** The server lets running replies finish, saves its contexts, closes one file, opens the other and loads the contexts. On
+  the M5 a switch took 0.8 s with a 7,000-token history; reading it again would have taken 16 s.
+- **Contexts carry over without any conversion**, because it is the same network. Measured as KL from the 4-bit model reading everything itself
+  (`ink-tool handoff`):
+
+| History | 1-bit mix alone | 4-bit on the mix's context | and rereading the last 1,024 tokens |
+|---|---|---|---|
+| 2,048 tokens | .226 | .161 | .110 |
+| 6,144 | .110 | .058 | .075 |
+| 14,336 | .201 | .071 | .043 |
+
+- **On the Neo, the switch is cheap and the 4-bit model is slow.** 2,560 MB, about 3,500 tokens of history, 1-bit model with 4-bit helper, one or two
+  runs each on a Mac that was also swapping for other apps:
+
+| | 1-bit | 4-bit |
+|---|---:|---:|
+| switch to it (save, open, load) | 2.9 s | 1.6–3.0 s |
+| write | 23–29 tok/s | 2.2–2.8 tok/s |
+| read about 30 new tokens | 0.8 s | 8.4 s |
+| read about 100 | | 12.9 s |
+| read about 280 | | 15.7 s |
+| read about 1,350 | 5.7 s | 47.8 s |
+
+  So the number of tokens the helper writes matters far more than the number of switches. The small model should read long tool results, and having the
+  4-bit model only read a turn, to check it, costs about as much as writing 40 tokens with it. Packing the 4-bit file as `.inkx` didn't make it faster.
+- **What limits 4-bit is the SSD, and only reading less helps.** It uses eight experts a visit, so 132 of about 350 a token have to be read: 635 MB. The Neo's SSD
+  gives 1.78 GB/s at most (a burst of three experts 1.65), and the engine already gets 1.4. Guessing the next layer's experts with its own router, from
+  the state that the waiting layer has, was right for 76–91% of the reads but gained nothing, because the disk was already busy. Neither did other
+  read sizes or thread counts. That code isn't kept.
+- **Two ways to read less**, measured on 8 unsure thoughts from finished tries (89 tokens each after 1,500 of context). The first column is the KL from 4-bit
+  with everything in memory. Speeds are for one 66-token reply on the Neo each, 2,560 MB:
+
+| | KL from 4-bit | Same first choice | Neo, tok/s |
+|---|---:|---:|---:|
+| healed 1-bit mix, all in memory | .289 | 74% | about 26, estimated |
+| 4-bit | .029 | 91% | 2.2 |
+| 4-bit, `INK_STALL_BUDGET=0.3` | .037 | 90% | 2.8 |
+| 4-bit, 0.6 | .058 | 87% | 3.4 |
+| 4-bit, 1.0 | .114 | 83% | 4.5 |
+| 4-bit, 2.0 | .415 | 68% | 7.3 |
+| 2-bit (`IQ2_M`) | .131 | 80% | 5.9 |
+| **2-bit, 0.6** | .162 | 80% | **9.5** |
+| 2-bit, 1.0 | .228 | 76% | 10.9 |
+| 2-bit, 2.0 | .51 (7 texts) | 67% | 15.0 |
+
+  The 2-bit model also reads twice as fast: 8 s instead of 16 s for 105 or 295 tokens. A helper that reads 300 tokens and writes a thought of 100
+  would take about 18 s instead of 61 s. Whether its thoughts rescue as many tasks isn't known yet: closeness on single tokens isn't success.
+  `ink-tool force` and `tools/reply_drift.py` make this comparison.
+- **Unsure turns (being tested, off by default).** Most failed tries never loop. `ink-server` counts the tokens of a turn's thoughts at which the model had no clear choice:
+  entropy above 1.8 nats among the choices at least a tenth as likely as the best one, all of which a screened lm_head row has too. The count is in
+  `usage.unsure_tokens` and in the trace. With `--helper-unsure N`, a turn with at least N of them is dropped before its call runs, and the helper writes
+  it from the same history. `--helper-random R` drops R turns per 1,000 tokens at random instead, to compare at equal cost. Creative writing is unsure
+  by nature, so this is for tasks with tools only. In 29 finished tries, 12 failed and 17 passed, the failed ones had the more unsure worst turn 91% of
+  the time (the longest turn alone: 58%). 15 unsure tokens were reached in 10 of the failed and 3 of the passed, in 5% of the turns with 16% of the
+  tokens. The limits were chosen on these same tries, so that is optimistic.
+- **The trouble is in the thoughts, not the calls.** Per 1,000 tokens the small model had 24 unsure ones in thoughts and 1 in calls, and 4-bit would have
+  begun 13% of the thoughts' tokens differently but 3% of the calls'. Doubt in thoughts alone told failed from passed 94% of the time, with 15 reached in
+  10 of 12 and 1 of 17. Doubt in calls alone: 52%. Confident slips in calls exist, but were as common in passed tries. So the count above covers thoughts only.
+- **`--helper-first N`**: the helper takes the first N turns of a request and the small model goes on from there. Being tested, to see how few of
+  its tokens keep its pass rate.
+- **`--helper-thinks`** makes use of that: the small model stops when an unsure thought ends, the helper writes only a new thought, and the small model
+  goes on from it. Helping with whole turns would rewrite 12% of all tokens in those tries, this 9%. Requests: `"stop_after_thought": true`, or a number of
+  unsure tokens, ends the reply there with finish reason `thought`. `"continue_thought": true` goes on from a last message that has only
+  `reasoning_content`.
+- **Scoring a finished run:** `ink-tool score SMALL.gguf LARGE.gguf NAME` reads the tokens in `NAME.i32` with both models and writes, for each one marked
+  in `NAME.mask`, how far apart they are and how sure the small model was. With `-` for the large model it does the second alone, much faster.
+- A helper can't be combined with a drafter or LoRA. A killed server leaves its contexts in the temporary folder, and the next one with a helper removes them.
 
 ### Staying awake
 

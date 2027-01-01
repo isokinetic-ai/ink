@@ -4,7 +4,7 @@ import InkServer
 
 private func printUsage() {
     let msg = """
-    usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf]
+    usage: ink [--server http://127.0.0.1:8080 | --model MODEL.gguf [--helper-model LARGER.gguf]]
                [--dir WORKSPACE] [--lora NAME] [--lora-scale 1.0] [--model-name inkling-2-mini]
                [--reasoning-effort low] [--reasoning-budget 1500] [--temperature 0.0] [--top-k K] [--top-p P] [--min-p P]
                [--reasoning-rewind] [--reasoning-repeat-margin M] [--tool-temperature T] [--reasoning-loop-temperature T]
@@ -13,7 +13,7 @@ private func printUsage() {
                [--container NAME] [--container-workdir /testbed]
                [--container-bin container] [--container-setup CMD]
                [--python | --python-ink | --bash] [--python-root /workspace] [--add-dir FOLDER[::PATH]]...
-               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--redirect-reads] [--keep-history]
+               [--commands | --commands-network | --command-runner PROGRAM] [--native-files] [--swift-build] [--detect-repeats] [--helper-server URL [--helper-turns N] [--helper-first N] [--helper-unsure N [--helper-thinks]] [--helper-random PER_1000_TOKENS]] [--redirect-reads] [--keep-history]
                [--system-prompt-file PATH] [--extra-system TEXT | --extra-system-file PATH]
                [--trace PATH.json] [--trace-jsonl PATH.jsonl] [--task-id ID] [--suite NAME]
                [--web] [--no-transcript] [--no-checkpoints] [--show-reasoning] [--quiet]
@@ -68,6 +68,13 @@ struct InkHarnessCLI {
         var swiftBuild = false
         var redirectReads = false
         var detectRepeats = false
+        var helperURL: URL?
+        var helperModel: String?
+        var helperTurns = 3
+        var helperFirst = 0
+        var helperUnsure: Int?
+        var helperRandom: Double?
+        var helperThinks = false
         var keepHistory = false
         var extraSystem: String? = nil
         var pythonRoot: String?
@@ -205,6 +212,26 @@ struct InkHarnessCLI {
                 nativeFiles = true; i += 1
             case "--redirect-reads":
                 redirectReads = true; i += 1
+            case "--helper-server":
+                guard i + 1 < args.count, let url = URL(string: args[i + 1]), url.scheme != nil else { printUsage(); exit(2) }
+                helperURL = url; i += 2
+            case "--helper-model":
+                guard i + 1 < args.count else { printUsage(); exit(2) }
+                helperModel = args[i + 1]; i += 2
+            case "--helper-turns":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperTurns = n; i += 2
+            case "--helper-first":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperFirst = n; i += 2
+            case "--helper-unsure":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperUnsure = n; i += 2
+            case "--helper-thinks":
+                helperThinks = true; i += 1
+            case "--helper-random":
+                guard i + 1 < args.count, let n = Double(args[i + 1]), n > 0 else { printUsage(); exit(2) }
+                helperRandom = n; i += 2
             case "--detect-repeats":
                 detectRepeats = true; i += 1
             case "--keep-history":
@@ -352,9 +379,22 @@ struct InkHarnessCLI {
         cfg.guardBash = ProcessInfo.processInfo.environment["INK_GUARD_BASH"] == "1"
         cfg.bootstrapBash = ProcessInfo.processInfo.environment["INK_BOOTSTRAP_BASH"] == "1"
 
+        if let helperURL {
+            let helper = OpenAIHTTPTransport(baseURL: helperURL, model: modelName, temperature: temperature, sampling: sampling, seed: seed,
+                                             maxTokens: maxTokens, reasoningEffort: effort, contextLimit: contextLimit)
+            helper.asksHelper = true
+            cfg.helper = helper
+        }
+        cfg.helperTurns = helperTurns
+        cfg.helperFirst = helperFirst
+        cfg.helperUnsure = helperUnsure
+        cfg.helperRandom = helperRandom
+        cfg.helperThinks = helperThinks
+
         let tui = prompt == nil && Terminal.styled && !quiet
         var embedded: InkServer? = nil
-        let neoPair = embeddedModelPath.map { URL(fileURLWithPath: $0).lastPathComponent }.map { $0.contains("-Full-X100-") || $0.contains("-Full-X125-") } ?? false
+        let neoPair = embeddedModelPath.map { URL(fileURLWithPath: $0).lastPathComponent }.map { $0.contains("-Full-X100-") || $0.contains("-Full-X125-") || $0.contains("-Full-U26-") } ?? false
+        let asPacked = embeddedModelPath?.contains("-Full-U26-") ?? false   // 2-bit, 4-bit or both kinds of dense weights
         if neoPair {
             if !args.contains("--ctx") { contextLimit = 16384 }
             if getenv("INK_CACHE_MB") == nil { setenv("INK_RAM_MB", "2560", 0) }
@@ -374,12 +414,13 @@ struct InkHarnessCLI {
                 contextLength: contextLimit,
                 slots: neoPair ? 1 : 2,
                 suffix: !neoPair,
-                denseBits: neoPair && getenv("INK_DENSE") == nil ? 21 : 0, // INK_DENSE_S2
+                denseBits: neoPair && !asPacked && getenv("INK_DENSE") == nil ? 21 : 0, // INK_DENSE_S2
                 // Reading the system prompt and tools takes seconds on a small Mac, and they rarely change.
                 cacheDir: ProcessInfo.processInfo.environment["INK_KV_DIR"] ?? promptCacheDir(),
                 cacheMaxBytes: 1 << 30,
                 suffixFile: neoPair ? nil : "",   // don't carry one project's text into another
-                seedDirs: neoPair ? [] : [workspaceURL.path]
+                seedDirs: neoPair ? [] : [workspaceURL.path],
+                helperPath: helperModel
             )
             scfg.suppressRequestLog = tui
             let srv = try InkServer(configuration: scfg)
@@ -459,6 +500,10 @@ struct InkHarnessCLI {
                 break
             case .historyTrimmed(_, let facts, let before, let after):
                 if !isQuiet { stderrPrint("[history trimmed: about \(before) -> \(after) tokens, \(facts) facts noted]") }
+            case .turnDropped(_, let unsure):
+                if !isQuiet { stderrPrint("[unsure at \(unsure) points: the larger model takes over]") }
+            case .helperCalled(_, let turns, let removed):
+                if !isQuiet { stderrPrint("[stuck: \(removed) repeated turns removed, the larger model takes up to \(turns)]") }
             case .finished(_, let turns, let dt):
                 if !isQuiet {
                     FileHandle.standardOutput.write(Data("\n".utf8))
@@ -544,7 +589,7 @@ struct InkHarnessCLI {
         let levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
         while true {
             let flash = embeddedModelPath.map { URL(fileURLWithPath: $0).lastPathComponent.contains("-Full-X100-") } ?? false
-            let label = neoPair ? (flash ? "Flash · 1 bit" : "Standard · 1.25 bit")
+            let label = neoPair ? (asPacked ? "Mixed · 1 to 2 bits" : flash ? "Flash · 1 bit" : "Standard · 1.25 bit")
                 : embeddedModelPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? modelName
             let status = "\(label)   ·   \(effort) effort   ·   ~\(harness.estimatedContextTokens)/\(contextLimit) ctx" + (traceJSONLPath == nil ? "" : "   ·   ● REC")
             if !tui { FileHandle.standardError.write(Data("\n> ".utf8)) }
@@ -695,7 +740,7 @@ struct InkHarnessCLI {
                 stderrPrint("Effort: \(effort)")
                 continue
             case "/flash":
-                guard neoPair, let current = embeddedModelPath, (ProcessInfo.processInfo.environment["INK_SIDECAR"] ?? "").isEmpty else {
+                guard neoPair, !asPacked, let current = embeddedModelPath, (ProcessInfo.processInfo.environment["INK_SIDECAR"] ?? "").isEmpty else {
                     stderrPrint("Flash requires --model with paired Full-X100 / Full-X125 files and no INK_SIDECAR override."); continue
                 }
                 guard words.count == 1 || (words.count == 2 && ["on", "off"].contains(words[1])) else {

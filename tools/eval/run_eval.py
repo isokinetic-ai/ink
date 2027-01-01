@@ -153,6 +153,16 @@ def make_ink_invoker(cfg: HarnessRunConfig, rollout_idx: int = 0):
             cmd.append("--reasoning-rewind")
         if cfg.detect_repeats:
             cmd.append("--detect-repeats")
+        if cfg.helper_server:
+            cmd.extend(["--helper-server", cfg.helper_server, "--helper-turns", str(cfg.helper_turns)])
+        if cfg.helper_first:
+            cmd.extend(["--helper-first", str(cfg.helper_first)])
+        if cfg.helper_unsure:
+            cmd.extend(["--helper-unsure", str(cfg.helper_unsure)])
+        if cfg.helper_thinks:
+            cmd.append("--helper-thinks")
+        if cfg.helper_random:
+            cmd.extend(["--helper-random", str(cfg.helper_random)])
         if cfg.lora:
             cmd.extend(["--lora", cfg.lora, "--lora-scale", str(cfg.lora_scale)])
         for key in ("top_k", "top_p", "min_p", "tool_temperature", "reasoning_loop_temperature", "reasoning_repeat_margin", "presence_penalty", "frequency_penalty"):
@@ -257,6 +267,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--native-files", action="store_true")
     p.add_argument("--redirect-reads", action="store_true")
     p.add_argument("--detect-repeats", action="store_true")
+    p.add_argument("--helper-server", help="Server with a larger version of the model, which takes over for a few turns when the agent is stuck")
+    p.add_argument("--helper-turns", type=int, default=3)
+    p.add_argument("--helper-first", type=int, help="The helper takes this many turns at the start")
+    p.add_argument("--helper-unsure", type=int, help="The helper rewrites turns with this many unsure tokens")
+    p.add_argument("--helper-thinks", action="store_true", help="With --helper-unsure: it writes only the thought, the usual model the rest")
+    p.add_argument("--helper-random", type=float, help="For comparison: the helper rewrites this many turns per 1,000 tokens, at random")
     p.add_argument("--extra-system", default=None, help="Optional extra system prompt instructions")
     p.add_argument(
         "--swebench-prompt-style",
@@ -360,8 +376,27 @@ def make_config(args: argparse.Namespace) -> HarnessRunConfig:
         redirect_reads=args.redirect_reads,
         bash_image=args.bash_image, python_bridge=args.python_bridge,
         python_wasi=args.python_wasi, commands=args.commands,
-        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats,
+        native_files=args.native_files, swift_build=args.swift_build, detect_repeats=args.detect_repeats, helper_server=args.helper_server, helper_turns=args.helper_turns, helper_first=args.helper_first, helper_unsure=args.helper_unsure, helper_random=args.helper_random, helper_thinks=args.helper_thinks,
     )
+
+
+def infrastructure_error(record: dict[str, Any]) -> bool:
+    """Whether an episode (or its trace) ended because the machinery failed, which says nothing about the model."""
+    error = record.get("error") or (record.get("eval") or {}).get("error")
+    return str(error or "").startswith("infrastructure")
+
+
+def drop_infrastructure_errors(path: Path) -> int:
+    """Move such lines of a .jsonl file to NAME.infrastructure.jsonl beside it; returns how many."""
+    if not path.exists():
+        return 0
+    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    bad = [l for l in lines if infrastructure_error(json.loads(l))]
+    if bad:
+        with path.with_suffix(".infrastructure.jsonl").open("a", encoding="utf-8") as f:
+            f.write("\n".join(bad) + "\n")
+        path.write_text("".join(l + "\n" for l in lines if l not in set(bad)), encoding="utf-8")
+    return len(bad)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -470,7 +505,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "redirect_reads": args.redirect_reads,
         "bash_image": args.bash_image, "python_bridge": args.python_bridge,
         "python_wasi": args.python_wasi, "commands": args.commands,
-        "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats,
+        "native_files": args.native_files, "swift_build": args.swift_build, "detect_repeats": args.detect_repeats, "helper_server": args.helper_server, "helper_turns": args.helper_turns, "helper_first": args.helper_first, "helper_unsure": args.helper_unsure, "helper_random": args.helper_random, "helper_thinks": args.helper_thinks,
         "ctx": args.ctx,
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -479,6 +514,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     completed_keys: set[tuple[str, int]] = set()
     existing_records: list[dict[str, Any]] = []
     if args.resume and results_jsonl.exists():
+        redo = drop_infrastructure_errors(results_jsonl)
+        drop_infrastructure_errors(traces_jsonl)
+        if redo:
+            print(f"Redoing {redo} episode(s) that a container or other infrastructure error ended")
         for line in results_jsonl.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -567,6 +606,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             all_records.append(fut.result())
 
     elapsed_total = time.monotonic() - t_start
+    broken = sum(1 for r in all_records if infrastructure_error(r))
+    all_records = [r for r in all_records if not infrastructure_error(r)]
     total = len(all_records)
     resolved_n = sum(1 for r in all_records if r.get("resolved"))
     mean_score = sum(float(r.get("score", 0.0)) for r in all_records) / max(1, total)
@@ -586,6 +627,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     if args.rollouts > 1:
         print(f"pass@{args.rollouts}: {pass_at_k}/{len(by_task)} ({100.0 * pass_at_k / max(1, len(by_task)):.1f}%)")
+    if broken:
+        print(f"Left out: {broken} episode(s) ended by infrastructure errors; run again with --resume to redo them")
     print(f"Inspect traces:  python3 tools/eval/analyze_traces.py {run_dir}")
     print(f"Export training: python3 tools/eval/export_training.py {run_dir} --format sft")
     print("=" * 72)

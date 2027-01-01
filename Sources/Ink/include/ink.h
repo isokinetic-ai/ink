@@ -101,6 +101,10 @@ int ink_draft_sample(ink_session *s, int32_t anchor, int n, const ink_sample_cfg
 int ink_forward_verify_sample(ink_session *s, const int32_t *tokens, int n, const ink_sample_cfg *cfg,
                               int ratio_mode, int32_t *out_accepted, int32_t *out_next_tok,
                               char *err, size_t errlen);
+// How undecided the model was at one token: the entropy (nats) of the choices at least a tenth as likely as the best one. Low is sure.
+// From a row of logits, or for row `row` of the last pass that drew tokens itself. Both need only what a screened row has.
+float ink_logits_doubt(const float *logits);
+float ink_drawn_doubt(const ink_session *s, int row);
 // Seconds spent in the last ink_decode on the GPU.
 double ink_last_gpu_seconds(const ink_session *s);
 // With INK_PROFILE=1 in the environment: per-kernel GPU time summed over decoded tokens.
@@ -177,6 +181,10 @@ int ink_session_load(ink_session *s, const char *path, char *err, size_t errlen)
 // without loading KV buffers. Returns cached position (>= 0) on success, or -1 on error / mismatch.
 int ink_cache_inspect(const ink_model *m, const char *path, int32_t *tokens_out, int max_tokens,
                       int *out_n_tokens, int *out_has_drafter, char *err, size_t errlen);
+
+// Saved contexts belong to exact weights. Compressions of one model can continue from each other's: call this for each
+// after opening it, and this process accepts the contexts of all of them. Unrelated models stay apart.
+void ink_context_share(const ink_model *m);
 
 // Returns the number of committed tokens currently tracked in the session and optionally copies up
 // to max_tokens of them into tokens_out (for prefix matching in servers).

@@ -8,6 +8,8 @@ public enum HarnessEvent: Sendable {
     case toolResult(turn: Int, result: ToolResult, meter: String)
     case turnComplete(turn: Int, metrics: CompletionMetrics)
     case historyTrimmed(turn: Int, facts: Int, tokensBefore: Int, tokensAfter: Int)
+    case helperCalled(turn: Int, turns: Int, removed: Int)
+    case turnDropped(turn: Int, unsureTokens: Int)
     case finished(answer: String, totalTurns: Int, elapsedSeconds: Double)
 }
 
@@ -40,6 +42,20 @@ public struct InkHarnessConfiguration: Sendable {
     public var compactsHistory = true
     public var systemPromptOverride: String?
     public var extraSystemPrompt: String?
+    /// A larger version of the model. It takes a few turns when the usual one is stuck, then hands back.
+    /// If nil, the usual server's own helper does (`ink-server --helper`).
+    public var helper: InkHarnessTransport?
+    /// Turns the helper takes the first time. Each later time in the same request it takes twice as many.
+    public var helperTurns = 3
+    /// Turns the helper takes at the start of each request; the usual model goes on from there.
+    public var helperFirst = 0
+    /// A turn with this many unsure tokens is dropped before its calls run, and the helper writes it instead.
+    public var helperUnsure: Int?
+    /// Then the helper writes only the thought, and the usual model goes on from it. Writing the call needs no better model,
+    /// and calls are most of what it writes.
+    public var helperThinks = false
+    /// For comparison: drops turns at random, this many for each 1,000 tokens written.
+    public var helperRandom: Double?
 
     public static func canNamePythonRoot(_ path: String) -> Bool { PythonTool.canName(path) }
 
@@ -373,6 +389,47 @@ public final class InkHarness: @unchecked Sendable {
         var totalGenSeconds = 0.0
         var toolCallsCount = 0
         var toolErrorsCount = 0
+        var stuck = StuckWatch()
+        var helper = configuration.helper
+        var helping = 0, helps = 0      // turns the helper still has, and how often it was called
+        var drops = 0
+        if configuration.helperFirst > 0 {
+            if helper == nil { helper = await transport.helper() }
+            if helper != nil { helping = configuration.helperFirst }
+        }
+        /// Gives the next turns to the larger model, if there is one, without the repeats at the end of the history.
+        func callHelper(turn: Int, repeated: Bool = false) async {
+            if helper == nil { helper = await transport.helper() }
+            guard helper != nil else { return }
+            let cut = msgLock.withLock {
+                let cut = StuckWatch.cut(messages)
+                messages = cut.messages
+                if repeated, let last = messages.indices.last, messages[last].role == "tool" {
+                    messages[last].content = (messages[last].content ?? "") + StuckWatch.note(cut.turns)
+                }
+                return cut.turns
+            }
+            liveTurns.removeLast(min(cut, liveTurns.count))
+            helping = min(24, configuration.helperTurns << helps)
+            helps = min(helps + 1, 8)
+            onEvent?(.helperCalled(turn: turn, turns: helping, removed: cut))
+        }
+        /// Keeps a thought that isn't a turn of its own: an unsure one, or the helper's instead of it.
+        func traceThought(_ turn: Int, _ reply: CompletionResponse, dropped: String?) {
+            let m = reply.metrics
+            turnTraces.append(HarnessTurnTrace(
+                turn: turn, promptTokens: m.promptTokens, cachedTokens: m.cachedTokens,
+                reasoningBoosts: m.reasoningBoosts, reasoningPenalties: m.reasoningPenalties, reasoningRewinds: m.reasoningRewinds,
+                rewoundTokens: m.rewoundTokens, boostedTokens: m.boostedTokens, toolTemperatureTokens: m.toolTemperatureTokens,
+                completionTokens: m.completionTokens, elapsedSeconds: m.elapsedSeconds, tokensPerSecond: m.tokensPerSecond,
+                finishReason: reply.finishReason, reasoning: reply.reasoning, content: reply.content.isEmpty ? nil : reply.content,
+                toolResults: [], helped: dropped == nil ? true : nil, unsureTokens: m.unsureTokens, dropped: dropped
+            ))
+            totalPromptTokens += m.promptTokens
+            totalCachedTokens += m.cachedTokens
+            totalCompletionTokens += m.completionTokens
+            totalGenSeconds += m.elapsedSeconds
+        }
         var lengthNudges = 0
         let maxLengthNudges = 2
         var exitReason = "max_turns"
@@ -412,23 +469,48 @@ public final class InkHarness: @unchecked Sendable {
                 trim(turn: turn, facts: facts)
             }
             let resp: CompletionResponse
+            let helped = helping > 0
+            if helped { helping -= 1 }
+            var model = helped ? helper ?? transport : transport
+            var part = TurnPart.whole
+            if !helped, configuration.helperThinks, let limit = configuration.helperUnsure {
+                if helper == nil { helper = await transport.helper() }
+                if helper != nil { part = .untilUnsure(limit) }
+            }
             do {
                 func ask() async throws -> CompletionResponse {
                     if summarize, let source = transport as? OpenAIHTTPTransport {
                         return try await source.explorationSummary(messages: msgLock.withLock { messages }, tools: tools)
                     }
-                    return try await transport.complete(
+                    return try await model.complete(
+                        part,
                         messages: msgLock.withLock { messages },
                         tools: tools,
                         onTextDelta: { delta in onEvent?(.textDelta(delta)) },
                         onReasoningDelta: { delta in onEvent?(.reasoningDelta(delta)) }
                     )
                 }
-                do { resp = try await ask() } catch let error as HarnessTransportError
+                var reply: CompletionResponse
+                do { reply = try await ask() } catch let error as HarnessTransportError
                     where configuration.compactsHistory && error.message.contains("context_length_exceeded") {
                     trim(turn: turn)
-                    resp = try await ask()
+                    reply = try await ask()
                 }
+                if reply.finishReason == "thought", let helper {
+                    traceThought(turn, reply, dropped: "unsure")
+                    drops += 1
+                    onEvent?(.turnDropped(turn: turn, unsureTokens: reply.metrics.unsureTokens ?? 0))
+                    (model, part) = (helper, .thought)
+                    reply = try await ask()
+                    if reply.finishReason == "thought" {    // or it wrote a whole turn without a thought
+                        traceThought(turn, reply, dropped: nil)
+                        let thought = reply.reasoning
+                        (model, part) = (transport, .after(thought))
+                        reply = try await ask()
+                        reply.reasoning = thought + (reply.reasoning.isEmpty ? "" : "\n" + reply.reasoning)
+                    }
+                }
+                resp = reply
             } catch {
                 exitReason = "error"
                 capturedError = error
@@ -473,11 +555,45 @@ public final class InkHarness: @unchecked Sendable {
                         messages.append(nudge)
                         fullMessages.append(nudge)
                     }
+                    await callHelper(turn: turn)
                     continue
                 }
                 exitReason = "length_truncated"
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
                 break
+            }
+
+            let unsure = resp.metrics.unsureTokens ?? 0
+            let drop = helped || configuration.helperThinks ? nil : configuration.helperUnsure.map { unsure >= $0 } == true ? "unsure"
+                : configuration.helperRandom.map { Double.random(in: 0..<1) < $0 * Double(resp.metrics.completionTokens) / 1_000 } == true ? "random" : nil
+            if let drop {
+                if helper == nil { helper = await transport.helper() }
+                if helper != nil {
+                    turnTraces.append(HarnessTurnTrace(
+                        turn: turn,
+                        promptTokens: resp.metrics.promptTokens,
+                        cachedTokens: resp.metrics.cachedTokens,
+                        reasoningBoosts: resp.metrics.reasoningBoosts,
+                        reasoningPenalties: resp.metrics.reasoningPenalties,
+                        reasoningRewinds: resp.metrics.reasoningRewinds,
+                        rewoundTokens: resp.metrics.rewoundTokens,
+                        boostedTokens: resp.metrics.boostedTokens,
+                        toolTemperatureTokens: resp.metrics.toolTemperatureTokens,
+                        completionTokens: resp.metrics.completionTokens,
+                        elapsedSeconds: resp.metrics.elapsedSeconds,
+                        tokensPerSecond: resp.metrics.tokensPerSecond,
+                        finishReason: resp.finishReason,
+                        reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
+                        content: resp.content.isEmpty ? nil : resp.content,
+                        toolResults: [],
+                        unsureTokens: unsure,
+                        dropped: drop
+                    ))
+                    helping = 1
+                    drops += 1
+                    onEvent?(.turnDropped(turn: turn, unsureTokens: unsure))
+                    continue
+                }
             }
 
             // Arguments that aren't JSON make the server refuse the next request. A call that was cut off or garbled stays in the
@@ -514,8 +630,12 @@ public final class InkHarness: @unchecked Sendable {
                 reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
                 toolCalls: safeToolCalls.isEmpty ? nil : safeToolCalls
             )
+            // The trace keeps the reply as it was.
+            let thought = StuckWatch.unlooped(resp.reasoning)
+            let looped = resp.reasoning.count - thought.count > 200
+            let kept = !looped ? assistantMsg : ChatMessage(role: "assistant", content: assistantMsg.content, reasoning: thought, toolCalls: assistantMsg.toolCalls)
             msgLock.withLock {
-                messages.append(assistantMsg)
+                messages.append(kept)
                 fullMessages.append(assistantMsg)
             }
             liveTurns.append(turn)
@@ -548,6 +668,8 @@ public final class InkHarness: @unchecked Sendable {
             }
 
             var toolTraces: [HarnessToolTrace] = []
+            var isStuck = false
+            let cutOff = resp.finishReason == "length"     // often a loop within the reply
             for tc in safeToolCalls {
                 toolCallsCount += 1
                 let code = tc.name == codeTool ? extractCode(from: tc) : tc.arguments
@@ -625,6 +747,7 @@ public final class InkHarness: @unchecked Sendable {
                     payload = formatToolResult(res, file: file, arguments: tc.arguments) + (hint.map { "\n" + $0 } ?? "")
                 }
                 keeper.record(turn: turn, tool: tc.name, code: code, result: res)
+                if stuck.observe(name: tc.name, arguments: tc.arguments, result: payload, failed: res.error != nil) { isStuck = true }
                 let toolMsg = ChatMessage(
                     role: "tool",
                     content: payload,
@@ -654,9 +777,12 @@ public final class InkHarness: @unchecked Sendable {
                 finishReason: resp.finishReason,
                 reasoning: resp.reasoning.isEmpty ? nil : resp.reasoning,
                 content: resp.content.isEmpty ? nil : resp.content,
-                toolResults: toolTraces
+                toolResults: toolTraces,
+                helped: helped ? true : nil,
+                unsureTokens: resp.metrics.unsureTokens
             ))
             if summarize { exitReason = "exploration_budget"; break }
+            if isStuck || cutOff || looped { await callHelper(turn: turn, repeated: isStuck) }
             if blockedBash >= 2 {
                 exitReason = "repeated_bash_action"
                 onEvent?(.finished(answer: lastAnswer, totalTurns: turn, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0))
@@ -687,7 +813,8 @@ public final class InkHarness: @unchecked Sendable {
             shellCallsCount: bash ? toolCallsCount : 0,
             elapsedSeconds: elapsed,
             exitReason: exitReason,
-            historyTrims: trims == 0 ? nil : trims
+            historyTrims: trims == 0 ? nil : trims,
+            helperCalls: helps + drops == 0 ? nil : helps + drops
         )
         let schema = python || bash || configuration.nativeFileTools || configuration.allowsExploration || configuration.isExplorer
             ? try JSONSerialization.data(withJSONObject: tools, options: .sortedKeys) : nil

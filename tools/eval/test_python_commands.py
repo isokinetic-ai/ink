@@ -1,5 +1,5 @@
 """Bash commands from the Python tool, on this Mac. No language model required; needs make ink-python."""
-import json, subprocess, tempfile, time, unittest
+import json, socket, subprocess, tempfile, time, unittest
 from pathlib import Path
 
 from scripted_server import MockOpenAIServer
@@ -48,6 +48,14 @@ class CommandTests(unittest.TestCase):
             self.assertIn("SyntaxError", r["stdout"])
         self.assertIn("python3 script.py", rows[4]["stdout"]); self.assertIn("has: a.txt", rows[5]["stdout"]); self.assertNotIn("has: a.txt", rows[6]["stdout"])
 
+    def test_line_breaks_in_ordinary_quotes(self):
+        out = self.outs("bash('python3 - <<EOF\nprint(6*7)\nEOF')", "import subprocess\nprint(subprocess.run(['bash','-c','cat <<EOF\n1\nEOF'],capture_output=True,text=True).stdout)\nprint('end')",
+                        "bash('echo a\necho b'); print('c')", "x = f'{1+1}\n2'\ny = \"3\n4\"\nprint(x, y)",
+                        "bash('cat > n.py <<EOF\nd = {'a': 1, 'b': 2}\nprint('sum', d['a'] + d['b'])\nEOF\npython3 n.py')")
+        self.assertEqual([o.split() for o in out], [["42"], ["1", "end"], ["a", "b", "c"], ["2", "2", "3", "4"], ["sum", "3"]])
+        for r in self.call(["print('a'\nb')", "x = 'a\nb", "print('one)\nprint('two)"]):
+            self.assertIn("SyntaxError", r["stdout"])
+
     def test_what_persists(self):
         out = self.outs("import os; os.mkdir('sub'); os.chdir('sub'); os.environ['WHO'] = 'me'", "bash('pwd; echo $WHO')",
                         "open('new.py','w').write('print(6*7)')", "bash('python3 new.py > ans')", "print(open('ans').read())")
@@ -92,8 +100,10 @@ print(z.returncode)
 
     def test_the_sandbox(self):
         probe = Path.home() / "ink-commands-test-file"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
         out = self.outs(f"bash('touch {probe}; echo in > ok; cat ok')", "bash('ls ~/.ssh')", "bash('curl -sS -m 3 http://1.1.1.1')",
-                        "bash('python3 -m http.server 18997 --bind 127.0.0.1 >/dev/null 2>&1 & sleep 1.5; curl -s -m 3 localhost:18997/a.txt; kill %1')",
+                        f"bash('python3 -m http.server {port} --bind 127.0.0.1 >/dev/null 2>&1 & sleep 1.5; curl -s -m 3 localhost:{port}/a.txt; kill %1')",
                         "bash('echo \"int main(){return 0;}\" > t.c && cc t.c -o t && ./t && echo built')", "import os\ntry: open('/etc/hosts')\nexcept OSError as e: print('no')")
         self.assertFalse(probe.exists()); self.assertIn("not permitted", out[0]); self.assertTrue(out[0].endswith("in\n[exit code 0]") or out[0].endswith("in"))
         self.assertIn("exit code", out[1]); self.assertIn("exit code", out[2]); self.assertTrue(out[3].startswith("one")); self.assertEqual(out[4], "built"); self.assertEqual(out[5], "no")

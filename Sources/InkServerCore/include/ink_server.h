@@ -13,6 +13,8 @@ typedef struct ink_server ink_server;
 
 typedef struct {
     const char *model_path;
+    const char *helper_path;       // optional larger compression of the same model, for requests with "helper": true.
+                                   // Only one of the two is in memory; they hand their contexts to each other
     const char *host;              // default "127.0.0.1"
     int port;                      // 0 = ephemeral OS-assigned port
     int ctx;                       // default 32768

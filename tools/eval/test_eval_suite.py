@@ -677,6 +677,19 @@ json.dump(dict(failing_endpoint=hits[-1][2], root_cause_service='db', root_cause
         self.assertLessEqual(len(wins[0][0]), 60)
         self.assertEqual(sum(wins[0][1][:15]), 0)
 
+    def test_infrastructure_errors_are_redone(self):
+        from run_eval import drop_infrastructure_errors, infrastructure_error
+        rows = [{"task_id": "a", "error": None}, {"task_id": "b", "error": "infrastructure: container"},
+                {"task_id": "c", "error": "[episode timed out after 10s]"}, {"eval": {"error": "infrastructure: x"}}]
+        self.assertEqual([infrastructure_error(r) for r in rows], [False, True, False, True])
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "results.jsonl"
+            f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(drop_infrastructure_errors(f), 2)
+            self.assertEqual([json.loads(l)["task_id"] for l in f.read_text().splitlines()], ["a", "c"])
+            self.assertEqual(len((Path(d) / "results.infrastructure.jsonl").read_text().splitlines()), 2)
+            self.assertEqual(drop_infrastructure_errors(f), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

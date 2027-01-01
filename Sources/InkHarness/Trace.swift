@@ -160,6 +160,12 @@ public struct HarnessTurnTrace: Sendable, Codable {
     public let reasoning: String?
     public let content: String?
     public let toolResults: [HarnessToolTrace]
+    /// Whether the larger model took this turn.
+    public var helped: Bool? = nil
+    /// Tokens at which the model had no clear choice.
+    public var unsureTokens: Int? = nil
+    /// Why the larger model wrote this turn again: "unsure" or "random". Nothing of it is in the history, and no tool ran.
+    public var dropped: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case turn
@@ -178,6 +184,9 @@ public struct HarnessTurnTrace: Sendable, Codable {
         case reasoning
         case content
         case toolResults = "tool_results"
+        case helped
+        case unsureTokens = "unsure_tokens"
+        case dropped
     }
 }
 
@@ -196,6 +205,7 @@ public struct HarnessTraceSummary: Sendable, Codable {
     public let elapsedSeconds: Double
     public let exitReason: String
     public let historyTrims: Int?
+    public var helperCalls: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case totalTurns = "total_turns"
@@ -212,6 +222,7 @@ public struct HarnessTraceSummary: Sendable, Codable {
         case elapsedSeconds = "elapsed_seconds"
         case exitReason = "exit_reason"
         case historyTrims = "history_trims"
+        case helperCalls = "helper_calls"
     }
 }
 

@@ -562,6 +562,7 @@ Environment variables:
 ink-server                      # picks the model and settings for this Mac's chip and memory (--setup 8gb|16gb|32gb to try another)
 ink-server MODEL.gguf --port 8080 --ctx 32768 --slots 8 --suffix --seed-dir . \
            --lora harness=ADAPTER.gguf
+ink-server SMALL.gguf --helper LARGER.gguf    # two compressions of one model; ink asks for the larger one when it is stuck
 ```
 
 `ink-server` serves an OpenAI-compatible API on `127.0.0.1` (`--host` to change it). It has no authentication or TLS and is meant for local use; clients that insist on an API key can send any value:

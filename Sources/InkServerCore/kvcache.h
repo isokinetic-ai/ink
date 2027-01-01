@@ -58,5 +58,9 @@ ink_session *kvcache_session(kvcache *c, int slot);
 // Releases `slot` back to the idle pool after generation finishes (or fails if reset != 0).
 void kvcache_release(kvcache *c, int slot, int reset);
 
+// Writes what another cache on the same directory needs to go on: the longest cached start of prompt[0..n), and every slot's
+// latest context. For handing over to another compression of the model. All slots must be idle.
+void kvcache_hand_over(kvcache *c, const int32_t *prompt, int n);
+
 // A short JSON summary for /health and logs.
 size_t kvcache_describe(const kvcache *c, char *out, size_t n);

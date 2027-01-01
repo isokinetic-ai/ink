@@ -65,6 +65,8 @@ public struct CompletionMetrics: Sendable {
     public let elapsedSeconds: Double
     /// Time spent writing the reply, without reading the prompt. Only ink-server reports it.
     public var replySeconds: Double?
+    /// Tokens at which the model had no clear choice. Only ink-server reports it.
+    public var unsureTokens: Int?
     public var tokensPerSecond: Double {
         elapsedSeconds > 0.001 ? Double(completionTokens) / elapsedSeconds : 0
     }
@@ -72,10 +74,21 @@ public struct CompletionMetrics: Sendable {
 
 public struct CompletionResponse: Sendable {
     public let content: String
-    public let reasoning: String
+    public var reasoning: String
     public let toolCalls: [ChatToolCall]
     public let finishReason: String
     public let metrics: CompletionMetrics
+}
+
+/// Which part of a turn to write.
+public enum TurnPart: Sendable {
+    case whole
+    /// Only the thought. The finish reason is then "thought".
+    case thought
+    /// The whole turn, unless a thought had this many unsure tokens. The finish reason is then "thought".
+    case untilUnsure(Int)
+    /// What follows this thought.
+    case after(String)
 }
 
 public protocol InkHarnessTransport: Sendable {
@@ -87,8 +100,17 @@ public protocol InkHarnessTransport: Sendable {
         onTextDelta: (@Sendable (String) -> Void)?,
         onReasoningDelta: (@Sendable (String) -> Void)?
     ) async throws -> CompletionResponse
+    func complete(
+        _ part: TurnPart,
+        messages: [ChatMessage],
+        tools: [[String: Any]],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> CompletionResponse
     /// Asks for the facts a task still needs. The last message is the question.
     func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes?
+    /// The larger version of the model on the same server, if it has one.
+    func helper() async -> InkHarnessTransport?
 }
 
 public struct HistoryNotes: Sendable {
@@ -99,10 +121,21 @@ public struct HistoryNotes: Sendable {
 }
 
 public extension InkHarnessTransport {
+    /// Only ink-server can write parts of a turn.
+    func complete(
+        _ part: TurnPart,
+        messages: [ChatMessage],
+        tools: [[String: Any]],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> CompletionResponse {
+        try await complete(messages: messages, tools: tools, onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
+    }
     var transportMetadata: HarnessTransportMetadata {
         HarnessTransportMetadata(model: "unknown", contextLimit: contextLimit)
     }
     func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes? { nil }
+    func helper() async -> InkHarnessTransport? { nil }
 }
 
 public struct HarnessTransportError: Error, LocalizedError, Sendable {
@@ -127,6 +160,8 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         set { effortLock.withLock { effort = newValue } }
     }
     public let contextLimit: Int
+    /// Asks a server started with --helper for its larger model.
+    public var asksHelper = false
     private let session: URLSession
     private let embeddedServer: InkServer?
 
@@ -216,6 +251,37 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         try await send(messages: messages, tools: tools, changes: [:], onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
     }
 
+    public func complete(
+        _ part: TurnPart,
+        messages: [ChatMessage],
+        tools: [[String: Any]],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> CompletionResponse {
+        var messages = messages, changes: [String: Any] = [:]
+        switch part {
+        case .whole: break
+        case .thought: changes["stop_after_thought"] = true
+        case .untilUnsure(let tokens): changes["stop_after_thought"] = tokens
+        case .after(let thought):
+            messages.append(ChatMessage(role: "assistant", content: nil, reasoning: thought))
+            changes["continue_thought"] = true
+        }
+        return try await send(messages: messages, tools: tools, changes: changes, onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
+    }
+
+    public func helper() async -> InkHarnessTransport? {
+        struct Health: Decodable { let helper: Bool? }
+        var request = URLRequest(url: baseURL.appendingPathComponent("health"))
+        request.timeoutInterval = 5
+        guard lora == nil, let (data, _) = try? await session.data(for: request),
+              (try? JSONDecoder().decode(Health.self, from: data))?.helper == true else { return nil }
+        let larger = OpenAIHTTPTransport(baseURL: baseURL, model: model, temperature: temperature, sampling: sampling, seed: seed, maxTokens: maxTokens,
+                                         reasoningEffort: reasoningEffort, contextLimit: contextLimit, embeddedServer: embeddedServer)
+        larger.asksHelper = true
+        return larger
+    }
+
     /// The reply is restricted to a list of facts. Free-form notes hold the same facts in over three times the tokens.
     public func notes(messages: [ChatMessage], tools: [[String: Any]]) async throws -> HistoryNotes? {
         let schema: [String: Any] = [
@@ -264,6 +330,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             body["frequency_penalty"] = sampling.frequencyPenalty
         }
         if let seed { body["seed"] = seed }
+        if asksHelper { body["helper"] = true }
         if !tools.isEmpty { body["tools"] = tools }
         if let lora, !lora.isEmpty {
             body["lora"] = lora
@@ -305,6 +372,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
         var reasoningBoosts, boostedTokens, reasoningPenalties, reasoningRewinds, rewoundTokens, toolTemperatureTokens: Int?
         var completionTokens = 0
         var replySeconds: Double?
+        var unsureTokens: Int?
         var toolAcc: [Int: (id: String, name: String, args: String)] = [:]
 
         for try await line in bytes.lines {
@@ -320,6 +388,7 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
             if let usage = obj["usage"] as? [String: Any] {
                 promptTokens = (usage["prompt_tokens"] as? Int) ?? promptTokens
                 completionTokens = (usage["completion_tokens"] as? Int) ?? completionTokens
+                unsureTokens = usage["unsure_tokens"] as? Int ?? unsureTokens
                 replySeconds = usage["completion_seconds"] as? Double ?? replySeconds
                 reasoningBoosts = usage["reasoning_boosts"] as? Int ?? reasoningBoosts
                 reasoningPenalties = usage["reasoning_penalties"] as? Int ?? reasoningPenalties
@@ -377,7 +446,8 @@ public final class OpenAIHTTPTransport: InkHarnessTransport, @unchecked Sendable
                 toolTemperatureTokens: toolTemperatureTokens,
                 completionTokens: completionTokens,
                 elapsedSeconds: elapsed,
-                replySeconds: replySeconds
+                replySeconds: replySeconds,
+                unsureTokens: unsureTokens
             )
         )
     }
